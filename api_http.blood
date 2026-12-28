@@ -4,6 +4,8 @@ priv const ROUTE_HEALTH: u32 = 1
 priv const ROUTE_GET_ENTITY: u32 = 2
 priv const ROUTE_POST_MGET: u32 = 3
 priv const ROUTE_GET_RENDERED: u32 = 4
+priv const ROUTE_POST_BATCH_PLAN: u32 = 5
+priv const ROUTE_POST_BATCH_APPLY: u32 = 6
 
 priv fn parse_csv(raw: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -288,17 +290,147 @@ priv fn handle_get_rendered(req: http.Request) -> http.Response needs { Storage 
         .with_added_header("Cache-Tag", tags_csv)
 }
 
+priv fn new_cmd_runner_mutex() -> std.sync.Mutex<CommandRunner> {
+    std.sync.Mutex.new(CommandRunner.new())
+}
+
+priv fn parse_batch_http_inputs(req: http.Request) -> Result<(BatchProgram, BatchContext), http.Response> {
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    if role == Role.Viewer {
+        return .Err(http.Response.json(403, ApiErrorDto {
+            error: "forbidden",
+            message: "batch endpoints require Editor or higher role",
+        }))
+    }
+    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return .Err(http.Response.json(400, ApiErrorDto {
+            error: "bad_utf8",
+            message: "request body must be valid UTF-8",
+        })),
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "PL"
+    let format = std.text.lower(q.lookup("format") ?? "tsv")
+    let now_ts: u64 = match (q.lookup("now")) {
+        .Some(s) => std.num.parse_u64(s) catch {
+            std.Malformed { .. } | std.Overflow { .. } => 1500,
+        },
+        .None => 1500,
+    }
+    let dict = default_offer_batch_dictionary()
+    let prog = if format == "script" {
+        parse_script_batch(body, dict)
+    } else {
+        parse_tsv_batch(body, dict)
+    }
+    let ctx = BatchContext.simple(scope_key, "offer", now_ts, req.header("X-Actor") ?? "http-editor")
+    .Ok((move prog, move ctx))
+}
+
+priv fn handle_post_batch_plan(req: http.Request) -> http.Response needs { Storage } {
+    let (prog, ctx) = match (parse_batch_http_inputs(req)) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let plan = plan_batch_program(prog, ctx) catch {
+        err => return kernel_error_response(err),
+    }
+    let status: u16 = if plan.dto.ok { 200 } else { 422 }
+    http.Response.json(status, plan.dto)
+}
+
+priv fn handle_post_batch_apply(
+    req: http.Request,
+    runner_m: std.sync.Mutex<CommandRunner>,
+) -> http.Response needs { Storage } {
+    let body_raw = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto {
+            error: "bad_utf8",
+            message: "request body must be valid UTF-8",
+        }),
+    }
+    let (prog, ctx) = match (parse_batch_http_inputs(req)) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let idem_key = req.header("X-Idempotency-Key") ?? prog.change_name.clone()
+    let expected_hash = req.header("X-Expected-Plan-Hash")
+    let raw_req_hash = canonical_str_hash("${ctx.scope_key}|${expected_hash ?? ""}|${body_raw}")
+
+    // Check idempotency cache FIRST so safe retries replay `200 OK` without tripping over their own committed state!
+    let cached_replay: Option<(str, str)> = std.sync.Mutex.with(runner_m, { mut runner =>
+        match (runner.records.lookup(idem_key)) {
+            .None => Option.None,
+            .Some(rec) => Option.Some((rec.request_hash.clone(), rec.result_json.clone())),
+        }
+    })
+    if cached_replay is .Some((stored_hash, stored_json)) {
+        if stored_hash != raw_req_hash {
+            return kernel_error_response(KernelError.IdempotencyConflict { key: idem_key })
+        }
+        let decoded = std.json.decode<BatchApplyResultDto>(stored_json) catch {
+            std.json.Bad { .. } => return kernel_error_response(KernelError.StorageError { detail: "corrupt batch replay cache" }),
+        }
+        return http.Response.json(200, BatchApplyResultDto {
+            change_name: decoded.change_name,
+            idempotency_key: decoded.idempotency_key,
+            plan_hash: decoded.plan_hash,
+            applied_count: decoded.applied_count,
+            replayed: true,
+            rev_ids: decoded.rev_ids,
+        })
+    }
+
+    let plan = plan_batch_program(prog, ctx) catch {
+        err => return kernel_error_response(err),
+    }
+    if !plan.dto.ok {
+        return http.Response.json(422, plan.dto)
+    }
+    let apply_req = BatchApplyRequest {
+        idempotency_key: idem_key.clone(),
+        expected_plan_hash: move expected_hash,
+        author: req.header("X-Actor") ?? "http-editor",
+        now: ctx.now,
+        require_zero_approvals: false,
+    }
+    let res_opt = std.sync.Mutex.with(runner_m, { mut runner =>
+        let r = try apply_batch_plan(plan, apply_req, mut runner)
+        if r is .Ok(ok_dto) {
+            // Store raw request hash under `idem_key` so subsequent HTTP retries match before re-planning!
+            runner.records.insert(idem_key.clone(), IdempotencyRecord {
+                request_hash: raw_req_hash.clone(),
+                result_json: std.json.encode(ok_dto),
+            })
+        }
+        r
+    })
+    match (res_opt) {
+        .Ok(res) => http.Response.json(200, res),
+        .Err(err) => kernel_error_response(err),
+    }
+}
+
 /// Composable `http.App` layer exposing:
 /// - `GET  /health`
 /// - `GET  /v1/entities/{id}?scope=...&include=...&as_of=...&overlay=...&pin=...`
 /// - `GET  /v1/rendered/{id}?scope=...&as_of=...` (byte-stitched JSON skeleton)
 /// - `POST /v1/mget` (DataLoader batch fetch)
+/// - `POST /v1/batch/plan?format=tsv|script&scope=...` (UI-ready "was -> will be" batch plan)
+/// - `POST /v1/batch/apply?format=tsv|script&scope=...` (atomic idempotent batch apply)
 pub layer CmsApi: http.App needs { Storage } {
+    let runner_m: std.sync.Mutex<CommandRunner> = new_cmd_runner_mutex()
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
         b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
         b.add(http.Method.Get, "/v1/rendered/{id}", ROUTE_GET_RENDERED)?
         b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
+        b.add(http.Method.Post, "/v1/batch/plan", ROUTE_POST_BATCH_PLAN)?
+        b.add(http.Method.Post, "/v1/batch/apply", ROUTE_POST_BATCH_APPLY)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -307,6 +439,8 @@ pub layer CmsApi: http.App needs { Storage } {
             ROUTE_GET_ENTITY => handle_get_entity(req),
             ROUTE_GET_RENDERED => handle_get_rendered(req),
             ROUTE_POST_MGET => handle_post_mget(req),
+            ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req),
+            ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, runner_m),
             _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
         }
     }

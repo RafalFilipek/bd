@@ -1,0 +1,1146 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Headless Spreadsheet Batch Engine (Order-Independent Planner + Atomic Apply)
+// Integrates directly with Storage, SchemaRegistry, ContentValidator,
+// ApprovalRule, PreviewToken, and CommandRunner.
+// ---------------------------------------------------------------------------
+
+/// Configuration context for planning & applying a batch change against `Storage`.
+pub struct BatchContext {
+    pub scope_key: str,
+    pub entity_type: str,
+    pub tags: Vec<str>,
+    pub now: u64,
+    pub author: str,
+    pub rules: Vec<ApprovalRule>,
+    pub validators: Vec<ContentValidator>,
+    pub schema: Option<SchemaRegistry>,
+}
+
+pub fn BatchContext.simple(scope_key: str, entity_type: str, now: u64, author: str) -> BatchContext {
+    BatchContext {
+        scope_key: scope_key.clone(),
+        entity_type: entity_type.clone(),
+        tags: [],
+        now,
+        author: author.clone(),
+        rules: [],
+        validators: [],
+        schema: .None,
+    }
+}
+
+/// Loads all currently live entities in `scope_key` from `Storage`.
+priv fn load_live_scope_docs(
+    scope_key: str,
+) -> (Map<str, Map<str, Val>>, Map<str, u64>) needs { Storage } fails { KernelError } {
+    let docs: Map<str, Map<str, Val>> = Map.new()
+    let rev_ids: Map<str, u64> = Map.new()
+    let suffix = "|${scope_key}"
+    let keys = Storage.list_ref_keys("live|")?
+    for i in 0..keys.len() {
+        let rk = keys[i]
+        if rk.starts_with("live|") && rk.ends_with(suffix) {
+            let start: u64 = 5
+            let end = rk.len() - suffix.len()
+            if end > start {
+                let eid = rk[start..end].clone()
+                if Storage.get_ref(rk)? is .Some(rid) {
+                    let fields = materialize_lineage(rid)?
+                    docs.insert(eid.clone(), move fields)
+                    rev_ids.insert(move eid, rid)
+                }
+            }
+        }
+    }
+    (docs, rev_ids)
+}
+
+priv fn val_to_plain_str(v: Val) -> str {
+    match (v) {
+        Val.Text(s) => s.clone(),
+        Val.Int(n) => "${n}",
+        Val.Money(d) => d.to_str(),
+        Val.Bool(b) => if b { "true" } else { "false" },
+        Val.Ref(r) => r.clone(),
+        Val.Tombstone => "",
+    }
+}
+
+priv fn val_to_decimal(v: Val) -> Option<decimal.Decimal> {
+    match (v) {
+        Val.Money(d) => .Some(d),
+        Val.Int(n) => parse_pl_decimal("${n}"),
+        Val.Text(s) => parse_pl_decimal(s),
+        _ => .None,
+    }
+}
+
+priv fn eval_cond_against_doc(cond: BatchCond, doc: Map<str, Val>) -> bool {
+    let cur = match (doc.lookup(cond.field)) {
+        .Some(Val.Tombstone) | .None => return false,
+        .Some(v) => v,
+    }
+    match (cond.cmp) {
+        BatchCmp.Eq => {
+            if cur is Val.Bool(b) {
+                match (parse_pl_bool(cond.want)) {
+                    .Some(wb) => b == wb,
+                    .None => false,
+                }
+            } else if val_to_decimal(cur) is .Some(d1) {
+                match (parse_pl_decimal(cond.want)) {
+                    .Some(d2) => d1 == d2,
+                    .None => std.text.lower(val_to_plain_str(cur)) == std.text.lower(cond.want),
+                }
+            } else {
+                std.text.lower(val_to_plain_str(cur)) == std.text.lower(cond.want)
+            }
+        },
+        BatchCmp.Ne => {
+            let eq_c = BatchCond { field: cond.field.clone(), cmp: BatchCmp.Eq, want: cond.want.clone() }
+            !eval_cond_against_doc(eq_c, doc)
+        },
+        BatchCmp.Lt => {
+            match ((val_to_decimal(cur), parse_pl_decimal(cond.want))) {
+                (.Some(d1), .Some(d2)) => d1 < d2,
+                _ => false,
+            }
+        },
+        BatchCmp.Gt => {
+            match ((val_to_decimal(cur), parse_pl_decimal(cond.want))) {
+                (.Some(d1), .Some(d2)) => d1 > d2,
+                _ => false,
+            }
+        },
+    }
+}
+
+priv fn eval_all_conds(conds: [BatchCond], doc: Map<str, Val>) -> bool {
+    for i in 0..conds.len() {
+        if !eval_cond_against_doc(conds[i], doc) {
+            return false
+        }
+    }
+    true
+}
+
+priv struct CellWrite {
+    pub loc: BatchLocation,
+    pub rank: u64,
+    pub expr: BatchValueExpr,
+}
+
+priv struct CellEvalEnv {
+    pub base_docs: Map<str, Map<str, Val>>,
+    pub winners: Map<str, CellWrite>,
+    pub under_writes: Map<str, CellWrite>,
+    pub resolved: Map<str, Val>,
+    pub state: Map<str, u8>,
+    pub warned: Set<str>,
+    pub warnings: Vec<BatchWarning>,
+    pub problems: Vec<BatchProblem>,
+}
+
+priv fn cell_key(eid: str, field: str) -> str {
+    "${eid}\x1f${field}"
+}
+
+priv fn eval_cell(mut env: CellEvalEnv, eid: str, field: str) -> Option<Val> {
+    let ck = cell_key(eid, field)
+    let st = env.state.lookup(ck) ?? 0
+    if st == 2 {
+        return match (env.resolved.lookup(ck)) {
+            .Some(Val.Tombstone) => .None,
+            x => x,
+        }
+    }
+    if st == 1 {
+        // Cycle detected!
+        let loc = match (env.winners.lookup(ck)) {
+            .Some(w) => w.loc,
+            .None => BatchLocation.script_line(0),
+        }
+        env.problems.push(make_problem(loc, "cykl zależności dla „${eid}.${field}”"))
+        return .None
+    }
+
+    let .Some(win) = env.winners.lookup(ck) else {
+        // Not written by script: read directly from base doc.
+        return match (env.base_docs.lookup(eid)) {
+            .Some(m) => match (m.lookup(field)) { .Some(Val.Tombstone) => .None, x => x },
+            .None => .None,
+        }
+    }
+
+    env.state.insert(ck.clone(), 1)
+    let result: Val = eval_expr(mut env, eid, field, win.loc, win.expr, false)
+    env.state.insert(ck.clone(), 2)
+    env.resolved.insert(ck, result.clone())
+    if result == Val.Tombstone { .None } else { .Some(move result) }
+}
+
+/// Evaluates the value "underneath" `(eid, field)` (lower-rank rule or pre-batch base doc)
+/// for self-referential formulas like `cena = cena - 10%`!
+priv fn eval_under(mut env: CellEvalEnv, eid: str, field: str, self_loc: BatchLocation) -> Option<Val> {
+    let ck = cell_key(eid, field)
+    if !env.warned.contains(ck) {
+        let _ = env.warned.insert(ck.clone())
+        env.warnings.push(make_warning(
+            self_loc,
+            eid,
+            field,
+            "uwaga: ponowne uruchomienie zmieni pole „${field}” jeszcze raz",
+        ))
+    }
+    if env.under_writes.lookup(ck) is .Some(uw) {
+        let v = eval_expr(mut env, eid, field, uw.loc, uw.expr, true)
+        if v == Val.Tombstone { .None } else { .Some(move v) }
+    } else {
+        match (env.base_docs.lookup(eid)) {
+            .Some(m) => match (m.lookup(field)) { .Some(Val.Tombstone) => .None, x => x },
+            .None => .None,
+        }
+    }
+}
+
+priv fn eval_expr(
+    mut env: CellEvalEnv,
+    eid: str,
+    cur_field: str,
+    loc: BatchLocation,
+    expr: BatchValueExpr,
+    is_under: bool,
+) -> Val {
+    match (expr) {
+        BatchValueExpr.Literal(v) => v.clone(),
+        BatchValueExpr.Tombstone => Val.Tombstone,
+        BatchValueExpr.Template(parts) => {
+            let out = ""
+            for i in 0..parts.len() {
+                match (parts[i]) {
+                    TemplatePart.Text(t) => out.push(t),
+                    TemplatePart.FieldRef(rf) => {
+                        let v_opt = if rf == cur_field && !is_under {
+                            eval_under(mut env, eid, rf, loc)
+                        } else {
+                            eval_cell(mut env, eid, rf)
+                        }
+                        if v_opt is .Some(v) {
+                            out.push(val_to_plain_str(v))
+                        }
+                    },
+                }
+            }
+            Val.Text(move out)
+        },
+        BatchValueExpr.Calc(calc) => {
+            let acc_opt = eval_calc_term(mut env, eid, cur_field, loc, calc.first, is_under)
+            let .Some(acc) = acc_opt else {
+                return Val.Tombstone
+            }
+            let pct_unit = decimal.Decimal.parse("0.01") catch {
+                std.Malformed { .. } | std.Overflow { .. } => decimal.Decimal.ZERO,
+            }
+            for i in 0..calc.rest.len() {
+                if calc.rest.get_cloned(i) is .Some((op, term)) {
+                    match (term) {
+                        CalcTerm.Pct(pct) => {
+                            let scaled = decimal.Decimal.saturating_mul(acc, pct)
+                            let delta = decimal.Decimal.saturating_mul(scaled, pct_unit)
+                            acc = match (op) {
+                                CalcOp.Add => decimal.Decimal.saturating_add(acc, delta),
+                                CalcOp.Sub => decimal.Decimal.saturating_sub(acc, delta),
+                            }
+                        },
+                        other => {
+                            let .Some(rhs) = eval_calc_term(mut env, eid, cur_field, loc, other, is_under) else {
+                                return Val.Tombstone
+                            }
+                            acc = match (op) {
+                                CalcOp.Add => decimal.Decimal.saturating_add(acc, rhs),
+                                CalcOp.Sub => decimal.Decimal.saturating_sub(acc, rhs),
+                            }
+                        },
+                    }
+                }
+            }
+            // Round to 2 decimal places (`grosze`) for clean financial money representation!
+            let rounded = decimal.Decimal.round_dp(acc, 2) catch {
+                std.Overflow { .. } => acc,
+            }
+            Val.Money(rounded)
+        },
+    }
+}
+
+priv fn eval_calc_term(
+    mut env: CellEvalEnv,
+    eid: str,
+    cur_field: str,
+    loc: BatchLocation,
+    term: CalcTerm,
+    is_under: bool,
+) -> Option<decimal.Decimal> {
+    match (term) {
+        CalcTerm.Num(d) => .Some(d),
+        CalcTerm.Pct(d) => .Some(d),
+        CalcTerm.OwnField(rf) => {
+            let v_opt = if rf == cur_field && !is_under {
+                eval_under(mut env, eid, rf, loc)
+            } else {
+                eval_cell(mut env, eid, rf)
+            }
+            match (v_opt) {
+                .Some(v) => match (val_to_decimal(v)) {
+                    .Some(d) => .Some(d),
+                    .None => {
+                        env.problems.push(make_problem(loc, "pole „${rf}” w „${eid}” nie jest liczbą ani kwotą"))
+                        .None
+                    },
+                },
+                .None => {
+                    env.problems.push(make_problem(loc, "brak wartości pola „${rf}” w „${eid}” do obliczeń"))
+                    .None
+                },
+            }
+        },
+        CalcTerm.OtherField { entity_id, field } => {
+            if !env.base_docs.contains(entity_id) {
+                let all_ids: Vec<str> = []
+                let ks = env.base_docs.keys_view()
+                for k in 0..ks.len() { all_ids.push(ks[k].clone()) }
+                let hint = suggest_closest(entity_id, all_ids.view_of())
+                env.problems.push(make_problem(loc, "odwołanie do nieistniejącej encji „@${entity_id}.${field}”${hint}"))
+                return .None
+            }
+            let v_opt = eval_cell(mut env, entity_id, field)
+            match (v_opt) {
+                .Some(v) => match (val_to_decimal(v)) {
+                    .Some(d) => .Some(d),
+                    .None => {
+                        env.problems.push(make_problem(loc, "pole „@${entity_id}.${field}” nie jest liczbą ani kwotą"))
+                        .None
+                    },
+                },
+                .None => {
+                    env.problems.push(make_problem(loc, "brak wartości pola „@${entity_id}.${field}” do obliczeń"))
+                    .None
+                },
+            }
+        },
+    }
+}
+
+priv fn insert_cell_write(
+    mut env: CellEvalEnv,
+    eid: str,
+    field: str,
+    w: CellWrite,
+) {
+    let ck = cell_key(eid, field)
+    match (env.winners.lookup(ck)) {
+        .None => env.winners.insert(move ck, w.clone()),
+        .Some(existing) => {
+            if w.rank > existing.rank {
+                env.under_writes.insert(ck.clone(), move existing)
+                env.winners.insert(move ck, w.clone())
+            } else if w.rank < existing.rank {
+                // Keep highest-ranked under-write if none or higher than current under_write.
+                let replace_under = match (env.under_writes.lookup(ck)) {
+                    .None => true,
+                    .Some(cur_u) => w.rank > cur_u.rank,
+                }
+                if replace_under {
+                    env.under_writes.insert(move ck, w.clone())
+                }
+            } else {
+                // Equal rank conflict! Report BOTH locations (unless identical expression).
+                if existing.expr != w.expr {
+                    env.problems.push(make_problem(
+                        w.loc,
+                        "konflikt zapisu pola „${field}” w „${eid}”: równorzędne zapisy w ${existing.loc.format()} oraz ${w.loc.format()}",
+                    ))
+                }
+            }
+        },
+    }
+}
+
+/// Resolves `like` inheritance chain for created entities and detects cycles or missing bases.
+priv fn resolve_like_base_doc(
+    eid: str,
+    like_map: Map<str, str>,
+    initial_docs: Map<str, Map<str, Val>>,
+    loc: BatchLocation,
+    mut problems: Vec<BatchProblem>,
+) -> Map<str, Val> {
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(eid.clone())
+    let cur = eid.clone()
+    while like_map.lookup(cur) is .Some(parent) {
+        if visited.contains(parent) {
+            problems.push(make_problem(loc, "cykl dziedziczenia „like” dla encji „${eid}”"))
+            return Map.new()
+        }
+        let _ = visited.insert(parent.clone())
+        if initial_docs.lookup(parent) is .Some(doc) {
+            return doc
+        }
+        if !like_map.contains(parent) {
+            let known: Vec<str> = []
+            let ks = initial_docs.keys_view()
+            for k in 0..ks.len() { known.push(ks[k].clone()) }
+            let hint = suggest_closest(parent, known.view_of())
+            problems.push(make_problem(loc, "nie ma wzorca „${parent}” dla „like”${hint}"))
+            return Map.new()
+        }
+        cur = move parent
+    }
+    Map.new()
+}
+
+/// Validates a `BatchProgram` (from TSV or script) against current `Storage`, `SchemaRegistry`,
+/// `ContentValidator`s, and `ApprovalRule`s — returning a UI-ready `BatchPlan` ("było -> będzie")
+/// WITHOUT writing anything to `Storage`!
+pub fn plan_batch_program(
+    prog: BatchProgram,
+    ctx: BatchContext,
+) -> BatchPlan needs { Storage } fails { KernelError } {
+    let (initial_docs, _) = load_live_scope_docs(ctx.scope_key)?
+    let problems: Vec<BatchProblem> = prog.problems.clone()
+    let warnings: Vec<BatchWarning> = []
+
+    let existing_ids: Vec<str> = []
+    let iks = initial_docs.keys_view()
+    for i in 0..iks.len() { existing_ids.push(iks[i].clone()) }
+    existing_ids.sort()
+
+    // Phase 1a: Register all created entities & `like` bases first (order-independent across tables/blocks!).
+    let base_docs: Map<str, Map<str, Val>> = initial_docs.clone()
+    let created_ids: Set<str> = Set.new()
+    let deleted_set: Set<str> = Set.new()
+    let like_map: Map<str, str> = Map.new()
+    let like_locs: Map<str, BatchLocation> = Map.new()
+
+    for b_idx in 0..prog.blocks.len() {
+        if prog.blocks.get_view(b_idx) is .Some(blk) {
+            for w_idx in 0..blk.who.len() {
+                if blk.who[w_idx] is BatchWho.One { id, create_if_missing, like_base } {
+                    if !initial_docs.contains(id) && create_if_missing {
+                        let _ = created_ids.insert(id.clone())
+                        if !base_docs.contains(id) {
+                            base_docs.insert(id.clone(), Map.new())
+                        }
+                        if like_base is .Some(lb) {
+                            like_map.insert(id.clone(), lb.clone())
+                            like_locs.insert(id.clone(), blk.loc)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 1b: Validate non-creating references & deletes against `initial_docs ∪ created_ids`.
+    for b_idx in 0..prog.blocks.len() {
+        if prog.blocks.get_view(b_idx) is .Some(blk) {
+            for w_idx in 0..blk.who.len() {
+                match (blk.who[w_idx]) {
+                    BatchWho.One { id, create_if_missing, .. } => {
+                        if !create_if_missing && !initial_docs.contains(id) && !created_ids.contains(id) {
+                            let hint = suggest_closest(id, existing_ids.view_of())
+                            problems.push(make_problem(blk.loc, "nie ma encji „${id}”${hint}"))
+                        }
+                    },
+                    BatchWho.Delete { id } => {
+                        if !initial_docs.contains(id) {
+                            let hint = suggest_closest(id, existing_ids.view_of())
+                            problems.push(make_problem(blk.loc, "nie można usunąć nieistniejącej encji „${id}”${hint}"))
+                        } else {
+                            let _ = deleted_set.insert(id.clone())
+                        }
+                    },
+                    BatchWho.All { .. } => (),
+                }
+            }
+        }
+    }
+
+    // Populate `like` base documents cleanly.
+    let c_items = created_ids.items_view()
+    for i in 0..c_items.len() {
+        let cid = c_items[i]
+        if like_map.contains(cid) {
+            let loc = like_locs.lookup(cid) ?? BatchLocation.script_line(0)
+            let cloned = resolve_like_base_doc(cid, like_map, initial_docs, loc, mut problems)
+            base_docs.insert(cid.clone(), move cloned)
+        }
+    }
+
+    // Collect sorted universe of all active (non-deleted) entity IDs.
+    let all_eids: Vec<str> = []
+    let bks = base_docs.keys_view()
+    for i in 0..bks.len() {
+        if !deleted_set.contains(bks[i]) {
+            all_eids.push(bks[i].clone())
+        }
+    }
+    all_eids.sort()
+
+    // Phase 2: Register non-conditional writes (specific `One` and unconditional `*`), plus track reorders & conditionals.
+    let env = CellEvalEnv {
+        base_docs: base_docs.clone(),
+        winners: Map.new(),
+        under_writes: Map.new(),
+        resolved: Map.new(),
+        state: Map.new(),
+        warned: Set.new(),
+        warnings: [],
+        problems: move problems,
+    }
+    let reorders: Vec<(str, BatchLocation, RowOrderPos)> = []
+    let cond_blocks: Vec<BatchBlock> = []
+
+    for b_idx in 0..prog.blocks.len() {
+        if prog.blocks.get_view(b_idx) is .Some(blk) {
+            for w_idx in 0..blk.who.len() {
+                match (blk.who[w_idx]) {
+                    BatchWho.One { id, .. } => {
+                        if !base_docs.contains(id) || deleted_set.contains(id) { continue }
+                        let rank: u64 = if blk.from_macro { 3 } else { 4 }
+                        let id_own = id.clone()
+                        apply_block_stmts_to_entity(mut env, id_own, rank, blk.statements.view_of(), mut reorders)
+                    },
+                    BatchWho.All { conds } => {
+                        if conds.is_empty() {
+                            for ei in 0..all_eids.len() {
+                                apply_block_stmts_to_entity(mut env, all_eids[ei], 0, blk.statements.view_of(), mut reorders)
+                            }
+                        } else {
+                            cond_blocks.push(blk.to_owned())
+                        }
+                    },
+                    BatchWho.Delete { .. } => (),
+                }
+            }
+        }
+    }
+
+    // Phase 3: Evaluate conditional `* if ...` blocks using settled non-conditional values (spreadsheet rule!).
+    // Each conditional block evaluates its guard against a temporary read of the current entity state
+    // (reading the pre-block value for any field written by that same block).
+    for cb_idx in 0..cond_blocks.len() {
+        if cond_blocks.get_view(cb_idx) is .Some(blk) {
+            for w_idx in 0..blk.who.len() {
+                if blk.who[w_idx] is BatchWho.All { conds } {
+                    let rank: u64 = if blk.from_macro { 1 } else { 2 }
+                    for ei in 0..all_eids.len() {
+                        let eid = all_eids[ei]
+                        // Build preview map for guard fields on `eid`.
+                        let guard_doc: Map<str, Val> = match (env.base_docs.lookup(eid)) {
+                            .Some(m) => m,
+                            .None => Map.new(),
+                        }
+                        for ci in 0..conds.len() {
+                            let cf = conds[ci].field
+                            if eval_cell(mut env, eid, cf) is .Some(v) {
+                                guard_doc.insert(cf.clone(), move v)
+                            } else {
+                                let _ = guard_doc.remove(cf)
+                            }
+                        }
+                        if eval_all_conds(conds.view_of(), guard_doc) {
+                            apply_block_stmts_to_entity(mut env, eid, rank, blk.statements.view_of(), mut reorders)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Reset evaluation cache so conditional writes participate cleanly in final dependency resolution!
+    env.resolved = Map.new()
+    env.state = Map.new()
+
+    // Phase 4: Evaluate EVERY winning cell in topological dependency order!
+    let final_docs: Map<str, Map<str, Val>> = Map.new()
+    for ei in 0..all_eids.len() {
+        let eid = all_eids[ei]
+        let doc = match (env.base_docs.lookup(eid)) {
+            .Some(m) => m,
+            .None => Map.new(),
+        }
+        // Gather all fields (base + written) for `eid` in deterministic sorted order.
+        let field_set: Set<str> = Set.new()
+        let dks = doc.keys_view()
+        for k in 0..dks.len() { let _ = field_set.insert(dks[k].clone()) }
+        let prefix = "${eid}\x1f"
+        let wks = env.winners.keys_view()
+        for k in 0..wks.len() {
+            if wks[k].starts_with(prefix) {
+                let fname = wks[k][prefix.len()..wks[k].len()].clone()
+                let _ = field_set.insert(move fname)
+            }
+        }
+        let sorted_fields: Vec<str> = []
+        let fitems = field_set.items_view()
+        for k in 0..fitems.len() { sorted_fields.push(fitems[k].clone()) }
+        sorted_fields.sort()
+
+        let out_doc: Map<str, Val> = Map.new()
+        for fi in 0..sorted_fields.len() {
+            let f = sorted_fields[fi]
+            if eval_cell(mut env, eid, f) is .Some(v) {
+                out_doc.insert(f.clone(), move v)
+            }
+        }
+        final_docs.insert(eid.clone(), move out_doc)
+    }
+
+    // Phase 5: Apply row ordering directives (`Pozycja`: początek/koniec/przed:/po:) into `order` field!
+    if !reorders.is_empty() {
+        apply_reorders(all_eids.view_of(), reorders.view_of(), mut final_docs, mut env.problems)
+    }
+
+    // Phase 6: Detect stale copied text after `like` (e.g. changed contract from 24->36 while notice still says "24")!
+    for i in 0..c_items.len() {
+        let cid = c_items[i]
+        if like_map.lookup(cid) is .Some(base_id) {
+            if initial_docs.lookup(base_id) is .Some(orig_base) {
+                if final_docs.lookup(cid) is .Some(fdoc) {
+                    let loc = like_locs.lookup(cid) ?? BatchLocation.script_line(0)
+                    let changed_vals: Vec<(str, str)> = []
+                    let b_keys = orig_base.keys_view()
+                    for k in 0..b_keys.len() {
+                        let fk = b_keys[k]
+                        if orig_base.lookup(fk) is .Some(ov) {
+                            if fdoc.lookup(fk) is .Some(nv) {
+                                if ov != nv {
+                                    let os = val_to_plain_str(ov)
+                                    if os.len() >= 2 {
+                                        changed_vals.push((fk.clone(), move os))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let f_keys = fdoc.keys_view()
+                    for k in 0..f_keys.len() {
+                        let tfk = f_keys[k]
+                        if fdoc.lookup(tfk) is .Some(Val.Text(txt)) {
+                            // Only warn on untouched copied text fields!
+                            if orig_base.lookup(tfk) == .Some(Val.Text(txt.clone())) {
+                                for ci in 0..changed_vals.len() {
+                                    if changed_vals.get_cloned(ci) is .Some(pair) {
+                                        let (src_f, old_s) = pair
+                                        if txt.contains(old_s) {
+                                            env.warnings.push(make_warning(
+                                                loc,
+                                                cid,
+                                                tfk,
+                                                "skopiowane z „${base_id}” pole „${tfk}” nadal zawiera dawną wartość „${old_s}” ze zmienionego pola „${src_f}”",
+                                            ))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 7: Validate every created/updated entity against ContentValidators + SchemaRegistry (including Ref catalog check!).
+    let cfg_hash = compute_config_hash(ctx.rules.view_of(), "batch-v1")
+    let entity_plans: Vec<BatchEntityPlanDto> = []
+    let entity_patches: Map<str, Map<str, Val>> = Map.new()
+    let entity_seen_hashes: Map<str, str> = Map.new()
+    let summary_create: u64 = 0
+    let summary_update: u64 = 0
+    let summary_delete: u64 = 0
+    let deleted_ids: Vec<str> = []
+
+    for ei in 0..all_eids.len() {
+        let eid = all_eids[ei]
+        let is_new = created_ids.contains(eid)
+        let init_m = match (initial_docs.lookup(eid)) {
+            .Some(m) => m,
+            .None => Map.new(),
+        }
+        let final_m = match (final_docs.lookup(eid)) {
+            .Some(m) => m,
+            .None => Map.new(),
+        }
+        let delta = compute_delta(init_m, final_m)
+        if !is_new && delta.is_empty() {
+            continue
+        }
+
+        // Run declarative ContentValidators.
+        let val_res = try run_validators(ctx.entity_type, ctx.validators.view_of(), final_m)
+        if val_res is .Err(KernelError.SchemaViolation { field, reason, .. }) {
+            env.problems.push(make_problem(
+                BatchLocation.script_line(0),
+                "walidacja „${eid}.${field}”: ${reason}",
+            ))
+        }
+
+        // Run SchemaRegistry validation + catalog Ref existence check (allows refs to existing OR newly created entities in same batch!).
+        if ctx.schema is .Some(reg) {
+            let sch_res = try reg.validate_entity_doc(eid, final_m, ctx.scope_key)
+            if sch_res is .Err(KernelError.SchemaViolation { field, reason, .. }) {
+                env.problems.push(make_problem(
+                    BatchLocation.script_line(0),
+                    "schemat „${eid}.${field}”: ${reason}",
+                ))
+            }
+            // Check every `Val.Ref` target exists in either live Storage OR this batch's created set!
+            let fks = final_m.keys_view()
+            for fi in 0..fks.len() {
+                let fk = fks[fi]
+                if final_m.lookup(fk) is .Some(Val.Ref(target_id)) {
+                    let exists_in_batch = final_docs.contains(target_id)
+                    let exists_in_store = Storage.get_ref(ref_key("live", target_id, ctx.scope_key))?.is_some()
+                    if !exists_in_batch && !exists_in_store {
+                        env.problems.push(make_problem(
+                            BatchLocation.script_line(0),
+                            "odwołanie „${eid}.${fk}” wskazuje na nieistniejący kod „${target_id}” w katalogu",
+                        ))
+                    }
+                }
+            }
+        }
+
+        // Compute required approvals & canonical PreviewToken!
+        let d_hash = delta_hash(delta.view_of())
+        let b_hash = canonical_map_hash(init_m)
+        let reqs = evaluate_required_approvals(
+            ctx.rules.view_of(),
+            RuleSubject { element_id: eid.clone(), type_name: ctx.entity_type.clone(), tags: ctx.tags.clone() },
+            "publish",
+            delta.view_of(),
+        )
+        let req_roles: Vec<str> = []
+        for ri in 0..reqs.len() {
+            if reqs.get_view(ri) is .Some(r) {
+                if !req_roles.contains(r.role) {
+                    req_roles.push(r.role.clone())
+                }
+            }
+        }
+        req_roles.sort()
+
+        let token = compute_preview_token(PreviewTokenContext {
+            item_id: "${eid}:${ctx.scope_key}",
+            delta_hash: d_hash,
+            base_hash: b_hash.clone(),
+            epoch: 1,
+            config_hash: cfg_hash.clone(),
+        })
+
+        // Convert FieldDiff -> UI-ready `BatchFieldChangeDto` & sparse patch (with Tombstones for removed keys).
+        let change_dtos: Vec<BatchFieldChangeDto> = []
+        let patch_m: Map<str, Val> = Map.new()
+        for di in 0..delta.len() {
+            if delta.get_view(di) is .Some(d) {
+                let bef_s: Option<str> = match (d.before) {
+                    .Some(v) => .Some(Val.format(v)),
+                    .None => .None,
+                }
+                let aft_s: Option<str> = match (d.after) {
+                    .Some(v) => {
+                        patch_m.insert(d.path.clone(), v.clone())
+                        .Some(Val.format(v))
+                    },
+                    .None => {
+                        patch_m.insert(d.path.clone(), Val.Tombstone)
+                        .None
+                    },
+                }
+                change_dtos.push(BatchFieldChangeDto {
+                    field: d.path.clone(),
+                    before: move bef_s,
+                    after: move aft_s,
+                })
+            }
+        }
+
+        let action = if is_new {
+            summary_create += 1
+            BatchEntityAction.Create
+        } else {
+            summary_update += 1
+            BatchEntityAction.Update
+        }
+        entity_patches.insert(eid.clone(), move patch_m)
+        entity_seen_hashes.insert(eid.clone(), b_hash.clone())
+        entity_plans.push(BatchEntityPlanDto {
+            entity_id: eid.clone(),
+            action: action.as_str(),
+            changes: move change_dtos,
+            required_roles: move req_roles,
+            preview_token: move token,
+            seen_hash: move b_hash,
+        })
+    }
+
+    // Add deleted entities deterministically.
+    let del_items = deleted_set.items_view()
+    for i in 0..del_items.len() { deleted_ids.push(del_items[i].clone()) }
+    deleted_ids.sort()
+    for i in 0..deleted_ids.len() {
+        let did = deleted_ids[i]
+        let init_m = match (initial_docs.lookup(did)) { .Some(m) => m, .None => Map.new() }
+        let b_hash = canonical_map_hash(init_m)
+        summary_delete += 1
+        entity_seen_hashes.insert(did.clone(), b_hash.clone())
+        entity_plans.push(BatchEntityPlanDto {
+            entity_id: did.clone(),
+            action: BatchEntityAction.Delete.as_str(),
+            changes: [],
+            required_roles: [],
+            preview_token: compute_preview_token(PreviewTokenContext {
+                item_id: "${did}:${ctx.scope_key}",
+                delta_hash: "delete",
+                base_hash: b_hash.clone(),
+                epoch: 1,
+                config_hash: cfg_hash.clone(),
+            }),
+            seen_hash: move b_hash,
+        })
+    }
+
+    // Merge any warnings produced during evaluation.
+    for i in 0..env.warnings.len() {
+        if env.warnings.get_view(i) is .Some(w) { warnings.push(w.to_owned()) }
+    }
+
+    let ok = env.problems.is_empty()
+    let plan_sig = "scope=${ctx.scope_key}|"
+    for i in 0..entity_plans.len() {
+        if entity_plans.get_view(i) is .Some(ep) {
+            plan_sig.push("${ep.entity_id}:${ep.action}:${ep.preview_token};")
+        }
+    }
+    let plan_hash = "bp1:${canonical_str_hash(plan_sig)}"
+
+    let dto = BatchPlanDto {
+        change_name: prog.change_name.clone(),
+        scope_key: ctx.scope_key.clone(),
+        ok,
+        plan_hash,
+        summary_create,
+        summary_update,
+        summary_delete,
+        entities: move entity_plans,
+        warnings: move warnings,
+        problems: move env.problems,
+    }
+
+    BatchPlan {
+        dto,
+        entity_patches,
+        entity_seen_hashes,
+        deleted_ids,
+    }
+}
+
+priv fn apply_block_stmts_to_entity(
+    mut env: CellEvalEnv,
+    eid: str,
+    rank: u64,
+    stmts: [BatchStatement],
+    mut reorders: Vec<(str, BatchLocation, RowOrderPos)>,
+) {
+    for si in 0..stmts.len() {
+        match (stmts[si].op) {
+            BatchWriteOp.Set { field, expr } => {
+                insert_cell_write(mut env, eid, field, CellWrite {
+                    loc: stmts[si].loc,
+                    rank,
+                    expr: expr.clone(),
+                })
+            },
+            BatchWriteOp.Remove { field } => {
+                insert_cell_write(mut env, eid, field, CellWrite {
+                    loc: stmts[si].loc,
+                    rank,
+                    expr: BatchValueExpr.Tombstone,
+                })
+            },
+            BatchWriteOp.ClearPrefix { prefix } => {
+                // Schedule tombstones for every existing field matching `prefix` at lower rank `rank - 1`
+                // so newly written tiers in the same table cleanly replace them without conflict!
+                let clear_rank = if rank > 0 { rank - 1 } else { 0 }
+                if env.base_docs.lookup(eid) is .Some(bdoc) {
+                    let ks = bdoc.keys_view()
+                    for k in 0..ks.len() {
+                        if ks[k].starts_with(prefix) {
+                            insert_cell_write(mut env, eid, ks[k], CellWrite {
+                                loc: stmts[si].loc,
+                                rank: clear_rank,
+                                expr: BatchValueExpr.Tombstone,
+                            })
+                        }
+                    }
+                }
+            },
+            BatchWriteOp.Reorder { pos } => {
+                reorders.push((eid.clone(), stmts[si].loc, pos.clone()))
+            },
+        }
+    }
+}
+
+priv fn apply_reorders(
+    all_eids: [str],
+    reorders: [(str, BatchLocation, RowOrderPos)],
+    mut final_docs: Map<str, Map<str, Val>>,
+    mut problems: Vec<BatchProblem>,
+) {
+    // Build initial ordering sorted by existing `order` int (default 100000) then `entity_id`.
+    let ordered: Vec<str> = []
+    for i in 0..all_eids.len() { ordered.push(all_eids[i].clone()) }
+    for i in 0..ordered.len() {
+        for j in (i + 1)..ordered.len() {
+            let oi = match (final_docs.lookup(ordered[i])) {
+                .Some(m) => match (m.lookup("order")) { .Some(Val.Int(n)) => n, _ => 100000 },
+                .None => 100000,
+            }
+            let oj = match (final_docs.lookup(ordered[j])) {
+                .Some(m) => match (m.lookup("order")) { .Some(Val.Int(n)) => n, _ => 100000 },
+                .None => 100000,
+            }
+            if oj < oi || (oj == oi && ordered[j] < ordered[i]) {
+                let tmp = ordered[i].clone()
+                if (try ordered.replace(i, ordered[j].clone())) is .Err(_) { () }
+                if (try ordered.replace(j, move tmp)) is .Err(_) { () }
+            }
+        }
+    }
+
+    for ri in 0..reorders.len() {
+        let (eid, loc, pos) = reorders[ri]
+        // Remove `eid` from current position.
+        let next_ord: Vec<str> = []
+        for k in 0..ordered.len() {
+            if ordered[k] != eid { next_ord.push(ordered[k].clone()) }
+        }
+        match (pos) {
+            RowOrderPos.First => {
+                let rebuilt: Vec<str> = [eid.clone()]
+                for k in 0..next_ord.len() { rebuilt.push(next_ord[k].clone()) }
+                ordered = move rebuilt
+            },
+            RowOrderPos.Last => {
+                next_ord.push(eid.clone())
+                ordered = move next_ord
+            },
+            RowOrderPos.Before { target_id } => {
+                let found = false
+                let rebuilt: Vec<str> = []
+                for k in 0..next_ord.len() {
+                    if next_ord[k] == target_id {
+                        rebuilt.push(eid.clone())
+                        found = true
+                    }
+                    rebuilt.push(next_ord[k].clone())
+                }
+                if !found {
+                    let hint = suggest_closest(target_id, all_eids)
+                    problems.push(make_problem(loc, "nie można ustawić przed nieistniejącą encją „${target_id}”${hint}"))
+                } else {
+                    ordered = move rebuilt
+                }
+            },
+            RowOrderPos.After { target_id } => {
+                let found = false
+                let rebuilt: Vec<str> = []
+                for k in 0..next_ord.len() {
+                    rebuilt.push(next_ord[k].clone())
+                    if next_ord[k] == target_id {
+                        rebuilt.push(eid.clone())
+                        found = true
+                    }
+                }
+                if !found {
+                    let hint = suggest_closest(target_id, all_eids)
+                    problems.push(make_problem(loc, "nie można ustawić po nieistniejącą encją „${target_id}”${hint}"))
+                } else {
+                    ordered = move rebuilt
+                }
+            },
+        }
+    }
+
+    // Write clean spaced integer ranks (`10, 20, 30, ...`) back into `final_docs`.
+    for i in 0..ordered.len() {
+        let eid = ordered[i]
+        let rank_val: i64 = ((i + 1) * 10).to_i64()
+        let doc = match (final_docs.lookup(eid)) { .Some(m) => m, .None => Map.new() }
+        doc.insert("order", Val.Int(rank_val))
+        final_docs.insert(eid.clone(), move doc)
+    }
+}
+
+/// Request object for `apply_batch_plan` (typed struct prevents swappable string params).
+pub struct BatchApplyRequest {
+    pub idempotency_key: str,
+    pub expected_plan_hash: Option<str>,
+    pub author: str,
+    pub now: u64,
+    pub require_zero_approvals: bool,
+}
+
+/// Atomically applies a validated `BatchPlan` to `Storage` via `CommandRunner` + `Storage.put_batch`!
+/// - Refuses plans with any problems (`all-or-nothing`)
+/// - Refuses if `expected_plan_hash` mismatches or if live `Storage` drifted (`seen_hash` -> `StaleToken`)
+/// - Optionally refuses if any entity requires human approval (`ApprovalRule` -> `ApprovalRejected`)
+/// - Enforces idempotency via `CommandRunner` (safe retry returns `replayed: true` with zero duplicate writes!)
+pub fn apply_batch_plan(
+    plan: BatchPlan,
+    req: BatchApplyRequest,
+    mut runner: CommandRunner,
+) -> BatchApplyResultDto needs { Storage } fails { KernelError } {
+    if !plan.dto.ok {
+        fail KernelError.ChainRejected {
+            reason: "batch plan has ${plan.dto.problems.len()} validation problem(s); refusing to apply",
+        }
+    }
+    if req.expected_plan_hash is .Some(exp) {
+        if exp != plan.dto.plan_hash {
+            fail KernelError.StaleToken {
+                reason: "plan hash mismatch (expected ${exp}, got ${plan.dto.plan_hash})",
+            }
+        }
+    }
+    if req.require_zero_approvals {
+        for i in 0..plan.dto.entities.len() {
+            if plan.dto.entities.get_view(i) is .Some(ep) {
+                if !ep.required_roles.is_empty() {
+                    fail KernelError.ApprovalRejected {
+                        reason: "entity '${ep.entity_id}' requires approval role '${ep.required_roles[0]}' before applying",
+                    }
+                }
+            }
+        }
+    }
+
+    let already_cached = runner.records.contains(req.idempotency_key)
+    let raw_json = runner.run<KernelError>(req.idempotency_key, plan.dto.plan_hash, "batch.apply", { =>
+        // Verify optimistic concurrency (`seen_hash`) for every affected entity BEFORE writing!
+        let (live_docs, live_revs) = load_live_scope_docs(plan.dto.scope_key)?
+        let seen_keys = plan.entity_seen_hashes.keys_view()
+        for i in 0..seen_keys.len() {
+            let eid = seen_keys[i]
+            let exp_h = plan.entity_seen_hashes.lookup(eid) ?? ""
+            let cur_m = match (live_docs.lookup(eid)) { .Some(m) => m, .None => Map.new() }
+            let cur_h = canonical_map_hash(cur_m)
+            if cur_h != exp_h {
+                fail KernelError.StaleToken {
+                    reason: "concurrent modification detected on '${eid}' since plan was generated",
+                }
+            }
+        }
+
+        // Build one atomic `Storage.put_batch` for all created & updated entities!
+        let revs: Vec<Revision> = []
+        let ref_updates: Vec<BatchRefUpdate> = []
+        let touched_eids: Vec<str> = []
+
+        let pkeys = plan.entity_patches.keys_view()
+        let sorted_pkeys: Vec<str> = []
+        for i in 0..pkeys.len() { sorted_pkeys.push(pkeys[i].clone()) }
+        sorted_pkeys.sort()
+
+        for i in 0..sorted_pkeys.len() {
+            let eid = sorted_pkeys[i]
+            if plan.entity_patches.lookup(eid) is .Some(patch) {
+                let parent_rev = live_revs.lookup(eid)
+                let rev_idx = revs.len()
+                revs.push(Revision {
+                    id: 0,
+                    entity_id: eid.clone(),
+                    scope_key: plan.dto.scope_key.clone(),
+                    parent: parent_rev,
+                    patch: move patch,
+                    author: req.author.clone(),
+                    created_at: req.now,
+                    note: "batch:${plan.dto.change_name}",
+                })
+                ref_updates.push(BatchRefUpdate {
+                    ref_key: ref_key("live", eid, plan.dto.scope_key),
+                    rev_index: rev_idx,
+                })
+                touched_eids.push(eid.clone())
+            }
+        }
+
+        let rev_ids: Vec<u64> = if !revs.is_empty() {
+            Storage.put_batch(move revs, ref_updates.view_of())?
+        } else {
+            []
+        }
+
+        // Apply deferred deletes cleanly.
+        for i in 0..plan.deleted_ids.len() {
+            let did = plan.deleted_ids[i]
+            Storage.delete_ref(ref_key("live", did, plan.dto.scope_key))?
+            touched_eids.push(did.clone())
+        }
+
+        // Invalidate materialized snapshots for all touched entities.
+        for i in 0..touched_eids.len() {
+            Storage.invalidate_entity_snapshots(touched_eids[i])?
+        }
+
+        let res_dto = BatchApplyResultDto {
+            change_name: plan.dto.change_name.clone(),
+            idempotency_key: req.idempotency_key.clone(),
+            plan_hash: plan.dto.plan_hash.clone(),
+            applied_count: rev_ids.len() + plan.deleted_ids.len(),
+            replayed: false,
+            rev_ids,
+        }
+        std.json.encode(res_dto)
+    })?
+
+    let decoded = std.json.decode<BatchApplyResultDto>(raw_json) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt batch apply cache" },
+    }
+    if already_cached {
+        BatchApplyResultDto {
+            change_name: decoded.change_name,
+            idempotency_key: decoded.idempotency_key,
+            plan_hash: decoded.plan_hash,
+            applied_count: decoded.applied_count,
+            replayed: true,
+            rev_ids: decoded.rev_ids,
+        }
+    } else {
+        decoded
+    }
+}
+
+/// Default offer-table dictionary used by HTTP batch endpoints and examples.
+pub fn default_offer_batch_dictionary() -> BatchDictionary {
+    let d = BatchDictionary.new("offer:")
+    d.add_column("Nazwa", "name", BatchColumnKind.Text)
+    d.add_column("Wyróżnienie", "hero", BatchColumnKind.Text)
+    d.add_column("Cena", "price", BatchColumnKind.Money)
+    d.add_column("Cena bazowa", "base_price", BatchColumnKind.Money)
+    d.add_column("Ceny", "prices", BatchColumnKind.PriceTiers)
+    d.add_column("Umowa (mies.)", "contract_months", BatchColumnKind.Int)
+    d.add_column("Telewizja", "tv", BatchColumnKind.Bool)
+    d.add_column("Produkt", "product", BatchColumnKind.Ref)
+    d.add_column("Pozycja", "order", BatchColumnKind.OrderPos)
+    d.add_column("Dopisek", "notice", BatchColumnKind.Text)
+    d.add_alias("haslo", "hero")
+    d.add_alias("hasło", "hero")
+    d.add_alias("umowa", "contract_months")
+    d.add_alias("cena_2", "price_2")
+    d
+}

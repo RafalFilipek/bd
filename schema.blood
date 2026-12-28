@@ -277,6 +277,18 @@ priv fn validate_fields(
     }
 }
 
+/// Validates a materialized entity document against its registered `CollectionSchema` (types, strict fields, required fields).
+pub fn SchemaRegistry.validate_entity_doc(
+    reg: SchemaRegistry,
+    entity_id: str,
+    doc: Map<str, Val>,
+    ref_scope: str,
+) needs { Storage } fails { KernelError } {
+    if (try reg.resolve_collection(entity_id)) is .Ok(col) {
+        validate_fields(reg, col, doc, true, false, ref_scope)?
+    }
+}
+
 /// Explicit validation options for `schema_commit_rev` (avoids ambiguous positional booleans).
 pub struct CommitCheckOptions {
     pub is_base_scope: bool,

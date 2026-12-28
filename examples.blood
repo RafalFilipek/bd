@@ -603,7 +603,66 @@ pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malf
     }
 }
 
-/// Runs a single example by number (`"01"`..`"08"`) or `"all"` for the complete guided tour.
+/// Example 09: Headless Batch / ImpEx engine (`batch_table.blood`, `batch_script.blood`, `batch_engine.blood`)
+/// — TSV Excel paste with default row `*`, cell formulas, inline price tiers, `Pozycja`, power-user script,
+/// Polish Levenshtein diagnostics, and HTTP `POST /v1/batch/plan` + idempotent `POST /v1/batch/apply`.
+pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malformed } {
+    provide { Storage.Memory, CmsApi } {
+        let p1: Map<str, Val> = Map.new()
+        p1.insert("name", Val.Text("Love 24m"))
+        p1.insert("price", ex_money("100.00")?)
+        p1.insert("contract_months", Val.Int(24))
+        p1.insert("order", Val.Int(10))
+        let r1 = commit_rev("offer:love-24", "PL", .None, move p1, "seed", 100, "init")?
+        publish_live("offer:love-24", "PL", r1, Role.Editor)?
+
+        let p2: Map<str, Val> = Map.new()
+        p2.insert("name", Val.Text("Love 12m"))
+        p2.insert("price", ex_money("120.00")?)
+        p2.insert("contract_months", Val.Int(12))
+        p2.insert("order", Val.Int(20))
+        let r2 = commit_rev("offer:love-12", "PL", .None, move p2, "seed", 100, "init")?
+        publish_live("offer:love-12", "PL", r2, Role.Editor)?
+
+        // 1. Editor TSV paste via HTTP POST /v1/batch/plan -> UI-ready JSON diff!
+        let tsv = "Zmiana\tZGL-1024 Ceny zimowe\n"
+        tsv.push("Oferty\tdodaj lub zmień\n")
+        tsv.push("Kod oferty\tNazwa\tCena\tWyróżnienie\tCeny\tPozycja\n")
+        tsv.push("*\t\t\tHit Zima\t\t\n")
+        tsv.push("love-24\t\t= -15%\t\t1-6: 30; 7-24: 85\t\n")
+        tsv.push("love-12\t\t= @love-24 + 20\t\t\tpoczątek\n")
+
+        let r_plan = http.call(http.Method.Post, "/v1/batch/plan?format=tsv&scope=PL", "X-Role: Editor\r\n", tsv)
+        let plan_json = ex_body_str(r_plan)?
+        let r_apply = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=tsv&scope=PL",
+            "X-Role: Editor\r\nX-Idempotency-Key: ZGL-1024\r\n",
+            tsv,
+        )
+        let apply_json = ex_body_str(r_apply)?
+
+        // 2. Power-user script adding `+love-36 like love-24` with formula + macro!
+        let script = "Zmiana: ZGL-1025 Skrypt 36m\n"
+        script.push("$$vip\n  dopisek: Cena {cena} zl/mies.\n")
+        script.push("+love-36 like love-24\n  $$vip\n  umowa: 36\n  cena = @love-24.cena - 10%\n")
+        let r_sc = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=script&scope=PL",
+            "X-Role: Editor\r\nX-Idempotency-Key: ZGL-1025\r\n",
+            script,
+        )
+        let sc_json = ex_body_str(r_sc)?
+
+        let out = "=== Example 09: Headless Batch / ImpEx (TSV + Power-User Script + HTTP) ===\n"
+        out.push("POST /v1/batch/plan  (TSV, status=${r_plan.status}):   ${plan_json.len()} B JSON diff\n")
+        out.push("POST /v1/batch/apply (TSV, status=${r_apply.status}):  ${apply_json}\n")
+        out.push("POST /v1/batch/apply (Script, status=${r_sc.status}): ${sc_json}\n")
+        out
+    }
+}
+
+/// Runs a single example by number (`"01"`..`"09"`) or `"all"` for the complete guided tour.
 pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } fails { KernelError, std.Malformed } {
     if name == "01" || name == "layers" {
         example_01_layered_offer_table()?
@@ -621,6 +680,8 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         example_07_release_chain_and_rules()?
     } else if name == "08" || name == "skeleton" {
         example_08_json_skeleton_rendering()?
+    } else if name == "09" || name == "batch" || name == "impex" {
+        example_09_batch_tsv_and_script()?
     } else {
         let out = ""
         out.push(example_01_layered_offer_table()?)
@@ -638,6 +699,8 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         out.push(example_07_release_chain_and_rules()?)
         out.push("\n")
         out.push(example_08_json_skeleton_rendering()?)
+        out.push("\n")
+        out.push(example_09_batch_tsv_and_script()?)
         out
     }
 }

@@ -200,3 +200,46 @@ pub fn bench_page_30_offers_skeleton_stitch(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+/// Benchmark 7: Full TSV parse + order-independent spreadsheet planning (`plan_batch_program`)
+/// across 200 offers with default row `*`, cell formulas, inline price tiers, and ApprovalRule check.
+pub fn bench_batch_plan_200_offers(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    provide { Storage.Memory } {
+        let revs: Vec<Revision> = []
+        for i in 0..200 {
+            let p: Map<str, Val> = Map.new()
+            p.insert("name", Val.Text("Oferta ${i}"))
+            let d = decimal.Decimal.parse("${50 + i}.00") catch {
+                std.Malformed { .. } | std.Overflow { .. } => decimal.Decimal.ZERO,
+            }
+            p.insert("price", Val.Money(d))
+            p.insert("contract_months", Val.Int(24))
+            revs.push(Revision {
+                id: 0,
+                entity_id: "offer:o${i}",
+                scope_key: "PL",
+                parent: .None,
+                patch: move p,
+                author: "seed",
+                created_at: 1,
+                note: "seed",
+            })
+        }
+        if (try ingest_live_batch(move revs)) is .Ok(_) {
+            let tsv = "Zmiana\tBENCH-200\nOferty\tzmień\nKod oferty\tCena\tWyróżnienie\tCeny\n*\t\tPromocja\t\n"
+            for i in 0..200 {
+                tsv.push("o${i}\t= -10%\t\t1-6: 30; 7-24: ${50 + i}\n")
+            }
+            let dict = default_offer_batch_dictionary()
+            let ctx = BatchContext.simple("PL", "offer", 1000, "bench")
+            while b.step() {
+                let prog = parse_tsv_batch(tsv, dict)
+                if (try plan_batch_program(prog, ctx)) is .Ok(plan) {
+                    acc = acc.wrapping_add(plan.dto.entities.len())
+                }
+            }
+        }
+    }
+    acc
+}

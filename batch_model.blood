@@ -1,0 +1,492 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Unified Batch / ImpEx IR, Polish Diagnostics, Levenshtein Hints & UI DTOs
+// (Ported & unified from bloodpex -> Blood 0.0.25 headless kernel `bd`)
+// ---------------------------------------------------------------------------
+
+/// Source coordinate: either a script line (`table < 0`) or a spreadsheet cell (`table >= 0`).
+@derive(Eq, Copy, std.Json)
+pub struct BatchLocation {
+    pub table: i64,
+    pub row: i64,
+    pub col: i64,
+    pub line: u64,
+}
+
+pub fn BatchLocation.script_line(line: u64) -> BatchLocation {
+    BatchLocation { table: -1, row: -1, col: -1, line }
+}
+
+pub fn BatchLocation.cell(table: i64, row: i64, col: i64, line: u64) -> BatchLocation {
+    BatchLocation { table, row, col, line }
+}
+
+priv fn col_letter(col: i64) -> str {
+    if col < 0 {
+        return "?"
+    }
+    let idx = col.to_u64()
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if idx < 26 {
+        letters[idx..(idx + 1)].clone()
+    } else {
+        "kol.${idx + 1}"
+    }
+}
+
+pub fn BatchLocation.format(loc: BatchLocation) -> str {
+    if loc.table < 0 {
+        "linia ${loc.line}"
+    } else if loc.row < 0 || loc.col < 0 {
+        "tabela ${loc.table + 1} (linia ${loc.line})"
+    } else {
+        "komórka ${col_letter(loc.col)}${loc.row + 1} w tabeli ${loc.table + 1}"
+    }
+}
+
+/// Structured error reported to UI/CLI (all problems are collected before rejecting).
+@derive(Eq, std.Json)
+pub struct BatchProblem {
+    pub loc: BatchLocation,
+    pub where_text: str,
+    pub message: str,
+}
+
+pub fn make_problem(loc: BatchLocation, msg: str) -> BatchProblem {
+    BatchProblem {
+        loc,
+        where_text: loc.format(),
+        message: msg.clone(),
+    }
+}
+
+/// Non-fatal advisory shown in the "was -> will be" plan (e.g. non-idempotent formula or stale `like` text).
+@derive(Eq, std.Json)
+pub struct BatchWarning {
+    pub loc: BatchLocation,
+    pub where_text: str,
+    pub entity_id: str,
+    pub field: str,
+    pub message: str,
+}
+
+pub fn make_warning(loc: BatchLocation, entity_id: str, field: str, msg: str) -> BatchWarning {
+    BatchWarning {
+        loc,
+        where_text: loc.format(),
+        entity_id: entity_id.clone(),
+        field: field.clone(),
+        message: msg.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Levenshtein Edit Distance & Polish Typo Suggestions
+// ---------------------------------------------------------------------------
+
+/// Character-level Levenshtein distance (UTF-8 aware) for typo suggestions (`czy chodziło o „...”`).
+pub fn edit_distance(a: str, b: str) -> u64 {
+    let ac: Vec<str> = []
+    for c in std.text.chars(std.text.lower(a)) {
+        let one = ""
+        one.push_char(c)
+        ac.push(move one)
+    }
+    let bc: Vec<str> = []
+    for c in std.text.chars(std.text.lower(b)) {
+        let one = ""
+        one.push_char(c)
+        bc.push(move one)
+    }
+    let n = ac.len()
+    let m = bc.len()
+    if n == 0 { return m }
+    if m == 0 { return n }
+
+    let prev: Vec<u64> = []
+    for j in 0..(m + 1) { prev.push(j) }
+
+    for i in 1..(n + 1) {
+        let curr: Vec<u64> = [i]
+        for j in 1..(m + 1) {
+            let cost: u64 = if ac[i - 1] == bc[j - 1] { 0 } else { 1 }
+            let del = prev[j] + 1
+            let ins = curr[j - 1] + 1
+            let sub = prev[j - 1] + cost
+            let best = if del < ins { del } else { ins }
+            let best2 = if sub < best { sub } else { best }
+            curr.push(best2)
+        }
+        prev = move curr
+    }
+    prev[m]
+}
+
+/// Returns `"; czy chodziło o „<best>”?"` if a close candidate exists, otherwise `""`.
+pub fn suggest_closest(want: str, candidates: [str]) -> str {
+    let best = ""
+    let max_dist = want.len() / 3 + 2
+    let best_d = max_dist + 1
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        let d = edit_distance(want, cand)
+        if d <= max_dist && d < best_d {
+            best_d = d
+            best = cand.clone()
+        }
+    }
+    if best.is_empty() {
+        ""
+    } else {
+        "; czy chodziło o „${best}”?"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Polish Value Parsing (Money `104,99`, Bool `tak/nie`, Int, Inline Price Tiers)
+// ---------------------------------------------------------------------------
+
+/// Parses a Polish or dot-decimal money string (`"104,99"`, `"30"`, `"99.99"`) into exact `Decimal`.
+pub fn parse_pl_decimal(raw: str) -> Option<decimal.Decimal> {
+    let s = raw.trim().replace(" ", "").replace(",", ".")
+    if s.is_empty() {
+        return .None
+    }
+    let parsed: Option<decimal.Decimal> = try decimal.Decimal.parse(s)
+    parsed
+}
+
+/// Parses a Polish or English boolean (`tak`/`nie`/`true`/`false`/`1`/`0`).
+pub fn parse_pl_bool(raw: str) -> Option<bool> {
+    let s = std.text.lower(raw.trim())
+    if s == "tak" || s == "true" || s == "1" {
+        .Some(true)
+    } else if s == "nie" || s == "false" || s == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// One parsed price tier (`from_month..to_month: amount`).
+@derive(Eq, Copy)
+pub struct PriceTier {
+    pub from_month: u64,
+    pub to_month: u64,
+    pub amount: decimal.Decimal,
+}
+
+/// Parses inline compact tiers like `"1-6: 30; 7-24: 60"` or `"1-6: 30,50; 7-: 60"`.
+/// Validates `from >= 1`, `to >= from` (0 = open-ended), and strictly non-overlapping ranges!
+pub fn parse_inline_tiers(raw: str) -> Result<Vec<PriceTier>, str> {
+    let out: Vec<PriceTier> = []
+    let parts = raw.split(";")
+    for i in 0..parts.len() {
+        let seg = parts[i].trim()
+        if seg.is_empty() { continue }
+        let colon = seg.find(":") catch { NotFound { .. } => return .Err("oczekiwano formatu „1-6: 30; 7-24: 60” w „${seg}”") }
+        let range_s = seg[0..colon].trim()
+        let amt_s = seg[(colon + 1)..seg.len()].trim()
+        let .Some(amt) = parse_pl_decimal(amt_s) else {
+            return .Err("„${amt_s}” to nie kwota; wpisz np. 59,99")
+        }
+        let dash = range_s.find("-") catch { NotFound { .. } => range_s.len() }
+        let from_s = range_s[0..dash].trim()
+        let from_m = std.num.parse_u64(from_s) catch {
+            _ => return .Err("niepoprawny miesiąc początkowy „${from_s}”"),
+        }
+        if from_m == 0 {
+            return .Err("miesiąc początkowy musi być >= 1")
+        }
+        let to_m: u64 = if dash < range_s.len() {
+            let right = range_s[(dash + 1)..range_s.len()].trim()
+            if right.is_empty() {
+                0
+            } else {
+                std.num.parse_u64(right) catch {
+                    _ => return .Err("niepoprawny miesiąc końcowy „${right}”"),
+                }
+            }
+        } else {
+            from_m
+        }
+        if to_m != 0 && to_m < from_m {
+            return .Err("okres ${from_m}-${to_m}: miesiąc końcowy jest mniejszy niż początkowy")
+        }
+        out.push(PriceTier { from_month: from_m, to_month: to_m, amount: amt })
+    }
+    if out.is_empty() {
+        return .Err("pusta lista schodków cenowych")
+    }
+    match (check_tiers_non_overlapping(out.view_of())) {
+        .Some(err) => .Err(move err),
+        .None => .Ok(move out),
+    }
+}
+
+/// Verifies that no two price periods overlap (`to == 0` represents open-ended `infinity`).
+pub fn check_tiers_non_overlapping(tiers: [PriceTier]) -> Option<str> {
+    let inf: u64 = 1_000_000_000
+    for i in 0..tiers.len() {
+        let a = tiers[i]
+        let a_end = if a.to_month == 0 { inf } else { a.to_month }
+        for j in (i + 1)..tiers.len() {
+            let b = tiers[j]
+            let b_end = if b.to_month == 0 { inf } else { b.to_month }
+            if a.from_month <= b_end && b.from_month <= a_end {
+                let a_lbl = if a.to_month == 0 { "${a.from_month}+" } else { "${a.from_month}-${a.to_month}" }
+                let b_lbl = if b.to_month == 0 { "${b.from_month}+" } else { "${b.from_month}-${b.to_month}" }
+                return .Some("okresy cenowe ${a_lbl} oraz ${b_lbl} nachodzą na siebie")
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Batch Dictionary & Table Column Whitelist (Schema-as-Code for Editors)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum BatchColumnKind {
+    Text,
+    Money,
+    Int,
+    Bool,
+    Ref,
+    PriceTiers,
+    OrderPos,
+}
+
+/// One editor-facing column mapped to an internal entity field key.
+pub struct BatchColumnDef {
+    pub label: str,
+    pub field: str,
+    pub kind: BatchColumnKind,
+}
+
+/// Whitelist of editable columns, script aliases, and optional entity ID prefix.
+pub struct BatchDictionary {
+    pub id_prefix: str,
+    pub id_column_label: str,
+    pub aliases: Map<str, str>,
+    pub columns: Vec<BatchColumnDef>,
+    pub price_tiers_list_label: str,
+}
+
+pub fn BatchDictionary.new(id_prefix: str) -> BatchDictionary {
+    BatchDictionary {
+        id_prefix: id_prefix.clone(),
+        id_column_label: "Kod oferty",
+        aliases: Map.new(),
+        columns: [],
+        price_tiers_list_label: "Oferty › Ceny",
+    }
+}
+
+pub fn BatchDictionary.add_alias(mut d: BatchDictionary, alias: str, target_field: str) {
+    d.aliases.insert(std.text.lower(alias.trim()), target_field.clone())
+}
+
+pub fn BatchDictionary.add_column(mut d: BatchDictionary, label: str, field: str, kind: BatchColumnKind) {
+    d.columns.push(BatchColumnDef {
+        label: label.clone(),
+        field: field.clone(),
+        kind,
+    })
+    d.aliases.insert(std.text.lower(label.trim()), field.clone())
+}
+
+pub fn BatchDictionary.resolve_field(d: BatchDictionary, name: str) -> str {
+    let low = std.text.lower(name.trim())
+    match (d.aliases.lookup(low)) {
+        .Some(mapped) => mapped,
+        .None => name.trim(),
+    }
+}
+
+pub fn BatchDictionary.find_column(d: BatchDictionary, label: str) -> Option<BatchColumnDef> {
+    let low = std.text.lower(label.trim())
+    for i in 0..d.columns.len() {
+        if d.columns.get_view(i) is .Some(c) {
+            if std.text.lower(c.label) == low || std.text.lower(c.field) == low {
+                return .Some(c.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+pub fn BatchDictionary.qualify_id(d: BatchDictionary, raw_id: str) -> str {
+    let trimmed = raw_id.trim()
+    if d.id_prefix.is_empty() || trimmed.starts_with(d.id_prefix) {
+        trimmed
+    } else {
+        "${d.id_prefix}${trimmed}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Batch IR (target of BOTH TSV tables and power-user scripts)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum BatchCmp {
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+}
+
+@derive(Eq)
+pub struct BatchCond {
+    pub field: str,
+    pub cmp: BatchCmp,
+    pub want: str,
+}
+
+@derive(Eq)
+pub enum BatchWho {
+    One { id: str, create_if_missing: bool, like_base: Option<str> },
+    All { conds: Vec<BatchCond> },
+    Delete { id: str },
+}
+
+@derive(Eq)
+pub enum RowOrderPos {
+    First,
+    Last,
+    Before { target_id: str },
+    After { target_id: str },
+}
+
+@derive(Eq)
+pub enum CalcTerm {
+    Num(decimal.Decimal),
+    Pct(decimal.Decimal),
+    OwnField(str),
+    OtherField { entity_id: str, field: str },
+}
+
+@derive(Eq, Copy)
+pub enum CalcOp {
+    Add,
+    Sub,
+}
+
+@derive(Eq)
+pub struct CalcExpr {
+    pub first: CalcTerm,
+    pub rest: Vec<(CalcOp, CalcTerm)>,
+}
+
+@derive(Eq)
+pub enum TemplatePart {
+    Text(str),
+    FieldRef(str),
+}
+
+@derive(Eq)
+pub enum BatchValueExpr {
+    Literal(Val),
+    Template(Vec<TemplatePart>),
+    Calc(CalcExpr),
+    Tombstone,
+}
+
+@derive(Eq)
+pub enum BatchWriteOp {
+    Set { field: str, expr: BatchValueExpr },
+    Remove { field: str },
+    ClearPrefix { prefix: str },
+    Reorder { pos: RowOrderPos },
+}
+
+@derive(Eq)
+pub struct BatchStatement {
+    pub loc: BatchLocation,
+    pub op: BatchWriteOp,
+}
+
+@derive(Eq)
+pub struct BatchBlock {
+    pub loc: BatchLocation,
+    pub who: Vec<BatchWho>,
+    pub statements: Vec<BatchStatement>,
+    pub from_macro: bool,
+}
+
+pub struct BatchProgram {
+    pub change_name: str,
+    pub blocks: Vec<BatchBlock>,
+    pub problems: Vec<BatchProblem>,
+}
+
+// ---------------------------------------------------------------------------
+// UI-Ready Plan & Apply DTOs (`@derive(std.Json)`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum BatchEntityAction {
+    Create,
+    Update,
+    Delete,
+}
+
+pub fn BatchEntityAction.as_str(a: BatchEntityAction) -> str {
+    match (a) {
+        BatchEntityAction.Create => "create",
+        BatchEntityAction.Update => "update",
+        BatchEntityAction.Delete => "delete",
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct BatchFieldChangeDto {
+    pub field: str,
+    pub before: Option<str>,
+    pub after: Option<str>,
+}
+
+@derive(Eq, std.Json)
+pub struct BatchEntityPlanDto {
+    pub entity_id: str,
+    pub action: str,
+    pub changes: Vec<BatchFieldChangeDto>,
+    pub required_roles: Vec<str>,
+    pub preview_token: str,
+    pub seen_hash: str,
+}
+
+@derive(Eq, std.Json)
+pub struct BatchPlanDto {
+    pub change_name: str,
+    pub scope_key: str,
+    pub ok: bool,
+    pub plan_hash: str,
+    pub summary_create: u64,
+    pub summary_update: u64,
+    pub summary_delete: u64,
+    pub entities: Vec<BatchEntityPlanDto>,
+    pub warnings: Vec<BatchWarning>,
+    pub problems: Vec<BatchProblem>,
+}
+
+/// Full compiled plan returned by `plan_batch_program` (holds both UI DTO and ready-to-apply patches).
+pub struct BatchPlan {
+    pub dto: BatchPlanDto,
+    pub entity_patches: Map<str, Map<str, Val>>,
+    pub entity_seen_hashes: Map<str, str>,
+    pub deleted_ids: Vec<str>,
+}
+
+@derive(Eq, std.Json)
+pub struct BatchApplyResultDto {
+    pub change_name: str,
+    pub idempotency_key: str,
+    pub plan_hash: str,
+    pub applied_count: u64,
+    pub replayed: bool,
+    pub rev_ids: Vec<u64>,
+}

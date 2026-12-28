@@ -201,7 +201,32 @@ Dla stron składających się z wielu kart/ofert (np. strona z 30 ofertami) peł
 3. Na odczycie `stitch_skeleton` kopiuje naprzemiennie surowe bajty szkieletu i bajty liści do jednego bufora `std.bytes.Bytes` (**zero parsowania, zero serializacji JSON**; brakująca lub wycofana referencja wstrzykuje `null` zgodnie z `K2-5`).
 4. Endpoint **`GET /v1/rendered/{id}`** wystawia gotowy zszyty JSON z `Cache-Tag` dla wszystkich użytych encji oraz obsługą podglądu przyszłości `as_of` (RBAC + `Cache-Control: private, no-store`).
 
-W benchmarku `-O3` na stronie z **30 ofertami** bajtowe zszywanie szkieletu osiąga **`394 ns` mediany** (~**2,5 mln stron/s na 1 rdzeń**, **176× szybciej** niż naiwny populate przy `1.4 MiB` RSS).
+W benchmarku `-O3` na stronie z **30 ofertami** bajtowe zszywanie szkieletu osiąga **`364–394 ns` mediany** (~**2,5–2,7 mln stron/s na 1 rdzeń**, **~180× szybciej** niż naiwny populate przy `1.7 MiB` RSS).
 
 > Zobacz przykład: `blood run -- example 08` ([`example_08_json_skeleton_rendering`](../examples.blood)).
+
+---
+
+## 11. Headless Batch / ImpEx Engine (TSV + Skrypt arkuszowy → jeden IR i HTTP API dla UI)
+
+Pliki: [`batch_model.blood`](../batch_model.blood), [`batch_table.blood`](../batch_table.blood), [`batch_script.blood`](../batch_script.blood), [`batch_engine.blood`](../batch_engine.blood), [`batch_tests.blood`](../batch_tests.blood)
+
+Silnik wsadowy (zaadaptowany z `bloodpex` i rozbudowany w Blood `0.0.25` jako czysto headlessowy moduł nad jądrem `bd`) obsługuje dwa wejścia kompilowane do jednego wspólnego IR (`BatchProgram`):
+
+1. **Tabele TSV (wklejane z Excela / pod UI redaktorskie):**
+   - Nagłówek nazwy zmiany (`Zmiana\tZGL-1024 ...`), tryby `zmień`, `dodaj lub zmień`, `zastąp`, `usuń`.
+   - Pusta komórka = bez zmian, `(wyczyść)` = `Val.Tombstone`.
+   - **Wiersz domyślny (`*`)** uzupełniający puste komórki w tabeli, **formuły w komórkach** (`= -15%`, `= @love-24 + 20`), **inline schodki cenowe** (`1-6: 30; 7-24: 85`) lub osobna podtabela `Oferty › Ceny` z walidacją nienachodzących okresów (zapisywane po **stabilnym kluczu biznesowym** `price:1-6.amount`, a nie po indeksie tablicy!), oraz kolumna **`Pozycja`** (`początek`, `koniec`, `przed:<kod>`, `po:<kod>`).
+2. **Skrypt arkuszowy dla power-userów (`batch_script.blood`):**
+   - Kolejność bloków i linii nie zmienia wyniku (udowodnione przez **150-próbowy PBT permutacji** w [`batch_tests.blood`](../batch_tests.blood)).
+   - `$makro`, `id1, id2`, `+nowy like stary` (z ostrzeżeniem, gdy nietknięty tekst po `like` nadal zawiera starą wartość zmienionego pola!), `-usuń` (wykonywane na końcu, więc `+nowa like stara` + `-stara` działa jako zmiana kodu), `* if umowa = 24 and cena > 90`, `{interpolacja}`, `@inna.cena - 10%` na dokładnym `decimal.Decimal`, wbudowana mini-tabela `id | cena | haslo`.
+   - Wykrywanie cykli zależności, konfliktów równorzędnych zapisów (z numerami obu linii) oraz ostrzeżenia o nie-idempotentnych formułach (`cena = cena - 10%`).
+3. **Pełne wpięcie w jądro `bd` i HTTP API dla UI (`api_http.blood`):**
+   - `POST /v1/batch/plan?format=tsv|script&scope=...` → zwraca strukturalny JSON `BatchPlanDto` („było → będzie”, wszystkie błędy komórek naraz po polsku z podpowiedziami Levenshteina, ostrzeżenia, wymagane role z `ApprovalRule`, `PreviewToken` i `plan_hash`), nic nie zapisując.
+   - `POST /v1/batch/apply?format=tsv|script&scope=...` (`X-Idempotency-Key`, opcjonalny `X-Expected-Plan-Hash`) → weryfikuje `seen_hash` (ochrona przed nadpisaniem cudzej zmiany → `409 StaleToken`), sprawdza `SchemaRegistry` (w tym istnienie kodów `FieldType.Ref` w katalogu) i `ContentValidator`, zapisuje wszystko atomowo jednym `Storage.put_batch` i bezpiecznie odtwarza wynik przy retry (`replayed: true`).
+
+W benchmarku `-O3` pełne sparsowanie i zaplanowanie 200 ofert TSV (z wierszem `*`, formułami i inline schodkami) zajmuje **`2.50 ms`** (~**80 tys. ofert/s**, `4.0 MiB` RSS).
+
+> Zobacz przykład: `blood run -- example 09` ([`example_09_batch_tsv_and_script`](../examples.blood)).
+
 

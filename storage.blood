@@ -30,6 +30,8 @@ pub service Storage {
     /// Fails with `KernelError.CasConflict` if the stored ref differs from `expected`.
     fn cas_ref(key: str, expected: Option<u64>, new_rev: u64) fails { KernelError }
     fn get_ref(key: str) -> Option<u64> fails { KernelError }
+    fn delete_ref(key: str) fails { KernelError }
+    fn list_ref_keys(prefix: str) -> Vec<str> fails { KernelError }
 
     fn append_attestation(move att: Attestation) fails { KernelError }
     fn list_attestations(rev_id: u64) -> Vec<Attestation> fails { KernelError }
@@ -181,6 +183,26 @@ pub layer Storage.Memory: Storage {
 
     fn get_ref(key: str) -> Option<u64> fails { KernelError } {
         std.sync.Mutex.with(m, { mut s => s.refs.lookup(key) })
+    }
+
+    fn delete_ref(key: str) fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s =>
+            let _ = s.refs.remove(key)
+        })
+    }
+
+    fn list_ref_keys(prefix: str) -> Vec<str> fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s =>
+            let out: Vec<str> = []
+            let ks = s.refs.keys_view()
+            for i in 0..ks.len() {
+                if ks[i].starts_with(prefix) {
+                    out.push(ks[i].clone())
+                }
+            }
+            out.sort()
+            out
+        })
     }
 
     fn append_attestation(move att: Attestation) fails { KernelError } {
@@ -482,6 +504,35 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             .None => .None,
             .Some(bs) => .Some(decode_u64_bytes(bs.view_of())?),
         }
+    }
+
+    fn delete_ref(key: str) fails { KernelError } {
+        let full = "ref:${key}"
+        let kb = std.bytes.of_str(full)
+        std.sync.Mutex.with(m, { mut db =>
+            db.delete(kb.view_of()) catch { e => fail kv_err("delete_ref", e) }
+        })
+    }
+
+    fn list_ref_keys(prefix: str) -> Vec<str> fails { KernelError } {
+        let full_prefix = "ref:${prefix}"
+        let pb = std.bytes.of_str(full_prefix)
+        let entries = std.sync.Mutex.with(m, { mut db =>
+            db.scan_prefix(pb.view_of()) catch { e => fail kv_err("list_ref_keys", e) }
+        })
+        let out: Vec<str> = []
+        for i in 0..entries.len() {
+            if entries.get_view(i) is .Some(ent) {
+                let k = std.text.from_utf8_slice(ent.key.view_of()) catch {
+                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 ref key" },
+                }
+                if k.len() >= 4 {
+                    out.push(k[4..k.len()].clone())
+                }
+            }
+        }
+        out.sort()
+        out
     }
 
     fn append_attestation(move att: Attestation) fails { KernelError } {

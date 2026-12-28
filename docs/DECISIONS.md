@@ -129,6 +129,17 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 
 ---
 
+## ADR-012: Headless Batch / ImpEx (`bloodpex` w Blood `0.0.25`) nad kluczami biznesowymi zamiast indeksów JSON Patch
+
+- **Kontekst:** Edycja masowa (oferty, schodki cenowe, naklejki, listy) wymaga zarówno prostego wklejania tabel z Excela/UI, jak i zwięzłego skryptu dla zaawansowanych użytkowników — ale bez ryzyka klasycznego ImpExa i bez kruchości indeksów tablicowych `/0/prices/1/amount` (wskazanych jako słaby punkt w `impex-handoff.md`).
+- **Decyzja:** Zintegrowaliśmy silnik wsadowy ([`batch_model.blood`](../batch_model.blood), [`batch_table.blood`](../batch_table.blood), [`batch_script.blood`](../batch_script.blood), [`batch_engine.blood`](../batch_engine.blood)) bezpośrednio z jądrem `bd`, rezygnując z osobnego celu WASM na rzecz czystego, szybkiego API headless (`POST /v1/batch/plan`, `POST /v1/batch/apply`):
+  1. **Jeden IR (`BatchProgram`):** tabele TSV (z wierszem domyślnym `*`, formułami w komórkach, inline schodkami `1-6: 30; 7-24: 85` i kolumną `Pozycja`) oraz skrypt arkuszowy przechodzą identyczny graf zależności, pierwszeństwo i walidacje.
+  2. **Stabilne klucze biznesowe:** schodki cenowe są adresowane kluczami `price:<od>-<do>.amount`, a nie pozycją w tablicy, dzięki czemu `merge3`, `ApprovalRule` i `seen_hash` nigdy nie trafią w niewłaściwy wiersz.
+  3. **Idempotentność przed ponownym planowaniem:** endpoint `POST /v1/batch/apply` sprawdza cache `CommandRunner` pod `(X-Idempotency-Key, hash żądania)` zanim przeliczy plan na zmienionym już stanie — gwarantując bezpieczne retry (`replayed: true`) nawet przy podanym `X-Expected-Plan-Hash`.
+- **Weryfikacja:** 150-próbowy PBT niezależności od kolejności bloków i linii (`verify.property`), testy wielokomórkowych błędów PL z podpowiedziami Levenshteina, cykli zależności, konfliktów równorzędnych, walidacji referencji katalogowych oraz pełny test HTTP `plan`/`apply`/retry.
+
+---
+
 ## Uwaga bezpieczeństwa (Blood pre-alpha)
 
 Zgodnie z dokumentacją Blood `0.0.25`, wbudowane `pkg/tls` oraz kryptografia są **nieaudytowane**. W `rules.blood` świadomie użyliśmy deterministycznego hashowania FNV-1a zamiast nieaudytowanego `std.crypto`. W środowiskach produkcyjnych terminacja TLS oraz uwierzytelnianie (OIDC/JWT) powinny stać przed silnikiem `bd` (np. Caddy / Envoy / ALB), a sam proces `bd` powinien słuchać na prywatnym interfejsie (`127.0.0.1` / sieć wewnętrzna).

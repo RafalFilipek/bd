@@ -46,11 +46,16 @@ test "all 6 runnable examples execute cleanly and prove documented behavior" {
         assert out8.contains("Skeleton slots: 1 ref(s)")
         assert out8.contains("\"price\":99.99")
         assert out8.contains("\"price\":79.99")
+
+        let out9 = run_example_by_name("09")?
+        assert out9.contains("POST /v1/batch/plan  (TSV, status=200)")
+        assert out9.contains("ZGL-1024")
+        assert out9.contains("ZGL-1025")
     }
 
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         let all_out = run_example_by_name("all")?
         assert all_out.contains("Example 01")
-        assert all_out.contains("Example 08")
+        assert all_out.contains("Example 09")
     }
 }
