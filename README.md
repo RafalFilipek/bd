@@ -8,26 +8,27 @@ High-performance, headless data management engine written in [Blood](https://blo
 
 ## Documentation & Architecture
 
+- **[`docs/examples/README.md`](docs/examples/README.md)** — **punkt wejścia do przykładów**: ścieżki czytania (CMS, Backend, Batch/ImpEx, Security/RODO) oraz osobne przewodniki krok po kroku (`01`..`10`) z diagramami, danymi wejściowymi i wynikami.
 - **[`docs/CONCEPTS.md`](docs/CONCEPTS.md)** — szczegółowy przewodnik po wszystkich mechanizmach, niezmiennikach (`K2-1`..`K3-3`), generycznym silniku wsadowym TSV/skrypt (`RangeSeriesSpec` + `BatchRegistry`), audycie i podwójnej tożsamości (z diagramami Mermaid).
 - **[`docs/DECISIONS.md`](docs/DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-015`): dlaczego wybraliśmy dane rozwiązania, alternatywy i trade-offy.
 
-## Runnable, Tested Examples ([`examples.blood`](examples.blood))
+## Runnable, Tested Examples ([`docs/examples/`](docs/examples/README.md) & [`examples.blood`](examples.blood))
 
-Every concept in `docs/CONCEPTS.md` has a **compiled, test-verified, runnable example** so documentation never drifts from the code:
+Every concept has both a **human-readable walkthrough guide (`docs/examples/01..10.md`)** and a **compiled, test-verified runnable scenario** in [`examples.blood`](examples.blood):
 
-| Command | Scenario |
-| :--- | :--- |
-| `blood run -- example 01` | **Layered Overlays & Offer Table** — `global` → `PL` → `PL/pl-PL`, keyed rows (`row:pro.*`), `Val.Tombstone`, `decimal.Decimal`, `FieldOrigin` |
-| `blood run -- example 02` | **Workflow, Draft-on-Approved & Hotfix Merge** — `ApprovalPolicy`, `approve`/`revoke`, draft `R3` on frozen `R2`, `merge3` (clean & conflict), `publish_live_cas` |
-| `blood run -- example 03` | **Time-Travel Preview & Pins** — future `as_of`, expiration (`effective_until`), exact `pins`, ref graph propagation, RBAC `403` for `Viewer` |
-| `blood run -- example 04` | **HTTP API, Materialized Cache & `/v1/mget`** — normalized `refs`, `Cache-Tag`, `X-Materialized-Cache: MISS → HIT`, reverse-dependency invalidation, DataLoader batching |
-| `blood run -- example 05` | **Schema-as-Code & 3 Collection Modes** — wildcard row rules, strict typo rejection, typed `Ref` checks, `Versioned` vs `MutableFast` vs `AppendOnly` ledger |
-| `blood run -- example 06` | **Pluggable `Storage.Kv` & Crash Recovery** — atomic `WriteBatch` ingest (`ingest_live_batch`), simulated `ENOSPC`, power-loss crash (`SimDisk.crash`) & WAL replay |
-| `blood run -- example 07` | **ReleaseChain, ApprovalRules & `PreviewToken`** — `PctChange`/`Changed` rules, `PreviewToken`, `CommandRunner` idempotency, `K2-2` propagation, `resolve_conflict` (`seen_pred`), `K2-3` overlay, `K2-4`/`K3-3` surgical rollback, `K3-1` `next_transition`, `Storage` persistence |
-| `blood run -- example 08` | **JSON Byte Skeletons & `GET /v1/rendered/{id}`** — zero-parse byte stitching & Storage-cached rendering for Live, future `as_of`, and `null` for withdrawn/missing refs (`K2-5`) |
-| `blood run -- example 09` | **Headless Batch / ImpEx (TSV + Power-User Script + HTTP + Embedded CLI)** — injected `demo_offer_batch_registry()`, Excel TSV (`*` defaults, formulas, inline `RangeSeries`, `Pozycja`), power-user script (`$macro`, `+like`, `@other`), governed `POST /v1/batch/plan` & atomic idempotent `POST /v1/batch/apply` |
-| `blood run -- example 10` | **Enterprise Audit Trail, Dual Identity & Hash-Chain Verification** — `PrincipalRef` (`actor` + `on_behalf_of`), `CmsApiStrict` (`401`), Day 1 customer self-service grant → Day 2 call-center consultant revocation (`call-rec:...`), `GET /v1/audit?principal_sub=...&verify=true` |
-| `blood run -- examples` | Runs the complete guided tour (`01` through `10`) |
+| Guide | Command | Scenario |
+| :--- | :--- | :--- |
+| [01. Warstwy & `FieldOrigin`](docs/examples/01-layered-overlays.md) | `blood run -- example 01` | **Layered Overlays & Offer Table** — `global` → `PL` → `PL/pl-PL`, keyed rows (`row:pro.*`), `Val.Tombstone`, `decimal.Decimal`, `FieldOrigin` |
+| [02. Akceptacje & Hotfix](docs/examples/02-approvals-and-hotfixes.md) | `blood run -- example 02` | **Workflow, Draft-on-Approved & Hotfix Merge** — `ApprovalPolicy`, `approve`/`revoke`, draft `R3` on frozen `R2`, `merge3` (clean & conflict), `publish_live_cas` |
+| [03. Podgląd w przyszłości](docs/examples/03-time-travel-preview.md) | `blood run -- example 03` | **Time-Travel Preview & Pins** — future `as_of`, expiration (`effective_until`), exact `pins`, ref graph propagation, RBAC `403` for `Viewer` |
+| [04. HTTP, Cache & `/v1/mget`](docs/examples/04-http-cache-and-mget.md) | `blood run -- example 04` | **HTTP API, Materialized Cache & `/v1/mget`** — normalized `refs`, `Cache-Tag`, `X-Materialized-Cache: MISS → HIT`, reverse-dependency invalidation, DataLoader batching |
+| [05. Schema & 3 tryby](docs/examples/05-schema-and-modes.md) | `blood run -- example 05` | **Schema-as-Code & 3 Collection Modes** — wildcard row rules, strict typo rejection, typed `Ref` checks, `Versioned` vs `MutableFast` vs `AppendOnly` ledger |
+| [06. `Storage.Kv` & Crash](docs/examples/06-kv-storage-and-crash.md) | `blood run -- example 06` | **Pluggable `Storage.Kv` & Crash Recovery** — atomic `WriteBatch` ingest (`ingest_live_batch`), simulated `ENOSPC`, power-loss crash (`SimDisk.crash`) & WAL replay |
+| [07. `ReleaseChain` & Rules](docs/examples/07-release-chain.md) | `blood run -- example 07` | **ReleaseChain, ApprovalRules & `PreviewToken`** — `PctChange`/`Changed` rules, `PreviewToken`, `CommandRunner` idempotency, `K2-2` propagation, `resolve_conflict` (`seen_pred`), `K2-3` overlay, `K2-4`/`K3-3` surgical rollback, `K3-1` `next_transition`, `Storage` persistence |
+| [08. JSON Byte Skeletons](docs/examples/08-json-skeletons.md) | `blood run -- example 08` | **JSON Byte Skeletons & `GET /v1/rendered/{id}`** — zero-parse byte stitching & Storage-cached rendering for Live, future `as_of`, and `null` for withdrawn/missing refs (`K2-5`) |
+| [09. Batch / ImpEx](docs/examples/09-batch-impex.md) | `blood run -- example 09` | **Headless Batch / ImpEx (TSV + Power-User Script + HTTP + Embedded CLI)** — injected `demo_offer_batch_registry()`, Excel TSV (`*` defaults, formulas, inline `RangeSeries`, `Pozycja`), power-user script (`$macro`, `+like`, `@other`), governed `POST /v1/batch/plan` & atomic idempotent `POST /v1/batch/apply` |
+| [10. Audyt & Tożsamość](docs/examples/10-audit-and-identity.md) | `blood run -- example 10` | **Enterprise Audit Trail, Dual Identity & Hash-Chain Verification** — `PrincipalRef` (`actor` + `on_behalf_of`), `CmsApiStrict` (`401`), Day 1 customer self-service grant → Day 2 call-center consultant revocation (`call-rec:...`), `GET /v1/audit?principal_sub=...&verify=true` |
+| [Spis i ścieżki czytania](docs/examples/README.md) | `blood run -- examples` | Runs the complete guided tour (`01` through `10`) |
 
 ## Core Layout
 
