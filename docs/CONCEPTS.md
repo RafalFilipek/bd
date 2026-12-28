@@ -100,9 +100,9 @@ Zamiast zagnieżdżonego `depth=3` (który duplikuje obiekty i psuje cache), API
 1. **`GET /v1/entities/{id}?scope=...&include=...`** — **Normalized Graph**:
    - Bez `include` zwraca tylko ID referencji (maksymalna kontrola cache).
    - Z `include=row:pro.product,row:featured.product` dociąga relacje **raz** do płaskiej, zdeduplikowanej tablicy `refs` i automatycznie wystawia nagłówek **`Cache-Tag: entity:offer:table,entity:prod:fiber`**.
-   - Dla ruchu `Live` trafia w **CQRS-lite Materialized Live Read** (`X-Materialized-Cache: HIT`, ~2.1 µs dla 79 KB Tabeli Ofertowej). Publikacja lub hotfix na *dowolnej* encji z `refs` (np. `prod:fiber`) automatycznie unieważnia zależne snapshoty przez indeks odwrotny `sdep`.
+   - Dla ruchu `Live` trafia w **CQRS-lite Materialized Live Read** (`X-Materialized-Cache: HIT`, ~2.27 µs w `Storage.Memory` / 8 alokacji w `Storage.Kv` dla 79 KB Tabeli Ofertowej). Snapshot trzyma granicę ważności `valid_until` (dynamiczny `Cache-Control: max-age`), a zapis chroni monotoniczna epoka `publish_epoch` (brak wyścigu TOCTOU). Publikacja, cofnięcie lub zaplanowanie na *dowolnej* encji z `refs` (np. `prod:fiber`) automatycznie unieważnia zależne snapshoty przez indeksy `sdep` + `sfwd`.
 2. **`POST /v1/mget`** — **DataLoader Batch Endpoint**:
-   - Pobiera dowolną grupę encji w jednym żądaniu HTTP, deduplikuje powtórzone ID, zgłasza `missing`, propaguje ten sam `ReadContext` i wystawia zbiorczy `Cache-Tag`.
+   - Pobiera grupę encji w jednym żądaniu HTTP (z twardymi limitami DoS: max 500 ID, 16 scope'ów, 64 include/pins), deduplikuje powtórzone ID, zgłasza `missing`, propaguje autorytatywny `ReadContext` serwera (parametr `?now=` od klienta jest ignorowany!) i zawsze zwraca `Cache-Control: private, no-store` oraz zbiorczy `Cache-Tag`.
    - Świetnie łączy się z podziałem wg zmienności: wolno zmienne teksty/media bierzesz w `include`, a gorące ceny/stany jednym strzałem w `mget`.
 
 > Zobacz przykład: `blood run -- example 04` ([`example_04_http_refs_mget_and_cache`](../examples.blood)).
@@ -120,7 +120,7 @@ Silnik **nie zna pojęć domenowych** (takich jak „zgoda RODO”, „produkt�
 | **`AppendOnly`** | Monotoniczny, niemutowalny ledger (`seq`) | Pełna historia zdarzeń + opcjonalne `content_rev_ref` (wskazujące dokładny `rev_id` tekstu!) + szybki odczyt ostatniego stanu | Zarządzanie zgodami (RODO), audyt zmian, strumień zdarzeń CRM |
 
 ### Opcje walidacji w `SchemaRegistry`
-- `strict_fields: true` — odrzuca literówki (np. `row:pro.pirce`) przed zapisem błędem `SchemaViolation` (HTTP `422`).
+- `strict_fields: true` — odrzuca literówki (np. `row:pro.pirce`) przed zapisem błędem `SchemaViolation` (HTTP `422`), sprawdzając długości znaków UTF-8.
 - Wzorce wildcard dla dużych komponentów: `row:*.price`, `row:*.product`, `row:*.cta`.
 - Typowane referencje `FieldType.Ref { target_collection }` — sprawdzają prefiks kolekcji docelowej i opcjonalnie (przez `CommitCheckOptions.verify_refs_exist`) istnienie celu w bazie.
 - Izolacja trybów — próba zapisu `MutableFast` na kolekcji `AppendOnly` zwraca `KernelError.ModeMismatch`.
@@ -132,25 +132,25 @@ Silnik **nie zna pojęć domenowych** (takich jak „zgoda RODO”, „produkt�
 ## 6. Wymienny `Storage` (efekt w Bloodzie) i gwarancje jakości
 
 Cała logika biznesowa deklaruje wyłącznie `needs { Storage }` ([`storage.blood`](../storage.blood)):
-- **`Storage.Memory`** — czysty RAM (`caps: []`), zero I/O, testy w milisekundach.
-- **`Storage.Kv(dir)`** — wbudowany, crash-safe silnik **LSM + WAL + Blob** (`pkg/kv`), atomowe `WriteBatch` (zarówno pojedyncze commity, jak i hurtowy `ingest_live_batch`).
-- **Gotowość pod korpo:** wąski kontrakt `service Storage` (15 operacji) celowo mapuje się 1:1 na **PostgreSQL** (`pkg/pg` z `COPY IN` + `UPDATE ... WHERE rev = $1`) oraz **MongoDB** (Replica Set + `findOneAndUpdate`).
+- **`Storage.Memory`** — czysty RAM (`caps: []`) z indeksami `O(1)`, zero I/O, testy w milisekundach.
+- **`Storage.Kv(dir)`** — wbudowany, crash-safe silnik **LSM + WAL + Blob** (`pkg/kv`), jedna atomowa transakcja `commit_batch` (CAS + rewizje + refy/usunięcia + inwalidacja snapshotów + trwały `IdempotencyRecord` w jednym `WriteBatch`), surowe ramkowanie snapshotów (bez podwójnego parsowania JSON) i persystencja `ReleaseChain` (`put_chain_json`/`get_chain_json`).
+- **Gotowość pod korpo:** wąski kontrakt `service Storage` (26 operacji) mapuje się bezpośrednio na **PostgreSQL** (`pkg/pg` z transakcją SQL + `UPDATE ... WHERE rev = $1`) oraz **MongoDB** (Replica Set + transakcje wielodokumentowe / `findOneAndUpdate`).
 
-### Cztery warstwy weryfikacji jakości w repo
+### Cztery warstwy weryfikacji jakości w repo (`42/42` testy)
 1. **Kompilator + Linter (`blood check`, `blood lint`)** — typy linearne (`Mutex<kv.KvDb>`), kontrola `view`, jawne `caps` i wyczerpujące dopasowanie błędów (`0 lint findings`).
-2. **Formalny model checking + Conformance (`verify_model_tests.blood` + `chain_verify_tests.blood`)** — `pkg/verify` wyczerpująco sprawdza każdą osiągalną krawędź specyfikacji przeciwko **prawdziwemu `engine.blood`** oraz **prawdziwemu `chain.blood`** (port `ReleaseChain.tla`, `verify.spec.conform`) + 6 mutation gates (`WorkflowModel` + `K2-1` / `K2-3`).
-3. **Property-Based Testing (`quality_tests.blood`, `chain_tests.blood`)** — 200 prób `std.Tape` na prawach algebraicznych `merge3` + 150 losowych łańcuchów `ReleaseChain` weryfikujących niezmienniki `K2-1`, `K2-3`, `K2-4.2` i `K3-1`.
-4. **Deterministyczny chaos dyskowy (`SimDisk` + `SimFs`)** — wstrzykiwanie `EIO`/`ENOSPC` i nagłej utraty zasilania (`Disk.crash(seed)`) na `Storage.Kv` z weryfikacją odzyskania WAL.
+2. **Formalny model checking + Conformance (`verify_model_tests.blood` + `chain_verify_tests.blood`)** — `pkg/verify` wyczerpująco sprawdza każdą osiągalną krawędź specyfikacji przeciwko **prawdziwemu `engine.blood`** (natywny LCA `merge3` w `publish_live_cas` — bez protez w harnessie!) oraz **prawdziwemu `chain.blood`** (port `ReleaseChain.tla`, `verify.spec.conform`) + 6 mutation gates.
+3. **Property-Based Testing (`quality_tests.blood`, `chain_tests.blood`, `batch_tests.blood`)** — 500 prób `std.Tape`: prawa algebraiczne `merge3`, 150 losowych łańcuchów `ReleaseChain` (`K2-1`..`K3-1`) oraz 150 losowych permutacji skryptów wsadowych (z `* if` i `ClearPrefix`).
+4. **Deterministyczny chaos dyskowy (`SimDisk` + `SimFs`)** — wstrzykiwanie `EIO`/`ENOSPC` i nagłej utraty zasilania (`Disk.crash(seed)`) na `Storage.Kv`, w tym atomowy `commit_batch` (utworzenia + edycje + usunięcia + trwały rekord idempotentności + inwalidacja snapshotów) oraz testy bezpieczeństwa `Storage.Kv` (wstrzykiwanie separatorów, fail-closed na uszkodzonej atestacji, wygasanie `valid_until`).
 
 > Zobacz przykład: `blood run -- example 06` ([`example_06_storage_cas_and_batch`](../examples.blood)).
 
 ---
 
-## 8. `ReleaseChain` — łańcuch wydań, propagacja w przód i twarde niezmienniki (`K2-1`..`K3-3`)
+## 7. `ReleaseChain` — łańcuch wydań, propagacja w przód i twarde niezmienniki (`K2-1`..`K3-3`)
 
 Pliki: [`chain.blood`](../chain.blood), [`chain_tests.blood`](../chain_tests.blood), [`chain_verify_tests.blood`](../chain_verify_tests.blood)
 
-Dla elementów z harmonogramem wielu przyszłych zmian jednocześnie (np. *Poniedziałek → Black Weekend → Święta* + równoległe hotfixy) wprowadzamy agregat `ReleaseChain` (zaadaptowany i rozbudowany z architektury `uber-cms`):
+Dla elementów z harmonogramem wielu przyszłych zmian jednocześnie (np. *Poniedziałek → Black Weekend → Święta* + równoległe hotfixy) wprowadzamy agregat `ReleaseChain` (zaadaptowany i rozbudowany z architektury `uber-cms`, z pełną persystencją `save_chain`/`load_chain` w `Storage` oraz odczytem HTTP `GET /v1/chains/{id}/armed`):
 
 ```mermaid
 flowchart LR
@@ -168,64 +168,65 @@ Najważniejsze niezmienniki wymuszane przez jądro i formalnie dowiedzione przez
 
 | Niezmiennik | Mechanizm w [`chain.blood`](../chain.blood) |
 | :--- | :--- |
-| **`K2-1` (Bramka łańcucha)** | `advance_clock` i `resolve_armed` zatrzymują się na pierwszym przeterminowanym, ale nieuzbrojonym lub skonfliktowanym elemencie — niezaakceptowana treść nigdy nie prześlizgnie się bokiem przez późniejsze wydanie `P2`. |
+| **`K2-1` (Bramka łańcucha)** | `advance_clock` i `resolve_armed` zatrzymują się na pierwszym przeterminowanym, ale nieuzbrojonym lub skonfliktowanym elemencie — niezaakceptowana treść nigdy nie prześlizgnie się bokiem przez późniejsze wydanie `P2`. Szkic edycji na już uzbrojonym elemencie zachowuje zamrożone `armed_live` i nie zatruwa `based_on` kolejnych wydań. |
 | **`K2-2` (Akceptacja na delcie)** | `RuleApproval` wiąże `delta_hash` (`based_on -> candidate`) i `config_hash`, a nie `base_hash`. Czysta propagacja hotfixa z innego pola zachowuje ważne akceptacje bez ponownego obiegu. |
-| **`K2-3` (Nakładki jako delty)** | `TimeOverlay` jest rzadką łatą (`patch`), nakładaną w kolejności `priority` w oknie `[from_ts, to_ts)`. Nigdy nie nadpisuje hotfixów spoza swojego zbioru pól. |
-| **`K2-4` / `K2-4.2` / `K3-3` (Revoke po wejściu i niemutowalna przeszłość)** | `revoke` przed wejściem rozbraja (`Disarmed`); `revoke` po wejściu dopisuje **chirurgiczny `Rollback`** cofający wyłącznie niezmienione później pola (zachowując późniejsze hotfixy). Odczyty dla `t < now` nigdy nie ulegają zmianie — nawet po spóźnionej akceptacji (`armed_at`). |
-| **`K2-5` (Wycofanie `Withdrawn`)** | Jeśli chirurgiczny rollback narusza `ContentValidator` (np. `promo_price > base_price`), agregat przechodzi w stan `Withdrawn` (wygrywa nad nakładkami; referencje renderują się jako `null`). Przywrócenie hotfixem wymaga braku reguł akceptacji, inaczej zwraca `RestoreNeedsApproval`. |
-| **`K3-1` (Przełączanie zegarem bez crona)** | `resolve_armed(at)` zwraca stan oraz dokładny znacznik `next_transition: Option<u64>` do wyznaczenia `Cache-Control: max-age`. |
+| **`K2-3` (Nakładki jako delty)** | `TimeOverlay` jest rzadką łatą (`patch`), nakładaną w kolejności `priority` w oknie `[from_ts, to_ts)` (z zakazem retroaktywnego dodawania w przeszłość `from_ts < latest_timeline_at`). Nigdy nie nadpisuje hotfixów spoza swojego zbioru pól. |
+| **`K2-4` / `K2-4.2` / `K3-3` (Revoke po wejściu i niemutowalna przeszłość)** | `revoke` przed wejściem rozbraja (`Disarmed`); `revoke` po wejściu (również dla wydań 0-approvalowych!) dopisuje **chirurgiczny `Rollback`** cofający wyłącznie niezmienione później pola (zachowując późniejsze hotfixy i nigdy nie wskrzeszając wcześniej cofniętych wartości). Odczyty dla `t < now` nigdy nie ulegają zmianie — nawet po spóźnionej akceptacji (`armed_at`). |
+| **`K2-5` (Wycofanie `Withdrawn`)** | Jeśli chirurgiczny rollback narusza `ContentValidator` (np. `promo_price > base_price`), agregat przechodzi w stan `Withdrawn`, rozbraja przyszłe wydania i blokuje ich wejście (kolejny `revoke` pozostaje w `Withdrawn`, a referencje renderują się jako `null`). Przywrócenie hotfixem wymaga braku reguł akceptacji, inaczej zwraca `RestoreNeedsApproval`. |
+| **`K3-1` (Przełączanie zegarem bez crona)** | `resolve_armed(at)` działa w czasie `O(T)` i zwraca stan oraz dokładny znacznik `next_transition: Option<u64>` do wyznaczenia `Cache-Control: max-age`. |
 
 ---
 
-## 9. Deklaratywne reguły akceptacji, `PreviewToken`, walidatory i idempotentność (`CommandRunner`)
+## 8. Deklaratywne reguły akceptacji, `PreviewToken`, walidatory i idempotentność (`CommandRunner`)
 
 Pliki: [`rules.blood`](../rules.blood), [`command.blood`](../command.blood), [`chain.blood`](../chain.blood)
 
-- **Reguły akceptacji napędzane danymi (`ApprovalRule`):** zero reguł pasujących do delty = zero wymaganych zgód. Selektor wspiera `types`, `elements`, `tags` oraz wzorce ścieżek z wildcardem (`seo.*`, `row:*.price`). Warunki: `Changed`, `PctChange` (`Up`/`Down`/`Any` na dokładnym `decimal.Decimal`), `AfterEquals`, `All`, `Any`.
-- **Kanoniczny `PreviewToken` (`pt1:...`):** jedna funkcja `compute_preview_token` wiąże `item_id`, `delta_hash`, `base_hash`, `epoch` oraz `config_hash` wszystkich aktywnych reguł. Powrót treści `A -> B -> A` na tej samej bazie i epoce daje ten sam token; zmiana bazy, epoki lub reguł unieważnia nieaktualne okna UI (`ApprovalRejected` / `StaleToken`). Wywołanie `ReleaseChain.approve` używa typowanego `ApprovalRequest` (brak ryzyka zamiany argumentów `str`).
-- **Deklaratywne walidatory treści (`ContentValidator`):** `RequiredField`, `RequiredIf`, `TextMinLen`, `TextMaxLen`, `NonNegativeMoney`, `PriceAtMost` (cross-field), `IntRange`, `AllowedValues`. Walidacja uruchamia się na każdym zapisie **oraz atomowo na wszystkich downstreamowych wydaniach po propagacji** — odrzucona propagacja nie zostawia żadnego częściowego zapisu.
-- **Obowiązkowa idempotentność komend (`CommandRunner`):** wymaga `idempotency_key` i `request_hash`, powtarza ten sam wynik przy retry, zgłasza `IdempotencyConflict` dla innego payloadu pod tym samym kluczem, a przy błędzie nie zostawia żadnego śladu w cache ani audycie (właściwość `P1b`).
+- **Reguły akceptacji napędzane danymi (`ApprovalRule`):** zero reguł pasujących do delty = zero wymaganych zgód. Selektor wspiera `types`, `elements`, `tags` oraz wzorce ścieżek z wieloma wildcardami (`seo.*`, `row:*.price`). Warunki: `Changed`, dokładny `PctChange` (arytmetyka krzyżowa na `decimal.Decimal` bez zaokrągleń, ścisłe kierunki `Up`/`Down`/`Any`, fail-closed przy przepełnieniu), `AfterEquals`, `All` (`All([]) == false`), `Any`.
+- **Kanoniczny `PreviewToken` (`pt1:...`):** jedna funkcja `compute_preview_token` (z prefiksowaniem długości pól — brak kolizji sklejania!) wiąże `item_id`, `delta_hash`, `base_hash`, `epoch` oraz pełny `config_hash` wszystkich reguł i walidatorów. Powrót treści `A -> B -> A` na tej samej bazie i epoce daje ten sam token; zmiana bazy, epoki lub reguł unieważnia nieaktualne okna UI (`ApprovalRejected` / `StaleToken`).
+- **Deklaratywne walidatory treści (`ContentValidator`):** `RequiredField`, `RequiredIf`, `TextMinLen` / `TextMaxLen` (liczone po znakach UTF-8), `NonNegativeMoney`, `PriceAtMost` (cross-field), `IntRange`, `AllowedValues`. Walidacja uruchamia się na każdym zapisie **oraz atomowo na wszystkich downstreamowych wydaniach po propagacji**.
+- **Obowiązkowa idempotentność komend (`CommandRunner` + `Storage.get_idempotency`):** wymaga niepustego `idempotency_key` oraz `request_hash`, weryfikuje `audit_label` przy replayu, zgłasza `IdempotencyConflict` dla innego payloadu pod tym samym kluczem, a przy błędzie nie zostawia żadnego śladu (`P1b`). Dla zapisów wsadowych rekord idempotentności zapisuje się **trwale i atomowo** w tej samej transakcji `Storage.commit_batch`.
 
 > Zobacz przykład: `blood run -- example 07` ([`example_07_release_chain_and_rules`](../examples.blood)).
 
 ---
 
-## 10. Bajtowe szkielety JSON (`JsonSkeleton`) i `GET /v1/rendered/{id}`
+## 9. Bajtowe szkielety JSON (`JsonSkeleton`) i `GET /v1/rendered/{id}`
 
 Pliki: [`skeleton.blood`](../skeleton.blood), [`api_http.blood`](../api_http.blood), [`bench.blood`](../bench.blood)
 
 Dla stron składających się z wielu kart/ofert (np. strona z 30 ofertami) pełne `JSON.parse` + obiektowy populate + `JSON.stringify` na ścieżce odczytu nie jest potrzebne:
 
-1. Zapis lub pierwsza materializacja tnie JSON dokumentu nadrzędnego na niezmienne kawałki bajtowe `parts: Vec<Vec<u8>>` i listę slotów referencji `refs: Vec<str>`.
-2. Liście (`prod:*`, `offer:*`) trzymają gotowe bajty JSON (`materialize_leaf_bytes`).
-3. Na odczycie `stitch_skeleton` kopiuje naprzemiennie surowe bajty szkieletu i bajty liści do jednego bufora `std.bytes.Bytes` (**zero parsowania, zero serializacji JSON**; brakująca lub wycofana referencja wstrzykuje `null` zgodnie z `K2-5`).
-4. Endpoint **`GET /v1/rendered/{id}`** wystawia gotowy zszyty JSON z `Cache-Tag` dla wszystkich użytych encji oraz obsługą podglądu przyszłości `as_of` (RBAC + `Cache-Control: private, no-store`).
+1. Pierwsza materializacja tnie JSON dokumentu nadrzędnego na niezmienne kawałki bajtowe `parts: Vec<Vec<u8>>` i listę slotów referencji `refs: Vec<str>` z pełnym escapowaniem RFC 8259 (`0x00..0x1F`), pomijaniem `Val.Tombstone` i cytowaniem `Val.Money` jako string JSON (zero utraty precyzji w JS!).
+2. Liście (`prod:*`, `offer:*`) trzymają gotowe bajty JSON (`materialize_leaf_bytes`), a `render_entity_stitched` obsługuje zagnieżdżone referencje do głębokości 4 z twardą ochroną przed cyklami (`{"$ref":"..."}`) i **keszuje zszyty wynik jako `LiveSnapshot` w `Storage`** (`skel|...`, `valid_until`, `expected_epoch`, odwrotna inwalidacja `sdep`).
+3. Endpoint **`GET /v1/rendered/{id}`** wystawia gotowy zszyty JSON z `Cache-Tag`, `X-Materialized-Cache: MISS/HIT`, obsługą `pin=` oraz podglądu przyszłości `as_of` (RBAC + `Cache-Control: private, no-store`).
 
-W benchmarku `-O3` na stronie z **30 ofertami** bajtowe zszywanie szkieletu osiąga **`364–394 ns` mediany** (~**2,5–2,7 mln stron/s na 1 rdzeń**, **~180× szybciej** niż naiwny populate przy `1.7 MiB` RSS).
+W uczciwym benchmarku `-O3` (wywołującym pełne `render_entity_stitched` z `Storage.Memory`) na stronie z **30 ofertami** zszyty snapshot osiąga **`472.9 ns` mediany** (~**2,1 mln stron/s na 1 rdzeń**, **138× szybciej** niż `65.27 µs` dla naiwnego populate przy `1.8 MiB` RSS).
 
 > Zobacz przykład: `blood run -- example 08` ([`example_08_json_skeleton_rendering`](../examples.blood)).
 
 ---
 
-## 11. Headless Batch / ImpEx Engine (TSV + Skrypt arkuszowy → jeden IR i HTTP API dla UI)
+## 10. Headless Batch / ImpEx Engine (TSV + Skrypt arkuszowy → jeden IR i zunifikowane governance)
 
 Pliki: [`batch_model.blood`](../batch_model.blood), [`batch_table.blood`](../batch_table.blood), [`batch_script.blood`](../batch_script.blood), [`batch_engine.blood`](../batch_engine.blood), [`batch_tests.blood`](../batch_tests.blood)
 
 Silnik wsadowy (zaadaptowany z `bloodpex` i rozbudowany w Blood `0.0.25` jako czysto headlessowy moduł nad jądrem `bd`) obsługuje dwa wejścia kompilowane do jednego wspólnego IR (`BatchProgram`):
 
 1. **Tabele TSV (wklejane z Excela / pod UI redaktorskie):**
-   - Nagłówek nazwy zmiany (`Zmiana\tZGL-1024 ...`), tryby `zmień`, `dodaj lub zmień`, `zastąp`, `usuń`.
+   - Nagłówek nazwy zmiany (`Zmiana\tZGL-1024 ...`), tryby `zmień`, `dodaj lub zmień`, `zastąp` (wyłącznie na podtabelach!), `usuń`, ścisła walidacja nazw list, duplikatów kolumn i niedomkniętych cudzysłowów.
    - Pusta komórka = bez zmian, `(wyczyść)` = `Val.Tombstone`.
-   - **Wiersz domyślny (`*`)** uzupełniający puste komórki w tabeli, **formuły w komórkach** (`= -15%`, `= @love-24 + 20`), **inline schodki cenowe** (`1-6: 30; 7-24: 85`) lub osobna podtabela `Oferty › Ceny` z walidacją nienachodzących okresów (zapisywane po **stabilnym kluczu biznesowym** `price:1-6.amount`, a nie po indeksie tablicy!), oraz kolumna **`Pozycja`** (`początek`, `koniec`, `przed:<kod>`, `po:<kod>`).
+   - **Wiersz domyślny (`*`)** uzupełniający puste komórki w tabeli, **formuły w komórkach** (`= -15%`, `= @love-24 + 20`), **inline schodki cenowe** (`1-6: 30; 7-24: 85`) lub osobna podtabela `Oferty › Ceny` z walidacją nienachodzących okresów także wobec schodków już zapisanych w `Storage` (adresowane stabilnym kluczem `price:1-6.amount`), oraz kolumna **`Pozycja`** (`początek`, `koniec`, `przed:<kod>`, `po:<kod>` z wykrywaniem duplikatów i cykli).
 2. **Skrypt arkuszowy dla power-userów (`batch_script.blood`):**
-   - Kolejność bloków i linii nie zmienia wyniku (udowodnione przez **150-próbowy PBT permutacji** w [`batch_tests.blood`](../batch_tests.blood)).
-   - `$makro`, `id1, id2`, `+nowy like stary` (z ostrzeżeniem, gdy nietknięty tekst po `like` nadal zawiera starą wartość zmienionego pola!), `-usuń` (wykonywane na końcu, więc `+nowa like stara` + `-stara` działa jako zmiana kodu), `* if umowa = 24 and cena > 90`, `{interpolacja}`, `@inna.cena - 10%` na dokładnym `decimal.Decimal`, wbudowana mini-tabela `id | cena | haslo`.
-   - Wykrywanie cykli zależności, konfliktów równorzędnych zapisów (z numerami obu linii) oraz ostrzeżenia o nie-idempotentnych formułach (`cena = cena - 10%`).
-3. **Pełne wpięcie w jądro `bd` i HTTP API dla UI (`api_http.blood`):**
-   - `POST /v1/batch/plan?format=tsv|script&scope=...` → zwraca strukturalny JSON `BatchPlanDto` („było → będzie”, wszystkie błędy komórek naraz po polsku z podpowiedziami Levenshteina, ostrzeżenia, wymagane role z `ApprovalRule`, `PreviewToken` i `plan_hash`), nic nie zapisując.
-   - `POST /v1/batch/apply?format=tsv|script&scope=...` (`X-Idempotency-Key`, opcjonalny `X-Expected-Plan-Hash`) → weryfikuje `seen_hash` (ochrona przed nadpisaniem cudzej zmiany → `409 StaleToken`), sprawdza `SchemaRegistry` (w tym istnienie kodów `FieldType.Ref` w katalogu) i `ContentValidator`, zapisuje wszystko atomowo jednym `Storage.put_batch` i bezpiecznie odtwarza wynik przy retry (`replayed: true`).
+   - Kolejność bloków i linii nie zmienia wyniku (udowodnione przez **150-próbowy PBT permutacji** z `* if` i `ClearPrefix` w [`batch_tests.blood`](../batch_tests.blood)).
+   - Zagnieżdżone `$makro` (z detekcją cykli), `id1, id2`, wielopoziomowe `+nowy like stary` (rozwiązywane topologicznie), `-usuń`, deterministyczny solver fixpoint `* if umowa >= 24 and cena <= 100`, `{interpolacja}` (z obsługą `{{`/`}}`), `@inna.cena - 10%` na dokładnym `decimal.Decimal`, `- ceny` (`ClearPrefix`), wbudowana mini-tabela `id | cena | haslo`.
+   - Izolacja prefiksu kolekcji (`offer:` nie widzi encji `prod:`), 6-poziomowe pierwszeństwo zapisów, wykrywanie cykli, konfliktów równorzędnych (niezależnie od kolejności linii) oraz literówek w nazwach pól (Levenshtein po znakach UTF-8).
+3. **Zunifikowane governance i atomowy zapis (`api_http.blood` + `batch_engine.blood`):**
+   - `POST /v1/batch/plan?format=tsv|script&scope=...` → zwraca strukturalny JSON `BatchPlanDto` („było → będzie”, wszystkie błędy komórek naraz po polsku, ostrzeżenia, wymagane role z `ApprovalRule`, `PreviewToken` i `plan_hash`), nic nie zapisując.
+   - `POST /v1/batch/apply?format=tsv|script&scope=...` (wymagany jawny `X-Idempotency-Key`, opcjonalny `X-Expected-Plan-Hash`) → sprawdza trwały `Storage.get_idempotency` (odporny na restarty i `Storage.Kv`!), egzekwuje **ten sam** `SchemaRegistry`, `ContentValidator`, `ApprovalRule` i `ApprovalPolicy` co reszta jądra (`409` dla `Editor` przy obniżce `>= 30%`, `200` dla `Reviewer`/`Admin`), weryfikuje CAS dla wszystkich zmienianych i odczytywanych (`@other`/`like`) encji, i zapisuje wszystko atomowo w **jednym `Storage.commit_batch`** (rewizje + refy + usunięcia + inwalidacja snapshotów + rekord idempotentności).
 
-W benchmarku `-O3` pełne sparsowanie i zaplanowanie 200 ofert TSV (z wierszem `*`, formułami i inline schodkami) zajmuje **`2.50 ms`** (~**80 tys. ofert/s**, `4.0 MiB` RSS).
+W benchmarkach `-O3`:
+- Edycja **1 oferty w katalogu 1 000 ofert** (leniwe ładowanie `O(1)`): **`11.10 µs`** mediany (~**90 tys. planów/s**).
+- Pełne sparsowanie i zaplanowanie **200 ofert TSV z pełnym governance** (`Schema` + `Validators` + `ApprovalRules` + `*` + formuły + schodki): **`2.80 ms`** (~**71 tys. ofert/s**, `5.6 MiB` RSS).
 
 > Zobacz przykład: `blood run -- example 09` ([`example_09_batch_tsv_and_script`](../examples.blood)).
 

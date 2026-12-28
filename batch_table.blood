@@ -48,8 +48,9 @@ priv fn utf8_chars(s: str) -> Vec<str> {
     out
 }
 
-/// Parses template text containing `{field}` placeholders (`{{` escapes literal `{`).
-pub fn parse_template_parts(raw: str, dict: BatchDictionary) -> Vec<TemplatePart> {
+/// Parses template text containing `{field}` placeholders (`{{` escapes `{`, `}}` escapes `}`).
+/// Rejects unclosed `{`, empty `{}`, and nested `{`.
+pub fn parse_template_parts(raw: str, dict: BatchDictionary) -> Result<Vec<TemplatePart>, str> {
     let parts: Vec<TemplatePart> = []
     let chars = utf8_chars(raw)
     let cur = ""
@@ -65,26 +66,39 @@ pub fn parse_template_parts(raw: str, dict: BatchDictionary) -> Vec<TemplatePart
             let close: Option<u64> = .None
             let j = i + 1
             while j < chars.len() {
+                if chars[j] == "{" {
+                    return .Err("zagnieżdżony znak „{” wewnątrz szablonu „${raw}”")
+                }
                 if chars[j] == "}" {
                     close = .Some(j)
                     break
                 }
                 j += 1
             }
-            if close is .Some(end_idx) {
-                if !cur.is_empty() {
-                    parts.push(TemplatePart.Text(cur.clone()))
-                    cur = ""
-                }
-                let ref_name = ""
-                for k in (i + 1)..end_idx {
-                    ref_name.push(chars[k])
-                }
-                let resolved = dict.resolve_field(ref_name)
-                parts.push(TemplatePart.FieldRef(move resolved))
-                i = end_idx + 1
-                continue
+            let .Some(end_idx) = close else {
+                return .Err("niedomknięty nawias „{” w szablonie „${raw}”")
             }
+            let ref_name = ""
+            for k in (i + 1)..end_idx {
+                ref_name.push(chars[k])
+            }
+            let ref_trim = ref_name.trim()
+            if ref_trim.is_empty() {
+                return .Err("puste odwołanie „{}” w szablonie")
+            }
+            if !cur.is_empty() {
+                parts.push(TemplatePart.Text(cur.clone()))
+                cur = ""
+            }
+            let resolved = dict.resolve_field(ref_trim)
+            parts.push(TemplatePart.FieldRef(move resolved))
+            i = end_idx + 1
+            continue
+        }
+        if c == "}" && i + 1 < chars.len() && chars[i + 1] == "}" {
+            cur.push("}")
+            i += 2
+            continue
         }
         cur.push(c)
         i += 1
@@ -92,7 +106,7 @@ pub fn parse_template_parts(raw: str, dict: BatchDictionary) -> Vec<TemplatePart
     if !cur.is_empty() {
         parts.push(TemplatePart.Text(move cur))
     }
-    parts
+    .Ok(move parts)
 }
 
 priv fn parse_calc_term(raw: str, dict: BatchDictionary, fallback_field: Option<str>) -> Result<CalcTerm, str> {
@@ -109,10 +123,18 @@ priv fn parse_calc_term(raw: str, dict: BatchDictionary, fallback_field: Option<
     }
     if s.starts_with("@") {
         let body = s[1..s.len()].trim()
+        if body.is_empty() {
+            return .Err("puste odwołanie „@”")
+        }
         let dot = body.find(".") catch { NotFound { .. } => body.len() }
         if dot < body.len() {
-            let ent = dict.qualify_id(body[0..dot].trim())
-            let fld = dict.resolve_field(body[(dot + 1)..body.len()].trim())
+            let ent_raw = body[0..dot].trim()
+            let fld_raw = body[(dot + 1)..body.len()].trim()
+            if ent_raw.is_empty() || fld_raw.is_empty() {
+                return .Err("niekompletne odwołanie „${s}”; wpisz np. @love-24.cena")
+            }
+            let ent = dict.qualify_id(ent_raw)
+            let fld = dict.resolve_field(fld_raw)
             return .Ok(CalcTerm.OtherField { entity_id: move ent, field: move fld })
         } else if fallback_field is .Some(fb) {
             // Shorthand in TSV cell: `= @love-24 - 10%` means `@love-24.<current_column>`!
@@ -127,17 +149,31 @@ priv fn parse_calc_term(raw: str, dict: BatchDictionary, fallback_field: Option<
     .Ok(CalcTerm.OwnField(dict.resolve_field(s)))
 }
 
+/// Options controlling expression parsing in TSV cells vs script formulas.
+@derive(Copy)
+pub struct CalcParseOpts {
+    pub allow_shorthand: bool,
+    pub as_int: bool,
+}
+
 /// Parses left-to-right `+` / `-` / `%` expressions like `cena + 20`, `@love-24.cena - 10%`,
-/// or shorthand TSV cell formulas like `- 10%` / `+ 20` (implicitly starting from `fallback_field`).
-pub fn parse_calc_expr(raw: str, dict: BatchDictionary, fallback_field: Option<str>) -> Result<CalcExpr, str> {
+/// or shorthand TSV cell formulas (`opts.allow_shorthand: true`) like `-10%` / `+20`.
+/// Binary `+`/`-` require surrounding whitespace so `price:7+.amount`, `price:1-6.amount`,
+/// and `@plan+tv.cena` never split mid-identifier!
+pub fn parse_calc_expr(
+    raw: str,
+    dict: BatchDictionary,
+    fallback_field: Option<str>,
+    opts: CalcParseOpts,
+) -> Result<CalcExpr, str> {
     let s = raw.trim()
     if s.is_empty() {
         return .Err("puste wyrażenie po „=”")
     }
     let chars = utf8_chars(s)
 
-    // Detect shorthand cell formula starting with `+` or `-` (e.g. `= -10%`, `= +20`).
-    let implicit_first = (chars[0] == "+" || chars[0] == "-") && fallback_field.is_some()
+    // Detect shorthand TSV/pipe cell formula starting with `+` or `-` (e.g. `= -10%`, `= +20`).
+    let implicit_first = opts.allow_shorthand && (chars[0] == "+" || chars[0] == "-") && fallback_field.is_some()
     let tokens: Vec<str> = []
     let ops: Vec<CalcOp> = []
     let cur = ""
@@ -151,7 +187,7 @@ pub fn parse_calc_expr(raw: str, dict: BatchDictionary, fallback_field: Option<s
         let is_op_char = ch == "+" || ch == "-"
         let prev_ws = idx > 0 && (chars[idx - 1] == " " || chars[idx - 1] == "\t")
         let next_ws = idx + 1 < chars.len() && (chars[idx + 1] == " " || chars[idx + 1] == "\t")
-        if is_op_char && !cur.trim().is_empty() && (prev_ws || ch == "+" || next_ws) {
+        if is_op_char && !cur.trim().is_empty() && prev_ws && next_ws {
             tokens.push(cur.trim())
             cur = ""
             ops.push(if ch == "+" { CalcOp.Add } else { CalcOp.Sub })
@@ -180,7 +216,7 @@ pub fn parse_calc_expr(raw: str, dict: BatchDictionary, fallback_field: Option<s
             }
             rest.push((ops[i], move term))
         }
-        return .Ok(CalcExpr { first: CalcTerm.OwnField(fb.clone()), rest })
+        return .Ok(CalcExpr { first: CalcTerm.OwnField(fb.clone()), rest, as_int: opts.as_int })
     }
 
     if tokens.is_empty() || tokens.len() != ops.len() + 1 {
@@ -190,6 +226,9 @@ pub fn parse_calc_expr(raw: str, dict: BatchDictionary, fallback_field: Option<s
         .Ok(t) => t,
         .Err(e) => return .Err(move e),
     }
+    if first_term is CalcTerm.Pct(_) {
+        return .Err("samodzielny procent „${tokens[0]}” wymaga wartości bazowej, np. cena - 10% lub = -10%")
+    }
     let rest: Vec<(CalcOp, CalcTerm)> = []
     for i in 0..ops.len() {
         let term = match (parse_calc_term(tokens[i + 1], dict, fallback_field)) {
@@ -198,14 +237,15 @@ pub fn parse_calc_expr(raw: str, dict: BatchDictionary, fallback_field: Option<s
         }
         rest.push((ops[i], move term))
     }
-    .Ok(CalcExpr { first: move first_term, rest })
+    .Ok(CalcExpr { first: move first_term, rest, as_int: opts.as_int })
 }
 
 // ---------------------------------------------------------------------------
 // Excel / TSV Cell Splitter (handles tabs, quotes, embedded newlines, `""`)
 // ---------------------------------------------------------------------------
 
-pub fn split_tsv_rows(raw: str) -> Vec<(u64, Vec<str>)> {
+/// Splits TSV rows and also returns the opening line of an unclosed quote if EOF is hit inside quotes.
+pub fn split_tsv_rows_checked(raw: str) -> (Vec<(u64, Vec<str>)>, Option<u64>) {
     let out: Vec<(u64, Vec<str>)> = []
     let normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
     let chars = utf8_chars(normalized)
@@ -213,6 +253,7 @@ pub fn split_tsv_rows(raw: str) -> Vec<(u64, Vec<str>)> {
     let row: Vec<str> = []
     let cur = ""
     let quoted = false
+    let quote_start_line: u64 = 1
     let row_start_line: u64 = 1
     let line_no: u64 = 1
     let fresh = true
@@ -237,6 +278,7 @@ pub fn split_tsv_rows(raw: str) -> Vec<(u64, Vec<str>)> {
         }
         if fresh && c == "\"" {
             quoted = true
+            quote_start_line = line_no
             fresh = false
             continue
         }
@@ -263,7 +305,13 @@ pub fn split_tsv_rows(raw: str) -> Vec<(u64, Vec<str>)> {
         row.push(move cur)
         out.push((row_start_line, move row))
     }
-    out
+    let unclosed: Option<u64> = if quoted { .Some(quote_start_line) } else { .None }
+    (out, unclosed)
+}
+
+pub fn split_tsv_rows(raw: str) -> Vec<(u64, Vec<str>)> {
+    let (rows, _) = split_tsv_rows_checked(raw)
+    rows
 }
 
 priv fn row_is_blank(cells: [str]) -> bool {
@@ -320,10 +368,15 @@ priv fn parse_typed_cell(
         return
     }
 
-    // Formula inside spreadsheet cell: `= -10%`, `= +20`, `= @love-24 - 10%`!
+    // Formula inside spreadsheet cell: `= -10%`, `= +20`, `= @love-24 - 10%` — ONLY on Money/Int columns!
     if trimmed.starts_with("=") {
+        if col_def.kind != BatchColumnKind.Money && col_def.kind != BatchColumnKind.Int {
+            problems.push(make_problem(loc, "formuła „=” jest dozwolona tylko w kolumnach liczbowych i cenowych (nie w „${col_def.label}”)"))
+            return
+        }
         let expr_s = trimmed[1..trimmed.len()].trim()
-        match (parse_calc_expr(expr_s, dict, .Some(col_def.field.clone()))) {
+        let as_int = col_def.kind == BatchColumnKind.Int
+        match (parse_calc_expr(expr_s, dict, .Some(col_def.field.clone()), CalcParseOpts { allow_shorthand: true, as_int })) {
             .Ok(calc) => {
                 out_stmts.push(BatchStatement {
                     loc,
@@ -337,12 +390,14 @@ priv fn parse_typed_cell(
 
     match (col_def.kind) {
         BatchColumnKind.Text => {
-            if trimmed.contains("{") {
-                let parts = parse_template_parts(trimmed, dict)
-                out_stmts.push(BatchStatement {
-                    loc,
-                    op: BatchWriteOp.Set { field: col_def.field.clone(), expr: BatchValueExpr.Template(move parts) },
-                })
+            if trimmed.contains("{") || trimmed.contains("}}") {
+                match (parse_template_parts(trimmed, dict)) {
+                    .Ok(parts) => out_stmts.push(BatchStatement {
+                        loc,
+                        op: BatchWriteOp.Set { field: col_def.field.clone(), expr: BatchValueExpr.Template(move parts) },
+                    }),
+                    .Err(err) => problems.push(make_problem(loc, err)),
+                }
             } else {
                 out_stmts.push(BatchStatement {
                     loc,
@@ -426,21 +481,17 @@ priv fn all_column_labels(dict: BatchDictionary) -> Vec<str> {
 }
 
 /// Parses a TSV paste (copied straight from Excel / Google Sheets) into a unified `BatchProgram`.
-/// Supports:
-/// - Optional `Zmiana\t<name>` metadata header
-/// - Multiple tables separated by blank lines
-/// - Standard entity tables AND dedicated `Oferty › Ceny` tier tables (with overlap checks)
-/// - Default row (`*`) inside a table to fill empty cells in subsequent rows
-/// - Cell formulas (`= -10%`, `= @other + 20`), inline price tiers (`1-6: 30; 7-24: 60`), row ordering (`Pozycja`)
-/// - Full Polish multi-cell error reporting with Levenshtein typo suggestions!
 pub fn parse_tsv_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
-    let rows = split_tsv_rows(raw)
+    let (rows, unclosed_quote) = split_tsv_rows_checked(raw)
     let change_name = "batch-tsv"
     let blocks: Vec<BatchBlock> = []
     let problems: Vec<BatchProblem> = []
 
+    if unclosed_quote is .Some(qline) {
+        problems.push(make_problem(BatchLocation.script_line(qline), "niedomknięty cudzysłów w tabeli TSV"))
+    }
+
     let idx: u64 = 0
-    // Skip leading blank lines.
     while idx < rows.len() && row_is_blank(rows[idx].1.view_of()) {
         idx += 1
     }
@@ -475,8 +526,8 @@ pub fn parse_tsv_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
         let title_cells = t_rows[0].1.view_of()
         let title_loc = BatchLocation.cell(table_idx, -1, -1, title_line)
 
-        if t_rows.len() < 2 {
-            problems.push(make_problem(title_loc, "tabela musi mieć tytuł, nagłówek kolumn oraz wiersze danych"))
+        if t_rows.len() < 3 {
+            problems.push(make_problem(title_loc, "tabela musi mieć tytuł, nagłówek kolumn oraz co najmniej jeden wiersz danych"))
             table_idx += 1
             continue
         }
@@ -505,8 +556,9 @@ pub fn parse_tsv_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
 
         let hdr_line = t_rows[1].0
         let hdr_cells = t_rows[1].1.view_of()
-        let is_price_tiers_table = std.text.lower(list_label) == std.text.lower(dict.price_tiers_list_label)
-            || std.text.lower(list_label) == "ceny"
+        let list_low = std.text.lower(list_label)
+        let is_price_tiers_table = list_low == std.text.lower(dict.price_tiers_list_label)
+            || list_low == "ceny"
 
         if is_price_tiers_table {
             parse_price_tiers_subtable(table_idx, mode, t_rows.view_of(), dict, mut blocks, mut problems)
@@ -514,9 +566,27 @@ pub fn parse_tsv_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
             continue
         }
 
+        // Validate standard entity table list label (when dictionary specifies a `list_label`).
+        if !dict.list_label.is_empty() && list_low != std.text.lower(dict.list_label) {
+            let hint = suggest_closest(list_label, [dict.list_label.clone(), dict.price_tiers_list_label.clone(), "Ceny"])
+            problems.push(make_problem(title_loc, "nieznana lista „${list_label}”${hint}"))
+            table_idx += 1
+            continue
+        }
+
+        if mode == TableMode.Replace {
+            problems.push(make_problem(
+                title_loc,
+                "tryb „zastąp” dotyczy podtabel (np. „${dict.price_tiers_list_label}”); dla głównej tabeli użyj „zmień” lub „dodaj lub zmień”",
+            ))
+            table_idx += 1
+            continue
+        }
+
         // Standard entity table: map each column header to either ID or an allowed column from `dict`.
         let id_col: Option<u64> = .None
         let mapped_cols: Vec<Option<BatchColumnDef>> = []
+        let seen_fields: Set<str> = Set.new()
         let known_labels = all_column_labels(dict)
 
         for c in 0..hdr_cells.len() {
@@ -527,11 +597,29 @@ pub fn parse_tsv_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
             }
             let h_low = std.text.lower(h)
             if h_low == std.text.lower(dict.id_column_label) || h_low == "id" || h_low == "kod" {
-                id_col = .Some(c)
+                if id_col.is_some() {
+                    problems.push(make_problem(
+                        BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line),
+                        "zduplikowana kolumna klucza „${h}”",
+                    ))
+                } else {
+                    id_col = .Some(c)
+                }
                 mapped_cols.push(.None)
             } else {
                 match (dict.find_column(h)) {
-                    .Some(cdef) => mapped_cols.push(.Some(move cdef)),
+                    .Some(cdef) => {
+                        if seen_fields.contains(cdef.field) {
+                            problems.push(make_problem(
+                                BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line),
+                                "zduplikowana kolumna „${h}” (pole „${cdef.field}”)",
+                            ))
+                            mapped_cols.push(.None)
+                        } else {
+                            let _ = seen_fields.insert(cdef.field.clone())
+                            mapped_cols.push(.Some(move cdef))
+                        }
+                    },
                     .None => {
                         let hint = suggest_closest(h, known_labels.view_of())
                         problems.push(make_problem(
@@ -559,6 +647,17 @@ pub fn parse_tsv_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
         for r in 2..t_rows.len() {
             let r_line = t_rows[r].0
             let cells = t_rows[r].1.view_of()
+
+            // Flag non-empty trailing cells beyond header count!
+            for extra_c in hdr_cells.len()..cells.len() {
+                if !cells[extra_c].trim().is_empty() {
+                    problems.push(make_problem(
+                        BatchLocation.cell(table_idx, (r - 1).to_i64(), extra_c.to_i64(), r_line),
+                        "nadmiarowa komórka „${cells[extra_c].trim()}” poza nagłówkiem tabeli",
+                    ))
+                }
+            }
+
             let raw_id = if key_col < cells.len() { cells[key_col].trim() } else { "" }
             if raw_id.is_empty() {
                 problems.push(make_problem(
@@ -607,7 +706,7 @@ pub fn parse_tsv_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
                 }
             }
 
-            let create_ok = mode == TableMode.Upsert || mode == TableMode.Replace
+            let create_ok = mode == TableMode.Upsert
             blocks.push(BatchBlock {
                 loc: row_loc,
                 who: [BatchWho.One { id: move entity_id, create_if_missing: create_ok, like_base: .None }],
@@ -619,7 +718,12 @@ pub fn parse_tsv_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
         table_idx += 1
     }
 
-    BatchProgram { change_name, blocks, problems }
+    BatchProgram {
+        change_name,
+        collection_prefix: dict.id_prefix.clone(),
+        blocks,
+        problems,
+    }
 }
 
 /// Parses a dedicated `Oferty › Ceny` table with non-overlapping period validation per offer!
@@ -643,15 +747,35 @@ priv fn parse_price_tiers_subtable(
     for c in 0..hdr.len() {
         let h = std.text.lower(hdr[c].trim())
         if h == std.text.lower(dict.id_column_label) || h == "id" || h == "kod" {
-            col_id = .Some(c)
+            if col_id.is_some() {
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna klucza „${hdr[c].trim()}”"))
+            } else {
+                col_id = .Some(c)
+            }
         } else if h == "od miesiąca" || h == "od miesiaca" || h == "frommonth" || h == "od" {
-            col_from = .Some(c)
+            if col_from.is_some() {
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „Od miesiąca”"))
+            } else {
+                col_from = .Some(c)
+            }
         } else if h == "do miesiąca" || h == "do miesiaca" || h == "tomonth" || h == "do" {
-            col_to = .Some(c)
+            if col_to.is_some() {
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „Do miesiąca”"))
+            } else {
+                col_to = .Some(c)
+            }
         } else if h == "kwota" || h == "amount" || h == "cena" {
-            col_amt = .Some(c)
+            if col_amt.is_some() {
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „Kwota”"))
+            } else {
+                col_amt = .Some(c)
+            }
         } else if h == "jednostka" || h == "suffix" {
-            col_unit = .Some(c)
+            if col_unit.is_some() {
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „Jednostka”"))
+            } else {
+                col_unit = .Some(c)
+            }
         } else if !h.is_empty() {
             let hint = suggest_closest(hdr[c].trim(), [dict.id_column_label.clone(), "Od miesiąca", "Do miesiąca", "Kwota", "Jednostka"])
             problems.push(make_problem(
@@ -669,21 +793,37 @@ priv fn parse_price_tiers_subtable(
         problems.push(make_problem(BatchLocation.cell(table_idx, 0, 0, hdr_line), "brak kolumny „Od miesiąca” w tabeli cen"))
         return
     }
+    if (mode == TableMode.Replace || mode == TableMode.Upsert) && col_amt.is_none() {
+        problems.push(make_problem(BatchLocation.cell(table_idx, 0, 0, hdr_line), "tabela cen w tym trybie wymaga kolumny „Kwota”"))
+        return
+    }
 
     // Group rows by offer ID to validate non-overlapping periods and emit one clean block per offer.
     let offer_order: Vec<str> = []
     let offer_tiers: Map<str, Vec<PriceTier>> = Map.new()
     let offer_stmts: Map<str, Vec<BatchStatement>> = Map.new()
     let offer_locs: Map<str, BatchLocation> = Map.new()
-    let default_unit = ""
+    let default_cells: Vec<str> = []
 
     for r in 2..t_rows.len() {
         let r_line = t_rows[r].0
         let cells = t_rows[r].1.view_of()
+
+        for extra_c in hdr.len()..cells.len() {
+            if !cells[extra_c].trim().is_empty() {
+                problems.push(make_problem(
+                    BatchLocation.cell(table_idx, (r - 1).to_i64(), extra_c.to_i64(), r_line),
+                    "nadmiarowa komórka „${cells[extra_c].trim()}” poza nagłówkiem tabeli cen",
+                ))
+            }
+        }
+
         let raw_id = if c_id < cells.len() { cells[c_id].trim() } else { "" }
         if raw_id == "*" {
-            if col_unit is .Some(cu) {
-                if cu < cells.len() { default_unit = cells[cu].trim() }
+            default_cells = []
+            for c in 0..hdr.len() {
+                let v = if c < cells.len() { cells[c].trim() } else { "" }
+                default_cells.push(move v)
             }
             continue
         }
@@ -694,7 +834,14 @@ priv fn parse_price_tiers_subtable(
         let eid = dict.qualify_id(raw_id)
         let rloc = BatchLocation.cell(table_idx, (r - 1).to_i64(), c_id.to_i64(), r_line)
 
-        let from_raw = if c_from < cells.len() { cells[c_from].trim() } else { "" }
+        let from_direct = if c_from < cells.len() { cells[c_from].trim() } else { "" }
+        let from_raw = if !from_direct.is_empty() {
+            move from_direct
+        } else if c_from < default_cells.len() {
+            default_cells[c_from].clone()
+        } else {
+            ""
+        }
         let from_m = std.num.parse_u64(from_raw) catch {
             std.Malformed { .. } | std.Overflow { .. } => {
                 problems.push(make_problem(
@@ -710,9 +857,18 @@ priv fn parse_price_tiers_subtable(
         }
 
         let to_m: u64 = 0
+        let to_specified = false
         if col_to is .Some(ct) {
-            let to_raw = if ct < cells.len() { cells[ct].trim() } else { "" }
+            let to_direct = if ct < cells.len() { cells[ct].trim() } else { "" }
+            let to_raw = if !to_direct.is_empty() {
+                move to_direct
+            } else if ct < default_cells.len() {
+                default_cells[ct].clone()
+            } else {
+                ""
+            }
             if !to_raw.is_empty() {
+                to_specified = true
                 to_m = std.num.parse_u64(to_raw) catch {
                     std.Malformed { .. } | std.Overflow { .. } => {
                         problems.push(make_problem(
@@ -732,6 +888,7 @@ priv fn parse_price_tiers_subtable(
             }
         }
 
+        let match_existing_by_from = !to_specified && (mode == TableMode.Update || mode == TableMode.Remove)
         let range_key = if to_m == 0 { "${from_m}+" } else { "${from_m}-${to_m}" }
         if !offer_stmts.contains(eid) {
             offer_order.push(eid.clone())
@@ -746,8 +903,12 @@ priv fn parse_price_tiers_subtable(
 
         if mode == TableMode.Remove {
             let stmts = offer_stmts.lookup(eid) ?? []
-            stmts.push(BatchStatement { loc: rloc, op: BatchWriteOp.Remove { field: "price:${range_key}.amount" } })
-            stmts.push(BatchStatement { loc: rloc, op: BatchWriteOp.Remove { field: "price:${range_key}.unit" } })
+            if match_existing_by_from {
+                stmts.push(BatchStatement { loc: rloc, op: BatchWriteOp.RemoveTierByFrom { from_month: from_m } })
+            } else {
+                stmts.push(BatchStatement { loc: rloc, op: BatchWriteOp.Remove { field: "price:${range_key}.amount" } })
+                stmts.push(BatchStatement { loc: rloc, op: BatchWriteOp.Remove { field: "price:${range_key}.unit" } })
+            }
             offer_stmts.insert(eid.clone(), move stmts)
             continue
         }
@@ -755,28 +916,51 @@ priv fn parse_price_tiers_subtable(
         let amt_val = decimal.Decimal.ZERO
         let has_amt = false
         if col_amt is .Some(ca) {
-            let amt_raw = if ca < cells.len() { cells[ca].trim() } else { "" }
-            if !amt_raw.is_empty() {
-                let aloc = BatchLocation.cell(table_idx, (r - 1).to_i64(), ca.to_i64(), r_line)
-                if amt_raw.starts_with("=") {
-                    match (parse_calc_expr(amt_raw[1..amt_raw.len()].trim(), dict, .Some("price:${range_key}.amount"))) {
-                        .Ok(calc) => {
-                            let stmts = offer_stmts.lookup(eid) ?? []
+            let amt_direct = if ca < cells.len() { cells[ca].trim() } else { "" }
+            let amt_raw = if !amt_direct.is_empty() {
+                move amt_direct
+            } else if ca < default_cells.len() {
+                default_cells[ca].clone()
+            } else {
+                ""
+            }
+            let aloc = BatchLocation.cell(table_idx, (r - 1).to_i64(), ca.to_i64(), r_line)
+            if amt_raw.is_empty() {
+                if mode == TableMode.Replace || mode == TableMode.Upsert {
+                    problems.push(make_problem(aloc, "brak kwoty w wierszu tabeli cen"))
+                }
+            } else if amt_raw.starts_with("=") {
+                match (parse_calc_expr(amt_raw[1..amt_raw.len()].trim(), dict, .Some("price:${range_key}.amount"), CalcParseOpts { allow_shorthand: true, as_int: false })) {
+                    .Ok(calc) => {
+                        let stmts = offer_stmts.lookup(eid) ?? []
+                        if match_existing_by_from {
+                            stmts.push(BatchStatement {
+                                loc: aloc,
+                                op: BatchWriteOp.SetTierByFrom { from_month: from_m, sub_field: "amount", expr: BatchValueExpr.Calc(move calc) },
+                            })
+                        } else {
                             stmts.push(BatchStatement {
                                 loc: aloc,
                                 op: BatchWriteOp.Set { field: "price:${range_key}.amount", expr: BatchValueExpr.Calc(move calc) },
                             })
-                            offer_stmts.insert(eid.clone(), move stmts)
-                            has_amt = true
-                        },
-                        .Err(err) => problems.push(make_problem(aloc, err)),
-                    }
-                } else {
-                    match (parse_pl_decimal(amt_raw)) {
-                        .Some(d) => {
-                            amt_val = d
-                            has_amt = true
-                            let stmts = offer_stmts.lookup(eid) ?? []
+                        }
+                        offer_stmts.insert(eid.clone(), move stmts)
+                        has_amt = true
+                    },
+                    .Err(err) => problems.push(make_problem(aloc, err)),
+                }
+            } else {
+                match (parse_pl_decimal(amt_raw)) {
+                    .Some(d) => {
+                        amt_val = d
+                        has_amt = true
+                        let stmts = offer_stmts.lookup(eid) ?? []
+                        if match_existing_by_from {
+                            stmts.push(BatchStatement {
+                                loc: aloc,
+                                op: BatchWriteOp.SetTierByFrom { from_month: from_m, sub_field: "amount", expr: BatchValueExpr.Literal(Val.Money(d)) },
+                            })
+                        } else {
                             stmts.push(BatchStatement {
                                 loc: aloc,
                                 op: BatchWriteOp.Set {
@@ -784,32 +968,57 @@ priv fn parse_price_tiers_subtable(
                                     expr: BatchValueExpr.Literal(Val.Money(d)),
                                 },
                             })
-                            offer_stmts.insert(eid.clone(), move stmts)
-                        },
-                        .None => problems.push(make_problem(aloc, "„${amt_raw}” to nie kwota; wpisz np. 59,99")),
-                    }
+                        }
+                        offer_stmts.insert(eid.clone(), move stmts)
+                    },
+                    .None => problems.push(make_problem(aloc, "„${amt_raw}” to nie kwota; wpisz np. 59,99")),
                 }
             }
         }
 
         if col_unit is .Some(cu) {
             let direct_u = if cu < cells.len() { cells[cu].trim() } else { "" }
-            let eff_u = if !direct_u.is_empty() { move direct_u } else { default_unit.clone() }
+            let eff_u = if !direct_u.is_empty() {
+                move direct_u
+            } else if cu < default_cells.len() {
+                default_cells[cu].clone()
+            } else {
+                ""
+            }
             if !eff_u.is_empty() {
                 let uloc = BatchLocation.cell(table_idx, (r - 1).to_i64(), cu.to_i64(), r_line)
+                let u_low = std.text.lower(eff_u)
                 let stmts = offer_stmts.lookup(eid) ?? []
-                stmts.push(BatchStatement {
-                    loc: uloc,
-                    op: BatchWriteOp.Set {
-                        field: "price:${range_key}.unit",
-                        expr: BatchValueExpr.Literal(Val.Text(move eff_u)),
-                    },
-                })
+                if u_low == "(wyczyść)" || u_low == "(wyczysc)" || u_low == "(clear)" {
+                    if match_existing_by_from {
+                        stmts.push(BatchStatement {
+                            loc: uloc,
+                            op: BatchWriteOp.SetTierByFrom { from_month: from_m, sub_field: "unit", expr: BatchValueExpr.Tombstone },
+                        })
+                    } else {
+                        stmts.push(BatchStatement { loc: uloc, op: BatchWriteOp.Remove { field: "price:${range_key}.unit" } })
+                    }
+                } else {
+                    if match_existing_by_from {
+                        stmts.push(BatchStatement {
+                            loc: uloc,
+                            op: BatchWriteOp.SetTierByFrom { from_month: from_m, sub_field: "unit", expr: BatchValueExpr.Literal(Val.Text(move eff_u)) },
+                        })
+                    } else {
+                        stmts.push(BatchStatement {
+                            loc: uloc,
+                            op: BatchWriteOp.Set {
+                                field: "price:${range_key}.unit",
+                                expr: BatchValueExpr.Literal(Val.Text(move eff_u)),
+                            },
+                        })
+                    }
+                }
                 offer_stmts.insert(eid.clone(), move stmts)
             }
         }
 
-        if has_amt {
+        if has_amt && !match_existing_by_from {
             let tiers = offer_tiers.lookup(eid) ?? []
             tiers.push(PriceTier { from_month: from_m, to_month: to_m, amount: amt_val })
             offer_tiers.insert(eid.clone(), move tiers)
@@ -826,7 +1035,7 @@ priv fn parse_price_tiers_subtable(
         let stmts = offer_stmts.lookup(eid) ?? []
         blocks.push(BatchBlock {
             loc,
-            who: [BatchWho.One { id: eid.clone(), create_if_missing: mode == TableMode.Upsert, like_base: .None }],
+            who: [BatchWho.One { id: eid.clone(), create_if_missing: false, like_base: .None }],
             statements: move stmts,
             from_macro: false,
         })

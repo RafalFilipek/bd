@@ -393,11 +393,30 @@ pub fn Attestation.to_dto(att: Attestation) -> AttestationDto {
     }
 }
 
-pub fn Attestation.from_dto(dto: AttestationDto) -> Attestation {
+/// Rejects empty identifiers and storage/header delimiter characters (`|`, `,`, CR, LF, NUL).
+pub fn validate_ident(label: str, val: str) fails { KernelError } {
+    if val.is_empty() {
+        fail KernelError.ChainRejected { reason: "${label} must not be empty" }
+    }
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b == '|' || b == ',' || b == '\r' || b == '\n' || b == 0 {
+            fail KernelError.ChainRejected {
+                reason: "${label} '${val}' contains forbidden delimiter byte",
+            }
+        }
+    }
+}
+
+pub fn Attestation.from_dto(dto: AttestationDto) -> Attestation fails { KernelError } {
     let kind = if dto.kind == "revoke" {
         AttestationKind.Revoke { reason: (dto.reason ?? "").clone() }
-    } else {
+    } else if dto.kind == "approve" {
         AttestationKind.Approve
+    } else {
+        fail KernelError.StorageError {
+            detail: "corrupt attestation kind '${dto.kind}' for rev #${dto.rev_id}",
+        }
     }
     Attestation {
         rev_id: dto.rev_id,

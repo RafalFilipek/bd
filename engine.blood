@@ -49,6 +49,8 @@ pub fn commit_rev(
     created_at: u64,
     note: str,
 ) -> u64 needs { Storage } fails { KernelError } {
+    validate_ident("entity_id", entity_id)?
+    validate_ident("scope_key", scope_key)?
     if parent is .Some(pid) {
         verify_rev_target(pid, entity_id, scope_key)?
     }
@@ -65,18 +67,35 @@ pub fn commit_rev(
     Storage.alloc_and_put_revision(move rev)?
 }
 
-/// High-throughput atomic batch commit + live publish via `Storage.put_batch` (`kv.WriteBatch`).
+/// High-throughput atomic batch commit + live publish via `Storage.commit_batch` (`kv.WriteBatch`)
+/// with identifier validation and atomic snapshot invalidation.
 pub fn ingest_live_batch(move revs: Vec<Revision>) -> Vec<u64> needs { Storage } fails { KernelError } {
     let ref_updates: Vec<BatchRefUpdate> = Vec.with_capacity(revs.len())
+    let inv_seen: Set<str> = Set.new()
+    let inv_entities: Vec<str> = []
     for i in 0..revs.len() {
         if revs.get_view(i) is .Some(r) {
+            validate_ident("entity_id", r.entity_id)?
+            validate_ident("scope_key", r.scope_key)?
             ref_updates.push(BatchRefUpdate {
                 ref_key: ref_key("live", r.entity_id, r.scope_key),
                 rev_index: i,
             })
+            if !inv_seen.contains(r.entity_id) {
+                let _ = inv_seen.insert(r.entity_id.clone())
+                inv_entities.push(r.entity_id.clone())
+            }
         }
     }
-    Storage.put_batch(move revs, ref_updates.view_of())?
+    Storage.commit_batch(AtomicCommitBatch {
+        revs,
+        ref_puts: ref_updates,
+        ref_deletes: [],
+        cas_checks: [],
+        invalidate_entities: inv_entities,
+        idempotency_key: .None,
+        idempotency_record: .None,
+    })?
 }
 
 /// Moves a named ref (e.g. "draft/alice", "release/q2") to point at `rev_id`.
@@ -86,9 +105,15 @@ pub fn set_ref(
     scope_key: str,
     rev_id: u64,
 ) needs { Storage } fails { KernelError } {
+    validate_ident("ref_name", ref_name)?
+    validate_ident("entity_id", entity_id)?
+    validate_ident("scope_key", scope_key)?
     verify_rev_target(rev_id, entity_id, scope_key)?
     let key = ref_key(ref_name, entity_id, scope_key)
     Storage.set_ref(key, rev_id)?
+    if ref_name == "live" {
+        Storage.invalidate_entity_snapshots(entity_id)?
+    }
 }
 
 pub fn get_ref(ref_name: str, entity_id: str, scope_key: str) -> Option<u64> needs { Storage } fails { KernelError } {
@@ -117,7 +142,8 @@ pub fn approve_rev(
     })?
 }
 
-/// Appends a revocation attestation for `rev_id`, immediately invalidating that actor's approval.
+/// Appends a revocation attestation for `rev_id`, immediately invalidating that actor's approval
+/// and any cached live snapshots of the owning entity.
 pub fn revoke_rev(
     rev_id: u64,
     actor: str,
@@ -128,7 +154,7 @@ pub fn revoke_rev(
     if !Role.can_approve(role) {
         fail KernelError.Forbidden { reason: "role cannot revoke approval" }
     }
-    if Storage.get_revision(rev_id)?.is_none() {
+    let .Some(rev) = Storage.get_revision(rev_id)? else {
         fail KernelError.NotFound { what: "revision ${rev_id}" }
     }
     Storage.append_attestation(Attestation {
@@ -137,6 +163,7 @@ pub fn revoke_rev(
         at,
         kind: AttestationKind.Revoke { reason: reason.clone() },
     })?
+    Storage.invalidate_entity_snapshots(rev.entity_id)?
 }
 
 /// Counts distinct actors whose latest attestation for `rev_id` is `Approve`.
@@ -172,6 +199,8 @@ pub fn publish_live(
     if !Role.can_publish(role) {
         fail KernelError.Forbidden { reason: "role cannot publish" }
     }
+    validate_ident("entity_id", entity_id)?
+    validate_ident("scope_key", scope_key)?
     verify_rev_target(rev_id, entity_id, scope_key)?
     let pol = policy_for(entity_id)?
     let have = active_approvals(rev_id)?
@@ -188,7 +217,48 @@ pub fn publish_live(
 }
 
 /// Optimistic-concurrency publish to `live` using Compare-And-Swap (`Storage.cas_ref`).
-/// Rejects stale publishes with `KernelError.CasConflict` if another release or hotfix moved `live`.
+/// Computes the Lowest Common Ancestor revision ID of `a` and `b` (bounded by `MAX_LINEAGE_DEPTH`).
+pub fn find_lca_rev(a: u64, b: u64) -> Option<u64> needs { Storage } fails { KernelError } {
+    let anc_a: Set<u64> = Set.new()
+    let steps_a: u64 = 0
+    loop (cur: Option<u64> = .Some(a)) {
+        match (cur) {
+            .None => break,
+            .Some(id) => {
+                if anc_a.contains(id) || steps_a >= MAX_LINEAGE_DEPTH { break }
+                let _ = anc_a.insert(id)
+                steps_a += 1
+                match (Storage.get_revision(id)?) {
+                    .Some(r) => continue(r.parent),
+                    .None => break,
+                }
+            },
+        }
+    }
+    let seen_b: Set<u64> = Set.new()
+    let steps_b: u64 = 0
+    loop (cur: Option<u64> = .Some(b)) {
+        match (cur) {
+            .None => break,
+            .Some(id) => {
+                if anc_a.contains(id) {
+                    return .Some(id)
+                }
+                if seen_b.contains(id) || steps_b >= MAX_LINEAGE_DEPTH { break }
+                let _ = seen_b.insert(id)
+                steps_b += 1
+                match (Storage.get_revision(id)?) {
+                    .Some(r) => continue(r.parent),
+                    .None => break,
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Rejects stale publishes with `KernelError.CasConflict` if another release or hotfix moved `live`,
+/// or if `rev_id`'s lineage has a field-level 3-way merge conflict with `expected_live` relative to their LCA.
 pub fn publish_live_cas(
     entity_id: str,
     scope_key: str,
@@ -199,6 +269,8 @@ pub fn publish_live_cas(
     if !Role.can_publish(role) {
         fail KernelError.Forbidden { reason: "role cannot publish" }
     }
+    validate_ident("entity_id", entity_id)?
+    validate_ident("scope_key", scope_key)?
     verify_rev_target(rev_id, entity_id, scope_key)?
     let pol = policy_for(entity_id)?
     let have = active_approvals(rev_id)?
@@ -207,6 +279,22 @@ pub fn publish_live_cas(
             rev_id,
             have,
             need: pol.required_approvals,
+        }
+    }
+    // Check field-level conflict against LCA when publishing a diverged branch!
+    if expected_live is .Some(live_id) {
+        if live_id != rev_id {
+            if find_lca_rev(live_id, rev_id)? is .Some(lca_id) {
+                if lca_id != live_id {
+                    if merge3(lca_id, live_id, rev_id)? is MergeOutcome.Conflict(_) {
+                        fail KernelError.CasConflict {
+                            key: ref_key("live", entity_id, scope_key),
+                            expected: .Some(lca_id),
+                            actual: .Some(live_id),
+                        }
+                    }
+                }
+            }
         }
     }
     let key = ref_key("live", entity_id, scope_key)
@@ -224,6 +312,8 @@ pub fn publish_hotfix(
     if !Role.can_hotfix(role) {
         fail KernelError.Forbidden { reason: "role cannot publish hotfix" }
     }
+    validate_ident("entity_id", entity_id)?
+    validate_ident("scope_key", scope_key)?
     verify_rev_target(rev_id, entity_id, scope_key)?
     let pol = policy_for(entity_id)?
     if !pol.allow_hotfix {
@@ -242,7 +332,7 @@ pub fn publish_hotfix(
     Storage.invalidate_entity_snapshots(entity_id)?
 }
 
-/// Schedules a future release pointer move (subject to approval policy).
+/// Schedules a future release pointer move (subject to approval policy) and invalidates snapshots.
 pub fn schedule_release(
     release_id: str,
     entity_id: str,
@@ -255,6 +345,9 @@ pub fn schedule_release(
     if !Role.can_publish(role) {
         fail KernelError.Forbidden { reason: "role cannot schedule release" }
     }
+    validate_ident("release_id", release_id)?
+    validate_ident("entity_id", entity_id)?
+    validate_ident("scope_key", scope_key)?
     if effective_until is .Some(until_ts) {
         if until_ts <= effective_from {
             fail KernelError.InvalidSchedule { reason: "effective_until must be after effective_from" }
@@ -278,15 +371,27 @@ pub fn schedule_release(
         effective_from,
         effective_until,
     })?
+    Storage.invalidate_entity_snapshots(entity_id)?
 }
 
-/// Materializes the cumulative field map of a single revision by walking its `parent` chain.
+priv const MAX_LINEAGE_DEPTH: u64 = 256
+
+/// Materializes the cumulative field map of a single revision by walking its `parent` chain
+/// with cycle detection and max-depth protection.
 pub fn materialize_lineage(rev_id: u64) -> Map<str, Val> needs { Storage } fails { KernelError } {
     let revs: Vec<Revision> = []
+    let visited: Set<u64> = Set.new()
     loop (cur: Option<u64> = .Some(rev_id)) {
         match (cur) {
             .None => break,
             .Some(id) => {
+                if visited.contains(id) {
+                    fail KernelError.StorageError { detail: "cycle detected in revision lineage at #${id}" }
+                }
+                if revs.len() >= MAX_LINEAGE_DEPTH {
+                    fail KernelError.StorageError { detail: "revision lineage exceeds max depth ${MAX_LINEAGE_DEPTH}" }
+                }
+                let _ = visited.insert(id)
                 match (Storage.get_revision(id)?) {
                     .None => fail KernelError.NotFound { what: "revision ${id}" },
                     .Some(r) => {
@@ -314,7 +419,8 @@ pub fn materialize_lineage(rev_id: u64) -> Map<str, Val> needs { Storage } fails
     out
 }
 
-/// Field/row-level 3-way merge (`base` vs `live_rev` vs `target_rev`).
+/// Field/row-level 3-way merge (`base` vs `live_rev` vs `target_rev`),
+/// delegating to the single canonical Tombstone-normalized `merge3_maps` implementation.
 pub fn merge3(
     base_rev: u64,
     live_rev: u64,
@@ -323,53 +429,7 @@ pub fn merge3(
     let base_map = materialize_lineage(base_rev)?
     let live_map = materialize_lineage(live_rev)?
     let target_map = materialize_lineage(target_rev)?
-
-    let all_keys: Set<str> = Set.new()
-    let bks = base_map.keys_view()
-    for i in 0..bks.len() { let _ = all_keys.insert(bks[i].clone()) }
-    let lks = live_map.keys_view()
-    for i in 0..lks.len() { let _ = all_keys.insert(lks[i].clone()) }
-    let tks = target_map.keys_view()
-    for i in 0..tks.len() { let _ = all_keys.insert(tks[i].clone()) }
-
-    let merged: Map<str, Val> = Map.new()
-    let conflicts: Vec<FieldConflict> = []
-
-    let ks = all_keys.items_view()
-    for i in 0..ks.len() {
-        let field = ks[i]
-        let bv = base_map.lookup(field)
-        let lv = live_map.lookup(field)
-        let tv = target_map.lookup(field)
-
-        let live_changed = lv != bv
-        let target_changed = tv != bv
-
-        if !live_changed && !target_changed {
-            if bv is .Some(v) { merged.insert(field.clone(), move v) }
-        } else if live_changed && !target_changed {
-            if lv is .Some(v) { merged.insert(field.clone(), move v) }
-        } else if !live_changed && target_changed {
-            if tv is .Some(v) { merged.insert(field.clone(), move v) }
-        } else {
-            if lv == tv {
-                if lv is .Some(v) { merged.insert(field.clone(), move v) }
-            } else {
-                conflicts.push(FieldConflict {
-                    field: field.clone(),
-                    base: move bv,
-                    live: move lv,
-                    target: move tv,
-                })
-            }
-        }
-    }
-
-    if conflicts.is_empty() {
-        MergeOutcome.Clean(move merged)
-    } else {
-        MergeOutcome.Conflict(move conflicts)
-    }
+    merge3_maps(base_map, live_map, target_map)
 }
 
 priv fn apply_rev_to_resolved(
@@ -467,9 +527,14 @@ pub fn resolve_entity(
                 Ordering.Equal
             }
         }
+        let pol = policy_for(entity_id)?
         for i in 0..due_indices.len() {
             let idx = due_indices[i]
             if scheds.get_view(idx) is .Some(sc) {
+                // Re-verify approval policy dynamically so post-schedule revokes block entry immediately!
+                if pol.required_approvals > 0 && active_approvals(sc.rev_id)? < pol.required_approvals {
+                    continue
+                }
                 apply_rev_to_resolved(
                     sc.rev_id,
                     scope_key,
@@ -506,6 +571,12 @@ pub fn resolve_entity(
                         actual: r.entity_id.clone(),
                     }
                 }
+                if !ctx.scope_chain.contains(r.scope_key) {
+                    fail KernelError.ScopeMismatch {
+                        expected: "one of requested scopes",
+                        actual: r.scope_key.clone(),
+                    }
+                }
                 apply_rev_to_resolved(
                     pinned_rev,
                     r.scope_key,
@@ -524,6 +595,40 @@ pub fn resolve_entity(
         origins,
         active_revs,
     }
+}
+
+/// Computes the earliest upcoming scheduled transition strictly `> now` across `dep_entities` & `scope_chain`.
+pub fn next_scheduled_transition(
+    dep_entities: [str],
+    scope_chain: [str],
+    now: u64,
+) -> Option<u64> needs { Storage } fails { KernelError } {
+    let best: Option<u64> = .None
+    for ei in 0..dep_entities.len() {
+        let eid = dep_entities[ei]
+        for si in 0..scope_chain.len() {
+            let scs = Storage.list_scheduled(eid, scope_chain[si])?
+            for k in 0..scs.len() {
+                if scs.get_view(k) is .Some(sc) {
+                    if sc.effective_from > now {
+                        best = match (best) {
+                            .None => .Some(sc.effective_from),
+                            .Some(b) => .Some(if sc.effective_from < b { sc.effective_from } else { b }),
+                        }
+                    }
+                    if sc.effective_until is .Some(until_ts) {
+                        if until_ts > now {
+                            best = match (best) {
+                                .None => .Some(until_ts),
+                                .Some(b) => .Some(if until_ts < b { until_ts } else { b }),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
 }
 
 /// Resolves a root entity plus an explicit list of ref-holding fields into a deduplicated
@@ -598,25 +703,33 @@ pub fn resolve_mget(
     }
 }
 
-/// Result of `resolve_graph_json`: pre-serialized JSON payload + CDN tags + cacheability flag.
+/// Result of `resolve_graph_json`: pre-serialized JSON payload + CDN tags + cacheability + TTL boundary.
 pub struct GraphJsonResult {
     pub json_body: str,
     pub cache_tags_csv: str,
     pub cacheable: bool,
     pub hit_materialized: bool,
+    pub valid_until: Option<u64>,
 }
 
 priv fn build_snap_key(root_id: str, scope_chain: [str], include_fields: [str]) -> str {
-    let sc_vec: Vec<str> = []
-    for i in 0..scope_chain.len() { sc_vec.push(scope_chain[i].clone()) }
-    let inc_vec: Vec<str> = []
-    for i in 0..include_fields.len() { inc_vec.push(include_fields[i].clone()) }
-    "${root_id}|s=${std.text.join(sc_vec, ",")}|i=${std.text.join(inc_vec, ",")}"
+    let out = "${root_id}|s="
+    for i in 0..scope_chain.len() {
+        if i > 0 { out.push(",") }
+        out.push(scope_chain[i])
+    }
+    out.push("|i=")
+    for i in 0..include_fields.len() {
+        if i > 0 { out.push(",") }
+        out.push(include_fields[i])
+    }
+    out
 }
 
 /// CQRS-lite hot read path:
 /// - For non-preview `Live` requests, serves a pre-composed, pre-encoded `LiveSnapshot`
-///   with O(1) lookup and automatic reverse-dependency invalidation on publish/hotfix.
+///   with O(1) lookup, `valid_until` schedule boundary check, `publish_epoch` TOCTOU protection,
+///   and automatic reverse+forward dependency invalidation on publish/hotfix/schedule.
 /// - For preview (`as_of != now`, `overlays`, `pins`), bypasses the materialized projection
 ///   and resolves dynamically with full RBAC enforcement.
 pub fn resolve_graph_json(
@@ -633,21 +746,34 @@ pub fn resolve_graph_json(
 
     if is_live_fast {
         if Storage.get_live_snapshot(snap_key)? is .Some(snap) {
-            return GraphJsonResult {
-                json_body: snap.json_body,
-                cache_tags_csv: snap.cache_tags_csv,
-                cacheable: true,
-                hit_materialized: true,
+            let still_valid = match (snap.valid_until) {
+                .None => true,
+                .Some(vu) => ctx.now < vu,
+            }
+            if still_valid {
+                return GraphJsonResult {
+                    json_body: snap.json_body,
+                    cache_tags_csv: snap.cache_tags_csv,
+                    cacheable: true,
+                    hit_materialized: true,
+                    valid_until: snap.valid_until,
+                }
             }
         }
     }
 
+    let read_epoch = if is_live_fast { Storage.current_publish_epoch()? } else { 0 }
     let graph = resolve_graph(root_id, include_fields, ctx)?
     let tags_csv = std.text.join(graph.cache_tags, ",")
     let dep_entities: Vec<str> = [root_id.clone()]
     let ref_keys = graph.refs.keys_view()
     for i in 0..ref_keys.len() {
         dep_entities.push(ref_keys[i].clone())
+    }
+    let valid_until: Option<u64> = if is_live_fast {
+        next_scheduled_transition(dep_entities.view_of(), ctx.scope_chain.view_of(), ctx.now)?
+    } else {
+        .None
     }
     let cacheable = graph.cacheable
     let json_body = std.json.encode(GraphResponse.to_dto(graph))
@@ -656,9 +782,11 @@ pub fn resolve_graph_json(
         Storage.put_live_snapshot(
             snap_key,
             dep_entities.view_of(),
+            read_epoch,
             LiveSnapshot {
                 json_body: json_body.clone(),
                 cache_tags_csv: tags_csv.clone(),
+                valid_until,
             },
         )?
     }
@@ -668,5 +796,6 @@ pub fn resolve_graph_json(
         cache_tags_csv: tags_csv,
         cacheable,
         hit_materialized: false,
+        valid_until,
     }
 }

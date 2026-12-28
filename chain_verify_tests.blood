@@ -392,7 +392,7 @@ priv fn replay_real_chain(actions: [ChainTlaAct]) -> ChainTlaState fails { Kerne
                 p.insert("f0", Val.Int(4))
                 ch.add_overlay(TimeOverlay {
                     overlay_id: "ov0",
-                    from_ts: 0,
+                    from_ts: now,
                     to_ts: 999,
                     priority: 1,
                     patch: move p,

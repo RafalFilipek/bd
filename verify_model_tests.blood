@@ -17,6 +17,7 @@ pub struct WorkflowState {
     pub r2_verified_approvals: u8,
     pub r3_verified_approvals: u8,
     pub r2_hotfix_conflict: bool,
+    pub r3_hotfix_conflict: bool,
     pub r2_snapshot_corrupted: bool,
     pub published_without_approval: bool,
     pub published_stale_conflict: bool,
@@ -99,6 +100,7 @@ impl verify.Model<WorkflowState, WorkflowAct> for WorkflowModel {
             r2_verified_approvals: 0,
             r3_verified_approvals: 0,
             r2_hotfix_conflict: false,
+            r3_hotfix_conflict: false,
             r2_snapshot_corrupted: false,
             published_without_approval: false,
             published_stale_conflict: false,
@@ -145,7 +147,7 @@ impl verify.Model<WorkflowState, WorkflowAct> for WorkflowModel {
                     out.push(WorkflowAct.RevokeR3 { who })
                 }
             }
-            if s.live_rev != 2 && mask_count(s.r3_approvals) >= m.required_approvals {
+            if s.live_rev != 2 && mask_count(s.r3_approvals) >= m.required_approvals && !s.r3_hotfix_conflict {
                 out.push(WorkflowAct.PublishR3)
             }
         }
@@ -202,6 +204,7 @@ impl verify.Model<WorkflowState, WorkflowAct> for WorkflowModel {
                 if !s.r2_created || s.r3_created { return .None }
                 next.r3_created = true
                 next.r3_ver = 1
+                next.r3_hotfix_conflict = s.r2_hotfix_conflict
                 // Ground truth: new draft R3 has 0 approvals of its own.
                 next.r3_verified_approvals = 0
                 next.r3_approvals = if m.bug_inherit_approval_on_draft { s.r2_approvals } else { 0 }
@@ -241,6 +244,9 @@ impl verify.Model<WorkflowState, WorkflowAct> for WorkflowModel {
                 if conflicts_r2 && s.r2_created {
                     next.r2_hotfix_conflict = true
                 }
+                if conflicts_r2 && s.r3_created {
+                    next.r3_hotfix_conflict = true
+                }
                 .Some(next)
             },
             WorkflowAct.RebaseMergeR2 => {
@@ -268,6 +274,9 @@ impl verify.Model<WorkflowState, WorkflowAct> for WorkflowModel {
                 if !s.r3_created { return .None }
                 if mask_count(s.r3_verified_approvals) < m.required_approvals {
                     next.published_without_approval = true
+                }
+                if s.r3_hotfix_conflict {
+                    next.published_stale_conflict = true
                 }
                 next.live_rev = 2
                 .Some(next)
@@ -400,7 +409,6 @@ priv fn replay_engine(required: u8, actions: [WorkflowAct]) -> WorkflowState fai
         // Publish initial live v0 via hotfix path (0 approvals needed for bootstrap).
         publish_hotfix(ent, scope, r0, Role.Admin)?
 
-        let r2_base: u64 = r0
         let r2_id: Option<u64> = .None
         let r2_ver: u8 = 0
         let r3_id: Option<u64> = .None
@@ -418,7 +426,6 @@ priv fn replay_engine(required: u8, actions: [WorkflowAct]) -> WorkflowState fai
                     let p: Map<str, Val> = Map.new()
                     p.insert("price", Val.Int(200))
                     let id = commit_rev(ent, scope, .Some(r0), move p, "ed", ts, "r2 v1")?
-                    r2_base = r0
                     r2_id = .Some(id)
                     r2_ver = 1
                 },
@@ -474,9 +481,9 @@ priv fn replay_engine(required: u8, actions: [WorkflowAct]) -> WorkflowState fai
                     let hf_parent = match (hotfix_id) { .Some(prev_hf) => prev_hf, .None => r0 }
                     let p: Map<str, Val> = Map.new()
                     if conflicts_r2 {
-                        p.insert("price", Val.Int(180))
+                        p.insert("price", Val.Int(1000 + ts.to_i64()))
                     } else {
-                        p.insert("headline", Val.Text("Hotfix Headline"))
+                        p.insert("headline", Val.Text("Hotfix Headline ${ts}"))
                     }
                     let id = commit_rev(ent, scope, .Some(hf_parent), move p, "ops", ts, "hotfix")?
                     publish_hotfix(ent, scope, id, Role.HotfixPublisher)?
@@ -489,7 +496,6 @@ priv fn replay_engine(required: u8, actions: [WorkflowAct]) -> WorkflowState fai
                     let p: Map<str, Val> = Map.new()
                     p.insert("price", Val.Int(205))
                     let rebased = commit_rev(ent, scope, .Some(id_hf), move p, "ed", ts, "rebased after hotfix")?
-                    r2_base = id_hf
                     r2_id = .Some(rebased)
                     let _ = id_r2
                     if r2_ver < 2 {
@@ -499,14 +505,7 @@ priv fn replay_engine(required: u8, actions: [WorkflowAct]) -> WorkflowState fai
                 WorkflowAct.PublishR2 => {
                     let .Some(id_r2) = r2_id else { fail verify.Refused {} }
                     let cur_live = get_ref("live", ent, scope)?
-                    // Engine refuses publishing R2 if `merge3` detects a conflict with current live hotfix!
-                    if cur_live is .Some(live_id) {
-                        if live_id != r2_base && live_id != id_r2 {
-                            if merge3(r2_base, live_id, id_r2)? is MergeOutcome.Conflict(_) {
-                                fail verify.Refused {}
-                            }
-                        }
-                    }
+                    // Native `engine.blood:publish_live_cas` now enforces LCA merge3 conflict rejection directly!
                     publish_live_cas(ent, scope, cur_live, id_r2, Role.Editor) catch {
                         KernelError.InsufficientApprovals { .. } => fail verify.Refused {},
                         KernelError.CasConflict { .. } => fail verify.Refused {},
@@ -546,10 +545,24 @@ priv fn replay_engine(required: u8, actions: [WorkflowAct]) -> WorkflowState fai
         let has_conflict = match (r2_id) {
             .Some(id_r2) => match (hotfix_id) {
                 .Some(id_hf) => {
-                    if r2_base == id_hf {
-                        false
+                    if find_lca_rev(id_hf, id_r2)? is .Some(lca) {
+                        if lca == id_hf { false } else { merge3(lca, id_hf, id_r2)? is MergeOutcome.Conflict(_) }
                     } else {
-                        merge3(r2_base, id_hf, id_r2)? is MergeOutcome.Conflict(_)
+                        false
+                    }
+                },
+                .None => false,
+            },
+            .None => false,
+        }
+
+        let has_r3_conflict = match (r3_id) {
+            .Some(id_r3) => match (hotfix_id) {
+                .Some(id_hf) => {
+                    if find_lca_rev(id_hf, id_r3)? is .Some(lca) {
+                        if lca == id_hf { false } else { merge3(lca, id_hf, id_r3)? is MergeOutcome.Conflict(_) }
+                    } else {
+                        false
                     }
                 },
                 .None => false,
@@ -568,6 +581,7 @@ priv fn replay_engine(required: u8, actions: [WorkflowAct]) -> WorkflowState fai
             r2_verified_approvals: r2_mask,
             r3_verified_approvals: r3_mask,
             r2_hotfix_conflict: has_conflict,
+            r3_hotfix_conflict: has_r3_conflict,
             r2_snapshot_corrupted: r2_corrupted,
             published_without_approval: false,
             published_stale_conflict: false,
@@ -587,6 +601,7 @@ priv fn initial_wf_state() -> WorkflowState {
         r2_verified_approvals: 0,
         r3_verified_approvals: 0,
         r2_hotfix_conflict: false,
+        r3_hotfix_conflict: false,
         r2_snapshot_corrupted: false,
         published_without_approval: false,
         published_stale_conflict: false,

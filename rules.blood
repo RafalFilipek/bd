@@ -38,7 +38,7 @@ priv fn val_canonical_repr(v: Val) -> str {
     match (v) {
         Val.Text(s) => "T:${s.len()}:${s}",
         Val.Int(n) => "I:${n}",
-        Val.Money(d) => "M:${d.to_str()}",
+        Val.Money(d) => "M:${d.normalize().to_str()}",
         Val.Bool(b) => if b { "B:1" } else { "B:0" },
         Val.Ref(id) => "R:${id.len()}:${id}",
         Val.Tombstone => "X",
@@ -133,7 +133,7 @@ pub struct PreviewTokenContext {
 }
 
 pub fn compute_preview_token(c: PreviewTokenContext) -> str {
-    let raw = "v=${PREVIEW_TOKEN_VERSION}|i=${c.item_id}|d=${c.delta_hash}|b=${c.base_hash}|e=${c.epoch}|c=${c.config_hash}"
+    let raw = "v=${PREVIEW_TOKEN_VERSION}|i=${c.item_id.len()}:${c.item_id}|d=${c.delta_hash.len()}:${c.delta_hash}|b=${c.base_hash.len()}:${c.base_hash}|e=${c.epoch}|c=${c.config_hash.len()}:${c.config_hash}"
     "pt${PREVIEW_TOKEN_VERSION}:${canonical_str_hash(raw)}"
 }
 
@@ -204,48 +204,64 @@ pub struct RuleApproval {
     pub at: u64,
 }
 
+/// Two-pointer glob matcher where each `*` matches one or more bytes (prevents empty segment matches like `row:.price`).
+priv fn glob_match_nonempty(pattern: str, path: str) -> bool {
+    let pb = std.bytes.of_str(pattern)
+    let sb = std.bytes.of_str(path)
+    let pi: u64 = 0
+    let si: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_si: u64 = 0
+    let star_byte: u8 = 42u8 // '*'
+
+    while si < sb.len() {
+        if pi < pb.len() && pb[pi] == star_byte {
+            // Require `*` to consume at least 1 byte.
+            pi += 1
+            si += 1
+            star_pi = .Some(pi)
+            star_si = si
+        } else if pi < pb.len() && pb[pi] == sb[si] {
+            pi += 1
+            si += 1
+        } else if star_pi is .Some(spi) {
+            star_si += 1
+            si = star_si
+            pi = spi
+        } else {
+            return false
+        }
+    }
+    pi == pb.len()
+}
+
 /// Checks if a field path matches a selector pattern:
 /// - `"*"` or `"$"` matches everything,
-/// - `"seo.*"` matches `"seo"` and any `"seo.<subpath>"`,
-/// - `"row:*.price"` matches any single-wildcard segment (`row:pro.price`),
-/// - exact path matches exact equality or ancestor/descendant boundary.
+/// - `"seo.*"` matches `"seo"` and any `"seo.<subpath>"` (including multi-`*` bases like `"row:*.price.*"`),
+/// - `"row:*.price"` or `"row:*.tier:*.price"` matches arbitrary multi-wildcard segments (each `*` >= 1 char),
+/// - exact path (without `*`) matches exact equality or descendant boundary (`"seo"` matches `"seo.title"`).
 pub fn path_matches_rule(pattern: str, path: str) -> bool {
     if pattern == "*" || pattern == "$" || pattern == path {
         return true
     }
     if pattern.ends_with(".*") {
-        let prefix = pattern[0..(pattern.len() - 1)]
-        return path.starts_with(prefix) || path == pattern[0..(pattern.len() - 2)]
+        let base = pattern[0..(pattern.len() - 2)]
+        return glob_match_nonempty(base, path) || glob_match_nonempty("${base}.*", path)
     }
-    let star_pos = pattern.find("*") catch { NotFound { .. } => return false }
-    let pfx = pattern[0..star_pos]
-    let sfx = pattern[(star_pos + 1)..pattern.len()]
-    if path.len() <= pfx.len() + sfx.len() {
-        return false
+    let has_star = match (try pattern.find("*")) {
+        .Ok(_) => true,
+        .Err(NotFound { .. }) => false,
     }
-    path.starts_with(pfx) && path.ends_with(sfx)
+    if !has_star {
+        return path.starts_with("${pattern}.")
+    }
+    glob_match_nonempty(pattern, path)
 }
 
-priv fn numeric_x100(v: Val) -> Option<i64> {
+priv fn rule_val_to_decimal(v: Val) -> Option<decimal.Decimal> {
     match (v) {
-        Val.Int(n) => .Some(n * 100),
-        Val.Money(d) => {
-            // Convert Decimal to cents (x100) via exact Decimal multiply + truncate.
-            let scaled = decimal.Decimal.checked_mul(d, decimal.Decimal.ONE_HUNDRED) catch {
-                std.Overflow { .. } => return .None,
-            }
-            let floored = decimal.Decimal.floor(scaled) catch {
-                std.Overflow { .. } => return .None,
-            }
-            let s = floored.to_str()
-            let dot_pos = s.find(".") catch { NotFound { .. } => s.len() }
-            let int_part = s[0..dot_pos]
-            let parsed = std.num.parse_i64(int_part) catch {
-                std.Malformed { .. } => return .None,
-                std.Overflow { .. } => return .None,
-            }
-            .Some(parsed)
-        },
+        Val.Int(n) => .Some(decimal.Decimal.from_i64(n)),
+        Val.Money(d) => .Some(d),
         _ => .None,
     }
 }
@@ -271,29 +287,64 @@ priv fn check_condition(cond: RuleCondition, delta: [FieldDiff]) -> bool {
         RuleCondition.PctChange { path, min_pct, direction } => {
             for i in 0..delta.len() {
                 if path_matches_rule(path, delta[i].path) {
-                    let b_num: Option<i64> = match (delta[i].before) { .Some(v) => numeric_x100(v), .None => .None }
-                    let a_num: Option<i64> = match (delta[i].after) { .Some(v) => numeric_x100(v), .None => .None }
-                    match (b_num) {
+                    let b_dec: Option<decimal.Decimal> = match (delta[i].before) {
+                        .Some(v) => rule_val_to_decimal(v),
+                        .None => .None,
+                    }
+                    let a_dec: Option<decimal.Decimal> = match (delta[i].after) {
+                        .Some(v) => rule_val_to_decimal(v),
+                        .None => .None,
+                    }
+                    match (b_dec) {
                         .None => {
-                            // Setting a numeric field from empty counts as a significant change.
-                            if a_num.is_some() { return true }
+                            if a_dec is .Some(av) {
+                                let hit = match (direction) {
+                                    PctDirection.Any => true,
+                                    PctDirection.Up => av > decimal.Decimal.ZERO,
+                                    PctDirection.Down => av < decimal.Decimal.ZERO,
+                                }
+                                if hit { return true }
+                            }
                         },
-                        .Some(bv) => match (a_num) {
-                            .None => return true,
+                        .Some(bv) => match (a_dec) {
+                            .None => {
+                                let hit = match (direction) {
+                                    PctDirection.Any => true,
+                                    PctDirection.Down => bv > decimal.Decimal.ZERO,
+                                    PctDirection.Up => bv < decimal.Decimal.ZERO,
+                                }
+                                if hit { return true }
+                            },
                             .Some(av) => {
-                                if bv == 0 {
-                                    if av != 0 { return true }
-                                } else {
-                                    let abs_b = if bv < 0 { -bv } else { bv }
-                                    let diff = av - bv
-                                    let pct_up = if diff > 0 { ((diff * 100) / abs_b).to_u64() } else { 0 }
-                                    let pct_down = if diff < 0 { (((-diff) * 100) / abs_b).to_u64() } else { 0 }
-                                    let hit = match (direction) {
-                                        PctDirection.Up => pct_up >= min_pct,
-                                        PctDirection.Down => pct_down >= min_pct,
-                                        PctDirection.Any => pct_up >= min_pct || pct_down >= min_pct,
-                                    }
-                                    if hit { return true }
+                                // Fail closed (`return true`) on Decimal overflow so extreme values never bypass approvals.
+                                let diff = decimal.Decimal.checked_sub(av, bv) catch {
+                                    std.Overflow { .. } => return true,
+                                }
+                                if diff == decimal.Decimal.ZERO {
+                                    continue
+                                }
+                                let dir_ok = match (direction) {
+                                    PctDirection.Up => diff > decimal.Decimal.ZERO,
+                                    PctDirection.Down => diff < decimal.Decimal.ZERO,
+                                    PctDirection.Any => true,
+                                }
+                                if !dir_ok {
+                                    continue
+                                }
+                                if bv == decimal.Decimal.ZERO {
+                                    return true
+                                }
+                                // Exact cross-multiplication: |after - before| * 100 >= min_pct * |before|
+                                let abs_diff = decimal.Decimal.abs(diff)
+                                let abs_b = decimal.Decimal.abs(bv)
+                                let lhs = decimal.Decimal.checked_mul(abs_diff, decimal.Decimal.ONE_HUNDRED) catch {
+                                    std.Overflow { .. } => return true,
+                                }
+                                let rhs = decimal.Decimal.checked_mul(decimal.Decimal.from_u64(min_pct), abs_b) catch {
+                                    std.Overflow { .. } => return true,
+                                }
+                                if lhs >= rhs {
+                                    return true
                                 }
                             },
                         },
@@ -303,6 +354,9 @@ priv fn check_condition(cond: RuleCondition, delta: [FieldDiff]) -> bool {
             false
         },
         RuleCondition.All(subs) => {
+            if subs.is_empty() {
+                return false
+            }
             for i in 0..subs.len() {
                 if !check_condition(subs[i], delta) { return false }
             }
@@ -402,14 +456,85 @@ pub fn missing_approvals(
     missing
 }
 
-/// Computes the deployment `config_hash` covering all active approval rules and rule versions.
+priv fn canonical_str_list(xs: [str]) -> str {
+    let sorted: Vec<str> = []
+    for i in 0..xs.len() {
+        sorted.push(xs[i].clone())
+    }
+    sorted.sort()
+    let out = "[${sorted.len()}:"
+    for i in 0..sorted.len() {
+        let s = sorted[i]
+        out.push("${s.len()}:${s},")
+    }
+    out.push("]")
+    out
+}
+
+priv fn pct_dir_code(d: PctDirection) -> str {
+    match (d) {
+        PctDirection.Any => "any",
+        PctDirection.Up => "up",
+        PctDirection.Down => "down",
+    }
+}
+
+priv fn condition_canonical_repr(cond: RuleCondition) -> str {
+    match (cond) {
+        RuleCondition.Changed { path } => "chg:${path.len()}:${path}",
+        RuleCondition.PctChange { path, min_pct, direction } =>
+            "pct:${path.len()}:${path}:${min_pct}:${pct_dir_code(direction)}",
+        RuleCondition.AfterEquals { path, value } =>
+            "eq:${path.len()}:${path}:${val_canonical_repr(value)}",
+        RuleCondition.All(subs) => {
+            let parts: Vec<str> = []
+            for i in 0..subs.len() {
+                parts.push(condition_canonical_repr(subs[i]))
+            }
+            parts.sort()
+            let buf = "all[${parts.len()}:"
+            for i in 0..parts.len() {
+                let p = parts[i]
+                buf.push("${p.len()}:${p},")
+            }
+            buf.push("]")
+            buf
+        },
+        RuleCondition.Any(subs) => {
+            let parts: Vec<str> = []
+            for i in 0..subs.len() {
+                parts.push(condition_canonical_repr(subs[i]))
+            }
+            parts.sort()
+            let buf = "any[${parts.len()}:"
+            for i in 0..parts.len() {
+                let p = parts[i]
+                buf.push("${p.len()}:${p},")
+            }
+            buf.push("]")
+            buf
+        },
+    }
+}
+
+/// Computes the deployment `config_hash` covering all active approval rules (IDs, versions, roles,
+/// actions, selectors, conditions) and `schema_tag` with length-prefixed encoding.
 pub fn compute_config_hash(rules: [ApprovalRule], schema_tag: str) -> str {
     let parts: Vec<str> = []
     for i in 0..rules.len() {
         let r = rules[i]
-        parts.push("${r.id}@${r.version}:${r.role}")
+        let cond_s = match (r.condition) {
+            .Some(c) => condition_canonical_repr(c),
+            .None => "none",
+        }
+        let repr = "id=${r.id.len()}:${r.id}|v=${r.version}|role=${r.role.len()}:${r.role}|act=${canonical_str_list(r.actions.view_of())}|types=${canonical_str_list(r.selector.types.view_of())}|els=${canonical_str_list(r.selector.elements.view_of())}|tags=${canonical_str_list(r.selector.tags.view_of())}|paths=${canonical_str_list(r.selector.paths.view_of())}|cond=${cond_s.len()}:${cond_s}"
+        parts.push(move repr)
     }
     parts.sort()
-    let joined = std.text.join(parts, "|")
-    "cfg:${canonical_str_hash("${schema_tag}|${joined}")}"
+    let buf = "cfg:v2|schema=${schema_tag.len()}:${schema_tag}|rules=${parts.len()}:"
+    for i in 0..parts.len() {
+        let p = parts[i]
+        buf.push("${p.len()}:${p};")
+    }
+    "cfg:${canonical_str_hash(buf)}"
 }

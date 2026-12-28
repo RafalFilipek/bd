@@ -28,38 +28,35 @@ priv fn seed_big_offer_table(rows: u64) needs { Storage } fails { KernelError } 
 pub fn bench_offer_200_rows_on_the_fly(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
     provide { Storage.Memory } {
-        if (try seed_big_offer_table(200)) is .Ok(()) {
-            let ctx = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
-            while b.step() {
-                if (try resolve_graph("offer:big", [], ctx)) is .Ok(g) {
-                    let json = std.json.encode(GraphResponse.to_dto(g))
-                    acc = acc.wrapping_add(json.len())
-                }
+        assert (try seed_big_offer_table(200)) is .Ok(())
+        let ctx = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
+        while b.step() {
+            if (try resolve_graph("offer:big", [], ctx)) is .Ok(g) {
+                let json = std.json.encode(GraphResponse.to_dto(g))
+                acc = acc.wrapping_add(json.len())
             }
         }
     }
     acc
 }
 
-/// Benchmark 2: Materialized Live Read (CQRS-lite hit) for the exact same 200-row Offer Table.
+/// Benchmark 2: Materialized Live Read (CQRS-lite HIT) for the 200-row Offer Table (`Storage.Memory`).
 pub fn bench_offer_200_rows_materialized(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
     provide { Storage.Memory } {
-        if (try seed_big_offer_table(200)) is .Ok(()) {
-            let ctx = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
-            if (try resolve_graph_json("offer:big", [], ctx)) is .Ok(_) {
-                while b.step() {
-                    if (try resolve_graph_json("offer:big", [], ctx)) is .Ok(res) {
-                        acc = acc.wrapping_add(res.json_body.len())
-                    }
-                }
+        assert (try seed_big_offer_table(200)) is .Ok(())
+        let ctx = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
+        assert (try resolve_graph_json("offer:big", [], ctx)) is .Ok(_)
+        while b.step() {
+            if (try resolve_graph_json("offer:big", [], ctx)) is .Ok(res) {
+                acc = acc.wrapping_add(res.json_body.len())
             }
         }
     }
     acc
 }
 
-/// Benchmark 3: DataLoader batch `resolve_mget` of 100 entities in one call.
+/// Benchmark 4: DataLoader batch `resolve_mget` of 100 entities in one call.
 pub fn bench_mget_100_entities(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
     provide { Storage.Memory } {
@@ -82,19 +79,18 @@ pub fn bench_mget_100_entities(mut b: std.perf.Bencher) -> u64 {
                 note: "init",
             })
         }
-        if (try ingest_live_batch(move revs)) is .Ok(_) {
-            let ctx = ReadContext.live(1500, ["PL"])
-            while b.step() {
-                if (try resolve_mget(ids.view_of(), ctx)) is .Ok(m) {
-                    acc = acc.wrapping_add(m.entities.len())
-                }
+        assert (try ingest_live_batch(move revs)) is .Ok(_)
+        let ctx = ReadContext.live(1500, ["PL"])
+        while b.step() {
+            if (try resolve_mget(ids.view_of(), ctx)) is .Ok(m) {
+                acc = acc.wrapping_add(m.entities.len())
             }
         }
     }
     acc
 }
 
-/// Benchmark 4: 3-way field/row merge on a 200-row Offer Table (hotfix vs release).
+/// Benchmark 5: 3-way field/row merge on a 200-row Offer Table (hotfix vs release).
 pub fn bench_merge3_200_rows(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
     provide { Storage.Memory } {
@@ -157,7 +153,7 @@ priv fn seed_30_offer_page() -> Vec<str> needs { Storage } fails { KernelError }
     inc_fields
 }
 
-/// Benchmark 5 (uber-cms P1 baseline): Naive populate + DTO build + JSON.encode for a 30-offer page.
+/// Benchmark 6 (baseline): Naive populate + DTO build + JSON.encode for a 30-offer page (`Storage.Memory`).
 pub fn bench_page_30_offers_naive_populate(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
     provide { Storage.Memory } {
@@ -174,70 +170,89 @@ pub fn bench_page_30_offers_naive_populate(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-/// Benchmark 6 (uber-cms P1 v4 in Blood): Pre-materialized JSON byte skeleton + zero-parse byte stitching!
-pub fn bench_page_30_offers_skeleton_stitch(mut b: std.perf.Bencher) -> u64 {
+/// Benchmark 7 (honest apples-to-apples): Full `render_entity_stitched` Storage-cached HIT
+/// (real Storage lookup + valid_until check + stitched JSON bytes!) for the 30-offer page.
+pub fn bench_page_30_offers_skeleton_cached(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
     provide { Storage.Memory } {
-        if (try seed_30_offer_page()) is .Ok(_) {
-            let ctx = ReadContext.live(1500, ["PL"])
-            if (try resolve_entity("page:promos", ctx)) is .Ok(page_ent) {
-                let skel = materialize_skeleton(page_ent)
-                let blobs: Map<str, Vec<u8>> = Map.new()
-                for i in 0..skel.refs.len() {
-                    let rid = skel.refs[i]
-                    if (try resolve_entity(rid, ctx)) is .Ok(child) {
-                        blobs.insert(rid.clone(), materialize_leaf_bytes(child))
-                    }
-                }
-                let out = std.bytes.Bytes.with_capacity(8192)
-                while b.step() {
-                    out.clear()
-                    stitch_skeleton(skel, blobs, mut out)
-                    acc = acc.wrapping_add(out.len())
-                }
+        assert (try seed_30_offer_page()) is .Ok(_)
+        let ctx = ReadContext.live(1500, ["PL"])
+        assert (try render_entity_stitched("page:promos", ctx)) is .Ok(_)
+        while b.step() {
+            if (try render_entity_stitched("page:promos", ctx)) is .Ok(res) {
+                acc = acc.wrapping_add(res.bytes.len())
             }
         }
     }
     acc
 }
 
-/// Benchmark 7: Full TSV parse + order-independent spreadsheet planning (`plan_batch_program`)
-/// across 200 offers with default row `*`, cell formulas, inline price tiers, and ApprovalRule check.
-pub fn bench_batch_plan_200_offers(mut b: std.perf.Bencher) -> u64 {
+priv fn seed_offer_catalog(count: u64) needs { Storage } fails { KernelError } {
+    let revs: Vec<Revision> = []
+    for i in 0..count {
+        let p: Map<str, Val> = Map.new()
+        p.insert("name", Val.Text("Oferta ${i}"))
+        let d = decimal.Decimal.parse("${50 + i}.00") catch {
+            std.Malformed { .. } | std.Overflow { .. } => decimal.Decimal.ZERO,
+        }
+        p.insert("price", Val.Money(d))
+        p.insert("contract_months", Val.Int(24))
+        revs.push(Revision {
+            id: 0,
+            entity_id: "offer:o${i}",
+            scope_key: "PL",
+            parent: .None,
+            patch: move p,
+            author: "seed",
+            created_at: 1,
+            note: "seed",
+        })
+    }
+    let _ = ingest_live_batch(move revs)?
+}
+
+/// Benchmark 8: Full governed TSV parse + order-independent planning (`plan_batch_program`)
+/// across 200 offers WITH real SchemaRegistry, ContentValidators, and ApprovalRules!
+pub fn bench_batch_plan_200_offers_governed(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
     provide { Storage.Memory } {
-        let revs: Vec<Revision> = []
+        assert (try seed_offer_catalog(200)) is .Ok(())
+        let tsv = "Zmiana\tBENCH-200\nOferty\tzmień\nKod oferty\tCena\tWyróżnienie\tCeny\n*\t\tPromocja\t\n"
         for i in 0..200 {
-            let p: Map<str, Val> = Map.new()
-            p.insert("name", Val.Text("Oferta ${i}"))
-            let d = decimal.Decimal.parse("${50 + i}.00") catch {
-                std.Malformed { .. } | std.Overflow { .. } => decimal.Decimal.ZERO,
-            }
-            p.insert("price", Val.Money(d))
-            p.insert("contract_months", Val.Int(24))
-            revs.push(Revision {
-                id: 0,
-                entity_id: "offer:o${i}",
-                scope_key: "PL",
-                parent: .None,
-                patch: move p,
-                author: "seed",
-                created_at: 1,
-                note: "seed",
-            })
+            tsv.push("o${i}\t= -10%\t\t1-6: 30; 7-24: ${50 + i}\n")
         }
-        if (try ingest_live_batch(move revs)) is .Ok(_) {
-            let tsv = "Zmiana\tBENCH-200\nOferty\tzmień\nKod oferty\tCena\tWyróżnienie\tCeny\n*\t\tPromocja\t\n"
-            for i in 0..200 {
-                tsv.push("o${i}\t= -10%\t\t1-6: 30; 7-24: ${50 + i}\n")
+        let dict = default_offer_batch_dictionary()
+        let ctx = BatchContext.simple("PL", "offer", 1000, "bench")
+        ctx.schema = .Some(default_http_offer_schema())
+        ctx.validators = default_http_offer_validators()
+        ctx.rules = default_http_offer_rules()
+        while b.step() {
+            let prog = parse_tsv_batch(tsv, dict)
+            if (try plan_batch_program(prog, ctx)) is .Ok(plan) {
+                assert plan.dto.ok
+                acc = acc.wrapping_add(plan.dto.entities.len())
             }
-            let dict = default_offer_batch_dictionary()
-            let ctx = BatchContext.simple("PL", "offer", 1000, "bench")
-            while b.step() {
-                let prog = parse_tsv_batch(tsv, dict)
-                if (try plan_batch_program(prog, ctx)) is .Ok(plan) {
-                    acc = acc.wrapping_add(plan.dto.entities.len())
-                }
+        }
+    }
+    acc
+}
+
+/// Benchmark 9: Lazy-loaded single-offer TSV batch plan inside a 1,000-offer catalog (O(1) Storage reads!).
+pub fn bench_batch_plan_1_row_in_1000_catalog(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    provide { Storage.Memory } {
+        assert (try seed_offer_catalog(1000)) is .Ok(())
+        let tsv = "Zmiana\tBENCH-1\nOferty\tzmień\nKod oferty\tCena\tWyróżnienie\no42\t= -10%\tBestseller\n"
+        let dict = default_offer_batch_dictionary()
+        let ctx = BatchContext.simple("PL", "offer", 1000, "bench")
+        ctx.schema = .Some(default_http_offer_schema())
+        ctx.validators = default_http_offer_validators()
+        ctx.rules = default_http_offer_rules()
+        while b.step() {
+            let prog = parse_tsv_batch(tsv, dict)
+            if (try plan_batch_program(prog, ctx)) is .Ok(plan) {
+                assert plan.dto.ok
+                acc = acc.wrapping_add(plan.dto.entities.len())
             }
         }
     }

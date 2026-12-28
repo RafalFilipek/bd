@@ -397,10 +397,12 @@ priv fn check_batch_permutation_invariance_inner(mut t: std.Tape) -> bool fails 
 
     let b_macro = "$$m1\n  haslo: ${hero_macro}\n"
     let b_wild = "*\n  dopisek: Cena {cena} zl\n"
+    let b_cond = "* if umowa >= 24 AND cena > 70\n  badge: HIT24\n"
     let lines_24 = shuffle_strs(mut t, [
         "  $$m1",
         "  cena: ${p_base},00",
         "  cena_2 = cena + ${delta_1}",
+        "  ceny: 1-6: 30; 7-24: 80",
     ])
     let b_24 = "love-24\n${std.text.join(lines_24, "\n")}\n"
 
@@ -418,7 +420,7 @@ priv fn check_batch_permutation_invariance_inner(mut t: std.Tape) -> bool fails 
 
     let b_del = "-love-old\n"
 
-    let blocks_orig: Vec<str> = [b_macro, b_wild, b_24, b_12, b_36, b_del]
+    let blocks_orig: Vec<str> = [b_macro, b_wild, b_cond, b_24, b_12, b_36, b_del]
     let blocks_perm = shuffle_strs(mut t, blocks_orig.view_of())
 
     let script_a = std.text.join(blocks_orig, "\n")
@@ -439,8 +441,159 @@ priv fn check_batch_permutation_invariance(mut t: std.Tape) -> bool {
     }
 }
 
-test "PBT(Batch Spreadsheet Law): 150 random block & line permutations yield identical plan_hash" {
+test "PBT(Batch Spreadsheet Law): 150 random block & line permutations (incl. * if & ClearPrefix) yield identical plan_hash" {
     verify.property(.{ name: "batch_permutation_invariance", seed: 20261228, trials: 150 }) { mut t =>
         check_batch_permutation_invariance(mut t)
+    }
+}
+
+test "Batch P0/P1 regressions: collection isolation, * if fixpoint, chained like, ClearPrefix+formula, Pozycja, script typos, Storage tier overlap" {
+    provide { Storage.Memory } {
+        seed_batch_offers()?
+        // Seed an UNRELATED collection entity (`prod:fiber`) in the same scope PL!
+        let prod_m: Map<str, Val> = Map.new()
+        prod_m.insert("name", Val.Text("Fiber Unrelated"))
+        let rp = commit_rev("prod:fiber", "PL", .None, move prod_m, "seed", 100, "prod")?
+        publish_live("prod:fiber", "PL", rp, Role.Editor)?
+
+        let dict = default_offer_batch_dictionary()
+
+        // 1. Collection isolation: `*` and `Pozycja` on offers MUST NOT touch `prod:fiber`!
+        let iso_script = "*\n  haslo: Promo\nlove-12\n  pozycja: początek\n"
+        let p_iso = plan_batch_program(parse_script_batch(iso_script, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
+        assert p_iso.dto.ok
+        for i in 0..p_iso.dto.entities.len() {
+            if p_iso.dto.entities.get_view(i) is .Some(ep) {
+                assert ep.entity_id.starts_with("offer:")
+            }
+        }
+
+        // 2. Chained `* if` fixpoint is 100% order-independent (A->B vs B->A yield identical plan_hash) + `!=` on missing field!
+        let if_ab = "* if badge != TOP\n  haslo: Normal\n\n* if umowa >= 24 AND cena <= 100\n  badge: TOP\n"
+        let if_ba = "* if umowa >= 24 AND cena <= 100\n  badge: TOP\n\n* if badge != TOP\n  haslo: Normal\n"
+        let p_ab = plan_batch_program(parse_script_batch(if_ab, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
+        let p_ba = plan_batch_program(parse_script_batch(if_ba, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
+        assert p_ab.dto.ok && p_ba.dto.ok
+        assert p_ab.dto.plan_hash == p_ba.dto.plan_hash
+
+        // 3. Chained `+c like b`, `+b like a` inherits `b`'s batch fields!
+        let chain_like = "+c like b\n  cena: 50,00\n\n+b like love-24\n  nazwa: Plan B\n  haslo: Z B\n"
+        let p_cl = plan_batch_program(parse_script_batch(chain_like, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
+        assert p_cl.dto.ok
+        let c_patch = p_cl.entity_patches.lookup("offer:c") ?? Map.new()
+        assert c_patch.lookup("name") == .Some(Val.Text("Plan B"))
+        assert c_patch.lookup("hero") == .Some(Val.Text("Z B"))
+        assert c_patch.lookup("price") == .Some(b_money("50.00")?)
+
+        // 4. Script field typo rejected with Levenshtein hint; template typo `{cnea}` rejected; `{{cena}}` unescapes cleanly!
+        let bad_typo = "love-24\n  cnea: 50,00\n  opis: Brak {nieistniejace}\n"
+        let p_typo = plan_batch_program(parse_script_batch(bad_typo, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
+        assert !p_typo.dto.ok
+        assert p_typo.dto.problems.len() >= 2
+
+        let esc_script = "love-24\n  dopisek: Cena {{cena}} = {cena}\n"
+        let p_esc = plan_batch_program(parse_script_batch(esc_script, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
+        assert p_esc.dto.ok
+        let esc_p = p_esc.entity_patches.lookup("offer:love-24") ?? Map.new()
+        assert esc_p.lookup("notice") == .Some(Val.Text("Cena {cena} = 100.00"))
+
+        // 5. Keyed field arithmetic (`price:1-6.amount = price:1-6.amount - 10%`) & nested `$macro`!
+        let t_seed: Map<str, Val> = Map.new()
+        t_seed.insert("price:1-6.amount", b_money("50.00")?)
+        let r_t = commit_rev("offer:love-24", "PL", get_ref("live", "offer:love-24", "PL")?, move t_seed, "s", 150, "tier")?
+        publish_live("offer:love-24", "PL", r_t, Role.Editor)?
+
+        let keyed_sc = "$$inner\n  badge: NESTED\n$$outer\n  $$inner\n  haslo: Outer\nlove-24\n  $$outer\n  price:1-6.amount = price:1-6.amount - 10%\n"
+        let p_keyed = plan_batch_program(parse_script_batch(keyed_sc, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
+        assert p_keyed.dto.ok
+        let kp = p_keyed.entity_patches.lookup("offer:love-24") ?? Map.new()
+        assert kp.lookup("price:1-6.amount") == .Some(b_money("45.00")?)
+        assert kp.lookup("badge") == .Some(Val.Text("NESTED"))
+
+        // 6. Storage tier overlap caught in Phase 7 (existing 1-6 in Storage + batch adding 4-12 -> rejected!).
+        let overlap_tsv = "Oferty › Ceny\tdodaj lub zmień\nKod oferty\tOd miesiąca\tDo miesiąca\tKwota\nlove-24\t4\t12\t60\n"
+        let p_ov = plan_batch_program(parse_tsv_batch(overlap_tsv, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
+        assert !p_ov.dto.ok
+
+        // 7. Pozycja duplicate First & cycle rejected!
+        let bad_ord = "love-24\n  pozycja: początek\nlove-12\n  pozycja: początek\n"
+        let p_ord = plan_batch_program(parse_script_batch(bad_ord, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
+        assert !p_ord.dto.ok
+        let cyc_ord = "love-24\n  pozycja: po:love-12\nlove-12\n  pozycja: po:love-24\n"
+        let p_cord = plan_batch_program(parse_script_batch(cyc_ord, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
+        assert !p_cord.dto.ok
+    }
+}
+
+test "HTTP security & Skeleton RFC 8259: ?now=2500 blocked, private /v1/mget, governed batch apply, control bytes & depth guard" {
+    provide { Storage.Memory, CmsApi } {
+        let _ = seed_offer_table_scenario()?
+        seed_batch_offers()?
+
+        // 1. Client `?now=2500` as Viewer MUST NOT bypass RBAC or leak future May promo (`79.99`)!
+        let r_spoof = http.call(http.Method.Get, "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=2500")
+        assert r_spoof.status == 200
+        let spoof_s = match (r_spoof.body) { http.Body.Text(s) => s, _ => "" }
+        assert spoof_s.contains("99.99")
+        assert !spoof_s.contains("79.99")
+
+        // 2. POST /v1/mget ALWAYS emits `Cache-Control: private, no-store`!
+        let mget_body = std.json.encode(MgetRequestDto {
+            ids: ["offer:love-24"],
+            scope: ["PL"],
+            now: .Some(2500),
+            as_of: .None,
+            overlays: .None,
+            pins: .None,
+        })
+        let r_mget = http.call(http.Method.Post, "/v1/mget", "Content-Type: application/json\r\n", mget_body)
+        assert r_mget.status == 200
+        assert r_mget.header("Cache-Control") == .Some("private, no-store")
+
+        // 3. POST /v1/batch/apply requires explicit X-Idempotency-Key (400 if omitted) AND enforces >= 30% price-drop ApprovalRule!
+        let drop40_tsv = "Zmiana\tDROP40\nOferty\tzmień\nKod oferty\tCena\nlove-24\t50,00\n"
+        let r_nokey = http.call(http.Method.Post, "/v1/batch/apply?format=tsv&scope=PL", "X-Role: Editor\r\n", drop40_tsv)
+        assert r_nokey.status == 400
+        let r_blocked = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=tsv&scope=PL",
+            "X-Role: Editor\r\nX-Idempotency-Key: drop40-key\r\n",
+            drop40_tsv,
+        )
+        assert r_blocked.status == 409
+        // Reviewer CAN apply it; re-using the same key with a DIFFERENT body fails with 409 idempotency_conflict!
+        let r_rev = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=tsv&scope=PL",
+            "X-Role: Reviewer\r\nX-Idempotency-Key: drop40-key\r\n",
+            drop40_tsv,
+        )
+        assert r_rev.status == 200
+        let diff_tsv = "Zmiana\tDIFF\nOferty\tzmień\nKod oferty\tCena\nlove-24\t55,00\n"
+        let r_conflict = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=tsv&scope=PL",
+            "X-Role: Reviewer\r\nX-Idempotency-Key: drop40-key\r\n",
+            diff_tsv,
+        )
+        assert r_conflict.status == 409
+
+        // 4. Skeleton RFC 8259 control-byte escaping + Tombstone skip + cyclic ref `{"$ref":...}` guard!
+        let p_ctrl: Map<str, Val> = Map.new()
+        p_ctrl.insert("ctrl", Val.Text("a\x01\x08\x0cb"))
+        p_ctrl.insert("gone", Val.Tombstone)
+        p_ctrl.insert("self_ref", Val.Ref("doc:cyc"))
+        let rc = commit_rev("doc:cyc", "PL", .None, move p_ctrl, "ed", 100, "ctrl")?
+        publish_live("doc:cyc", "PL", rc, Role.Editor)?
+        let r_cyc = http.call(http.Method.Get, "/v1/rendered/doc:cyc?scope=PL")
+        assert r_cyc.status == 200
+        let cyc_s = match (r_cyc.body) {
+            http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of())?,
+            http.Body.Text(s) => s,
+            _ => "",
+        }
+        assert cyc_s.contains("a\\u0001\\b\\fb")
+        assert !cyc_s.contains("\"gone\"")
+        assert cyc_s.contains("{\"$$ref\":\"doc:cyc\"}")
     }
 }

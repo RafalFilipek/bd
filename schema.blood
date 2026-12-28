@@ -131,11 +131,13 @@ priv fn validate_val(
     match (spec.field_type) {
         FieldType.Text { min_len, max_len } => match (val) {
             Val.Text(s) => {
-                if s.len() < min_len || s.len() > max_len {
+                let clen: u64 = 0
+                for _c in std.text.chars(s) { clen += 1 }
+                if clen < min_len || clen > max_len {
                     fail KernelError.SchemaViolation {
                         collection: col_name.clone(),
                         field: field.clone(),
-                        reason: "text length ${s.len()} outside [${min_len}, ${max_len}]",
+                        reason: "text length ${clen} outside [${min_len}, ${max_len}]",
                     }
                 }
             },
@@ -278,15 +280,15 @@ priv fn validate_fields(
 }
 
 /// Validates a materialized entity document against its registered `CollectionSchema` (types, strict fields, required fields).
+/// Fails closed if `entity_id` does not match any registered collection prefix.
 pub fn SchemaRegistry.validate_entity_doc(
     reg: SchemaRegistry,
     entity_id: str,
     doc: Map<str, Val>,
     ref_scope: str,
 ) needs { Storage } fails { KernelError } {
-    if (try reg.resolve_collection(entity_id)) is .Ok(col) {
-        validate_fields(reg, col, doc, true, false, ref_scope)?
-    }
+    let col = reg.resolve_collection(entity_id)?
+    validate_fields(reg, col, doc, true, false, ref_scope)?
 }
 
 /// Explicit validation options for `schema_commit_rev` (avoids ambiguous positional booleans).

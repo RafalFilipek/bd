@@ -1,12 +1,14 @@
 namespace cms_poc
 
-/// Idempotent command execution log (adapted from uber-cms `runCommand` §8 / P1b):
-/// - Every mutating command carries a mandatory non-empty `idempotency_key` + `request_hash`.
-/// - Repeating `(key, same request_hash)` replays the exact stored canonical result with zero extra side effects.
-/// - Repeating `(key, different request_hash)` fails `KernelError.IdempotencyConflict` with zero side effects.
+/// Idempotent command execution record (adapted from uber-cms `runCommand` §8 / P1b):
+/// - Every mutating command carries a mandatory non-empty `idempotency_key` + `request_hash` + `audit_label`.
+/// - Repeating `(key, same request_hash, same audit_label)` replays the exact stored canonical result with zero extra side effects.
+/// - Repeating `(key, different request_hash or audit_label)` fails `KernelError.IdempotencyConflict` with zero side effects.
 /// - A failing command leaves NO entry in the log (atomicity guarantee).
+@derive(std.Json, Eq)
 pub struct IdempotencyRecord {
     pub request_hash: str,
+    pub audit_label: str,
     pub result_json: str,
 }
 
@@ -23,9 +25,9 @@ pub fn CommandRunner.new() -> CommandRunner {
 }
 
 /// Executes `action` with strict idempotency semantics:
-/// - Empty `key` -> `KernelError.ChainRejected`
-/// - Replay with identical `request_hash` -> returns cached `result_json` (no re-execution, no duplicate audit)
-/// - Replay with different `request_hash` -> `KernelError.IdempotencyConflict`
+/// - Empty/whitespace `key` or `request_hash` -> `KernelError.ChainRejected`
+/// - Replay with identical `(request_hash, audit_label)` -> returns cached `result_json`
+/// - Replay with mismatched `request_hash` or `audit_label` -> `KernelError.IdempotencyConflict`
 /// - Failure inside `action` -> propagates error and records nothing.
 pub fn CommandRunner.run<E>(
     mut runner: CommandRunner,
@@ -34,11 +36,14 @@ pub fn CommandRunner.run<E>(
     audit_label: str,
     action: () -> str fails E,
 ) -> str fails { KernelError, E } {
-    if key.is_empty() {
+    if key.trim().is_empty() {
         fail KernelError.ChainRejected { reason: "idempotency_key is required" }
     }
+    if request_hash.trim().is_empty() {
+        fail KernelError.ChainRejected { reason: "request_hash is required" }
+    }
     if runner.records.get_view(key) is .Some(rec) {
-        if rec.request_hash != request_hash {
+        if rec.request_hash != request_hash || rec.audit_label != audit_label {
             fail KernelError.IdempotencyConflict { key: key.clone() }
         }
         return rec.result_json.clone()
@@ -48,6 +53,7 @@ pub fn CommandRunner.run<E>(
         key.clone(),
         IdempotencyRecord {
             request_hash: request_hash.clone(),
+            audit_label: audit_label.clone(),
             result_json: result_json.clone(),
         },
     )

@@ -6,11 +6,62 @@ pub struct BatchRefUpdate {
     pub rev_index: u64,
 }
 
-/// Pre-materialized live response payload + tags stored in the CQRS-lite read projection.
-@derive(std.Json)
+/// Optimistic CAS precondition checked atomically inside `Storage.commit_batch`.
+pub struct BatchCasCheck {
+    pub ref_key: str,
+    pub expected: Option<u64>,
+}
+
+/// Single atomic storage transaction covering revisions, ref puts/deletes, CAS guards,
+/// snapshot invalidations, and persistent idempotency recording in ONE `WriteBatch` / lock.
+pub struct AtomicCommitBatch {
+    pub revs: Vec<Revision>,
+    pub ref_puts: Vec<BatchRefUpdate>,
+    pub ref_deletes: Vec<str>,
+    pub cas_checks: Vec<BatchCasCheck>,
+    pub invalidate_entities: Vec<str>,
+    pub idempotency_key: Option<str>,
+    pub idempotency_record: Option<IdempotencyRecord>,
+}
+
+/// Pre-materialized live response payload + tags + optional expiry boundary stored in the CQRS-lite read projection.
 pub struct LiveSnapshot {
     pub json_body: str,
     pub cache_tags_csv: str,
+    pub valid_until: Option<u64>,
+}
+
+/// Encodes `LiveSnapshot` into raw newline-framed bytes (`valid_until\ncache_tags_csv\njson_body`),
+/// avoiding double-JSON escaping/parsing of the 79+ KB body on cache HITs!
+priv fn encode_raw_snapshot(snap: LiveSnapshot) -> str {
+    let vu = match (snap.valid_until) {
+        .Some(t) => "${t}",
+        .None => "0",
+    }
+    "${vu}\n${snap.cache_tags_csv}\n${snap.json_body}"
+}
+
+priv fn decode_raw_snapshot(raw: str) -> LiveSnapshot fails { KernelError } {
+    let nl1 = raw.find("\n") catch {
+        NotFound { .. } => fail KernelError.StorageError { detail: "corrupt raw snapshot header" },
+    }
+    let vu_s = raw[0..nl1]
+    let rest = raw[(nl1 + 1)..raw.len()]
+    let nl2 = rest.find("\n") catch {
+        NotFound { .. } => fail KernelError.StorageError { detail: "corrupt raw snapshot tags" },
+    }
+    let tags = rest[0..nl2].clone()
+    let body = rest[(nl2 + 1)..rest.len()].clone()
+    let vu_n = std.num.parse_u64(vu_s) catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail KernelError.StorageError { detail: "corrupt raw snapshot valid_until" },
+    }
+    let valid_until: Option<u64> = if vu_n == 0 { .None } else { .Some(vu_n) }
+    LiveSnapshot {
+        json_body: move body,
+        cache_tags_csv: move tags,
+        valid_until,
+    }
 }
 
 /// Backend-agnostic storage effect.
@@ -20,14 +71,14 @@ pub struct LiveSnapshot {
 pub service Storage {
     /// Atomically allocates the next revision ID and stores `rev` in a single WAL batch.
     fn alloc_and_put_revision(move rev: Revision) -> u64 fails { KernelError }
-    /// Atomically allocates IDs and persists a batch of revisions plus optional ref updates
-    /// in one `WriteBatch` (high-throughput batch ingest / ImpEx foundation).
+    /// Atomically allocates IDs and persists a batch of revisions plus optional ref updates.
     fn put_batch(move revs: Vec<Revision>, refs: [BatchRefUpdate]) -> Vec<u64> fails { KernelError }
+    /// Full atomic commit: CAS checks + revisions + ref puts/deletes + snapshot invalidation + idempotency record.
+    fn commit_batch(move req: AtomicCommitBatch) -> Vec<u64> fails { KernelError }
     fn get_revision(rev_id: u64) -> Option<Revision> fails { KernelError }
 
     fn set_ref(key: str, rev_id: u64) fails { KernelError }
     /// Optimistic Compare-And-Swap on a named ref (`live`, `release/*`, etc.).
-    /// Fails with `KernelError.CasConflict` if the stored ref differs from `expected`.
     fn cas_ref(key: str, expected: Option<u64>, new_rev: u64) fails { KernelError }
     fn get_ref(key: str) -> Option<u64> fails { KernelError }
     fn delete_ref(key: str) fails { KernelError }
@@ -42,10 +93,18 @@ pub service Storage {
     fn set_policy(entity_id: str, policy: ApprovalPolicy) fails { KernelError }
     fn get_policy(entity_id: str) -> Option<ApprovalPolicy> fails { KernelError }
 
-    /// CQRS-lite materialized live projection with reverse-dependency tag invalidation.
-    fn put_live_snapshot(snap_key: str, dep_entities: [str], move snap: LiveSnapshot) fails { KernelError }
+    /// Monotonic publish epoch preventing TOCTOU stale-snapshot resurrection.
+    fn current_publish_epoch() -> u64 fails { KernelError }
+    /// CQRS-lite materialized live projection with reverse+forward dependency tag invalidation.
+    fn put_live_snapshot(snap_key: str, dep_entities: [str], expected_epoch: u64, move snap: LiveSnapshot) fails { KernelError }
     fn get_live_snapshot(snap_key: str) -> Option<LiveSnapshot> fails { KernelError }
     fn invalidate_entity_snapshots(entity_id: str) fails { KernelError }
+
+    /// Persistent idempotency record store (written atomically via `commit_batch`).
+    fn get_idempotency(key: str) -> Option<IdempotencyRecord> fails { KernelError }
+    /// Persistent serialized `ReleaseChain` aggregate store.
+    fn put_chain_json(chain_key: str, json: str) fails { KernelError }
+    fn get_chain_json(chain_key: str) -> Option<str> fails { KernelError }
 
     /// Direct O(1) hot storage for `MutableFast` collections (no revision graph overhead).
     fn put_fast_doc(entity_id: str, scope_key: str, move fields: Map<str, Val>) fails { KernelError }
@@ -57,36 +116,44 @@ pub service Storage {
 }
 
 // ---------------------------------------------------------------------------
-// Adapter 1: Pure In-Memory Storage (`caps: []`, fast & deterministic)
+// Adapter 1: Pure In-Memory Storage (`caps: []`, O(1) indexed, deterministic)
 // ---------------------------------------------------------------------------
 
 pub struct MemStore {
     pub next_rev: u64,
     pub next_ledger_seq: u64,
+    pub publish_epoch: u64,
     pub revisions: Map<u64, Revision>,
     pub refs: Map<str, u64>,
-    pub attestations: Vec<Attestation>,
-    pub scheduled: Vec<ScheduledRef>,
+    pub attestations_by_rev: Map<u64, Vec<Attestation>>,
+    pub scheduled_by_key: Map<str, Vec<ScheduledRef>>,
     pub policies: Map<str, ApprovalPolicy>,
     pub snapshots: Map<str, LiveSnapshot>,
     pub snap_deps: Map<str, Vec<str>>,
+    pub snap_fwd: Map<str, Vec<str>>,
+    pub idempotency: Map<str, IdempotencyRecord>,
+    pub chains: Map<str, str>,
     pub fast_docs: Map<str, Map<str, Val>>,
-    pub ledger: Vec<LedgerEntry>,
+    pub ledger_by_entity: Map<str, Vec<LedgerEntry>>,
 }
 
 pub fn MemStore.new() -> MemStore {
     MemStore {
         next_rev: 1,
         next_ledger_seq: 1,
+        publish_epoch: 1,
         revisions: Map.new(),
         refs: Map.new(),
-        attestations: [],
-        scheduled: [],
+        attestations_by_rev: Map.new(),
+        scheduled_by_key: Map.new(),
         policies: Map.new(),
         snapshots: Map.new(),
         snap_deps: Map.new(),
+        snap_fwd: Map.new(),
+        idempotency: Map.new(),
+        chains: Map.new(),
         fast_docs: Map.new(),
-        ledger: [],
+        ledger_by_entity: Map.new(),
     }
 }
 
@@ -107,15 +174,46 @@ priv fn mem_alloc_put(mut s: MemStore, move rev: Revision) -> u64 {
     id
 }
 
-priv fn mem_put_batch(mut s: MemStore, move revs: Vec<Revision>, refs: [BatchRefUpdate]) -> Vec<u64> {
+priv fn mem_invalidate_entity(mut s: MemStore, entity_id: str) {
+    s.publish_epoch += 1
+    if s.snap_deps.remove(entity_id) is .Some(snap_keys) {
+        for i in 0..snap_keys.len() {
+            let sk = snap_keys[i]
+            let _ = s.snapshots.remove(sk)
+            // Clean forward deps so no orphaned reverse `snap_deps` entries leak!
+            if s.snap_fwd.remove(sk) is .Some(other_deps) {
+                for j in 0..other_deps.len() {
+                    let dep = other_deps[j]
+                    if dep != entity_id {
+                        if s.snap_deps.lookup(dep) is .Some(existing) {
+                            let filtered: Vec<str> = []
+                            for k in 0..existing.len() {
+                                if existing[k] != sk {
+                                    filtered.push(existing[k].clone())
+                                }
+                            }
+                            if filtered.is_empty() {
+                                let _ = s.snap_deps.remove(dep)
+                            } else {
+                                s.snap_deps.insert(dep.clone(), move filtered)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn mem_put_batch(mut s: MemStore, move revs: Vec<Revision>, refs: [BatchRefUpdate]) -> Vec<u64> fails { KernelError } {
+    for i in 0..refs.len() {
+        if refs[i].rev_index >= revs.len() {
+            fail KernelError.StorageError { detail: "put_batch rev_index ${refs[i].rev_index} out of bounds" }
+        }
+    }
     let ids: Vec<u64> = Vec.with_capacity(revs.len())
     let n = revs.len()
     let rev_buf = revs
-    for _ in 0..n {
-        // Take from front via ordered index? Use pop after reverse or index-based move?
-        // Simpler: preserve order by building IDs first via drain.
-    }
-    // Drain in order using reverse + pop.
     let reversed: Vec<Revision> = Vec.with_capacity(n)
     while !rev_buf.is_empty() {
         if (try rev_buf.pop()) is .Ok(r) {
@@ -130,8 +228,67 @@ priv fn mem_put_batch(mut s: MemStore, move revs: Vec<Revision>, refs: [BatchRef
     }
     for i in 0..refs.len() {
         let ru = refs[i]
-        if ru.rev_index < ids.len() {
-            s.refs.insert(ru.ref_key.clone(), ids[ru.rev_index])
+        s.refs.insert(ru.ref_key.clone(), ids[ru.rev_index])
+    }
+    if !refs.is_empty() {
+        s.publish_epoch += 1
+    }
+    ids
+}
+
+priv fn mem_commit_batch(mut s: MemStore, move req: AtomicCommitBatch) -> Vec<u64> fails { KernelError } {
+    // 0. Atomic idempotency check BEFORE CAS/mutations (eliminates concurrent retry races!).
+    if req.idempotency_key is .Some(ik) {
+        if req.idempotency_record is .Some(irec) {
+            if s.idempotency.lookup(ik) is .Some(existing) {
+                if existing.request_hash != irec.request_hash || existing.audit_label != irec.audit_label {
+                    fail KernelError.IdempotencyConflict { key: ik.clone() }
+                }
+                return []
+            }
+        }
+    }
+    // 1. Validate bounds and CAS preconditions BEFORE any mutation!
+    for i in 0..req.ref_puts.len() {
+        if req.ref_puts[i].rev_index >= req.revs.len() {
+            fail KernelError.StorageError { detail: "commit_batch rev_index out of bounds" }
+        }
+    }
+    for i in 0..req.cas_checks.len() {
+        let cc = req.cas_checks[i]
+        let actual = s.refs.lookup(cc.ref_key)
+        if actual != cc.expected {
+            fail KernelError.CasConflict {
+                key: cc.ref_key.clone(),
+                expected: cc.expected,
+                actual,
+            }
+        }
+    }
+    // 2. Store revisions & ref updates.
+    let ids = mem_put_batch(mut s, move req.revs, req.ref_puts.view_of())?
+    // 3. Apply ref deletes.
+    for i in 0..req.ref_deletes.len() {
+        let _ = s.refs.remove(req.ref_deletes[i])
+    }
+    // 4. Invalidate snapshots & advance publish_epoch.
+    for i in 0..req.invalidate_entities.len() {
+        mem_invalidate_entity(mut s, req.invalidate_entities[i])
+    }
+    if !req.ref_deletes.is_empty() || !req.ref_puts.is_empty() {
+        s.publish_epoch += 1
+    }
+    // 5. Persist idempotency record atomically with exact allocated `rev_ids`.
+    if req.idempotency_key is .Some(ik) {
+        if req.idempotency_record is .Some(irec) {
+            let ids_json = std.json.encode(ids)
+            let final_json = irec.result_json.replace("\"__REV_IDS__\"", ids_json)
+            let final_rec = IdempotencyRecord {
+                request_hash: irec.request_hash,
+                audit_label: irec.audit_label,
+                result_json: move final_json,
+            }
+            s.idempotency.insert(move ik, move final_rec)
         }
     }
     ids
@@ -147,6 +304,7 @@ priv fn mem_cas_ref(mut s: MemStore, key: str, expected: Option<u64>, new_rev: u
         }
     }
     s.refs.insert(key.clone(), new_rev)
+    s.publish_epoch += 1
 }
 
 priv fn drop_mem_mutex(move m: std.sync.Mutex<MemStore>) {
@@ -166,7 +324,11 @@ pub layer Storage.Memory: Storage {
     }
 
     fn put_batch(move revs: Vec<Revision>, refs: [BatchRefUpdate]) -> Vec<u64> fails { KernelError } {
-        std.sync.Mutex.with(m, { mut s => mem_put_batch(mut s, move revs, refs) })
+        std.sync.Mutex.with(m, { mut s => mem_put_batch(mut s, move revs, refs)? })
+    }
+
+    fn commit_batch(move req: AtomicCommitBatch) -> Vec<u64> fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s => mem_commit_batch(mut s, move req)? })
     }
 
     fn get_revision(rev_id: u64) -> Option<Revision> fails { KernelError } {
@@ -174,7 +336,10 @@ pub layer Storage.Memory: Storage {
     }
 
     fn set_ref(key: str, rev_id: u64) fails { KernelError } {
-        std.sync.Mutex.with(m, { mut s => s.refs.insert(key.clone(), rev_id) })
+        std.sync.Mutex.with(m, { mut s =>
+            s.refs.insert(key.clone(), rev_id)
+            s.publish_epoch += 1
+        })
     }
 
     fn cas_ref(key: str, expected: Option<u64>, new_rev: u64) fails { KernelError } {
@@ -188,6 +353,7 @@ pub layer Storage.Memory: Storage {
     fn delete_ref(key: str) fails { KernelError } {
         std.sync.Mutex.with(m, { mut s =>
             let _ = s.refs.remove(key)
+            s.publish_epoch += 1
         })
     }
 
@@ -206,39 +372,31 @@ pub layer Storage.Memory: Storage {
     }
 
     fn append_attestation(move att: Attestation) fails { KernelError } {
-        std.sync.Mutex.with(m, { mut s => s.attestations.push(move att) })
+        std.sync.Mutex.with(m, { mut s =>
+            let rid = att.rev_id
+            let list = s.attestations_by_rev.lookup(rid) ?? []
+            list.push(move att)
+            s.attestations_by_rev.insert(rid, move list)
+        })
     }
 
     fn list_attestations(rev_id: u64) -> Vec<Attestation> fails { KernelError } {
-        std.sync.Mutex.with(m, { mut s =>
-            let out: Vec<Attestation> = []
-            for i in 0..s.attestations.len() {
-                if s.attestations.get_view(i) is .Some(a) {
-                    if a.rev_id == rev_id {
-                        out.push(a.to_owned())
-                    }
-                }
-            }
-            out
-        })
+        std.sync.Mutex.with(m, { mut s => s.attestations_by_rev.lookup(rev_id) ?? [] })
     }
 
     fn add_scheduled(move sc: ScheduledRef) fails { KernelError } {
-        std.sync.Mutex.with(m, { mut s => s.scheduled.push(move sc) })
+        std.sync.Mutex.with(m, { mut s =>
+            let key = "${sc.entity_id}|${sc.scope_key}"
+            let list = s.scheduled_by_key.lookup(key) ?? []
+            list.push(move sc)
+            s.scheduled_by_key.insert(move key, move list)
+            s.publish_epoch += 1
+        })
     }
 
     fn list_scheduled(entity_id: str, scope_key: str) -> Vec<ScheduledRef> fails { KernelError } {
-        std.sync.Mutex.with(m, { mut s =>
-            let out: Vec<ScheduledRef> = []
-            for i in 0..s.scheduled.len() {
-                if s.scheduled.get_view(i) is .Some(sc) {
-                    if sc.entity_id == entity_id && sc.scope_key == scope_key {
-                        out.push(sc.to_owned())
-                    }
-                }
-            }
-            out
-        })
+        let key = "${entity_id}|${scope_key}"
+        std.sync.Mutex.with(m, { mut s => s.scheduled_by_key.lookup(key) ?? [] })
     }
 
     fn set_policy(entity_id: str, policy: ApprovalPolicy) fails { KernelError } {
@@ -249,11 +407,38 @@ pub layer Storage.Memory: Storage {
         std.sync.Mutex.with(m, { mut s => s.policies.lookup(entity_id) })
     }
 
-    fn put_live_snapshot(snap_key: str, dep_entities: [str], move snap: LiveSnapshot) fails { KernelError } {
+    fn current_publish_epoch() -> u64 fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s => s.publish_epoch })
+    }
+
+    fn put_live_snapshot(snap_key: str, dep_entities: [str], expected_epoch: u64, move snap: LiveSnapshot) fails { KernelError } {
         std.sync.Mutex.with(m, { mut s =>
+            // Prevent TOCTOU stale-snapshot resurrection if a publish occurred while we were rendering!
+            if s.publish_epoch != expected_epoch {
+                return
+            }
+            // Remove previous forward deps for `snap_key` if overwriting.
+            if s.snap_fwd.remove(snap_key) is .Some(old_deps) {
+                for j in 0..old_deps.len() {
+                    let dep = old_deps[j]
+                    if s.snap_deps.lookup(dep) is .Some(existing) {
+                        let filtered: Vec<str> = []
+                        for k in 0..existing.len() {
+                            if existing[k] != snap_key { filtered.push(existing[k].clone()) }
+                        }
+                        if filtered.is_empty() {
+                            let _ = s.snap_deps.remove(dep)
+                        } else {
+                            s.snap_deps.insert(dep.clone(), move filtered)
+                        }
+                    }
+                }
+            }
             s.snapshots.insert(snap_key.clone(), move snap)
+            let fwd: Vec<str> = []
             for i in 0..dep_entities.len() {
                 let dep = dep_entities[i]
+                fwd.push(dep.clone())
                 let keys: Vec<str> = match (s.snap_deps.lookup(dep)) {
                     .Some(existing) => existing,
                     .None => [],
@@ -263,6 +448,7 @@ pub layer Storage.Memory: Storage {
                 }
                 s.snap_deps.insert(dep.clone(), move keys)
             }
+            s.snap_fwd.insert(snap_key.clone(), move fwd)
         })
     }
 
@@ -271,20 +457,24 @@ pub layer Storage.Memory: Storage {
     }
 
     fn invalidate_entity_snapshots(entity_id: str) fails { KernelError } {
-        std.sync.Mutex.with(m, { mut s =>
-            if s.snap_deps.remove(entity_id) is .Some(keys) {
-                for i in 0..keys.len() {
-                    let _ = s.snapshots.remove(keys[i])
-                }
-            }
-        })
+        std.sync.Mutex.with(m, { mut s => mem_invalidate_entity(mut s, entity_id) })
+    }
+
+    fn get_idempotency(key: str) -> Option<IdempotencyRecord> fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s => s.idempotency.lookup(key) })
+    }
+
+    fn put_chain_json(chain_key: str, json: str) fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s => s.chains.insert(chain_key.clone(), json.clone()) })
+    }
+
+    fn get_chain_json(chain_key: str) -> Option<str> fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s => s.chains.lookup(chain_key) })
     }
 
     fn put_fast_doc(entity_id: str, scope_key: str, move fields: Map<str, Val>) fails { KernelError } {
         let key = "${entity_id}|${scope_key}"
-        std.sync.Mutex.with(m, { mut s =>
-            s.fast_docs.insert(move key, move fields)
-        })
+        std.sync.Mutex.with(m, { mut s => s.fast_docs.insert(move key, move fields) })
     }
 
     fn get_fast_doc(entity_id: str, scope_key: str) -> Option<Map<str, Val>> fails { KernelError } {
@@ -296,6 +486,7 @@ pub layer Storage.Memory: Storage {
         std.sync.Mutex.with(m, { mut s =>
             let seq = s.next_ledger_seq
             s.next_ledger_seq += 1
+            let eid = entry.entity_id.clone()
             let stored = LedgerEntry {
                 seq,
                 entity_id: entry.entity_id,
@@ -304,23 +495,15 @@ pub layer Storage.Memory: Storage {
                 content_rev_ref: entry.content_rev_ref,
                 payload: entry.payload,
             }
-            s.ledger.push(move stored)
+            let list = s.ledger_by_entity.lookup(eid) ?? []
+            list.push(move stored)
+            s.ledger_by_entity.insert(move eid, move list)
             seq
         })
     }
 
     fn list_ledger(entity_id: str) -> Vec<LedgerEntry> fails { KernelError } {
-        std.sync.Mutex.with(m, { mut s =>
-            let out: Vec<LedgerEntry> = []
-            for i in 0..s.ledger.len() {
-                if s.ledger.get_view(i) is .Some(e) {
-                    if e.entity_id == entity_id {
-                        out.push(e.to_owned())
-                    }
-                }
-            }
-            out
-        })
+        std.sync.Mutex.with(m, { mut s => s.ledger_by_entity.lookup(entity_id) ?? [] })
     }
 }
 
@@ -328,12 +511,13 @@ pub layer Storage.Memory: Storage {
 // Adapter 2: Persistent Crash-Safe LSM + WAL Storage via `pkg/kv`
 // ---------------------------------------------------------------------------
 
+/// 20-digit zero-padded u64 for full-range lexicographical ordering in LSM keys.
 priv fn pad_seq(n: u64) -> str {
     let raw = "${n}"
     let out = ""
     let len = raw.len()
-    if len < 12 {
-        for _ in 0..(12 - len) {
+    if len < 20 {
+        for _ in 0..(20 - len) {
             out.push("0")
         }
     }
@@ -360,6 +544,44 @@ priv fn kv_read_counter(mut db: kv.KvDb, counter_key: str) -> u64 needs { std.sy
     match (db.get(kbytes.view_of()) catch { e => fail kv_err("get counter", e) }) {
         .Some(bs) => decode_u64_bytes(bs.view_of())?,
         .None => 1,
+    }
+}
+
+/// Appends deletions of all snapshots + forward/reverse dep keys for `entity_id` into `batch`.
+priv fn kv_stage_invalidate_entity(
+    mut db: kv.KvDb,
+    mut batch: kv.WriteBatch,
+    entity_id: str,
+) needs { std.sys.Fs } fails { KernelError } {
+    let prefix = "sdep:${entity_id}|"
+    let pb = std.bytes.of_str(prefix)
+    let entries = db.scan_prefix(pb.view_of()) catch { e => fail kv_err("scan snap deps", e) }
+    for i in 0..entries.len() {
+        if entries.get_view(i) is .Some(ent) {
+            let snap_key_s = std.text.from_utf8_slice(ent.value.view_of()) catch {
+                std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 snap_dep" },
+            }
+            if !snap_key_s.is_empty() {
+                let sk = std.bytes.of_str("snap:${snap_key_s}")
+                batch.delete(sk.view_of())
+                // Also delete forward entry and ALL sibling `sdep:<other>|<snap_key>` entries!
+                let fk = std.bytes.of_str("sfwd:${snap_key_s}")
+                if (db.get(fk.view_of()) catch { e => fail kv_err("get sfwd", e) }) is .Some(fbs) {
+                    let fwd_csv = std.text.from_utf8_slice(fbs.view_of()) catch {
+                        std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 sfwd" },
+                    }
+                    let deps = fwd_csv.split("\n")
+                    for j in 0..deps.len() {
+                        if !deps[j].is_empty() {
+                            let dk = std.bytes.of_str("sdep:${deps[j]}|${snap_key_s}")
+                            batch.delete(dk.view_of())
+                        }
+                    }
+                    batch.delete(fk.view_of())
+                }
+            }
+            batch.delete(ent.key.view_of())
+        }
     }
 }
 
@@ -393,7 +615,6 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             let dto = Revision.to_dto(stored)
             let json = std.json.encode(dto)
 
-            // Single atomic WriteBatch: counter advance + revision body land in one WAL frame.
             let batch = kv.WriteBatch.new()
             let ck = std.bytes.of_str("meta:next_rev")
             let cv = std.bytes.of_str("${id + 1}")
@@ -407,8 +628,14 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
     }
 
     fn put_batch(move revs: Vec<Revision>, refs: [BatchRefUpdate]) -> Vec<u64> fails { KernelError } {
+        for i in 0..refs.len() {
+            if refs[i].rev_index >= revs.len() {
+                fail KernelError.StorageError { detail: "put_batch rev_index ${refs[i].rev_index} out of bounds" }
+            }
+        }
         std.sync.Mutex.with(m, { mut db =>
             let base_id = kv_read_counter(mut db, "meta:next_rev")?
+            let epoch = kv_read_counter(mut db, "meta:publish_epoch")?
             let n = revs.len()
             let ids: Vec<u64> = Vec.with_capacity(n)
             let batch = kv.WriteBatch.new()
@@ -428,17 +655,130 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
 
             for i in 0..refs.len() {
                 let ru = refs[i]
-                if ru.rev_index < ids.len() {
-                    let fk = std.bytes.of_str("ref:${ru.ref_key}")
-                    let fv = std.bytes.of_str("${ids[ru.rev_index]}")
-                    batch.put(fk.view_of(), fv.view_of())
-                }
+                let fk = std.bytes.of_str("ref:${ru.ref_key}")
+                let fv = std.bytes.of_str("${ids[ru.rev_index]}")
+                batch.put(fk.view_of(), fv.view_of())
             }
 
             let ck = std.bytes.of_str("meta:next_rev")
             let cv = std.bytes.of_str("${base_id + n}")
             batch.put(ck.view_of(), cv.view_of())
+            if !refs.is_empty() {
+                let ek = std.bytes.of_str("meta:publish_epoch")
+                let ev = std.bytes.of_str("${epoch + 1}")
+                batch.put(ek.view_of(), ev.view_of())
+            }
             db.write_batch(batch) catch { e => fail kv_err("put_batch", e) }
+            ids
+        })
+    }
+
+    fn commit_batch(move req: AtomicCommitBatch) -> Vec<u64> fails { KernelError } {
+        for i in 0..req.ref_puts.len() {
+            if req.ref_puts[i].rev_index >= req.revs.len() {
+                fail KernelError.StorageError { detail: "commit_batch rev_index out of bounds" }
+            }
+        }
+        std.sync.Mutex.with(m, { mut db =>
+            // 0. Atomic idempotency check BEFORE CAS/mutations (eliminates concurrent retry races!).
+            if req.idempotency_key is .Some(ik) {
+                if req.idempotency_record is .Some(irec) {
+                    let idk = std.bytes.of_str("idem:${ik}")
+                    if (db.get(idk.view_of()) catch { e => fail kv_err("commit_batch idem check", e) }) is .Some(bs) {
+                        let s = std.text.from_utf8_slice(bs.view_of()) catch {
+                            std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 idempotency" },
+                        }
+                        let existing = std.json.decode<IdempotencyRecord>(s) catch {
+                            std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json idempotency" },
+                        }
+                        if existing.request_hash != irec.request_hash || existing.audit_label != irec.audit_label {
+                            fail KernelError.IdempotencyConflict { key: ik.clone() }
+                        }
+                        return []
+                    }
+                }
+            }
+
+            // 1. Check all CAS preconditions atomically under DB lock before staging anything!
+            for i in 0..req.cas_checks.len() {
+                let cc = req.cas_checks[i]
+                let kb = std.bytes.of_str("ref:${cc.ref_key}")
+                let raw = db.get(kb.view_of()) catch { e => fail kv_err("commit_batch cas get", e) }
+                let actual: Option<u64> = match (raw) {
+                    .None => .None,
+                    .Some(bs) => .Some(decode_u64_bytes(bs.view_of())?),
+                }
+                if actual != cc.expected {
+                    fail KernelError.CasConflict {
+                        key: cc.ref_key.clone(),
+                        expected: cc.expected,
+                        actual,
+                    }
+                }
+            }
+
+            let base_id = kv_read_counter(mut db, "meta:next_rev")?
+            let epoch = kv_read_counter(mut db, "meta:publish_epoch")?
+            let n = req.revs.len()
+            let ids: Vec<u64> = Vec.with_capacity(n)
+            let batch = kv.WriteBatch.new()
+
+            // 2. Stage revisions.
+            for i in 0..n {
+                let id = base_id + i
+                ids.push(id)
+                if req.revs.get_view(i) is .Some(r) {
+                    let dto = Revision.to_dto(r.to_owned())
+                    dto.id = id
+                    let json = std.json.encode(dto)
+                    let rk = std.bytes.of_str("rev:${pad_seq(id)}")
+                    let rv = std.bytes.of_str(json)
+                    batch.put(rk.view_of(), rv.view_of())
+                }
+            }
+            if n > 0 {
+                let ck = std.bytes.of_str("meta:next_rev")
+                let cv = std.bytes.of_str("${base_id + n}")
+                batch.put(ck.view_of(), cv.view_of())
+            }
+
+            // 3. Stage ref puts & deletes.
+            for i in 0..req.ref_puts.len() {
+                let ru = req.ref_puts[i]
+                let fk = std.bytes.of_str("ref:${ru.ref_key}")
+                let fv = std.bytes.of_str("${ids[ru.rev_index]}")
+                batch.put(fk.view_of(), fv.view_of())
+            }
+            for i in 0..req.ref_deletes.len() {
+                let dk = std.bytes.of_str("ref:${req.ref_deletes[i]}")
+                batch.delete(dk.view_of())
+            }
+
+            // 4. Stage snapshot invalidations + publish epoch advance inside the SAME WriteBatch!
+            for i in 0..req.invalidate_entities.len() {
+                kv_stage_invalidate_entity(mut db, mut batch, req.invalidate_entities[i])?
+            }
+            let ek = std.bytes.of_str("meta:publish_epoch")
+            let ev = std.bytes.of_str("${epoch + 1}")
+            batch.put(ek.view_of(), ev.view_of())
+
+            // 5. Stage persistent idempotency record in the SAME WriteBatch with exact allocated `rev_ids`!
+            if req.idempotency_key is .Some(ik) {
+                if req.idempotency_record is .Some(irec) {
+                    let ids_json = std.json.encode(ids)
+                    let final_json = irec.result_json.replace("\"__REV_IDS__\"", ids_json)
+                    let final_rec = IdempotencyRecord {
+                        request_hash: irec.request_hash,
+                        audit_label: irec.audit_label,
+                        result_json: move final_json,
+                    }
+                    let idk = std.bytes.of_str("idem:${ik}")
+                    let idv = std.bytes.of_str(std.json.encode(final_rec))
+                    batch.put(idk.view_of(), idv.view_of())
+                }
+            }
+
+            db.write_batch(batch) catch { e => fail kv_err("commit_batch", e) }
             ids
         })
     }
@@ -469,7 +809,13 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
         let kb = std.bytes.of_str(full)
         let vb = std.bytes.of_str(val)
         std.sync.Mutex.with(m, { mut db =>
-            db.put(kb.view_of(), vb.view_of()) catch { e => fail kv_err("set_ref", e) }
+            let epoch = kv_read_counter(mut db, "meta:publish_epoch")?
+            let batch = kv.WriteBatch.new()
+            batch.put(kb.view_of(), vb.view_of())
+            let ek = std.bytes.of_str("meta:publish_epoch")
+            let ev = std.bytes.of_str("${epoch + 1}")
+            batch.put(ek.view_of(), ev.view_of())
+            db.write_batch(batch) catch { e => fail kv_err("set_ref", e) }
         })
     }
 
@@ -490,7 +836,13 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                     actual,
                 }
             }
-            db.put(kb.view_of(), vb.view_of()) catch { e => fail kv_err("cas_ref put", e) }
+            let epoch = kv_read_counter(mut db, "meta:publish_epoch")?
+            let batch = kv.WriteBatch.new()
+            batch.put(kb.view_of(), vb.view_of())
+            let ek = std.bytes.of_str("meta:publish_epoch")
+            let ev = std.bytes.of_str("${epoch + 1}")
+            batch.put(ek.view_of(), ev.view_of())
+            db.write_batch(batch) catch { e => fail kv_err("cas_ref put", e) }
         })
     }
 
@@ -510,7 +862,13 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
         let full = "ref:${key}"
         let kb = std.bytes.of_str(full)
         std.sync.Mutex.with(m, { mut db =>
-            db.delete(kb.view_of()) catch { e => fail kv_err("delete_ref", e) }
+            let epoch = kv_read_counter(mut db, "meta:publish_epoch")?
+            let batch = kv.WriteBatch.new()
+            batch.delete(kb.view_of())
+            let ek = std.bytes.of_str("meta:publish_epoch")
+            let ev = std.bytes.of_str("${epoch + 1}")
+            batch.put(ek.view_of(), ev.view_of())
+            db.write_batch(batch) catch { e => fail kv_err("delete_ref", e) }
         })
     }
 
@@ -531,7 +889,6 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                 }
             }
         }
-        out.sort()
         out
     }
 
@@ -568,7 +925,7 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                 let dto = std.json.decode<AttestationDto>(s) catch {
                     std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json attestation" },
                 }
-                out.push(Attestation.from_dto(dto))
+                out.push(Attestation.from_dto(dto)?)
             }
         }
         out
@@ -581,6 +938,7 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
         let vb = std.bytes.of_str(json)
         std.sync.Mutex.with(m, { mut db =>
             let seq = kv_read_counter(mut db, "meta:next_sched")?
+            let epoch = kv_read_counter(mut db, "meta:publish_epoch")?
             let batch = kv.WriteBatch.new()
             let ck = std.bytes.of_str("meta:next_sched")
             let cv = std.bytes.of_str("${seq + 1}")
@@ -588,6 +946,10 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             let key = "sched:${entity_id}|${scope_key}|${pad_seq(seq)}"
             let kb = std.bytes.of_str(key)
             batch.put(kb.view_of(), vb.view_of())
+            kv_stage_invalidate_entity(mut db, mut batch, entity_id)?
+            let ek = std.bytes.of_str("meta:publish_epoch")
+            let ev = std.bytes.of_str("${epoch + 1}")
+            batch.put(ek.view_of(), ev.view_of())
             db.write_batch(batch) catch { e => fail kv_err("add_scheduled", e) }
         })
     }
@@ -643,14 +1005,41 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
         }
     }
 
-    fn put_live_snapshot(snap_key: str, dep_entities: [str], move snap: LiveSnapshot) fails { KernelError } {
-        let json = std.json.encode(snap)
+    fn current_publish_epoch() -> u64 fails { KernelError } {
+        std.sync.Mutex.with(m, { mut db => kv_read_counter(mut db, "meta:publish_epoch")? })
+    }
+
+    fn put_live_snapshot(snap_key: str, dep_entities: [str], expected_epoch: u64, move snap: LiveSnapshot) fails { KernelError } {
+        let raw = encode_raw_snapshot(snap)
         let sk = std.bytes.of_str("snap:${snap_key}")
-        let sv = std.bytes.of_str(json)
+        let sv = std.bytes.of_str(raw)
         let dep_val = std.bytes.of_str(snap_key)
+        let fwd_lines: Vec<str> = []
+        for i in 0..dep_entities.len() { fwd_lines.push(dep_entities[i].clone()) }
+        let fwd_val = std.bytes.of_str(std.text.join(fwd_lines, "\n"))
+        let fk = std.bytes.of_str("sfwd:${snap_key}")
+
         std.sync.Mutex.with(m, { mut db =>
+            let cur_epoch = kv_read_counter(mut db, "meta:publish_epoch")?
+            if cur_epoch != expected_epoch {
+                return
+            }
             let batch = kv.WriteBatch.new()
+            // Clean any prior reverse deps for this snap_key before writing new set.
+            if (db.get(fk.view_of()) catch { e => fail kv_err("get old sfwd", e) }) is .Some(old_fbs) {
+                let old_s = std.text.from_utf8_slice(old_fbs.view_of()) catch {
+                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 sfwd" },
+                }
+                let old_deps = old_s.split("\n")
+                for j in 0..old_deps.len() {
+                    if !old_deps[j].is_empty() {
+                        let odk = std.bytes.of_str("sdep:${old_deps[j]}|${snap_key}")
+                        batch.delete(odk.view_of())
+                    }
+                }
+            }
             batch.put(sk.view_of(), sv.view_of())
+            batch.put(fk.view_of(), fwd_val.view_of())
             for i in 0..dep_entities.len() {
                 let dk = std.bytes.of_str("sdep:${dep_entities[i]}|${snap_key}")
                 batch.put(dk.view_of(), dep_val.view_of())
@@ -670,36 +1059,64 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                 let s = std.text.from_utf8_slice(bs.view_of()) catch {
                     std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 snapshot" },
                 }
-                let snap = std.json.decode<LiveSnapshot>(s) catch {
-                    std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json snapshot" },
-                }
-                .Some(move snap)
+                .Some(decode_raw_snapshot(s)?)
             },
         }
     }
 
     fn invalidate_entity_snapshots(entity_id: str) fails { KernelError } {
-        let prefix = "sdep:${entity_id}|"
-        let pb = std.bytes.of_str(prefix)
         std.sync.Mutex.with(m, { mut db =>
-            let entries = db.scan_prefix(pb.view_of()) catch { e => fail kv_err("scan snap deps", e) }
-            if !entries.is_empty() {
-                let batch = kv.WriteBatch.new()
-                for i in 0..entries.len() {
-                    if entries.get_view(i) is .Some(ent) {
-                        let snap_key_s = std.text.from_utf8_slice(ent.value.view_of()) catch {
-                            std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 snap_dep" },
-                        }
-                        if !snap_key_s.is_empty() {
-                            let sk = std.bytes.of_str("snap:${snap_key_s}")
-                            batch.delete(sk.view_of())
-                        }
-                        batch.delete(ent.key.view_of())
-                    }
-                }
-                db.write_batch(batch) catch { e => fail kv_err("invalidate snapshots", e) }
-            }
+            let epoch = kv_read_counter(mut db, "meta:publish_epoch")?
+            let batch = kv.WriteBatch.new()
+            kv_stage_invalidate_entity(mut db, mut batch, entity_id)?
+            let ek = std.bytes.of_str("meta:publish_epoch")
+            let ev = std.bytes.of_str("${epoch + 1}")
+            batch.put(ek.view_of(), ev.view_of())
+            db.write_batch(batch) catch { e => fail kv_err("invalidate snapshots", e) }
         })
+    }
+
+    fn get_idempotency(key: str) -> Option<IdempotencyRecord> fails { KernelError } {
+        let kb = std.bytes.of_str("idem:${key}")
+        let raw = std.sync.Mutex.with(m, { mut db =>
+            db.get(kb.view_of()) catch { e => fail kv_err("get_idempotency", e) }
+        })
+        match (raw) {
+            .None => .None,
+            .Some(bs) => {
+                let s = std.text.from_utf8_slice(bs.view_of()) catch {
+                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 idempotency" },
+                }
+                let rec = std.json.decode<IdempotencyRecord>(s) catch {
+                    std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json idempotency" },
+                }
+                .Some(move rec)
+            },
+        }
+    }
+
+    fn put_chain_json(chain_key: str, json: str) fails { KernelError } {
+        let kb = std.bytes.of_str("chain:${chain_key}")
+        let vb = std.bytes.of_str(json)
+        std.sync.Mutex.with(m, { mut db =>
+            db.put(kb.view_of(), vb.view_of()) catch { e => fail kv_err("put_chain_json", e) }
+        })
+    }
+
+    fn get_chain_json(chain_key: str) -> Option<str> fails { KernelError } {
+        let kb = std.bytes.of_str("chain:${chain_key}")
+        let raw = std.sync.Mutex.with(m, { mut db =>
+            db.get(kb.view_of()) catch { e => fail kv_err("get_chain_json", e) }
+        })
+        match (raw) {
+            .None => .None,
+            .Some(bs) => {
+                let s = std.text.from_utf8_slice(bs.view_of()) catch {
+                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 chain" },
+                }
+                .Some(move s)
+            },
+        }
     }
 
     fn put_fast_doc(entity_id: str, scope_key: str, move fields: Map<str, Val>) fails { KernelError } {
@@ -733,7 +1150,7 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
     }
 
     fn append_ledger(move entry: LedgerEntry) -> u64 fails { KernelError } {
-        let entity_id = entry.entity_id.clone()
+        let eid = entry.entity_id.clone()
         std.sync.Mutex.with(m, { mut db =>
             let seq = kv_read_counter(mut db, "meta:next_ledger")?
             let stored = LedgerEntry {
@@ -749,9 +1166,10 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             let ck = std.bytes.of_str("meta:next_ledger")
             let cv = std.bytes.of_str("${seq + 1}")
             batch.put(ck.view_of(), cv.view_of())
-            let lk = std.bytes.of_str("ledger:${entity_id}|${pad_seq(seq)}")
-            let lv = std.bytes.of_str(json)
-            batch.put(lk.view_of(), lv.view_of())
+            let key = "ledger:${eid}|${pad_seq(seq)}"
+            let kb = std.bytes.of_str(key)
+            let vb = std.bytes.of_str(json)
+            batch.put(kb.view_of(), vb.view_of())
             db.write_batch(batch) catch { e => fail kv_err("append_ledger", e) }
             seq
         })

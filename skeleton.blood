@@ -11,6 +11,23 @@ pub struct JsonSkeleton {
     pub refs: Vec<str>,
 }
 
+/// Result of `render_entity_stitched`: stitched UTF-8 JSON bytes, CDN tags, cacheability,
+/// exact `valid_until` transition boundary, and whether it was served from `Storage` cache.
+pub struct RenderedResult {
+    pub bytes: Vec<u8>,
+    pub cache_tags: Vec<str>,
+    pub cacheable: bool,
+    pub valid_until: Option<u64>,
+    pub hit_cache: bool,
+}
+
+priv const MAX_SKELETON_DEPTH: u64 = 4
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// RFC 8259 compliant JSON string escaping covering quotes, backslashes, and ALL `0x00..0x1F` control bytes.
 priv fn push_json_escaped_str(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
     let bs = std.bytes.of_str(s)
@@ -26,6 +43,14 @@ priv fn push_json_escaped_str(mut out: std.bytes.Bytes, s: str) {
             out.push_bytes(b"\\r")
         } else if ch == '\t' {
             out.push_bytes(b"\\t")
+        } else if ch == 8u8 {
+            out.push_bytes(b"\\b")
+        } else if ch == 12u8 {
+            out.push_bytes(b"\\f")
+        } else if ch < 32u8 {
+            out.push_bytes(b"\\u00")
+            out.push_byte(hex_nibble(ch / 16u8))
+            out.push_byte(hex_nibble(ch % 16u8))
         } else {
             out.push_byte(ch)
         }
@@ -37,15 +62,20 @@ priv fn push_scalar_val_json(mut out: std.bytes.Bytes, v: Val) {
     match (v) {
         Val.Text(s) => push_json_escaped_str(mut out, s),
         Val.Int(n) => out.push_i64(n),
-        Val.Money(d) => out.push_str(d.to_str()),
+        // Quote Money as JSON string (consistent with `ValDto`) so JS clients never lose Decimal precision!
+        Val.Money(d) => push_json_escaped_str(mut out, d.to_str()),
         Val.Bool(b) => if b { out.push_bytes(b"true") } else { out.push_bytes(b"false") },
-        Val.Ref(id) => push_json_escaped_str(mut out, id),
+        Val.Ref(id) => {
+            out.push_bytes(b"{\"$ref\":")
+            push_json_escaped_str(mut out, id)
+            out.push_byte('}')
+        },
         Val.Tombstone => out.push_bytes(b"null"),
     }
 }
 
-/// Serializes `ent` into pre-baked UTF-8 JSON bytes once, cutting the byte stream
-/// wherever a `Val.Ref(target_id)` appears so delivery can stitch referenced payloads in O(bytes).
+/// Serializes `ent` into pre-baked UTF-8 JSON bytes once, skipping `Val.Tombstone` fields and
+/// cutting the byte stream wherever a `Val.Ref(target_id)` appears so delivery can stitch referenced payloads in O(bytes).
 pub fn materialize_skeleton(ent: ResolvedEntity) -> JsonSkeleton {
     let parts: Vec<Vec<u8>> = []
     let refs: Vec<str> = []
@@ -56,12 +86,17 @@ pub fn materialize_skeleton(ent: ResolvedEntity) -> JsonSkeleton {
     cur.push_bytes(b",\"fields\":{")
 
     let ks = sorted_keys(ent.fields)
+    let written: u64 = 0
     for i in 0..ks.len() {
         let f = ks[i]
         if ent.fields.lookup(f) is .Some(v) {
-            if i > 0 {
+            if v == Val.Tombstone {
+                continue
+            }
+            if written > 0 {
                 cur.push_byte(',')
             }
+            written += 1
             push_json_escaped_str(mut cur, f)
             cur.push_byte(':')
             match (v) {
@@ -119,35 +154,150 @@ pub fn stitch_skeleton(
     }
 }
 
-/// Resolves an entity and stitches all its direct `Val.Ref` slots via `JsonSkeleton`
-/// under one shared `ReadContext`, returning `(stitched_json_bytes, cache_tags, cacheable)`.
+priv fn make_ref_stub_bytes(target_id: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_bytes(b"{\"$ref\":")
+    push_json_escaped_str(mut out, target_id)
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn stitch_recursive(
+    entity_id: str,
+    ctx: ReadContext,
+    depth: u64,
+    mut visiting: Set<str>,
+    mut dep_entities: Vec<str>,
+    mut seen_deps: Set<str>,
+    mut cache_tags: Vec<str>,
+) -> Option<Vec<u8>> needs { Storage } fails { KernelError } {
+    if !seen_deps.contains(entity_id) {
+        let _ = seen_deps.insert(entity_id.clone())
+        dep_entities.push(entity_id.clone())
+        cache_tags.push("entity:${entity_id}")
+    }
+
+    let ent = resolve_entity(entity_id, ctx)?
+    if ent.active_revs.is_empty() {
+        return .None
+    }
+
+    let skel = materialize_skeleton(ent)
+    if skel.refs.is_empty() {
+        return .Some(skel.parts[0].clone())
+    }
+
+    let _ = visiting.insert(entity_id.clone())
+    let blobs: Map<str, Vec<u8>> = Map.new()
+    for i in 0..skel.refs.len() {
+        let rid = skel.refs[i]
+        if blobs.contains(rid) { continue }
+        if visiting.contains(rid) || depth >= MAX_SKELETON_DEPTH {
+            // Bounded depth / cycle guard: emit structured `{"$ref":"..."}` instead of null or infinite loop!
+            blobs.insert(rid.clone(), make_ref_stub_bytes(rid))
+        } else if stitch_recursive(
+            rid,
+            ctx,
+            depth + 1,
+            mut visiting,
+            mut dep_entities,
+            mut seen_deps,
+            mut cache_tags,
+        )? is .Some(child_bytes) {
+            blobs.insert(rid.clone(), move child_bytes)
+        }
+    }
+    let _ = visiting.remove(entity_id)
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    stitch_skeleton(skel, blobs, mut out)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn skel_snapshot_key(root_id: str, scopes: Vec<str>) -> str {
+    let sc = std.text.join(scopes, ",")
+    "skel|${root_id}|${sc}"
+}
+
+/// Resolves an entity and stitches its `Val.Ref` graph (bounded depth <= 4 + cycle guard) via `JsonSkeleton`
+/// under one shared `ReadContext`, using `Storage` materialized snapshot caching for cacheable live reads!
 pub fn render_entity_stitched(
     root_id: str,
     ctx: ReadContext,
-) -> (Vec<u8>, Vec<str>, bool) needs { Storage } fails { KernelError } {
-    let root = resolve_entity(root_id, ctx)?
-    if root.active_revs.is_empty() {
-        fail KernelError.NotFound { what: "entity '${root_id}'" }
-    }
-    let skel = materialize_skeleton(root)
-    let blobs: Map<str, Vec<u8>> = Map.new()
-    let tags: Vec<str> = ["entity:${root_id}"]
-    let seen: Set<str> = Set.new()
-    let _ = seen.insert(root_id.clone())
+) -> RenderedResult needs { Storage } fails { KernelError } {
+    let cacheable = !ReadContext.is_preview(ctx)
+    let snap_key = skel_snapshot_key(root_id, ctx.scope_chain)
 
-    for i in 0..skel.refs.len() {
-        let rid = skel.refs[i]
-        if !seen.contains(rid) {
-            let _ = seen.insert(rid.clone())
-            let child = resolve_entity(rid, ctx)?
-            tags.push("entity:${rid}")
-            if !child.active_revs.is_empty() {
-                blobs.insert(rid.clone(), materialize_leaf_bytes(child))
+    if cacheable {
+        if Storage.get_live_snapshot(snap_key)? is .Some(snap) {
+            let fresh = match (snap.valid_until) {
+                .Some(vu) => ctx.now < vu,
+                .None => true,
+            }
+            if fresh {
+                let raw_tags = snap.cache_tags_csv.split(",")
+                let tags: Vec<str> = []
+                for i in 0..raw_tags.len() {
+                    if !raw_tags[i].is_empty() { tags.push(raw_tags[i].clone()) }
+                }
+                let bs = std.bytes.of_str(snap.json_body)
+                return RenderedResult {
+                    bytes: move bs,
+                    cache_tags: move tags,
+                    cacheable: true,
+                    valid_until: snap.valid_until,
+                    hit_cache: true,
+                }
             }
         }
     }
 
-    let out = std.bytes.Bytes.with_capacity(512)
-    stitch_skeleton(skel, blobs, mut out)
-    (std.bytes.Bytes.into_vec(move out), move tags, !ReadContext.is_preview(ctx))
+    let read_epoch = if cacheable { Storage.current_publish_epoch()? } else { 0 }
+    let visiting: Set<str> = Set.new()
+    let dep_entities: Vec<str> = []
+    let seen_deps: Set<str> = Set.new()
+    let cache_tags: Vec<str> = []
+
+    let .Some(bytes) = stitch_recursive(
+        root_id,
+        ctx,
+        0,
+        mut visiting,
+        mut dep_entities,
+        mut seen_deps,
+        mut cache_tags,
+    )? else {
+        fail KernelError.NotFound { what: "entity '${root_id}'" }
+    }
+
+    let valid_until: Option<u64> = if cacheable {
+        next_scheduled_transition(dep_entities.view_of(), ctx.scope_chain.view_of(), ctx.now)?
+    } else {
+        .None
+    }
+
+    if cacheable {
+        let json_body = std.text.from_utf8_slice(bytes.view_of()) catch {
+            std.Malformed { .. } => fail KernelError.StorageError { detail: "non-utf8 skeleton output" },
+        }
+        let tags_csv = std.text.join(cache_tags, ",")
+        Storage.put_live_snapshot(
+            snap_key,
+            dep_entities.view_of(),
+            read_epoch,
+            LiveSnapshot {
+                json_body: move json_body,
+                cache_tags_csv: move tags_csv,
+                valid_until,
+            },
+        )?
+    }
+
+    RenderedResult {
+        bytes,
+        cache_tags,
+        cacheable,
+        valid_until,
+        hit_cache: false,
+    }
 }

@@ -39,16 +39,7 @@ priv fn conflict_fields(cs: [FieldConflict]) -> Set<str> {
 }
 
 priv fn map_eq(a: Map<str, Val>, b: Map<str, Val>) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    let ks = a.keys_view()
-    for i in 0..ks.len() {
-        if a.lookup(ks[i]) != b.lookup(ks[i]) {
-            return false
-        }
-    }
-    true
+    canonical_map_hash(a) == canonical_map_hash(b)
 }
 
 priv fn check_merge3_laws_inner(mut t: std.Tape) -> bool fails { KernelError } {
@@ -240,6 +231,134 @@ test "Chaos SimFs: randomized disk faults + power-loss crashes preserve every ac
                 let res = resolve_entity("doc:chaos", ReadContext.live(500, ["global"]))?
                 assert res.fields.lookup("title") == .Some(Val.Text(acked_title.clone()))
             }
+        }
+    }
+}
+
+test "Storage.Kv + SimFs crash chaos: atomic commit_batch (create+update+delete+idempotency+invalidation)" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db_dir = "/chaos_commit_batch"
+        let saved_rev_ids: Vec<u64> = []
+        let saved_plan_hash = ""
+
+        // Phase 1: Seed offers + warm materialized LiveSnapshot + apply batch atomically in Storage.Kv!
+        provide { Storage.Kv(db_dir) } {
+            let o1: Map<str, Val> = Map.new()
+            o1.insert("name", Val.Text("Love 24"))
+            o1.insert("price", Val.Money(decimal.Decimal.parse("100.00") catch { std.Malformed { .. } | std.Overflow { .. } => decimal.Decimal.ZERO }))
+            let r1 = commit_rev("offer:love-24", "PL", .None, move o1, "seed", 100, "init")?
+            publish_live("offer:love-24", "PL", r1, Role.Editor)?
+
+            let o2: Map<str, Val> = Map.new()
+            o2.insert("name", Val.Text("Old Offer"))
+            let r2 = commit_rev("offer:old", "PL", .None, move o2, "seed", 100, "init")?
+            publish_live("offer:old", "PL", r2, Role.Editor)?
+
+            // Warm snapshot before batch commit.
+            let snap_before = resolve_graph_json("offer:love-24", [], ReadContext.live(500, ["PL"]))?
+            assert !snap_before.hit_materialized
+            assert snap_before.json_body.contains("100.00")
+            let snap_hit = resolve_graph_json("offer:love-24", [], ReadContext.live(500, ["PL"]))?
+            assert snap_hit.hit_materialized
+
+            // Plan & apply create + update + delete in ONE atomic commit_batch!
+            let dict = default_offer_batch_dictionary()
+            let script = "Zmiana: KV-ATOMIC-1\nlove-24\n  cena: 89,99\n+love-new\n  nazwa: Nowa\n  cena: 59,99\n-old\n"
+            let prog = parse_script_batch(script, dict)
+            let plan = plan_batch_program(prog, BatchContext.simple("PL", "offer", 600, "ops"))?
+            assert plan.dto.ok
+            saved_plan_hash = plan.dto.plan_hash.clone()
+
+            let runner = CommandRunner.new()
+            let res = apply_batch_plan(plan, BatchApplyRequest {
+                idempotency_key: "kv-idem-1",
+                expected_plan_hash: .Some(plan.dto.plan_hash.clone()),
+                author: "ops",
+                now: 600,
+                require_zero_approvals: true,
+            }, mut runner)?
+            assert !res.replayed
+            assert res.applied_count == 3
+            saved_rev_ids = res.rev_ids.clone()
+        }
+
+        // Phase 2: Sudden simulated power-loss crash!
+        std.sim.Disk.crash(4242)
+
+        // Phase 3: Reopen Storage.Kv and verify:
+        // - updated love-24 has 89.99 AND old materialized snapshot was invalidated (MISS -> fresh 89.99)
+        // - created love-new exists
+        // - deleted offer:old is gone (`get_ref == None` and omitted from `list_ref_keys`)
+        // - durable IdempotencyRecord survived crash and replays identical `rev_ids`!
+        provide { Storage.Kv(db_dir) } {
+            let fresh = resolve_graph_json("offer:love-24", [], ReadContext.live(700, ["PL"]))?
+            assert !fresh.hit_materialized
+            assert fresh.json_body.contains("89.99")
+
+            let new_ent = resolve_entity("offer:love-new", ReadContext.live(700, ["PL"]))?
+            assert new_ent.fields.lookup("name") == .Some(Val.Text("Nowa"))
+
+            assert get_ref("live", "offer:old", "PL")?.is_none()
+            let keys = Storage.list_ref_keys("live|offer:")?
+            assert !keys.contains("live|offer:old|PL")
+            assert keys.contains("live|offer:love-24|PL")
+            assert keys.contains("live|offer:love-new|PL")
+
+            // Durable replay after cold restart!
+            let rec_opt = Storage.get_idempotency("kv-idem-1")?
+            assert rec_opt is .Some(rec) && rec.request_hash == saved_plan_hash && rec.audit_label == "batch.apply"
+            if rec_opt is .Some(rec) {
+                let decoded = std.json.decode<BatchApplyResultDto>(rec.result_json) catch {
+                    std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad json" },
+                }
+                assert decoded.rev_ids == saved_rev_ids
+            }
+        }
+    }
+}
+
+test "Storage security & integrity: delimiter validation, valid_until expiry, Attestation fail-closed, post-schedule revoke" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/sec_kv_db") } {
+            // 1. Delimiter injection (`|`, `,`, `\n`) rejected by validate_ident!
+            let p0: Map<str, Val> = Map.new()
+            p0.insert("title", Val.Text("ok"))
+            assert (try commit_rev("bad|id", "PL", .None, p0.clone(), "a", 1, "n")) is .Err(KernelError.ChainRejected { .. })
+            assert (try commit_rev("good:id", "PL,EU", .None, p0.clone(), "a", 1, "n")) is .Err(KernelError.ChainRejected { .. })
+            assert (try commit_rev("good:id", "PL\nX", .None, p0.clone(), "a", 1, "n")) is .Err(KernelError.ChainRejected { .. })
+
+            // 2. Corrupt AttestationDto kind fails closed with StorageError (never silently defaults to Approve!).
+            let bad_dto = AttestationDto { rev_id: 1, actor: "rev", at: 10, kind: "corrupt_kind", reason: .None }
+            assert (try Attestation.from_dto(bad_dto)) is .Err(KernelError.StorageError { .. })
+
+            // 3. Scheduled release valid_until bounds LiveSnapshot freshness AND post-schedule revoke blocks due release!
+            set_policy("offer:sched", ApprovalPolicy.strict(1, 0))?
+            let base_p: Map<str, Val> = Map.new()
+            base_p.insert("title", Val.Text("v1"))
+            let r1 = commit_rev("offer:sched", "PL", .None, move base_p, "ed", 100, "v1")?
+            approve_rev(r1, "rev1", Role.Reviewer, 101)?
+            publish_live("offer:sched", "PL", r1, Role.Editor)?
+
+            let fut_p: Map<str, Val> = Map.new()
+            fut_p.insert("title", Val.Text("v2 scheduled"))
+            let r2 = commit_rev("offer:sched", "PL", .Some(r1), move fut_p, "ed", 110, "v2")?
+            approve_rev(r2, "rev1", Role.Reviewer, 111)?
+            schedule_release("rel-2", "offer:sched", "PL", r2, 2000, .None, Role.Editor)?
+
+            // Read at t=1500 warms snapshot with valid_until=Some(2000)!
+            let g1500 = resolve_graph_json("offer:sched", [], ReadContext.live(1500, ["PL"]))?
+            assert g1500.valid_until == .Some(2000)
+            assert g1500.json_body.contains("\"v1\"")
+            // Read at t=2001 bypasses expired snapshot and sees v2!
+            let g2001 = resolve_graph_json("offer:sched", [], ReadContext.live(2001, ["PL"]))?
+            assert !g2001.hit_materialized
+            assert g2001.json_body.contains("v2 scheduled")
+
+            // Revoke r2 AFTER scheduling -> live read at t=2001 MUST immediately drop back to v1!
+            revoke_rev(r2, "rev1", Role.Reviewer, 2002, "recalled")?
+            let g_after_rev = resolve_graph_json("offer:sched", [], ReadContext.live(2005, ["PL"]))?
+            assert g_after_rev.json_body.contains("\"v1\"")
+            assert !g_after_rev.json_body.contains("v2 scheduled")
         }
     }
 }

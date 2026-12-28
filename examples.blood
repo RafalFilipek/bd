@@ -557,12 +557,16 @@ pub fn example_07_release_chain_and_rules() -> str fails { KernelError } {
     // 7. Post-entry revoke of `r_may` at t=1300 rolls back price to 100.00 while preserving hotfix `promo_note` (`K2-4`, `K3-3`)!
     let rev_out = ch.revoke(1300, "r_may")?
     let rolled_ok = rev_out is RevokeOutcome.RolledBack { .. }
+    let persisted_ok = provide { Storage.Memory } {
+        save_chain(ch, "PL")?
+        load_chain("offer:main", "PL")?.is_some()
+    }
 
     let out = "=== Example 07: ReleaseChain, ApprovalRules, PreviewToken & K2-1..K3-3 ===\n"
     out.push("PreviewToken (r_may): ${prev_may.token} (missing roles: cfo)\n")
     out.push("resolve_armed(1200):  price=${price_1200}, badge=${badge_1200}, hotfix_note=${note_1200}, next_transition=${next_tr}\n")
     out.push("Conflict on r_jun detected (${cinfo.conflicts.len()} field) & resolved with seen_pred + re-approved\n")
-    out.push("Post-entry revoke(r_may) surgical rollback: ${rolled_ok} (CommandRunner audit=${runner.audit_log.len()})\n")
+    out.push("Post-entry revoke(r_may) surgical rollback: ${rolled_ok}, persisted=${persisted_ok} (CommandRunner audit=${runner.audit_log.len()})\n")
     out
 }
 
@@ -584,11 +588,11 @@ pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malf
         let stitched_bytes = std.bytes.Bytes.into_vec(move stitched_buf)
         let stitched_direct = std.text.from_utf8_slice(stitched_bytes.view_of())?
 
-        // HTTP GET /v1/rendered/{id} (live + future as_of=2500).
-        let r_live = http.call(http.Method.Get, "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&now=1500")
+        // HTTP GET /v1/rendered/{id} (live + future as_of=2500, server-authoritative clock).
+        let r_live = http.call(http.Method.Get, "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL")
         let r_may = http.call(
             http.Method.Get,
-            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&now=1500&as_of=2500",
+            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&as_of=2500",
             "X-Role: Editor\r\n",
             "",
         )
@@ -654,10 +658,27 @@ pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malform
         )
         let sc_json = ex_body_str(r_sc)?
 
+        // 3. Direct embedded (CLI/worker) plan + atomic `apply_batch_plan`.
+        let dict = default_offer_batch_dictionary()
+        let direct_src = "Zmiana: ZGL-1026 Embedded CLI\nlove-36\n  wyróżnienie: Bestseller\n"
+        let direct_prog = parse_script_batch(direct_src, dict)
+        let direct_ctx = BatchContext.simple("PL", "offer", 1500, "cli_worker")
+        let direct_plan = plan_batch_program(direct_prog, direct_ctx)?
+        let runner = CommandRunner.new()
+        let direct_req = BatchApplyRequest {
+            idempotency_key: "ZGL-1026",
+            expected_plan_hash: .None,
+            author: "cli_worker",
+            now: 1500,
+            require_zero_approvals: true,
+        }
+        let direct_res = apply_batch_plan(direct_plan, direct_req, mut runner)?
+
         let out = "=== Example 09: Headless Batch / ImpEx (TSV + Power-User Script + HTTP) ===\n"
         out.push("POST /v1/batch/plan  (TSV, status=${r_plan.status}):   ${plan_json.len()} B JSON diff\n")
         out.push("POST /v1/batch/apply (TSV, status=${r_apply.status}):  ${apply_json}\n")
         out.push("POST /v1/batch/apply (Script, status=${r_sc.status}): ${sc_json}\n")
+        out.push("Embedded apply_batch_plan (CLI): applied=${direct_res.applied_count}, revs=${direct_res.rev_ids.len()}\n")
         out
     }
 }

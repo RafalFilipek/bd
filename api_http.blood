@@ -6,6 +6,33 @@ priv const ROUTE_POST_MGET: u32 = 3
 priv const ROUTE_GET_RENDERED: u32 = 4
 priv const ROUTE_POST_BATCH_PLAN: u32 = 5
 priv const ROUTE_POST_BATCH_APPLY: u32 = 6
+priv const ROUTE_GET_CHAIN_ARMED: u32 = 7
+
+/// Server-side DoS resource caps on HTTP inputs.
+priv const MAX_MGET_IDS: u64 = 500
+priv const MAX_SCOPES: u64 = 16
+priv const MAX_INCLUDES: u64 = 64
+priv const MAX_OVERLAYS: u64 = 16
+priv const MAX_PINS: u64 = 64
+priv const MAX_BATCH_BYTES: u64 = 524_288
+
+/// Default authoritative server clock used by deterministic tests (`CmsApi`).
+/// Clients can NEVER override `now` via query params or JSON body (prevents RBAC bypass & cache poisoning).
+priv const DEFAULT_SERVER_NOW: u64 = 1500
+
+@derive(std.Json)
+pub struct ArmedChainResponseDto {
+    pub element_id: str,
+    pub scope_key: str,
+    pub state: str,
+    pub fields: Vec<PatchEntryDto>,
+    @std.Json(omit_empty: true)
+    pub withdrawal_kind: Option<str>,
+    @std.Json(omit_empty: true)
+    pub redirect_hint: Option<str>,
+    @std.Json(omit_empty: true)
+    pub next_transition: Option<u64>,
+}
 
 priv fn parse_csv(raw: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -51,7 +78,6 @@ priv fn parse_pins_csv(raw: str) -> Map<str, u64> fails { std.Malformed, std.Ove
     let items = parse_csv(raw)
     for i in 0..items.len() {
         let item = items[i]
-        // Find the last ':' in item.
         let last_colon: Option<u64> = .None
         for pos in 0..item.len() {
             if item.byte(pos) == ':' {
@@ -74,12 +100,23 @@ priv fn parse_pins_csv(raw: str) -> Map<str, u64> fails { std.Malformed, std.Ove
     out
 }
 
-priv fn cache_control_header(cacheable: bool) -> str {
-    if cacheable {
-        "public, max-age=60, stale-while-revalidate=300"
-    } else {
-        "private, no-store"
+/// Computes dynamic CDN `Cache-Control` bounded by exact `valid_until - server_now` (`K3-1`).
+priv fn cache_control_header(cacheable: bool, server_now: u64, valid_until: Option<u64>) -> str {
+    if !cacheable {
+        return "private, no-store"
     }
+    let max_age: u64 = match (valid_until) {
+        .Some(vu) => {
+            if vu <= server_now {
+                0
+            } else {
+                let rem = vu - server_now
+                if rem < 60 { rem } else { 60 }
+            }
+        },
+        .None => 60,
+    }
+    "public, max-age=${max_age}, stale-while-revalidate=300"
 }
 
 priv fn kernel_error_response(err: KernelError) -> http.Response {
@@ -121,12 +158,59 @@ priv fn kernel_error_response(err: KernelError) -> http.Response {
             http.Response.json(409, ApiErrorDto { error: "restore_needs_approval", message: reason.clone() }),
         KernelError.ChainRejected { reason } =>
             http.Response.json(400, ApiErrorDto { error: "chain_rejected", message: reason.clone() }),
-        KernelError.StorageError { detail } =>
-            http.Response.json(500, ApiErrorDto { error: "storage_error", message: detail.clone() }),
+        // Redact internal filesystem/kv details in HTTP 500 responses.
+        KernelError.StorageError { .. } =>
+            http.Response.json(500, ApiErrorDto { error: "storage_error", message: "internal storage error" }),
     }
 }
 
-priv fn handle_get_entity(req: http.Request) -> http.Response needs { Storage } {
+/// Unified HTTP offer governance: SchemaRegistry + ContentValidators + ApprovalRules
+/// enforced consistently on BOTH `/v1/batch/plan` and `/v1/batch/apply`.
+priv fn default_http_offer_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "offer",
+        id_prefix: "offer:",
+        mode: CollectionMode.Versioned,
+        strict_fields: false,
+        fields: [
+            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "hero", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "notice", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "base_price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "price:*.amount", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "contract_months", field_type: FieldType.Int { min: 0, max: 120 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "tv", field_type: FieldType.Bool, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "order", field_type: FieldType.Int { min: 0, max: 10_000_000 }, required: false, allow_tombstone: true },
+        ],
+    })
+    reg
+}
+
+priv fn default_http_offer_validators() -> Vec<ContentValidator> {
+    [
+        ContentValidator.NonNegativeMoney { field: "price" },
+        ContentValidator.NonNegativeMoney { field: "base_price" },
+        ContentValidator.PriceAtMost { promo_field: "price", base_field: "base_price" },
+        ContentValidator.IntRange { field: "contract_months", min: 0, max: 120 },
+    ]
+}
+
+priv fn default_http_offer_rules() -> Vec<ApprovalRule> {
+    [
+        ApprovalRule {
+            id: "http_pricing_drop_30",
+            version: 1,
+            actions: ["publish", "delete"],
+            selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["price"] },
+            condition: .Some(RuleCondition.PctChange { path: "price", min_pct: 30, direction: PctDirection.Down }),
+            role: "pricing",
+        },
+    ]
+}
+
+priv fn handle_get_entity(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -146,20 +230,23 @@ priv fn handle_get_entity(req: http.Request) -> http.Response needs { Storage } 
         .None => [],
     }
 
-    let now_ts: u64 = match (q.lookup("now")) {
-        .Some(s) => std.num.parse_u64(s) catch {
-            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'now' timestamp" }),
-            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'now' timestamp overflow" }),
-        },
-        .None => 1500,
+    if scope_chain.is_empty() || scope_chain.len() > MAX_SCOPES {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "scope count must be 1..${MAX_SCOPES}" })
+    }
+    if includes.len() > MAX_INCLUDES {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "include count exceeds ${MAX_INCLUDES}" })
+    }
+    if overlays.len() > MAX_OVERLAYS {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "overlay count exceeds ${MAX_OVERLAYS}" })
     }
 
+    // Never trust client-supplied `?now=` — always use authoritative `server_now`!
     let as_of_ts: u64 = match (q.lookup("as_of")) {
         .Some(s) => std.num.parse_u64(s) catch {
             std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'as_of' timestamp" }),
             std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'as_of' timestamp overflow" }),
         },
-        .None => now_ts,
+        .None => server_now,
     }
 
     let pins: Map<str, u64> = match (q.lookup("pin")) {
@@ -169,13 +256,16 @@ priv fn handle_get_entity(req: http.Request) -> http.Response needs { Storage } 
         },
         .None => Map.new(),
     }
+    if pins.len() > MAX_PINS {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "pin count exceeds ${MAX_PINS}" })
+    }
 
     let role = match (req.header("X-Role")) {
         .Some(r) => Role.parse(r),
         .None => Role.Viewer,
     }
 
-    let ctx = ReadContext.live(now_ts, move scope_chain)
+    let ctx = ReadContext.live(server_now, move scope_chain)
     ctx.as_of = as_of_ts
     ctx.overlays = move overlays
     ctx.pins = move pins
@@ -185,7 +275,7 @@ priv fn handle_get_entity(req: http.Request) -> http.Response needs { Storage } 
         err => return kernel_error_response(err),
     }
 
-    let cc = cache_control_header(res.cacheable)
+    let cc = cache_control_header(res.cacheable, server_now, res.valid_until)
     let x_cache = if res.hit_materialized { "HIT" } else { "MISS" }
     http.Response.text(200, move res.json_body)
         .with_content_type("application/json; charset=utf-8")
@@ -194,7 +284,10 @@ priv fn handle_get_entity(req: http.Request) -> http.Response needs { Storage } 
         .with_added_header("X-Materialized-Cache", x_cache)
 }
 
-priv fn handle_post_mget(req: http.Request) -> http.Response needs { Storage } {
+priv fn handle_post_mget(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
+    if req.body_bytes().len() > MAX_BATCH_BYTES {
+        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_BATCH_BYTES} bytes" })
+    }
     let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_body", message: "request body is not valid UTF-8" }),
     }
@@ -202,12 +295,22 @@ priv fn handle_post_mget(req: http.Request) -> http.Response needs { Storage } {
         std.json.Bad { .. } => return http.Response.json(422, ApiErrorDto { error: "bad_json", message: "invalid MgetRequestDto JSON" }),
     }
 
-    let now_ts = payload.now ?? 1500
-    let as_of_ts = payload.as_of ?? now_ts
+    if payload.ids.len() > MAX_MGET_IDS {
+        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "ids count exceeds ${MAX_MGET_IDS}" })
+    }
     let scope_chain: Vec<str> = if payload.scope.is_empty() { ["global"] } else { payload.scope.clone() }
+    if scope_chain.len() > MAX_SCOPES {
+        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "scope count exceeds ${MAX_SCOPES}" })
+    }
     let overlays = payload.overlays ?? []
+    if overlays.len() > MAX_OVERLAYS {
+        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "overlay count exceeds ${MAX_OVERLAYS}" })
+    }
     let pins: Map<str, u64> = Map.new()
     if payload.pins is .Some(ps) {
+        if ps.len() > MAX_PINS {
+            return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "pin count exceeds ${MAX_PINS}" })
+        }
         for i in 0..ps.len() {
             if ps.get_view(i) is .Some(p) {
                 pins.insert(p.entity_id.clone(), p.rev_id)
@@ -215,13 +318,15 @@ priv fn handle_post_mget(req: http.Request) -> http.Response needs { Storage } {
         }
     }
 
+    // Never trust client `payload.now` — always use authoritative `server_now`!
+    let as_of_ts = payload.as_of ?? server_now
     let role = match (req.header("X-Role")) {
         .Some(r) => Role.parse(r),
         .None => Role.Viewer,
     }
 
     let ctx = ReadContext {
-        now: now_ts,
+        now: server_now,
         as_of: as_of_ts,
         scope_chain,
         overlays,
@@ -234,14 +339,14 @@ priv fn handle_post_mget(req: http.Request) -> http.Response needs { Storage } {
     }
 
     let tags_header = std.text.join(res.cache_tags, ",")
-    let cc = cache_control_header(res.cacheable)
     let dto = MgetResponse.to_dto(res)
+    // HTTP POST responses must NEVER emit `Cache-Control: public`.
     http.Response.json(200, dto)
-        .with_added_header("Cache-Control", cc)
+        .with_added_header("Cache-Control", "private, no-store")
         .with_added_header("Cache-Tag", tags_header)
 }
 
-priv fn handle_get_rendered(req: http.Request) -> http.Response needs { Storage } {
+priv fn handle_get_rendered(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -255,46 +360,143 @@ priv fn handle_get_rendered(req: http.Request) -> http.Response needs { Storage 
         .Some(s) => parse_csv(s),
         .None => [],
     }
-    let now_ts: u64 = match (q.lookup("now")) {
-        .Some(s) => std.num.parse_u64(s) catch {
-            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'now'" }),
-            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'now' overflow" }),
-        },
-        .None => 1500,
+    if scope_chain.is_empty() || scope_chain.len() > MAX_SCOPES {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "scope count must be 1..${MAX_SCOPES}" })
     }
+    if overlays.len() > MAX_OVERLAYS {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "overlay count exceeds ${MAX_OVERLAYS}" })
+    }
+
     let as_of_ts: u64 = match (q.lookup("as_of")) {
         .Some(s) => std.num.parse_u64(s) catch {
             std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'as_of'" }),
             std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'as_of' overflow" }),
         },
-        .None => now_ts,
+        .None => server_now,
     }
+    let pins: Map<str, u64> = match (q.lookup("pin")) {
+        .Some(s) => parse_pins_csv(s) catch {
+            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'pin' format (use entity:rev)" }),
+            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'pin' revision overflow" }),
+        },
+        .None => Map.new(),
+    }
+    if pins.len() > MAX_PINS {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "pin count exceeds ${MAX_PINS}" })
+    }
+
     let role = match (req.header("X-Role")) {
         .Some(r) => Role.parse(r),
         .None => Role.Viewer,
     }
 
-    let ctx = ReadContext.live(now_ts, move scope_chain)
+    let ctx = ReadContext.live(server_now, move scope_chain)
     ctx.as_of = as_of_ts
     ctx.overlays = move overlays
+    ctx.pins = move pins
     ctx.actor_role = role
 
-    let (bytes, tags, cacheable) = render_entity_stitched(entity_id, ctx) catch {
+    let res = render_entity_stitched(entity_id, ctx) catch {
         err => return kernel_error_response(err),
     }
-    let cc = cache_control_header(cacheable)
-    let tags_csv = std.text.join(tags, ",")
-    http.Response.bytes(200, move bytes)
+    let cc = cache_control_header(res.cacheable, server_now, res.valid_until)
+    let tags_csv = std.text.join(res.cache_tags, ",")
+    let x_cache = if res.hit_cache { "HIT" } else { "MISS" }
+    http.Response.bytes(200, move res.bytes)
         .with_content_type("application/json; charset=utf-8")
         .with_added_header("Cache-Control", cc)
         .with_added_header("Cache-Tag", tags_csv)
+        .with_added_header("X-Materialized-Cache", x_cache)
 }
 
-priv fn new_cmd_runner_mutex() -> std.sync.Mutex<CommandRunner> {
-    std.sync.Mutex.new(CommandRunner.new())
+priv fn handle_get_chain_armed(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
+    let element_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing element id" }),
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "PL"
+    let as_of_ts: u64 = match (q.lookup("as_of")) {
+        .Some(s) => std.num.parse_u64(s) catch {
+            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'as_of'" }),
+            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'as_of' overflow" }),
+        },
+        .None => server_now,
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    let is_preview = as_of_ts != server_now
+    if is_preview && !role.can_preview() {
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "preview requires Editor or higher role" })
+    }
+
+    let chain_opt = load_chain(element_id, scope_key) catch {
+        err => return kernel_error_response(err),
+    }
+    let .Some(ch) = chain_opt else {
+        return http.Response.json(404, ApiErrorDto { error: "not_found", message: "release chain '${element_id}' not found" })
+    }
+    let armed = ch.resolve_armed(as_of_ts)
+    let dto = match (armed.state) {
+        ArmedState.Empty => ArmedChainResponseDto {
+            element_id: element_id.clone(),
+            scope_key: scope_key.clone(),
+            state: "empty",
+            fields: [],
+            withdrawal_kind: .None,
+            redirect_hint: .None,
+            next_transition: armed.next_transition,
+        },
+        ArmedState.Visible(m) => {
+            let entries: Vec<PatchEntryDto> = []
+            let ks = sorted_keys(m)
+            for i in 0..ks.len() {
+                if m.lookup(ks[i]) is .Some(v) {
+                    entries.push(PatchEntryDto { field: ks[i].clone(), value: Val.to_dto(v) })
+                }
+            }
+            ArmedChainResponseDto {
+                element_id: element_id.clone(),
+                scope_key: scope_key.clone(),
+                state: "visible",
+                fields: move entries,
+                withdrawal_kind: .None,
+                redirect_hint: .None,
+                next_transition: armed.next_transition,
+            }
+        },
+        ArmedState.Withdrawn(w) => ArmedChainResponseDto {
+            element_id: element_id.clone(),
+            scope_key: scope_key.clone(),
+            state: "withdrawn",
+            fields: [],
+            withdrawal_kind: .Some(match (w.kind) {
+                WithdrawalKind.Temporary => "temporary",
+                WithdrawalKind.Permanent => "permanent",
+                WithdrawalKind.Urgent => "urgent",
+            }),
+            redirect_hint: w.redirect_hint.clone(),
+            next_transition: armed.next_transition,
+        },
+    }
+    let cc = cache_control_header(!is_preview, server_now, armed.next_transition)
+    http.Response.json(200, dto)
+        .with_added_header("Cache-Control", cc)
+        .with_added_header("Cache-Tag", "entity:${element_id}")
 }
 
-priv fn parse_batch_http_inputs(req: http.Request) -> Result<(BatchProgram, BatchContext), http.Response> {
+priv struct ParsedBatchHttp {
+    pub role: Role,
+    pub format: str,
+    pub body_raw: str,
+    pub prog: BatchProgram,
+    pub ctx: BatchContext,
+}
+
+priv fn parse_batch_http_inputs(req: http.Request, server_now: u64) -> Result<ParsedBatchHttp, http.Response> {
+    // Enforce RBAC FIRST before allocating/decoding untrusted request bodies!
     let role = match (req.header("X-Role")) {
         .Some(r) => Role.parse(r),
         .None => Role.Viewer,
@@ -303,6 +505,12 @@ priv fn parse_batch_http_inputs(req: http.Request) -> Result<(BatchProgram, Batc
         return .Err(http.Response.json(403, ApiErrorDto {
             error: "forbidden",
             message: "batch endpoints require Editor or higher role",
+        }))
+    }
+    if req.body_bytes().len() > MAX_BATCH_BYTES {
+        return .Err(http.Response.json(413, ApiErrorDto {
+            error: "payload_too_large",
+            message: "batch body exceeds ${MAX_BATCH_BYTES} bytes",
         }))
     }
     let body = std.text.from_utf8_slice(req.body_bytes()) catch {
@@ -314,64 +522,77 @@ priv fn parse_batch_http_inputs(req: http.Request) -> Result<(BatchProgram, Batc
     let q = parse_query_map(req.query())
     let scope_key = q.lookup("scope") ?? "PL"
     let format = std.text.lower(q.lookup("format") ?? "tsv")
-    let now_ts: u64 = match (q.lookup("now")) {
-        .Some(s) => std.num.parse_u64(s) catch {
-            std.Malformed { .. } | std.Overflow { .. } => 1500,
-        },
-        .None => 1500,
+    if format != "tsv" && format != "script" {
+        return .Err(http.Response.json(400, ApiErrorDto {
+            error: "bad_query",
+            message: "unsupported format '${format}'; use 'tsv' or 'script'",
+        }))
     }
+
     let dict = default_offer_batch_dictionary()
     let prog = if format == "script" {
         parse_script_batch(body, dict)
     } else {
         parse_tsv_batch(body, dict)
     }
-    let ctx = BatchContext.simple(scope_key, "offer", now_ts, req.header("X-Actor") ?? "http-editor")
-    .Ok((move prog, move ctx))
+
+    // Wire unified governance (SchemaRegistry + ContentValidators + ApprovalRules) into HTTP batch pipeline!
+    let ctx = BatchContext.simple(scope_key, "offer", server_now, req.header("X-Actor") ?? "http-editor")
+    ctx.schema = .Some(default_http_offer_schema())
+    ctx.validators = default_http_offer_validators()
+    ctx.rules = default_http_offer_rules()
+
+    .Ok(ParsedBatchHttp {
+        role,
+        format,
+        body_raw: move body,
+        prog,
+        ctx,
+    })
 }
 
-priv fn handle_post_batch_plan(req: http.Request) -> http.Response needs { Storage } {
-    let (prog, ctx) = match (parse_batch_http_inputs(req)) {
-        .Ok(pair) => pair,
+priv fn handle_post_batch_plan(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
+    let parsed = match (parse_batch_http_inputs(req, server_now)) {
+        .Ok(p) => p,
         .Err(resp) => return resp,
     }
-    let plan = plan_batch_program(prog, ctx) catch {
+    let plan = plan_batch_program(parsed.prog, parsed.ctx) catch {
         err => return kernel_error_response(err),
     }
     let status: u16 = if plan.dto.ok { 200 } else { 422 }
     http.Response.json(status, plan.dto)
 }
 
-priv fn handle_post_batch_apply(
-    req: http.Request,
-    runner_m: std.sync.Mutex<CommandRunner>,
-) -> http.Response needs { Storage } {
-    let body_raw = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto {
-            error: "bad_utf8",
-            message: "request body must be valid UTF-8",
-        }),
-    }
-    let (prog, ctx) = match (parse_batch_http_inputs(req)) {
-        .Ok(pair) => pair,
+priv fn handle_post_batch_apply(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
+    let parsed = match (parse_batch_http_inputs(req, server_now)) {
+        .Ok(p) => p,
         .Err(resp) => return resp,
     }
-    let idem_key = req.header("X-Idempotency-Key") ?? prog.change_name.clone()
-    let expected_hash = req.header("X-Expected-Plan-Hash")
-    let raw_req_hash = canonical_str_hash("${ctx.scope_key}|${expected_hash ?? ""}|${body_raw}")
 
-    // Check idempotency cache FIRST so safe retries replay `200 OK` without tripping over their own committed state!
-    let cached_replay: Option<(str, str)> = std.sync.Mutex.with(runner_m, { mut runner =>
-        match (runner.records.lookup(idem_key)) {
-            .None => Option.None,
-            .Some(rec) => Option.Some((rec.request_hash.clone(), rec.result_json.clone())),
-        }
-    })
-    if cached_replay is .Some((stored_hash, stored_json)) {
-        if stored_hash != raw_req_hash {
+    // Require explicit non-empty `X-Idempotency-Key` (never default to colliding `"batch-tsv"`!).
+    let idem_key = match (req.header("X-Idempotency-Key")) {
+        .Some(k) => k.trim(),
+        .None => "",
+    }
+    if idem_key.is_empty() {
+        return http.Response.json(400, ApiErrorDto {
+            error: "missing_idempotency_key",
+            message: "X-Idempotency-Key header is required for POST /v1/batch/apply",
+        })
+    }
+
+    let expected_hash = req.header("X-Expected-Plan-Hash")
+    let raw_req_hash = canonical_str_hash("${parsed.ctx.scope_key}|${parsed.format}|${expected_hash ?? ""}|${parsed.body_raw}")
+
+    // 1. Check durable Storage idempotency record FIRST (crash-safe & survives restarts!).
+    let stored_opt = Storage.get_idempotency(idem_key) catch {
+        err => return kernel_error_response(err),
+    }
+    if stored_opt is .Some(rec) {
+        if rec.request_hash != raw_req_hash || rec.audit_label != "batch.apply" {
             return kernel_error_response(KernelError.IdempotencyConflict { key: idem_key })
         }
-        let decoded = std.json.decode<BatchApplyResultDto>(stored_json) catch {
+        let decoded = std.json.decode<BatchApplyResultDto>(rec.result_json) catch {
             std.json.Bad { .. } => return kernel_error_response(KernelError.StorageError { detail: "corrupt batch replay cache" }),
         }
         return http.Response.json(200, BatchApplyResultDto {
@@ -384,64 +605,78 @@ priv fn handle_post_batch_apply(
         })
     }
 
-    let plan = plan_batch_program(prog, ctx) catch {
+    // 2. Plan with full Schema + ContentValidator + ApprovalRule governance.
+    let plan = plan_batch_program(parsed.prog, parsed.ctx) catch {
         err => return kernel_error_response(err),
     }
     if !plan.dto.ok {
         return http.Response.json(422, plan.dto)
     }
+
+    // 3. Apply atomically in ONE `Storage.commit_batch` (enforcing approval gates for non-Reviewer/Admin roles!).
+    let require_zero = parsed.role != Role.Reviewer && parsed.role != Role.Admin
     let apply_req = BatchApplyRequest {
-        idempotency_key: idem_key.clone(),
+        idempotency_key: idem_key,
         expected_plan_hash: move expected_hash,
         author: req.header("X-Actor") ?? "http-editor",
-        now: ctx.now,
-        require_zero_approvals: false,
+        now: server_now,
+        require_zero_approvals: require_zero,
     }
-    let res_opt = std.sync.Mutex.with(runner_m, { mut runner =>
-        let r = try apply_batch_plan(plan, apply_req, mut runner)
-        if r is .Ok(ok_dto) {
-            // Store raw request hash under `idem_key` so subsequent HTTP retries match before re-planning!
-            runner.records.insert(idem_key.clone(), IdempotencyRecord {
-                request_hash: raw_req_hash.clone(),
-                result_json: std.json.encode(ok_dto),
-            })
-        }
-        r
-    })
-    match (res_opt) {
-        .Ok(res) => http.Response.json(200, res),
-        .Err(err) => kernel_error_response(err),
+    let dummy_runner = CommandRunner.new()
+    let res = apply_batch_plan_with_hash(plan, apply_req, raw_req_hash, mut dummy_runner) catch {
+        err => return kernel_error_response(err),
+    }
+    http.Response.json(200, res)
+}
+
+priv fn dispatch_cms_request(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
+    match (req.route_id()) {
+        ROUTE_HEALTH => http.Response.json(200, HealthDto { status: "ok" }),
+        ROUTE_GET_ENTITY => handle_get_entity(req, server_now),
+        ROUTE_GET_RENDERED => handle_get_rendered(req, server_now),
+        ROUTE_POST_MGET => handle_post_mget(req, server_now),
+        ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req, server_now),
+        ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, server_now),
+        ROUTE_GET_CHAIN_ARMED => handle_get_chain_armed(req, server_now),
+        _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
     }
 }
 
-/// Composable `http.App` layer exposing:
+priv fn register_cms_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
+    b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
+    b.add(http.Method.Get, "/v1/rendered/{id}", ROUTE_GET_RENDERED)?
+    b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
+    b.add(http.Method.Post, "/v1/batch/plan", ROUTE_POST_BATCH_PLAN)?
+    b.add(http.Method.Post, "/v1/batch/apply", ROUTE_POST_BATCH_APPLY)?
+    b.add(http.Method.Get, "/v1/chains/{id}/armed", ROUTE_GET_CHAIN_ARMED)?
+}
+
+/// Composable `http.App` layer using authoritative server clock (`DEFAULT_SERVER_NOW = 1500`):
 /// - `GET  /health`
 /// - `GET  /v1/entities/{id}?scope=...&include=...&as_of=...&overlay=...&pin=...`
-/// - `GET  /v1/rendered/{id}?scope=...&as_of=...` (byte-stitched JSON skeleton)
-/// - `POST /v1/mget` (DataLoader batch fetch)
-/// - `POST /v1/batch/plan?format=tsv|script&scope=...` (UI-ready "was -> will be" batch plan)
-/// - `POST /v1/batch/apply?format=tsv|script&scope=...` (atomic idempotent batch apply)
+/// - `GET  /v1/rendered/{id}?scope=...&as_of=...&pin=...` (cached byte-stitched JSON skeleton)
+/// - `GET  /v1/chains/{id}/armed?scope=...&as_of=...` (persistent ReleaseChain armed resolution)
+/// - `POST /v1/mget` (DataLoader batch fetch, always `private, no-store`)
+/// - `POST /v1/batch/plan?format=tsv|script&scope=...` (governed UI-ready "was -> will be" batch plan)
+/// - `POST /v1/batch/apply?format=tsv|script&scope=...` (atomic, crash-safe idempotent batch apply)
 pub layer CmsApi: http.App needs { Storage } {
-    let runner_m: std.sync.Mutex<CommandRunner> = new_cmd_runner_mutex()
-
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
-        b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
-        b.add(http.Method.Get, "/v1/rendered/{id}", ROUTE_GET_RENDERED)?
-        b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
-        b.add(http.Method.Post, "/v1/batch/plan", ROUTE_POST_BATCH_PLAN)?
-        b.add(http.Method.Post, "/v1/batch/apply", ROUTE_POST_BATCH_APPLY)?
+        register_cms_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        match (req.route_id()) {
-            ROUTE_HEALTH => http.Response.json(200, HealthDto { status: "ok" }),
-            ROUTE_GET_ENTITY => handle_get_entity(req),
-            ROUTE_GET_RENDERED => handle_get_rendered(req),
-            ROUTE_POST_MGET => handle_post_mget(req),
-            ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req),
-            ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, runner_m),
-            _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
-        }
+        dispatch_cms_request(req, DEFAULT_SERVER_NOW)
+    }
+}
+
+/// Parameterized `http.App` layer with explicit authoritative `server_now` clock.
+pub layer CmsApiAt(server_now: u64): http.App needs { Storage } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_cms_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch_cms_request(req, server_now)
     }
 }

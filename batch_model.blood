@@ -26,13 +26,24 @@ priv fn col_letter(col: i64) -> str {
     if col < 0 {
         return "?"
     }
-    let idx = col.to_u64()
     let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    if idx < 26 {
-        letters[idx..(idx + 1)].clone()
-    } else {
-        "kol.${idx + 1}"
+    let n = col.to_u64()
+    let rev: Vec<str> = []
+    while true {
+        let rem = n % 26
+        rev.push(letters[rem..(rem + 1)].clone())
+        if n < 26 {
+            break
+        }
+        n = (n / 26) - 1
     }
+    let out = ""
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rev[i])
+    }
+    out
 }
 
 pub fn BatchLocation.format(loc: BatchLocation) -> str {
@@ -126,7 +137,11 @@ pub fn edit_distance(a: str, b: str) -> u64 {
 /// Returns `"; czy chodziło o „<best>”?"` if a close candidate exists, otherwise `""`.
 pub fn suggest_closest(want: str, candidates: [str]) -> str {
     let best = ""
-    let max_dist = want.len() / 3 + 2
+    let char_len: u64 = 0
+    for _c in std.text.chars(want) {
+        char_len += 1
+    }
+    let max_dist = char_len / 3 + 2
     let best_d = max_dist + 1
     for i in 0..candidates.len() {
         let cand = candidates[i]
@@ -177,6 +192,38 @@ pub struct PriceTier {
     pub amount: decimal.Decimal,
 }
 
+/// Parses a storage price-tier key (`"price:1-6.amount"` -> `(1, 6)`, `"price:7+.amount"` -> `(7, 0)`).
+pub fn parse_tier_key(field: str) -> Option<(u64, u64)> {
+    if !field.starts_with("price:") || !field.ends_with(".amount") {
+        return .None
+    }
+    let body = field[6..(field.len() - 7)]
+    if body.is_empty() {
+        return .None
+    }
+    if body.ends_with("+") {
+        let f_s = body[0..(body.len() - 1)]
+        let fm = std.num.parse_u64(f_s) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        if fm == 0 { return .None }
+        return .Some((fm, 0))
+    }
+    let dash = body.find("-") catch { NotFound { .. } => return .None }
+    let f_s = body[0..dash]
+    let t_s = body[(dash + 1)..body.len()]
+    let fm = std.num.parse_u64(f_s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    let tm = std.num.parse_u64(t_s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if fm == 0 || tm < fm {
+        return .None
+    }
+    .Some((fm, tm))
+}
+
 /// Parses inline compact tiers like `"1-6: 30; 7-24: 60"` or `"1-6: 30,50; 7-: 60"`.
 /// Validates `from >= 1`, `to >= from` (0 = open-ended), and strictly non-overlapping ranges!
 pub fn parse_inline_tiers(raw: str) -> Result<Vec<PriceTier>, str> {
@@ -194,7 +241,7 @@ pub fn parse_inline_tiers(raw: str) -> Result<Vec<PriceTier>, str> {
         let dash = range_s.find("-") catch { NotFound { .. } => range_s.len() }
         let from_s = range_s[0..dash].trim()
         let from_m = std.num.parse_u64(from_s) catch {
-            _ => return .Err("niepoprawny miesiąc początkowy „${from_s}”"),
+            std.Malformed { .. } | std.Overflow { .. } => return .Err("niepoprawny miesiąc początkowy „${from_s}”"),
         }
         if from_m == 0 {
             return .Err("miesiąc początkowy musi być >= 1")
@@ -205,7 +252,7 @@ pub fn parse_inline_tiers(raw: str) -> Result<Vec<PriceTier>, str> {
                 0
             } else {
                 std.num.parse_u64(right) catch {
-                    _ => return .Err("niepoprawny miesiąc końcowy „${right}”"),
+                    std.Malformed { .. } | std.Overflow { .. } => return .Err("niepoprawny miesiąc końcowy „${right}”"),
                 }
             }
         } else {
@@ -225,9 +272,9 @@ pub fn parse_inline_tiers(raw: str) -> Result<Vec<PriceTier>, str> {
     }
 }
 
-/// Verifies that no two price periods overlap (`to == 0` represents open-ended `infinity`).
+/// Verifies that no two price periods overlap (`to == 0` represents open-ended `u64::MAX`).
 pub fn check_tiers_non_overlapping(tiers: [PriceTier]) -> Option<str> {
-    let inf: u64 = 1_000_000_000
+    let inf: u64 = 18446744073709551615u64
     for i in 0..tiers.len() {
         let a = tiers[i]
         let a_end = if a.to_month == 0 { inf } else { a.to_month }
@@ -270,6 +317,7 @@ pub struct BatchColumnDef {
 pub struct BatchDictionary {
     pub id_prefix: str,
     pub id_column_label: str,
+    pub list_label: str,
     pub aliases: Map<str, str>,
     pub columns: Vec<BatchColumnDef>,
     pub price_tiers_list_label: str,
@@ -279,6 +327,7 @@ pub fn BatchDictionary.new(id_prefix: str) -> BatchDictionary {
     BatchDictionary {
         id_prefix: id_prefix.clone(),
         id_column_label: "Kod oferty",
+        list_label: "Oferty",
         aliases: Map.new(),
         columns: [],
         price_tiers_list_label: "Oferty › Ceny",
@@ -318,6 +367,59 @@ pub fn BatchDictionary.find_column(d: BatchDictionary, label: str) -> Option<Bat
     .None
 }
 
+/// Returns `true` if `field` is allowed in scripts for this dictionary (or dictionary is open/empty).
+/// Keyed component fields (`price:*`, `row:*`, `slot:*`) and `order` are always allowed.
+pub fn BatchDictionary.is_known_field(d: BatchDictionary, field: str) -> bool {
+    if d.columns.is_empty() && d.aliases.is_empty() {
+        return true
+    }
+    if field == "order"
+        || field.starts_with("price:")
+        || field.starts_with("row:")
+        || field.starts_with("slot:")
+    {
+        return true
+    }
+    let low = std.text.lower(field)
+    for i in 0..d.columns.len() {
+        if d.columns.get_view(i) is .Some(c) {
+            if std.text.lower(c.field) == low || std.text.lower(c.label) == low {
+                return true
+            }
+        }
+    }
+    let aks = d.aliases.keys_view()
+    for i in 0..aks.len() {
+        if d.aliases.lookup(aks[i]) is .Some(target) {
+            if std.text.lower(target) == low {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn BatchDictionary.known_field_names(d: BatchDictionary) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for i in 0..d.columns.len() {
+        if d.columns.get_view(i) is .Some(c) {
+            let _ = seen.insert(c.field.clone())
+        }
+    }
+    let aks = d.aliases.keys_view()
+    for i in 0..aks.len() {
+        let _ = seen.insert(aks[i].clone())
+        if d.aliases.lookup(aks[i]) is .Some(target) {
+            let _ = seen.insert(move target)
+        }
+    }
+    let out: Vec<str> = []
+    let items = seen.items_view()
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out.sort()
+    out
+}
+
 pub fn BatchDictionary.qualify_id(d: BatchDictionary, raw_id: str) -> str {
     let trimmed = raw_id.trim()
     if d.id_prefix.is_empty() || trimmed.starts_with(d.id_prefix) {
@@ -336,7 +438,9 @@ pub enum BatchCmp {
     Eq,
     Ne,
     Lt,
+    Le,
     Gt,
+    Ge,
 }
 
 @derive(Eq)
@@ -379,6 +483,7 @@ pub enum CalcOp {
 pub struct CalcExpr {
     pub first: CalcTerm,
     pub rest: Vec<(CalcOp, CalcTerm)>,
+    pub as_int: bool,
 }
 
 @derive(Eq)
@@ -401,6 +506,10 @@ pub enum BatchWriteOp {
     Remove { field: str },
     ClearPrefix { prefix: str },
     Reorder { pos: RowOrderPos },
+    /// Updates an existing price tier matched by `from_month` when `Do miesiąca` was omitted in `zmień`.
+    SetTierByFrom { from_month: u64, sub_field: str, expr: BatchValueExpr },
+    /// Removes an existing price tier matched by `from_month` when `Do miesiąca` was omitted in `usuń`.
+    RemoveTierByFrom { from_month: u64 },
 }
 
 @derive(Eq)
@@ -419,6 +528,7 @@ pub struct BatchBlock {
 
 pub struct BatchProgram {
     pub change_name: str,
+    pub collection_prefix: str,
     pub blocks: Vec<BatchBlock>,
     pub problems: Vec<BatchProblem>,
 }
@@ -478,6 +588,7 @@ pub struct BatchPlan {
     pub dto: BatchPlanDto,
     pub entity_patches: Map<str, Map<str, Val>>,
     pub entity_seen_hashes: Map<str, str>,
+    pub expected_refs: Map<str, Option<u64>>,
     pub deleted_ids: Vec<str>,
 }
 

@@ -240,7 +240,7 @@ test "ReleaseChain invalid rollback -> Withdrawn (K2-5) & RestoreNeedsApproval +
     // Add an active overlay too — K2-5 says Withdrawal MUST beat overlays!
     let ov_p: Map<str, Val> = Map.new()
     ov_p.insert("terms", Val.Text("Overlay terms exceeding twenty characters."))
-    ch.add_overlay(TimeOverlay { overlay_id: "ov1", from_ts: 200, to_ts: 400, priority: 1, patch: move ov_p, approved: true })?
+    ch.add_overlay(TimeOverlay { overlay_id: "ov1", from_ts: 250, to_ts: 400, priority: 1, patch: move ov_p, approved: true })?
 
     let rev = ch.revoke(300, "raise")?
     assert rev is RevokeOutcome.Withdrawn { .. }
@@ -303,28 +303,37 @@ test "HTTP GET /v1/rendered/{id} stitches JSON byte skeletons for live, future, 
     provide { Storage.Memory, CmsApi } {
         let _ = seed_offer_table_scenario()?
 
-        // Live byte-stitched render of offer:table -> inlines prod:fiber with price 99.99!
+        // Live byte-stitched render of offer:table -> inlines prod:fiber with quoted decimal price "99.99"!
         let r_live = http.call(
             http.Method.Get,
-            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&now=1500",
+            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL",
         )
         assert r_live.status == 200
         assert r_live.header("Cache-Tag") == .Some("entity:offer:table,entity:prod:fiber")
+        assert r_live.header("X-Materialized-Cache") == .Some("MISS")
         let s_live = body_text(r_live)?
         assert s_live.contains("\"Oferta Swiatlowodowa 2027\"")
-        assert s_live.contains("\"price\":99.99")
+        assert s_live.contains("\"price\":\"99.99\"")
 
-        // Future byte-stitched render as Editor at t=2500 -> inlines prod:fiber with May promo price 79.99!
+        // Second live render hits Storage materialized skeleton cache!
+        let r_live2 = http.call(
+            http.Method.Get,
+            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL",
+        )
+        assert r_live2.status == 200
+        assert r_live2.header("X-Materialized-Cache") == .Some("HIT")
+
+        // Future byte-stitched render as Editor at t=2500 -> inlines prod:fiber with May promo price "79.99"!
         let r_may = http.call(
             http.Method.Get,
-            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&now=1500&as_of=2500",
+            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&as_of=2500",
             "X-Role: Editor\r\n",
             "",
         )
         assert r_may.status == 200
         assert r_may.header("Cache-Control") == .Some("private, no-store")
         let s_may = body_text(r_may)?
-        assert s_may.contains("\"price\":79.99")
+        assert s_may.contains("\"price\":\"79.99\"")
 
         // Missing/withdrawn ref stitches cleanly as `null` (`K2-5`).
         let p_ghost: Map<str, Val> = Map.new()
@@ -567,5 +576,155 @@ test "PBT(ReleaseChain): 150 randomized chains preserve K2-1, K2-3, K2-4.2 (immu
     verify.property(.{ name: "release_chain_invariants", seed: 20261228, trials: 150 }) { mut t =>
         check_release_chain_pbt(mut t)
     }
+}
+
+test "ReleaseChain P0/P1 regressions: Withdrawn blocks future & 2nd revoke, edit-on-approved no K2-1 deadlock, 0-approval revoke, persistence" {
+    // 1. Withdrawn beats future armed items AND 2nd post-entry revoke stays Withdrawn (never publishes {} Rollback!).
+    let base: Map<str, Val> = Map.new()
+    base.insert("base_price", c_money("100.00")?)
+    base.insert("promo_price", c_money("90.00")?)
+    let ch = ReleaseChain.create(
+        "offer:w",
+        "offer_page",
+        [],
+        offer_rules(),
+        [ContentValidator.PriceAtMost { promo_field: "promo_price", base_field: "base_price" }],
+        "v1",
+        100,
+        move base,
+    )?
+    let p_r1: Map<str, Val> = Map.new()
+    p_r1.insert("base_price", c_money("150.00")?)
+    ch.add(110, "r1", 200, p_r1)?
+    assert ch.approve(115, ApprovalRequest { release_id: "r1", actor: "lead", role: "editor-lead", token: ch.preview("r1")?.token })?
+
+    let p_r2: Map<str, Val> = Map.new()
+    p_r2.insert("promo_price", c_money("120.00")?)
+    ch.add(120, "r2", 250, p_r2)?
+    assert ch.approve(125, ApprovalRequest { release_id: "r2", actor: "lead", role: "editor-lead", token: ch.preview("r2")?.token })?
+
+    // Add a future armed item r3 at t=500!
+    let p_r3: Map<str, Val> = Map.new()
+    p_r3.insert("promo_price", c_money("110.00")?)
+    ch.add(130, "r3", 500, p_r3)?
+    assert ch.approve(135, ApprovalRequest { release_id: "r3", actor: "lead", role: "editor-lead", token: ch.preview("r3")?.token })?
+
+    // Advance past r1 & r2 (t=300), then revoke r1 -> promo(120) > base(100) -> Withdrawn!
+    let rev1 = ch.revoke(300, "r1")?
+    assert rev1 is RevokeOutcome.Withdrawn { .. }
+    // Future read at t=600 MUST remain Withdrawn (r3 disarmed & blocked by Withdrawal)!
+    assert ch.resolve_armed(600).state is ArmedState.Withdrawn(_)
+    // 2nd post-entry revoke of r2 while Withdrawn MUST stay Withdrawn (NOT publish empty {} Rollback)!
+    let rev2 = ch.revoke(310, "r2")?
+    assert rev2 is RevokeOutcome.Withdrawn { .. }
+    assert ch.resolve_armed(320).state is ArmedState.Withdrawn(_)
+
+    // 2. Edit on approved item keeps frozen armed_live AND does NOT deadlock downstream K2-1!
+    let b2: Map<str, Val> = Map.new()
+    b2.insert("hero", Val.Text("v0"))
+    b2.insert("seo.title", Val.Text("s0"))
+    let ch2 = ReleaseChain.create("page:draft", "offer_page", [], offer_rules(), [], "v1", 100, move b2)?
+    let pa: Map<str, Val> = Map.new()
+    pa.insert("hero", Val.Text("v1"))
+    ch2.add(110, "a", 200, pa)?
+    assert ch2.approve(115, ApprovalRequest { release_id: "a", actor: "l", role: "editor-lead", token: ch2.preview("a")?.token })?
+
+    let pb: Map<str, Val> = Map.new()
+    pb.insert("seo.title", Val.Text("s2"))
+    ch2.add(120, "b", 300, pb)?
+    assert !ch2.approve(121, ApprovalRequest { release_id: "b", actor: "l", role: "editor-lead", token: ch2.preview("b")?.token })?
+    assert ch2.approve(122, ApprovalRequest { release_id: "b", actor: "s", role: "seo", token: ch2.preview("b")?.token })?
+
+    // Unapproved draft edit on `a` (hero="v1-draft") must NOT poison `b`'s based_on!
+    let pa_draft: Map<str, Val> = Map.new()
+    pa_draft.insert("hero", Val.Text("v1-draft"))
+    ch2.edit(130, "a", pa_draft)?
+
+    // At t=350, `a` enters with frozen "v1" AND `b` enters cleanly with "s2" (NO K2-1 deadlock!)
+    let at350 = ch2.resolve_armed(350)
+    assert at350.state is ArmedState.Visible(m350)
+        && m350.lookup("hero") == .Some(Val.Text("v1"))
+        && m350.lookup("seo.title") == .Some(Val.Text("s2"))
+
+    // 3. Zero-approval release CAN be revoked post-entry!
+    let b3: Map<str, Val> = Map.new()
+    b3.insert("title", Val.Text("orig"))
+    let ch3 = ReleaseChain.create("doc:zero", "free_doc", [], [], [], "v1", 100, move b3)?
+    let pz: Map<str, Val> = Map.new()
+    pz.insert("title", Val.Text("changed"))
+    ch3.add(110, "z1", 200, pz)?
+    let revz = ch3.revoke(250, "z1")?
+    assert revz == RevokeOutcome.RolledBack { collisions: [] }
+    assert ch3.resolve_armed(260).state is ArmedState.Visible(mz) && mz.lookup("title") == .Some(Val.Text("orig"))
+    assert ch3.revoke(270, "z1")? == RevokeOutcome.Already
+
+    // 4. Persistence round-trip on Storage.Kv + HTTP GET /v1/chains/{id}/armed!
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/chain_persist_db"), CmsApi } {
+            save_chain(ch2, "PL")?
+            let loaded_opt = load_chain("page:draft", "PL")?
+            assert loaded_opt is .Some(loaded)
+                && loaded.resolve_armed(350).state is ArmedState.Visible(ml)
+                && ml.lookup("seo.title") == .Some(Val.Text("s2"))
+
+            let r_http = http.call(http.Method.Get, "/v1/chains/page:draft/armed?scope=PL")
+            assert r_http.status == 200
+            let body = body_text(r_http)?
+            assert body.contains("\"state\":\"visible\"")
+            assert body.contains("\"s2\"")
+        }
+    }
+}
+
+test "Rules P1 hardening: exact Decimal PctChange, Money.normalize(), multi-* path matching, empty All([]), full config_hash" {
+    // 1. Money.normalize(): 10.00 and 10 yield identical canonical_map_hash & delta_hash!
+    let m1: Map<str, Val> = Map.new()
+    m1.insert("price", c_money("10.00")?)
+    let m2: Map<str, Val> = Map.new()
+    m2.insert("price", c_money("10")?)
+    assert canonical_map_hash(m1) == canonical_map_hash(m2)
+
+    // 2. Exact Decimal PctChange: 100.00 -> 90.01 (9.99% down) does NOT hit 10%; 100.00 -> 90.00 DOES hit 10%!
+    let r_pct = ApprovalRule {
+        id: "p10",
+        version: 1,
+        actions: ["publish"],
+        selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["row:*.tier:*.price"] },
+        condition: .Some(RuleCondition.PctChange { path: "row:*.tier:*.price", min_pct: 10, direction: PctDirection.Down }),
+        role: "pricing",
+    }
+    let subj = RuleSubject { element_id: "offer:1", type_name: "offer", tags: [] }
+    let d_999: Vec<FieldDiff> = [FieldDiff { path: "row:pro.tier:1.price", before: .Some(c_money("100.00")?), after: .Some(c_money("90.01")?) }]
+    let d_1000: Vec<FieldDiff> = [FieldDiff { path: "row:pro.tier:1.price", before: .Some(c_money("100.00")?), after: .Some(c_money("90.00")?) }]
+    assert evaluate_required_approvals([r_pct.clone()], subj, "publish", d_999.view_of()).is_empty()
+    assert evaluate_required_approvals([r_pct.clone()], subj, "publish", d_1000.view_of()).len() == 1
+
+    // 3. Multi-* path_matches_rule rejects empty wildcard segment (`row:.price`) and handles multiple `*`.
+    assert path_matches_rule("row:*.tier:*.price", "row:pro.tier:1.price")
+    assert !path_matches_rule("row:*.price", "row:.price")
+    assert path_matches_rule("seo", "seo.title")
+    assert !path_matches_rule("seo", "seo2")
+
+    // 4. Empty RuleCondition.All([]) returns false (never vacuously matches!).
+    let r_empty_all = ApprovalRule {
+        id: "empty_all",
+        version: 1,
+        actions: ["publish"],
+        selector: RuleSelector { types: [], elements: [], tags: [], paths: [] },
+        condition: .Some(RuleCondition.All([])),
+        role: "admin",
+    }
+    assert evaluate_required_approvals([r_empty_all], subj, "publish", d_1000.view_of()).is_empty()
+
+    // 5. compute_config_hash changes when rule condition/selector changes (even with same id/version/role)!
+    let r_pct2 = ApprovalRule {
+        id: "p10",
+        version: 1,
+        actions: ["publish"],
+        selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["row:*.tier:*.price"] },
+        condition: .Some(RuleCondition.PctChange { path: "row:*.tier:*.price", min_pct: 25, direction: PctDirection.Down }),
+        role: "pricing",
+    }
+    assert compute_config_hash([r_pct], "s1") != compute_config_hash([r_pct2], "s1")
 }
 
