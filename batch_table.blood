@@ -360,18 +360,22 @@ priv fn parse_typed_cell(
     }
     let low = std.text.lower(trimmed)
     if low == "(wyczyść)" || low == "(wyczysc)" || low == "(clear)" {
-        if col_def.kind == BatchColumnKind.PriceTiers {
-            out_stmts.push(BatchStatement { loc, op: BatchWriteOp.ClearPrefix { prefix: "price:" } })
+        if col_def.kind == BatchColumnKind.RangeSeries {
+            if dict.find_range_series_by_field(col_def.field) is .Some(rs) {
+                out_stmts.push(BatchStatement { loc, op: BatchWriteOp.ClearPrefix { prefix: rs.key_prefix } })
+            } else {
+                out_stmts.push(BatchStatement { loc, op: BatchWriteOp.Remove { field: col_def.field.clone() } })
+            }
         } else {
             out_stmts.push(BatchStatement { loc, op: BatchWriteOp.Remove { field: col_def.field.clone() } })
         }
         return
     }
 
-    // Formula inside spreadsheet cell: `= -10%`, `= +20`, `= @love-24 - 10%` — ONLY on Money/Int columns!
+    // Formula inside spreadsheet cell: `= -10%`, `= +20`, `= @item - 10%` — ONLY on Money/Int columns!
     if trimmed.starts_with("=") {
         if col_def.kind != BatchColumnKind.Money && col_def.kind != BatchColumnKind.Int {
-            problems.push(make_problem(loc, "formuła „=” jest dozwolona tylko w kolumnach liczbowych i cenowych (nie w „${col_def.label}”)"))
+            problems.push(make_problem(loc, "formuła „=” jest dozwolona tylko w kolumnach liczbowych (nie w „${col_def.label}”)"))
             return
         }
         let expr_s = trimmed[1..trimmed.len()].trim()
@@ -411,7 +415,7 @@ priv fn parse_typed_cell(
                     loc,
                     op: BatchWriteOp.Set { field: col_def.field.clone(), expr: BatchValueExpr.Literal(Val.Money(d)) },
                 }),
-                .None => problems.push(make_problem(loc, "„${trimmed}” to nie kwota; wpisz np. 59,99")),
+                .None => problems.push(make_problem(loc, "„${trimmed}” nie jest poprawną wartością dziesiętną (np. 59,99)")),
             }
         },
         BatchColumnKind.Int => {
@@ -441,21 +445,25 @@ priv fn parse_typed_cell(
                 op: BatchWriteOp.Set { field: col_def.field.clone(), expr: BatchValueExpr.Literal(Val.Ref(trimmed)) },
             })
         },
-        BatchColumnKind.PriceTiers => {
-            match (parse_inline_tiers(trimmed)) {
-                .Ok(tiers) => {
-                    // Replace old price:* tiers cleanly and write business-keyed `price:<from>-<to>.amount`.
-                    out_stmts.push(BatchStatement { loc, op: BatchWriteOp.ClearPrefix { prefix: "price:" } })
-                    for ti in 0..tiers.len() {
-                        let t = tiers[ti]
-                        let range_key = if t.to_month == 0 { "${t.from_month}+" } else { "${t.from_month}-${t.to_month}" }
-                        out_stmts.push(BatchStatement {
-                            loc,
-                            op: BatchWriteOp.Set {
-                                field: "price:${range_key}.amount",
-                                expr: BatchValueExpr.Literal(Val.Money(t.amount)),
-                            },
-                        })
+        BatchColumnKind.RangeSeries => {
+            let .Some(rs) = dict.find_range_series_by_field(col_def.field) else {
+                problems.push(make_problem(loc, "brak konfiguracji serii przedziałów dla kolumny „${col_def.label}”"))
+                return
+            }
+            match (parse_inline_ranges(trimmed, rs.value_kind)) {
+                .Ok(items) => {
+                    out_stmts.push(BatchStatement { loc, op: BatchWriteOp.ClearPrefix { prefix: rs.key_prefix.clone() } })
+                    for ti in 0..items.len() {
+                        if items.get_view(ti) is .Some(t) {
+                            let range_key = format_range_key(t.from_val, t.to_val)
+                            out_stmts.push(BatchStatement {
+                                loc,
+                                op: BatchWriteOp.Set {
+                                    field: "${rs.key_prefix}${range_key}.${rs.value_sub_field}",
+                                    expr: BatchValueExpr.Literal(t.value.clone()),
+                                },
+                            })
+                        }
                     }
                 },
                 .Err(err) => problems.push(make_problem(loc, err)),
@@ -557,18 +565,25 @@ pub fn parse_tsv_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
         let hdr_line = t_rows[1].0
         let hdr_cells = t_rows[1].1.view_of()
         let list_low = std.text.lower(list_label)
-        let is_price_tiers_table = list_low == std.text.lower(dict.price_tiers_list_label)
-            || list_low == "ceny"
 
-        if is_price_tiers_table {
-            parse_price_tiers_subtable(table_idx, mode, t_rows.view_of(), dict, mut blocks, mut problems)
+        if dict.find_range_series_by_subtable(list_label) is .Some(rs_spec) {
+            parse_range_series_subtable(table_idx, mode, t_rows.view_of(), dict, rs_spec, mut blocks, mut problems)
             table_idx += 1
             continue
         }
 
         // Validate standard entity table list label (when dictionary specifies a `list_label`).
         if !dict.list_label.is_empty() && list_low != std.text.lower(dict.list_label) {
-            let hint = suggest_closest(list_label, [dict.list_label.clone(), dict.price_tiers_list_label.clone(), "Ceny"])
+            let candidates: Vec<str> = [dict.list_label.clone()]
+            for ri in 0..dict.range_series.len() {
+                if dict.range_series.get_view(ri) is .Some(rs) {
+                    candidates.push(rs.subtable_label.clone())
+                    if !rs.subtable_short_label.is_empty() {
+                        candidates.push(rs.subtable_short_label.clone())
+                    }
+                }
+            }
+            let hint = suggest_closest(list_label, candidates.view_of())
             problems.push(make_problem(title_loc, "nieznana lista „${list_label}”${hint}"))
             table_idx += 1
             continue
@@ -577,7 +592,7 @@ pub fn parse_tsv_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
         if mode == TableMode.Replace {
             problems.push(make_problem(
                 title_loc,
-                "tryb „zastąp” dotyczy podtabel (np. „${dict.price_tiers_list_label}”); dla głównej tabeli użyj „zmień” lub „dodaj lub zmień”",
+                "tryb „zastąp” dotyczy wyłącznie podtabel przedziałów; dla głównej tabeli użyj „zmień” lub „dodaj lub zmień”",
             ))
             table_idx += 1
             continue
@@ -721,17 +736,20 @@ pub fn parse_tsv_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
     BatchProgram {
         change_name,
         collection_prefix: dict.id_prefix.clone(),
+        range_series: dict.range_series.clone(),
         blocks,
         problems,
     }
 }
 
-/// Parses a dedicated `Oferty › Ceny` table with non-overlapping period validation per offer!
-priv fn parse_price_tiers_subtable(
+/// Parses any configured `RangeSeriesSpec` subtable (e.g. price tiers, quantity discounts,
+/// distance shipping zones) using column labels and value types from `spec` — zero hardcoded domains!
+priv fn parse_range_series_subtable(
     table_idx: i64,
     mode: TableMode,
     t_rows: [(u64, Vec<str>)],
     dict: BatchDictionary,
+    spec: RangeSeriesSpec,
     mut blocks: Vec<BatchBlock>,
     mut problems: Vec<BatchProblem>,
 ) {
@@ -741,8 +759,14 @@ priv fn parse_price_tiers_subtable(
     let col_id: Option<u64> = .None
     let col_from: Option<u64> = .None
     let col_to: Option<u64> = .None
-    let col_amt: Option<u64> = .None
-    let col_unit: Option<u64> = .None
+    let col_val: Option<u64> = .None
+    let col_meta: Option<u64> = .None
+
+    let from_low = std.text.lower(spec.from_col_label)
+    let to_low = std.text.lower(spec.to_col_label)
+    let val_low = std.text.lower(spec.value_col_label)
+    let meta_low = std.text.lower(spec.meta_col_label)
+    let has_meta_spec = !spec.meta_sub_field.is_empty() && !spec.meta_col_label.is_empty()
 
     for c in 0..hdr.len() {
         let h = std.text.lower(hdr[c].trim())
@@ -752,58 +776,65 @@ priv fn parse_price_tiers_subtable(
             } else {
                 col_id = .Some(c)
             }
-        } else if h == "od miesiąca" || h == "od miesiaca" || h == "frommonth" || h == "od" {
+        } else if h == from_low || h == "od" || h == "from" {
             if col_from.is_some() {
-                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „Od miesiąca”"))
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „${spec.from_col_label}”"))
             } else {
                 col_from = .Some(c)
             }
-        } else if h == "do miesiąca" || h == "do miesiaca" || h == "tomonth" || h == "do" {
+        } else if h == to_low || h == "do" || h == "to" {
             if col_to.is_some() {
-                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „Do miesiąca”"))
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „${spec.to_col_label}”"))
             } else {
                 col_to = .Some(c)
             }
-        } else if h == "kwota" || h == "amount" || h == "cena" {
-            if col_amt.is_some() {
-                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „Kwota”"))
+        } else if h == val_low || h == std.text.lower(spec.value_sub_field) {
+            if col_val.is_some() {
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „${spec.value_col_label}”"))
             } else {
-                col_amt = .Some(c)
+                col_val = .Some(c)
             }
-        } else if h == "jednostka" || h == "suffix" {
-            if col_unit.is_some() {
-                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „Jednostka”"))
+        } else if has_meta_spec && (h == meta_low || h == std.text.lower(spec.meta_sub_field)) {
+            if col_meta.is_some() {
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „${spec.meta_col_label}”"))
             } else {
-                col_unit = .Some(c)
+                col_meta = .Some(c)
             }
         } else if !h.is_empty() {
-            let hint = suggest_closest(hdr[c].trim(), [dict.id_column_label.clone(), "Od miesiąca", "Do miesiąca", "Kwota", "Jednostka"])
+            let candidates: Vec<str> = [dict.id_column_label.clone(), spec.from_col_label.clone(), spec.to_col_label.clone(), spec.value_col_label.clone()]
+            if has_meta_spec { candidates.push(spec.meta_col_label.clone()) }
+            let hint = suggest_closest(hdr[c].trim(), candidates.view_of())
             problems.push(make_problem(
                 BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line),
-                "nieznana kolumna tabeli cen „${hdr[c].trim()}”${hint}",
+                "nieznana kolumna podtabeli „${spec.subtable_label}”: „${hdr[c].trim()}”${hint}",
             ))
         }
     }
 
     let .Some(c_id) = col_id else {
-        problems.push(make_problem(BatchLocation.cell(table_idx, 0, 0, hdr_line), "brak kolumny „${dict.id_column_label}” w tabeli cen"))
+        problems.push(make_problem(BatchLocation.cell(table_idx, 0, 0, hdr_line), "brak kolumny „${dict.id_column_label}” w podtabeli „${spec.subtable_label}”"))
         return
     }
     let .Some(c_from) = col_from else {
-        problems.push(make_problem(BatchLocation.cell(table_idx, 0, 0, hdr_line), "brak kolumny „Od miesiąca” w tabeli cen"))
+        problems.push(make_problem(BatchLocation.cell(table_idx, 0, 0, hdr_line), "brak kolumny „${spec.from_col_label}” w podtabeli „${spec.subtable_label}”"))
         return
     }
-    if (mode == TableMode.Replace || mode == TableMode.Upsert) && col_amt.is_none() {
-        problems.push(make_problem(BatchLocation.cell(table_idx, 0, 0, hdr_line), "tabela cen w tym trybie wymaga kolumny „Kwota”"))
+    if (mode == TableMode.Replace || mode == TableMode.Upsert) && col_val.is_none() {
+        problems.push(make_problem(BatchLocation.cell(table_idx, 0, 0, hdr_line), "podtabela „${spec.subtable_label}” w tym trybie wymaga kolumny „${spec.value_col_label}”"))
         return
     }
 
-    // Group rows by offer ID to validate non-overlapping periods and emit one clean block per offer.
-    let offer_order: Vec<str> = []
-    let offer_tiers: Map<str, Vec<PriceTier>> = Map.new()
-    let offer_stmts: Map<str, Vec<BatchStatement>> = Map.new()
-    let offer_locs: Map<str, BatchLocation> = Map.new()
+    let entity_order: Vec<str> = []
+    let entity_ranges: Map<str, Vec<RangeItem>> = Map.new()
+    let entity_stmts: Map<str, Vec<BatchStatement>> = Map.new()
+    let entity_locs: Map<str, BatchLocation> = Map.new()
     let default_cells: Vec<str> = []
+    let as_int = spec.value_kind == BatchColumnKind.Int
+    let rm_sub_fields: Vec<str> = if has_meta_spec {
+        [spec.value_sub_field.clone(), spec.meta_sub_field.clone()]
+    } else {
+        [spec.value_sub_field.clone()]
+    }
 
     for r in 2..t_rows.len() {
         let r_line = t_rows[r].0
@@ -813,7 +844,7 @@ priv fn parse_price_tiers_subtable(
             if !cells[extra_c].trim().is_empty() {
                 problems.push(make_problem(
                     BatchLocation.cell(table_idx, (r - 1).to_i64(), extra_c.to_i64(), r_line),
-                    "nadmiarowa komórka „${cells[extra_c].trim()}” poza nagłówkiem tabeli cen",
+                    "nadmiarowa komórka „${cells[extra_c].trim()}” poza nagłówkiem podtabeli",
                 ))
             }
         }
@@ -828,7 +859,7 @@ priv fn parse_price_tiers_subtable(
             continue
         }
         if raw_id.is_empty() {
-            problems.push(make_problem(BatchLocation.cell(table_idx, (r - 1).to_i64(), c_id.to_i64(), r_line), "brak kodu oferty"))
+            problems.push(make_problem(BatchLocation.cell(table_idx, (r - 1).to_i64(), c_id.to_i64(), r_line), "brak identyfikatora w kolumnie „${dict.id_column_label}”"))
             continue
         }
         let eid = dict.qualify_id(raw_id)
@@ -842,21 +873,16 @@ priv fn parse_price_tiers_subtable(
         } else {
             ""
         }
-        let from_m = std.num.parse_u64(from_raw) catch {
+        let from_v = std.num.parse_u64(from_raw) catch {
             std.Malformed { .. } | std.Overflow { .. } => {
                 problems.push(make_problem(
                     BatchLocation.cell(table_idx, (r - 1).to_i64(), c_from.to_i64(), r_line),
-                    "„${from_raw}” to nie poprawny miesiąc początkowy",
+                    "„${from_raw}” nie jest poprawną wartością w kolumnie „${spec.from_col_label}”",
                 ))
                 continue
             },
         }
-        if from_m == 0 {
-            problems.push(make_problem(BatchLocation.cell(table_idx, (r - 1).to_i64(), c_from.to_i64(), r_line), "miesiąc początkowy musi być >= 1"))
-            continue
-        }
-
-        let to_m: u64 = 0
+        let to_v: Option<u64> = .None
         let to_specified = false
         if col_to is .Some(ct) {
             let to_direct = if ct < cells.len() { cells[ct].trim() } else { "" }
@@ -869,170 +895,218 @@ priv fn parse_price_tiers_subtable(
             }
             if !to_raw.is_empty() {
                 to_specified = true
-                to_m = std.num.parse_u64(to_raw) catch {
+                let parsed_to = std.num.parse_u64(to_raw) catch {
                     std.Malformed { .. } | std.Overflow { .. } => {
                         problems.push(make_problem(
                             BatchLocation.cell(table_idx, (r - 1).to_i64(), ct.to_i64(), r_line),
-                            "„${to_raw}” to nie poprawny miesiąc końcowy",
+                            "„${to_raw}” nie jest poprawną wartością w kolumnie „${spec.to_col_label}”",
                         ))
                         continue
                     },
                 }
-                if to_m < from_m {
+                if parsed_to < from_v {
                     problems.push(make_problem(
                         BatchLocation.cell(table_idx, (r - 1).to_i64(), ct.to_i64(), r_line),
-                        "miesiąc końcowy (${to_m}) jest mniejszy niż początkowy (${from_m})",
+                        "koniec przedziału (${parsed_to}) jest mniejszy niż początek (${from_v})",
                     ))
                     continue
                 }
+                to_v = .Some(parsed_to)
             }
         }
 
         let match_existing_by_from = !to_specified && (mode == TableMode.Update || mode == TableMode.Remove)
-        let range_key = if to_m == 0 { "${from_m}+" } else { "${from_m}-${to_m}" }
-        if !offer_stmts.contains(eid) {
-            offer_order.push(eid.clone())
-            offer_tiers.insert(eid.clone(), [])
+        let range_key = format_range_key(from_v, to_v)
+        let full_val_field = "${spec.key_prefix}${range_key}.${spec.value_sub_field}"
+        if !entity_stmts.contains(eid) {
+            entity_order.push(eid.clone())
+            entity_ranges.insert(eid.clone(), [])
             let init_s: Vec<BatchStatement> = []
             if mode == TableMode.Replace {
-                init_s.push(BatchStatement { loc: rloc, op: BatchWriteOp.ClearPrefix { prefix: "price:" } })
+                init_s.push(BatchStatement { loc: rloc, op: BatchWriteOp.ClearPrefix { prefix: spec.key_prefix.clone() } })
             }
-            offer_stmts.insert(eid.clone(), move init_s)
-            offer_locs.insert(eid.clone(), rloc)
+            entity_stmts.insert(eid.clone(), move init_s)
+            entity_locs.insert(eid.clone(), rloc)
         }
 
         if mode == TableMode.Remove {
-            let stmts = offer_stmts.lookup(eid) ?? []
+            let stmts = entity_stmts.lookup(eid) ?? []
             if match_existing_by_from {
-                stmts.push(BatchStatement { loc: rloc, op: BatchWriteOp.RemoveTierByFrom { from_month: from_m } })
+                stmts.push(BatchStatement {
+                    loc: rloc,
+                    op: BatchWriteOp.RemoveRangeByStart {
+                        key_prefix: spec.key_prefix.clone(),
+                        value_sub_field: spec.value_sub_field.clone(),
+                        start: from_v,
+                        sub_fields: rm_sub_fields.clone(),
+                    },
+                })
             } else {
-                stmts.push(BatchStatement { loc: rloc, op: BatchWriteOp.Remove { field: "price:${range_key}.amount" } })
-                stmts.push(BatchStatement { loc: rloc, op: BatchWriteOp.Remove { field: "price:${range_key}.unit" } })
+                stmts.push(BatchStatement { loc: rloc, op: BatchWriteOp.Remove { field: full_val_field } })
+                if has_meta_spec {
+                    stmts.push(BatchStatement { loc: rloc, op: BatchWriteOp.Remove { field: "${spec.key_prefix}${range_key}.${spec.meta_sub_field}" } })
+                }
             }
-            offer_stmts.insert(eid.clone(), move stmts)
+            entity_stmts.insert(eid.clone(), move stmts)
             continue
         }
 
-        let amt_val = decimal.Decimal.ZERO
-        let has_amt = false
-        if col_amt is .Some(ca) {
-            let amt_direct = if ca < cells.len() { cells[ca].trim() } else { "" }
-            let amt_raw = if !amt_direct.is_empty() {
-                move amt_direct
-            } else if ca < default_cells.len() {
-                default_cells[ca].clone()
+        let parsed_val: Val = Val.Int(0)
+        let has_val = false
+        if col_val is .Some(cv) {
+            let val_direct = if cv < cells.len() { cells[cv].trim() } else { "" }
+            let val_raw = if !val_direct.is_empty() {
+                move val_direct
+            } else if cv < default_cells.len() {
+                default_cells[cv].clone()
             } else {
                 ""
             }
-            let aloc = BatchLocation.cell(table_idx, (r - 1).to_i64(), ca.to_i64(), r_line)
-            if amt_raw.is_empty() {
+            let vloc = BatchLocation.cell(table_idx, (r - 1).to_i64(), cv.to_i64(), r_line)
+            if val_raw.is_empty() {
                 if mode == TableMode.Replace || mode == TableMode.Upsert {
-                    problems.push(make_problem(aloc, "brak kwoty w wierszu tabeli cen"))
+                    problems.push(make_problem(vloc, "brak wartości w kolumnie „${spec.value_col_label}”"))
                 }
-            } else if amt_raw.starts_with("=") {
-                match (parse_calc_expr(amt_raw[1..amt_raw.len()].trim(), dict, .Some("price:${range_key}.amount"), CalcParseOpts { allow_shorthand: true, as_int: false })) {
-                    .Ok(calc) => {
-                        let stmts = offer_stmts.lookup(eid) ?? []
-                        if match_existing_by_from {
-                            stmts.push(BatchStatement {
-                                loc: aloc,
-                                op: BatchWriteOp.SetTierByFrom { from_month: from_m, sub_field: "amount", expr: BatchValueExpr.Calc(move calc) },
-                            })
-                        } else {
-                            stmts.push(BatchStatement {
-                                loc: aloc,
-                                op: BatchWriteOp.Set { field: "price:${range_key}.amount", expr: BatchValueExpr.Calc(move calc) },
-                            })
-                        }
-                        offer_stmts.insert(eid.clone(), move stmts)
-                        has_amt = true
-                    },
-                    .Err(err) => problems.push(make_problem(aloc, err)),
+            } else if val_raw.starts_with("=") {
+                if spec.value_kind != BatchColumnKind.Money && spec.value_kind != BatchColumnKind.Int {
+                    problems.push(make_problem(vloc, "formuła „=” wymaga typu liczbowego w kolumnie „${spec.value_col_label}”"))
+                } else {
+                    match (parse_calc_expr(val_raw[1..val_raw.len()].trim(), dict, .Some(full_val_field.clone()), CalcParseOpts { allow_shorthand: true, as_int })) {
+                        .Ok(calc) => {
+                            let stmts = entity_stmts.lookup(eid) ?? []
+                            if match_existing_by_from {
+                                stmts.push(BatchStatement {
+                                    loc: vloc,
+                                    op: BatchWriteOp.SetRangeByStart {
+                                        key_prefix: spec.key_prefix.clone(),
+                                        value_sub_field: spec.value_sub_field.clone(),
+                                        start: from_v,
+                                        sub_field: spec.value_sub_field.clone(),
+                                        expr: BatchValueExpr.Calc(move calc),
+                                    },
+                                })
+                            } else {
+                                stmts.push(BatchStatement {
+                                    loc: vloc,
+                                    op: BatchWriteOp.Set { field: full_val_field.clone(), expr: BatchValueExpr.Calc(move calc) },
+                                })
+                            }
+                            entity_stmts.insert(eid.clone(), move stmts)
+                            has_val = true
+                        },
+                        .Err(err) => problems.push(make_problem(vloc, err)),
+                    }
                 }
             } else {
-                match (parse_pl_decimal(amt_raw)) {
-                    .Some(d) => {
-                        amt_val = d
-                        has_amt = true
-                        let stmts = offer_stmts.lookup(eid) ?? []
+                match (parse_range_value(val_raw, spec.value_kind)) {
+                    .Ok(v) => {
+                        parsed_val = v.clone()
+                        has_val = true
+                        let stmts = entity_stmts.lookup(eid) ?? []
                         if match_existing_by_from {
                             stmts.push(BatchStatement {
-                                loc: aloc,
-                                op: BatchWriteOp.SetTierByFrom { from_month: from_m, sub_field: "amount", expr: BatchValueExpr.Literal(Val.Money(d)) },
+                                loc: vloc,
+                                op: BatchWriteOp.SetRangeByStart {
+                                    key_prefix: spec.key_prefix.clone(),
+                                    value_sub_field: spec.value_sub_field.clone(),
+                                    start: from_v,
+                                    sub_field: spec.value_sub_field.clone(),
+                                    expr: BatchValueExpr.Literal(move v),
+                                },
                             })
                         } else {
                             stmts.push(BatchStatement {
-                                loc: aloc,
+                                loc: vloc,
                                 op: BatchWriteOp.Set {
-                                    field: "price:${range_key}.amount",
-                                    expr: BatchValueExpr.Literal(Val.Money(d)),
+                                    field: full_val_field.clone(),
+                                    expr: BatchValueExpr.Literal(move v),
                                 },
                             })
                         }
-                        offer_stmts.insert(eid.clone(), move stmts)
+                        entity_stmts.insert(eid.clone(), move stmts)
                     },
-                    .None => problems.push(make_problem(aloc, "„${amt_raw}” to nie kwota; wpisz np. 59,99")),
+                    .Err(err) => problems.push(make_problem(vloc, err)),
                 }
             }
         }
 
-        if col_unit is .Some(cu) {
-            let direct_u = if cu < cells.len() { cells[cu].trim() } else { "" }
-            let eff_u = if !direct_u.is_empty() {
-                move direct_u
-            } else if cu < default_cells.len() {
-                default_cells[cu].clone()
+        if has_meta_spec {
+            let eff_m = if col_meta is .Some(cm) {
+                let direct_m = if cm < cells.len() { cells[cm].trim() } else { "" }
+                if !direct_m.is_empty() {
+                    move direct_m
+                } else if cm < default_cells.len() {
+                    default_cells[cm].clone()
+                } else {
+                    ""
+                }
             } else {
                 ""
             }
-            if !eff_u.is_empty() {
-                let uloc = BatchLocation.cell(table_idx, (r - 1).to_i64(), cu.to_i64(), r_line)
-                let u_low = std.text.lower(eff_u)
-                let stmts = offer_stmts.lookup(eid) ?? []
-                if u_low == "(wyczyść)" || u_low == "(wyczysc)" || u_low == "(clear)" {
+            if eff_m.is_empty() && !spec.default_meta.is_empty() && (mode == TableMode.Replace || mode == TableMode.Upsert) {
+                eff_m = spec.default_meta.clone()
+            }
+            if !eff_m.is_empty() {
+                let mcol = match (col_meta) { .Some(cm) => cm.to_i64(), .None => c_from.to_i64() }
+                let mloc = BatchLocation.cell(table_idx, (r - 1).to_i64(), mcol, r_line)
+                let m_low = std.text.lower(eff_m)
+                let stmts = entity_stmts.lookup(eid) ?? []
+                if m_low == "(wyczyść)" || m_low == "(wyczysc)" || m_low == "(clear)" {
                     if match_existing_by_from {
                         stmts.push(BatchStatement {
-                            loc: uloc,
-                            op: BatchWriteOp.SetTierByFrom { from_month: from_m, sub_field: "unit", expr: BatchValueExpr.Tombstone },
+                            loc: mloc,
+                            op: BatchWriteOp.SetRangeByStart {
+                                key_prefix: spec.key_prefix.clone(),
+                                value_sub_field: spec.value_sub_field.clone(),
+                                start: from_v,
+                                sub_field: spec.meta_sub_field.clone(),
+                                expr: BatchValueExpr.Tombstone,
+                            },
                         })
                     } else {
-                        stmts.push(BatchStatement { loc: uloc, op: BatchWriteOp.Remove { field: "price:${range_key}.unit" } })
+                        stmts.push(BatchStatement { loc: mloc, op: BatchWriteOp.Remove { field: "${spec.key_prefix}${range_key}.${spec.meta_sub_field}" } })
                     }
                 } else {
                     if match_existing_by_from {
                         stmts.push(BatchStatement {
-                            loc: uloc,
-                            op: BatchWriteOp.SetTierByFrom { from_month: from_m, sub_field: "unit", expr: BatchValueExpr.Literal(Val.Text(move eff_u)) },
+                            loc: mloc,
+                            op: BatchWriteOp.SetRangeByStart {
+                                key_prefix: spec.key_prefix.clone(),
+                                value_sub_field: spec.value_sub_field.clone(),
+                                start: from_v,
+                                sub_field: spec.meta_sub_field.clone(),
+                                expr: BatchValueExpr.Literal(Val.Text(move eff_m)),
+                            },
                         })
                     } else {
                         stmts.push(BatchStatement {
-                            loc: uloc,
+                            loc: mloc,
                             op: BatchWriteOp.Set {
-                                field: "price:${range_key}.unit",
-                                expr: BatchValueExpr.Literal(Val.Text(move eff_u)),
+                                field: "${spec.key_prefix}${range_key}.${spec.meta_sub_field}",
+                                expr: BatchValueExpr.Literal(Val.Text(move eff_m)),
                             },
                         })
                     }
                 }
-                offer_stmts.insert(eid.clone(), move stmts)
+                entity_stmts.insert(eid.clone(), move stmts)
             }
         }
 
-        if has_amt && !match_existing_by_from {
-            let tiers = offer_tiers.lookup(eid) ?? []
-            tiers.push(PriceTier { from_month: from_m, to_month: to_m, amount: amt_val })
-            offer_tiers.insert(eid.clone(), move tiers)
+        if has_val && !match_existing_by_from {
+            let ranges = entity_ranges.lookup(eid) ?? []
+            ranges.push(RangeItem { from_val: from_v, to_val: to_v, value: move parsed_val })
+            entity_ranges.insert(eid.clone(), move ranges)
         }
     }
 
-    for i in 0..offer_order.len() {
-        let eid = offer_order[i]
-        let loc = offer_locs.lookup(eid) ?? BatchLocation.cell(table_idx, 0, 0, hdr_line)
-        let tiers = offer_tiers.lookup(eid) ?? []
-        if check_tiers_non_overlapping(tiers.view_of()) is .Some(err) {
-            problems.push(make_problem(loc, "oferta „${eid}”: ${err}"))
+    for i in 0..entity_order.len() {
+        let eid = entity_order[i]
+        let loc = entity_locs.lookup(eid) ?? BatchLocation.cell(table_idx, 0, 0, hdr_line)
+        let ranges = entity_ranges.lookup(eid) ?? []
+        if check_ranges_non_overlapping(ranges.view_of()) is .Some(err) {
+            problems.push(make_problem(loc, "rekord „${eid}”: ${err}"))
         }
-        let stmts = offer_stmts.lookup(eid) ?? []
+        let stmts = entity_stmts.lookup(eid) ?? []
         blocks.push(BatchBlock {
             loc,
             who: [BatchWho.One { id: eid.clone(), create_if_missing: false, like_base: .None }],

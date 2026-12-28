@@ -304,7 +304,13 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
             let seed_demo = for i in 1..args.len() {
                 if args[i] == "--seed-demo" { break true }
             } else { false }
-            provide { Storage.Kv(db_dir), CmsApi } {
+            let reg = if seed_demo { demo_offer_batch_registry() } else { BatchRegistry.new() }
+            let api_cfg = HttpApiConfig {
+                server_now: 1500,
+                identity_mode: IdentityMode.Dev,
+                batch_registry: move reg,
+            }
+            provide { Storage.Kv(db_dir), CmsApiWith(api_cfg) } {
                 if seed_demo && get_ref("live", "offer:table", "global")?.is_none() {
                     let _ = seed_offer_table_scenario()?
                 }

@@ -183,52 +183,6 @@ priv fn kernel_error_response(err: KernelError) -> http.Response {
     }
 }
 
-/// Unified HTTP offer governance: SchemaRegistry + ContentValidators + ApprovalRules
-/// enforced consistently on BOTH `/v1/batch/plan` and `/v1/batch/apply`.
-priv fn default_http_offer_schema() -> SchemaRegistry {
-    let reg = SchemaRegistry.new()
-    reg.register(CollectionSchema {
-        name: "offer",
-        id_prefix: "offer:",
-        mode: CollectionMode.Versioned,
-        strict_fields: false,
-        fields: [
-            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "hero", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "notice", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "base_price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "price:*.amount", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "contract_months", field_type: FieldType.Int { min: 0, max: 120 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "tv", field_type: FieldType.Bool, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "order", field_type: FieldType.Int { min: 0, max: 10_000_000 }, required: false, allow_tombstone: true },
-        ],
-    })
-    reg
-}
-
-priv fn default_http_offer_validators() -> Vec<ContentValidator> {
-    [
-        ContentValidator.NonNegativeMoney { field: "price" },
-        ContentValidator.NonNegativeMoney { field: "base_price" },
-        ContentValidator.PriceAtMost { promo_field: "price", base_field: "base_price" },
-        ContentValidator.IntRange { field: "contract_months", min: 0, max: 120 },
-    ]
-}
-
-priv fn default_http_offer_rules() -> Vec<ApprovalRule> {
-    [
-        ApprovalRule {
-            id: "http_pricing_drop_30",
-            version: 1,
-            actions: ["publish", "delete"],
-            selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["price"] },
-            condition: .Some(RuleCondition.PctChange { path: "price", min_pct: 30, direction: PctDirection.Down }),
-            role: "pricing",
-        },
-    ]
-}
-
 priv fn handle_get_entity(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
@@ -515,15 +469,16 @@ priv struct ParsedBatchHttp {
 }
 
 @derive(Eq, Copy)
-priv enum IdentityMode {
+pub enum IdentityMode {
     Dev,
     Strict,
 }
 
-@derive(Copy)
-priv struct HttpDispatchCfg {
+/// Complete domain-agnostic HTTP configuration injected via `CmsApiWith(cfg)`.
+pub struct HttpApiConfig {
     pub server_now: u64,
     pub identity_mode: IdentityMode,
+    pub batch_registry: BatchRegistry,
 }
 
 priv struct HttpAuditDefaults {
@@ -538,7 +493,7 @@ priv struct HttpAuditDefaults {
 priv fn extract_http_audit_context(
     req: http.Request,
     role: Role,
-    cfg: HttpDispatchCfg,
+    cfg: HttpApiConfig,
     defaults: HttpAuditDefaults,
 ) -> Result<AuditContext, http.Response> {
     let raw_idp = match (req.header("X-Actor-Idp")) {
@@ -709,7 +664,7 @@ priv fn record_http_security_denial(
 
 priv fn parse_batch_http_inputs(
     req: http.Request,
-    cfg: HttpDispatchCfg,
+    cfg: HttpApiConfig,
 ) -> Result<ParsedBatchHttp, http.Response> needs { Storage } {
     let role = match (req.header("X-Role")) {
         .Some(r) => Role.parse(r),
@@ -746,19 +701,32 @@ priv fn parse_batch_http_inputs(
         }))
     }
 
-    let dict = default_offer_batch_dictionary()
-    let prog = if format == "script" {
-        parse_script_batch(body, dict)
-    } else {
-        parse_tsv_batch(body, dict)
+    // Resolve domain collection profile dynamically from injected `BatchRegistry` (zero hardcoded domains!).
+    let profile = match (q.lookup("collection")) {
+        .Some(col_name) => match (cfg.batch_registry.find(col_name)) {
+            .Some(p) => p,
+            .None => return .Err(http.Response.json(404, ApiErrorDto {
+                error: "unknown_collection",
+                message: "no batch profile registered for collection '${col_name}'",
+            })),
+        },
+        .None => match (cfg.batch_registry.default_profile()) {
+            .Some(p) => p,
+            .None => return .Err(http.Response.json(404, ApiErrorDto {
+                error: "no_batch_profile",
+                message: "no batch profiles registered in HttpApiConfig.batch_registry",
+            })),
+        },
     }
 
-    // Wire unified governance (SchemaRegistry + ContentValidators + ApprovalRules) into HTTP batch pipeline!
+    let prog = if format == "script" {
+        parse_script_batch(body, profile.dict)
+    } else {
+        parse_tsv_batch(body, profile.dict)
+    }
+
     let author_label = req.header("X-Actor-Sub") ?? (req.header("X-Actor") ?? "http-editor")
-    let ctx = BatchContext.simple(scope_key, "offer", cfg.server_now, author_label)
-    ctx.schema = .Some(default_http_offer_schema())
-    ctx.validators = default_http_offer_validators()
-    ctx.rules = default_http_offer_rules()
+    let ctx = BatchContext.for_profile(scope_key, cfg.server_now, author_label, profile)
 
     .Ok(ParsedBatchHttp {
         role,
@@ -769,7 +737,7 @@ priv fn parse_batch_http_inputs(
     })
 }
 
-priv fn handle_post_batch_plan(req: http.Request, cfg: HttpDispatchCfg) -> http.Response needs { Storage } {
+priv fn handle_post_batch_plan(req: http.Request, cfg: HttpApiConfig) -> http.Response needs { Storage } {
     let parsed = match (parse_batch_http_inputs(req, cfg)) {
         .Ok(p) => p,
         .Err(resp) => return resp,
@@ -781,7 +749,7 @@ priv fn handle_post_batch_plan(req: http.Request, cfg: HttpDispatchCfg) -> http.
     http.Response.json(status, plan.dto)
 }
 
-priv fn handle_post_batch_apply(req: http.Request, cfg: HttpDispatchCfg) -> http.Response needs { Storage } {
+priv fn handle_post_batch_apply(req: http.Request, cfg: HttpApiConfig) -> http.Response needs { Storage } {
     let parsed = match (parse_batch_http_inputs(req, cfg)) {
         .Ok(p) => p,
         .Err(resp) => return resp,
@@ -839,7 +807,7 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: HttpDispatchCfg) -> http
         })
     }
 
-    // 2. Plan with full Schema + ContentValidator + ApprovalRule governance.
+    // 2. Plan with full Schema + ContentValidator + ApprovalRule governance from the registered profile.
     let plan = plan_batch_program(parsed.prog, parsed.ctx) catch {
         err => return kernel_error_response(err),
     }
@@ -872,7 +840,7 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: HttpDispatchCfg) -> http
 
 /// Generic `POST /v1/ledger/{id}` endpoint for `AppendOnly` collections (e.g. consents, CRM events)
 /// supporting full external identity binding + delegated call-center actions (`X-On-Behalf-*`, `X-Ticket-Ref`).
-priv fn handle_post_ledger(req: http.Request, cfg: HttpDispatchCfg) -> http.Response needs { Storage } {
+priv fn handle_post_ledger(req: http.Request, cfg: HttpApiConfig) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -969,7 +937,7 @@ priv fn handle_post_ledger(req: http.Request, cfg: HttpDispatchCfg) -> http.Resp
 /// Security & Compliance Audit Query endpoint (`GET /v1/audit`, Reviewer/Admin only).
 /// Supports filtering by `target_id`, `actor_sub`, `on_behalf_sub`, `principal_sub`,
 /// `correlation_id`, `action`, `outcome`, `from_ts`, `to_ts`, `limit`, and `?verify=true`.
-priv fn handle_get_audit(req: http.Request, cfg: HttpDispatchCfg) -> http.Response needs { Storage } {
+priv fn handle_get_audit(req: http.Request, cfg: HttpApiConfig) -> http.Response needs { Storage } {
     let role = match (req.header("X-Role")) {
         .Some(r) => Role.parse(r),
         .None => Role.Viewer,
@@ -1033,7 +1001,7 @@ priv fn handle_get_audit(req: http.Request, cfg: HttpDispatchCfg) -> http.Respon
 }
 
 /// Retrieves an archived immutable Batch TSV/script source payload (`GET /v1/audit/payload/{id}`, Reviewer/Admin only).
-priv fn handle_get_audit_payload(req: http.Request, cfg: HttpDispatchCfg) -> http.Response needs { Storage } {
+priv fn handle_get_audit_payload(req: http.Request, cfg: HttpApiConfig) -> http.Response needs { Storage } {
     let pid = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing payload id" }),
@@ -1062,7 +1030,7 @@ priv fn handle_get_audit_payload(req: http.Request, cfg: HttpDispatchCfg) -> htt
     }
 }
 
-priv fn dispatch_cms_request(req: http.Request, cfg: HttpDispatchCfg) -> http.Response needs { Storage } {
+priv fn dispatch_cms_request(req: http.Request, cfg: HttpApiConfig) -> http.Response needs { Storage } {
     match (req.route_id()) {
         ROUTE_HEALTH => http.Response.json(200, HealthDto { status: "ok" }),
         ROUTE_GET_ENTITY => handle_get_entity(req, cfg.server_now),
@@ -1091,26 +1059,18 @@ priv fn register_cms_routes(mut b: http.RouterBuilder) fails { http.RouteConflic
     b.add(http.Method.Post, "/v1/ledger/{id}", ROUTE_POST_LEDGER)?
 }
 
-/// Composable `http.App` layer using authoritative server clock (`DEFAULT_SERVER_NOW = 1500`):
-/// - `GET  /health`
-/// - `GET  /v1/entities/{id}?scope=...&include=...&as_of=...&overlay=...&pin=...`
-/// - `GET  /v1/rendered/{id}?scope=...&as_of=...&pin=...` (cached byte-stitched JSON skeleton)
-/// - `GET  /v1/chains/{id}/armed?scope=...&as_of=...` (persistent ReleaseChain armed resolution)
-/// - `GET  /v1/audit?target_id=...&principal_sub=...&verify=true` (Reviewer/Admin tamper-evident audit query)
-/// - `GET  /v1/audit/payload/{id}` (Reviewer/Admin archived raw Batch TSV/script retrieval)
-/// - `POST /v1/mget` (DataLoader batch fetch, always `private, no-store`)
-/// - `POST /v1/ledger/{id}` (generic `AppendOnly` audited write with optional `X-On-Behalf-*` delegation)
-/// - `POST /v1/batch/plan?format=tsv|script&scope=...` (governed UI-ready "was -> will be" batch plan)
-/// - `POST /v1/batch/apply?format=tsv|script&scope=...` (atomic, crash-safe idempotent audited batch apply)
+/// Composable domain-agnostic `http.App` layer using authoritative server clock (`DEFAULT_SERVER_NOW = 1500`).
+/// Pass `CmsApiWith(cfg)` to register collection-specific `BatchProfile`s (zero domains hardcoded in core).
 pub layer CmsApi: http.App needs { Storage } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_cms_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        dispatch_cms_request(req, HttpDispatchCfg {
+        dispatch_cms_request(req, HttpApiConfig {
             server_now: DEFAULT_SERVER_NOW,
             identity_mode: IdentityMode.Dev,
+            batch_registry: BatchRegistry.new(),
         })
     }
 }
@@ -1122,9 +1082,10 @@ pub layer CmsApiAt(server_now: u64): http.App needs { Storage } {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        dispatch_cms_request(req, HttpDispatchCfg {
+        dispatch_cms_request(req, HttpApiConfig {
             server_now,
             identity_mode: IdentityMode.Dev,
+            batch_registry: BatchRegistry.new(),
         })
     }
 }
@@ -1137,9 +1098,22 @@ pub layer CmsApiStrict(server_now: u64): http.App needs { Storage } {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        dispatch_cms_request(req, HttpDispatchCfg {
+        dispatch_cms_request(req, HttpApiConfig {
             server_now,
             identity_mode: IdentityMode.Strict,
+            batch_registry: BatchRegistry.new(),
         })
+    }
+}
+
+/// Fully configurable domain-agnostic `http.App` layer injecting explicit `server_now`, `IdentityMode`,
+/// and application-defined `BatchRegistry` (`?collection=<name>`).
+pub layer CmsApiWith(cfg: HttpApiConfig): http.App needs { Storage } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_cms_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch_cms_request(req, cfg)
     }
 }

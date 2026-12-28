@@ -146,14 +146,14 @@ priv fn program_needs_full_scope_and_refs(prog: BatchProgram) -> (bool, Vec<str>
                             RowOrderPos.First | RowOrderPos.Last => (),
                         }
                     },
-                    BatchWriteOp.Set { expr, .. } | BatchWriteOp.SetTierByFrom { expr, .. } => {
+                    BatchWriteOp.Set { expr, .. } | BatchWriteOp.SetRangeByStart { expr, .. } => {
                         if expr is BatchValueExpr.Calc(calc) {
                             collect_calc_other_ids(calc, mut refs)
                         }
                     },
                     BatchWriteOp.Remove { .. }
                     | BatchWriteOp.ClearPrefix { .. }
-                    | BatchWriteOp.RemoveTierByFrom { .. } => (),
+                    | BatchWriteOp.RemoveRangeByStart { .. } => (),
                 }
             }
         }
@@ -677,15 +677,22 @@ priv fn eval_calc_term(
     }
 }
 
-/// Finds the existing `price:<from>-<to>` or `price:<from>+` range prefix on `eid` for omitted `Do miesiąca`.
-priv fn find_existing_tier_range_by_from(env: CellEvalEnv, eid: str, from_month: u64) -> Option<str> {
+/// Finds the existing `<key_prefix><start>-<end>` or `<key_prefix><start>+` range key on `eid`
+/// when the upper bound was omitted in `zmień` / `usuń`.
+priv fn find_existing_range_by_start(
+    env: CellEvalEnv,
+    eid: str,
+    key_prefix: str,
+    value_sub_field: str,
+    start: u64,
+) -> Option<str> {
     let matches: Vec<str> = []
     if env.base_docs.lookup(eid) is .Some(bdoc) {
         let bks = bdoc.keys_view()
         for i in 0..bks.len() {
-            if parse_tier_key(bks[i]) is .Some((fm, tm)) {
-                if fm == from_month {
-                    let rkey = if tm == 0 { "${fm}+" } else { "${fm}-${tm}" }
+            if parse_range_key(bks[i], key_prefix, value_sub_field) is .Some((fv, tv)) {
+                if fv == start {
+                    let rkey = format_range_key(fv, tv)
                     if !matches.contains(rkey) {
                         matches.push(move rkey)
                     }
@@ -744,10 +751,10 @@ priv fn apply_block_stmts_to_entity(
                     pos: pos.clone(),
                 })
             },
-            BatchWriteOp.SetTierByFrom { from_month, sub_field, expr } => {
-                match (find_existing_tier_range_by_from(env, eid, from_month)) {
+            BatchWriteOp.SetRangeByStart { key_prefix, value_sub_field, start, sub_field, expr } => {
+                match (find_existing_range_by_start(env, eid, key_prefix, value_sub_field, start)) {
                     .Some(rkey) => {
-                        record_raw_write(mut env, eid, "price:${rkey}.${sub_field}", CellWrite {
+                        record_raw_write(mut env, eid, "${key_prefix}${rkey}.${sub_field}", CellWrite {
                             loc: sloc,
                             rank: set_rank,
                             is_clear_prefix: false,
@@ -757,31 +764,27 @@ priv fn apply_block_stmts_to_entity(
                     .None => {
                         env.problems.push(make_problem(
                             sloc,
-                            "oferta „${eid}” nie ma jednoznacznego progu cenowego od miesiąca ${from_month}; podaj „Do miesiąca”",
+                            "rekord „${eid}” nie ma jednoznacznego przedziału od ${start}; podaj pełny zakres (od–do)",
                         ))
                     },
                 }
             },
-            BatchWriteOp.RemoveTierByFrom { from_month } => {
-                match (find_existing_tier_range_by_from(env, eid, from_month)) {
+            BatchWriteOp.RemoveRangeByStart { key_prefix, value_sub_field, start, sub_fields } => {
+                match (find_existing_range_by_start(env, eid, key_prefix, value_sub_field, start)) {
                     .Some(rkey) => {
-                        record_raw_write(mut env, eid, "price:${rkey}.amount", CellWrite {
-                            loc: sloc,
-                            rank: set_rank,
-                            is_clear_prefix: false,
-                            expr: BatchValueExpr.Tombstone,
-                        })
-                        record_raw_write(mut env, eid, "price:${rkey}.unit", CellWrite {
-                            loc: sloc,
-                            rank: set_rank,
-                            is_clear_prefix: false,
-                            expr: BatchValueExpr.Tombstone,
-                        })
+                        for fi in 0..sub_fields.len() {
+                            record_raw_write(mut env, eid, "${key_prefix}${rkey}.${sub_fields[fi]}", CellWrite {
+                                loc: sloc,
+                                rank: set_rank,
+                                is_clear_prefix: false,
+                                expr: BatchValueExpr.Tombstone,
+                            })
+                        }
                     },
                     .None => {
                         env.problems.push(make_problem(
                             sloc,
-                            "oferta „${eid}” nie ma progu cenowego od miesiąca ${from_month} do usunięcia",
+                            "rekord „${eid}” nie ma przedziału od ${start} do usunięcia",
                         ))
                     },
                 }
@@ -1353,7 +1356,7 @@ pub fn plan_batch_program(
     }
 
     // Phase 7: Validate every created/updated/deleted entity against:
-    //   1. Storage price-tier non-overlap (`price:*.amount`),
+    //   1. Storage range-series non-overlap (for every registered `RangeSeriesSpec`),
     //   2. ContentValidators,
     //   3. SchemaRegistry + Ref target existence (excluding deleted_set, supporting all 3 CollectionModes!),
     //   4. ApprovalRules + PreviewTokens + Optimistic Concurrency (`seen_hash` & `expected_refs`).
@@ -1384,21 +1387,22 @@ pub fn plan_batch_program(
         }
         let eloc = entity_locs.lookup(eid) ?? BatchLocation.script_line(0)
 
-        // 7a. Validate ALL resulting `price:*.amount` tiers on `final_m` are non-overlapping!
-        let final_tiers: Vec<PriceTier> = []
+        // 7a. Validate ALL configured `prog.range_series` on `final_m` are strictly non-overlapping!
         let tks = final_m.keys_view()
-        for ti in 0..tks.len() {
-            if parse_tier_key(tks[ti]) is .Some((fm, tm)) {
-                let amt = match (final_m.lookup(tks[ti])) {
-                    .Some(Val.Money(d)) => d,
-                    _ => decimal.Decimal.ZERO,
+        for rsi in 0..prog.range_series.len() {
+            if prog.range_series.get_view(rsi) is .Some(rs) {
+                let final_ranges: Vec<RangeItem> = []
+                for ti in 0..tks.len() {
+                    if parse_range_key(tks[ti], rs.key_prefix, rs.value_sub_field) is .Some((fv, tv)) {
+                        let v = final_m.lookup(tks[ti]) ?? Val.Int(0)
+                        final_ranges.push(RangeItem { from_val: fv, to_val: tv, value: move v })
+                    }
                 }
-                final_tiers.push(PriceTier { from_month: fm, to_month: tm, amount: amt })
-            }
-        }
-        if final_tiers.len() > 1 {
-            if check_tiers_non_overlapping(final_tiers.view_of()) is .Some(err) {
-                env.problems.push(make_problem(eloc, "oferta „${eid}”: ${err}"))
+                if final_ranges.len() > 1 {
+                    if check_ranges_non_overlapping(final_ranges.view_of()) is .Some(err) {
+                        env.problems.push(make_problem(eloc, "rekord „${eid}” (${rs.subtable_label}): ${err}"))
+                    }
+                }
             }
         }
 
@@ -2139,24 +2143,17 @@ pub fn apply_batch_plan_audited(
     res_dto
 }
 
-/// Default offer-table dictionary used by HTTP batch endpoints and examples.
-pub fn default_offer_batch_dictionary() -> BatchDictionary {
-    let d = BatchDictionary.new("offer:")
-    d.add_column("Nazwa", "name", BatchColumnKind.Text)
-    d.add_column("Wyróżnienie", "hero", BatchColumnKind.Text)
-    d.add_column("Cena", "price", BatchColumnKind.Money)
-    d.add_column("Cena bazowa", "base_price", BatchColumnKind.Money)
-    d.add_column("Ceny", "prices", BatchColumnKind.PriceTiers)
-    d.add_column("Umowa (mies.)", "contract_months", BatchColumnKind.Int)
-    d.add_column("Telewizja", "tv", BatchColumnKind.Bool)
-    d.add_column("Produkt", "product", BatchColumnKind.Ref)
-    d.add_column("Pozycja", "order", BatchColumnKind.OrderPos)
-    d.add_column("Dopisek", "notice", BatchColumnKind.Text)
-    d.add_column("Etykieta", "badge", BatchColumnKind.Text)
-    d.add_alias("haslo", "hero")
-    d.add_alias("hasło", "hero")
-    d.add_alias("umowa", "contract_months")
-    d.add_alias("cena_2", "price_2")
-    d.add_alias("badge", "badge")
-    d
+/// Builds a `BatchContext` from a generic registered `BatchProfile` (zero domain hardcoding).
+pub fn BatchContext.for_profile(scope_key: str, now: u64, author: str, profile: BatchProfile) -> BatchContext {
+    BatchContext {
+        scope_key: scope_key.clone(),
+        entity_type: profile.entity_type.clone(),
+        collection_prefix: profile.dict.id_prefix.clone(),
+        tags: [],
+        now,
+        author: author.clone(),
+        rules: profile.rules.clone(),
+        validators: profile.validators.clone(),
+        schema: profile.schema.clone(),
+    }
 }

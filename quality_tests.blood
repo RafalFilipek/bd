@@ -262,7 +262,7 @@ test "Storage.Kv + SimFs crash chaos: atomic commit_batch (create+update+delete+
             assert snap_hit.hit_materialized
 
             // Plan & apply create + update + delete in ONE atomic commit_batch!
-            let dict = default_offer_batch_dictionary()
+            let dict = demo_offer_batch_dictionary()
             let script = "Zmiana: KV-ATOMIC-1\nlove-24\n  cena: 89,99\n+love-new\n  nazwa: Nowa\n  cena: 59,99\n-old\n"
             let prog = parse_script_batch(script, dict)
             let plan = plan_batch_program(prog, BatchContext.simple("PL", "offer", 600, "ops"))?

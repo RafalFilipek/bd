@@ -607,11 +607,107 @@ pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malf
     }
 }
 
+/// Demo Telecom/Offer BatchDictionary (example domain configuration — NOT hardcoded in core).
+/// Shows how an application defines its own column labels, Polish aliases, and `RangeSeriesSpec`
+/// ("Oferty › Ceny") via Schema-as-Code.
+pub fn demo_offer_batch_dictionary() -> BatchDictionary {
+    let d = BatchDictionary.new("offer:")
+    d.id_column_label = "Kod oferty"
+    d.list_label = "Oferty"
+    d.add_column("Nazwa", "name", BatchColumnKind.Text)
+    d.add_column("Wyróżnienie", "hero", BatchColumnKind.Text)
+    d.add_column("Cena", "price", BatchColumnKind.Money)
+    d.add_column("Cena bazowa", "base_price", BatchColumnKind.Money)
+    d.add_column("Ceny", "prices", BatchColumnKind.RangeSeries)
+    d.add_column("Umowa (mies.)", "contract_months", BatchColumnKind.Int)
+    d.add_column("Telewizja", "tv", BatchColumnKind.Bool)
+    d.add_column("Produkt", "product", BatchColumnKind.Ref)
+    d.add_column("Pozycja", "order", BatchColumnKind.OrderPos)
+    d.add_column("Dopisek", "notice", BatchColumnKind.Text)
+    d.add_column("Etykieta", "badge", BatchColumnKind.Text)
+    d.add_alias("haslo", "hero")
+    d.add_alias("hasło", "hero")
+    d.add_alias("umowa", "contract_months")
+    d.add_alias("cena_2", "price_2")
+    d.add_alias("badge", "badge")
+    d.add_range_series(RangeSeriesSpec {
+        field: "prices",
+        subtable_label: "Oferty › Ceny",
+        subtable_short_label: "Ceny",
+        key_prefix: "price:",
+        value_sub_field: "amount",
+        meta_sub_field: "unit",
+        value_kind: BatchColumnKind.Money,
+        from_col_label: "Od miesiąca",
+        to_col_label: "Do miesiąca",
+        value_col_label: "Kwota",
+        meta_col_label: "Jednostka",
+        default_meta: "",
+    })
+    d
+}
+
+/// Complete demo Telecom/Offer `BatchProfile` (schema + validators + approval rules + dictionary).
+pub fn demo_offer_batch_profile() -> BatchProfile {
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "offer",
+        id_prefix: "offer:",
+        mode: CollectionMode.Versioned,
+        strict_fields: false,
+        fields: [
+            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "hero", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "notice", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "base_price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "price:*.amount", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "contract_months", field_type: FieldType.Int { min: 0, max: 120 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "tv", field_type: FieldType.Bool, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "order", field_type: FieldType.Int { min: 0, max: 10_000_000 }, required: false, allow_tombstone: true },
+        ],
+    })
+    BatchProfile {
+        name: "offers",
+        entity_type: "offer",
+        dict: demo_offer_batch_dictionary(),
+        schema: .Some(move reg),
+        validators: [
+            ContentValidator.NonNegativeMoney { field: "price" },
+            ContentValidator.NonNegativeMoney { field: "base_price" },
+            ContentValidator.PriceAtMost { promo_field: "price", base_field: "base_price" },
+            ContentValidator.IntRange { field: "contract_months", min: 0, max: 120 },
+        ],
+        rules: [
+            ApprovalRule {
+                id: "http_pricing_drop_30",
+                version: 1,
+                actions: ["publish", "delete"],
+                selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["price"] },
+                condition: .Some(RuleCondition.PctChange { path: "price", min_pct: 30, direction: PctDirection.Down }),
+                role: "pricing",
+            },
+        ],
+    }
+}
+
+/// Demo `BatchRegistry` containing the example `"offers"` profile (injected via `CmsApiWith`).
+pub fn demo_offer_batch_registry() -> BatchRegistry {
+    let r = BatchRegistry.new()
+    r.register(demo_offer_batch_profile())
+    r
+}
+
 /// Example 09: Headless Batch / ImpEx engine (`batch_table.blood`, `batch_script.blood`, `batch_engine.blood`)
-/// — TSV Excel paste with default row `*`, cell formulas, inline price tiers, `Pozycja`, power-user script,
+/// — TSV Excel paste with default row `*`, cell formulas, inline `RangeSeries`, `Pozycja`, power-user script,
 /// Polish Levenshtein diagnostics, and HTTP `POST /v1/batch/plan` + idempotent `POST /v1/batch/apply`.
 pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malformed } {
-    provide { Storage.Memory, CmsApi } {
+    let cfg = HttpApiConfig {
+        server_now: 1500,
+        identity_mode: IdentityMode.Dev,
+        batch_registry: demo_offer_batch_registry(),
+    }
+    provide { Storage.Memory, CmsApiWith(cfg) } {
         let p1: Map<str, Val> = Map.new()
         p1.insert("name", Val.Text("Love 24m"))
         p1.insert("price", ex_money("100.00")?)
@@ -636,11 +732,11 @@ pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malform
         tsv.push("love-24\t\t= -15%\t\t1-6: 30; 7-24: 85\t\n")
         tsv.push("love-12\t\t= @love-24 + 20\t\t\tpoczątek\n")
 
-        let r_plan = http.call(http.Method.Post, "/v1/batch/plan?format=tsv&scope=PL", "X-Role: Editor\r\n", tsv)
+        let r_plan = http.call(http.Method.Post, "/v1/batch/plan?format=tsv&scope=PL&collection=offers", "X-Role: Editor\r\n", tsv)
         let plan_json = ex_body_str(r_plan)?
         let r_apply = http.call(
             http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL",
+            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
             "X-Role: Editor\r\nX-Idempotency-Key: ZGL-1024\r\n",
             tsv,
         )
@@ -652,14 +748,14 @@ pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malform
         script.push("+love-36 like love-24\n  $$vip\n  umowa: 36\n  cena = @love-24.cena - 10%\n")
         let r_sc = http.call(
             http.Method.Post,
-            "/v1/batch/apply?format=script&scope=PL",
+            "/v1/batch/apply?format=script&scope=PL&collection=offers",
             "X-Role: Editor\r\nX-Idempotency-Key: ZGL-1025\r\n",
             script,
         )
         let sc_json = ex_body_str(r_sc)?
 
         // 3. Direct embedded (CLI/worker) plan + atomic `apply_batch_plan`.
-        let dict = default_offer_batch_dictionary()
+        let dict = demo_offer_batch_dictionary()
         let direct_src = "Zmiana: ZGL-1026 Embedded CLI\nlove-36\n  wyróżnienie: Bestseller\n"
         let direct_prog = parse_script_batch(direct_src, dict)
         let direct_ctx = BatchContext.simple("PL", "offer", 1500, "cli_worker")

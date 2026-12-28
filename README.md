@@ -4,12 +4,12 @@ High-performance, headless data management engine written in [Blood](https://blo
 - **Payload CMS-style Schema-as-Code** & rich components (wildcard Offer Tables, 3 generic collection modes)
 - **SAP Hybris-style multi-dimensional overlays** & atomic WAL batch ingest
 - **`ReleaseChain` temporal release engine** (forward propagation `K2-1`/`K2-2`, sparse time overlays `K2-3`, surgical post-entry rollback & `Withdrawn` `K2-4`/`K2-5`/`K3-3`, data-driven approval rules + `PreviewToken`, idempotent `CommandRunner`, and zero-parse JSON byte-skeleton stitching)
-- **Headless Batch / ImpEx engine** (Excel/TSV tables with default row `*`, cell formulas, inline & subtable price tiers, `Pozycja` ordering + power-user order-independent spreadsheet scripts, Polish Levenshtein diagnostics, and UI-ready `POST /v1/batch/plan` & `POST /v1/batch/apply`).
+- **Headless Batch / ImpEx engine** (100% domain-agnostic: Excel/TSV tables with default row `*`, cell formulas, configurable `RangeSeriesSpec` inline & subtable series, `Pozycja` ordering + power-user order-independent spreadsheet scripts, Polish Levenshtein diagnostics, injected `BatchProfile`/`BatchRegistry`, and UI-ready `POST /v1/batch/plan` & `POST /v1/batch/apply`).
 
 ## Documentation & Architecture
 
-- **[`docs/CONCEPTS.md`](docs/CONCEPTS.md)** — szczegółowy przewodnik po wszystkich mechanizmach, niezmiennikach (`K2-1`..`K3-3`), silniku wsadowym TSV/skrypt, audycie i podwójnej tożsamości (z diagramami Mermaid).
-- **[`docs/DECISIONS.md`](docs/DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-014`): dlaczego wybraliśmy dane rozwiązania, alternatywy i trade-offy.
+- **[`docs/CONCEPTS.md`](docs/CONCEPTS.md)** — szczegółowy przewodnik po wszystkich mechanizmach, niezmiennikach (`K2-1`..`K3-3`), generycznym silniku wsadowym TSV/skrypt (`RangeSeriesSpec` + `BatchRegistry`), audycie i podwójnej tożsamości (z diagramami Mermaid).
+- **[`docs/DECISIONS.md`](docs/DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-015`): dlaczego wybraliśmy dane rozwiązania, alternatywy i trade-offy.
 
 ## Runnable, Tested Examples ([`examples.blood`](examples.blood))
 
@@ -25,7 +25,7 @@ Every concept in `docs/CONCEPTS.md` has a **compiled, test-verified, runnable ex
 | `blood run -- example 06` | **Pluggable `Storage.Kv` & Crash Recovery** — atomic `WriteBatch` ingest (`ingest_live_batch`), simulated `ENOSPC`, power-loss crash (`SimDisk.crash`) & WAL replay |
 | `blood run -- example 07` | **ReleaseChain, ApprovalRules & `PreviewToken`** — `PctChange`/`Changed` rules, `PreviewToken`, `CommandRunner` idempotency, `K2-2` propagation, `resolve_conflict` (`seen_pred`), `K2-3` overlay, `K2-4`/`K3-3` surgical rollback, `K3-1` `next_transition`, `Storage` persistence |
 | `blood run -- example 08` | **JSON Byte Skeletons & `GET /v1/rendered/{id}`** — zero-parse byte stitching & Storage-cached rendering for Live, future `as_of`, and `null` for withdrawn/missing refs (`K2-5`) |
-| `blood run -- example 09` | **Headless Batch / ImpEx (TSV + Power-User Script + HTTP + Embedded CLI)** — Excel TSV (`*` defaults, formulas, inline tiers, `Pozycja`), power-user script (`$macro`, `+like`, `@other`), governed `POST /v1/batch/plan` & atomic idempotent `POST /v1/batch/apply` |
+| `blood run -- example 09` | **Headless Batch / ImpEx (TSV + Power-User Script + HTTP + Embedded CLI)** — injected `demo_offer_batch_registry()`, Excel TSV (`*` defaults, formulas, inline `RangeSeries`, `Pozycja`), power-user script (`$macro`, `+like`, `@other`), governed `POST /v1/batch/plan` & atomic idempotent `POST /v1/batch/apply` |
 | `blood run -- example 10` | **Enterprise Audit Trail, Dual Identity & Hash-Chain Verification** — `PrincipalRef` (`actor` + `on_behalf_of`), `CmsApiStrict` (`401`), Day 1 customer self-service grant → Day 2 call-center consultant revocation (`call-rec:...`), `GET /v1/audit?principal_sub=...&verify=true` |
 | `blood run -- examples` | Runs the complete guided tour (`01` through `10`) |
 
@@ -39,11 +39,11 @@ Every concept in `docs/CONCEPTS.md` has a **compiled, test-verified, runnable ex
 - [`command.blood`](command.blood) — mandatory-idempotency `CommandRunner` with replay cache, `audit_label` verification, `IdempotencyConflict`, and zero-trace-on-failure (`P1b`).
 - [`chain.blood`](chain.blood) — `ReleaseChain` aggregate (`based_on`/`candidate`/`armed_live`, `armed_at`, forward propagation, `K2-1`..`K3-3`, `resolve_conflict`, `add_overlay`, `resolve_armed` + `next_transition`, JSON `save_chain`/`save_chain_audited`/`load_chain`) and 8 UTF-8-aware declarative `ContentValidator`s.
 - [`skeleton.blood`](skeleton.blood) — RFC 8259-escaped byte-sliced `JsonSkeleton` materialization, bounded cycle-safe recursive stitching (`{"$ref":...}`), and `Storage`-cached `render_entity_stitched`.
-- [`batch_model.blood`](batch_model.blood), [`batch_table.blood`](batch_table.blood), [`batch_script.blood`](batch_script.blood), [`batch_engine.blood`](batch_engine.blood) — headless ImpEx/batch engine (TSV + power-user spreadsheet script → unified IR, collection-isolated O(1) lazy load, ranked precedence + `* if` fixpoint solver, cycle/conflict detection, UTF-8 Polish Levenshtein diagnostics, unified `SchemaRegistry`/`ContentValidator`/`ApprovalRule`/`ApprovalPolicy` checks, atomic `Storage.commit_batch` apply with durable idempotency & archived raw source).
+- [`batch_model.blood`](batch_model.blood), [`batch_table.blood`](batch_table.blood), [`batch_script.blood`](batch_script.blood), [`batch_engine.blood`](batch_engine.blood) — 100% domain-agnostic headless ImpEx/batch engine (`RangeSeriesSpec`, `BatchProfile`, `BatchRegistry`, TSV + power-user spreadsheet script → unified IR, collection-isolated O(1) lazy load, ranked precedence + `* if` fixpoint solver, cycle/conflict detection, UTF-8 Polish Levenshtein diagnostics, unified `SchemaRegistry`/`ContentValidator`/`ApprovalRule`/`ApprovalPolicy` checks, atomic `Storage.commit_batch` apply with durable idempotency & archived raw source).
 - [`schema.blood`](schema.blood) — declarative `SchemaRegistry` (with per-collection `enable_fast_audit` opt-in), wildcard component row specs, typed `Ref` validation, 3 generic `CollectionMode`s.
-- [`api_http.blood`](api_http.blood) — `http.App` layers (`CmsApi`, `CmsApiAt`, `CmsApiStrict`) with server-authoritative clock, verified gateway identity & delegation headers, DoS caps, dynamic `Cache-Control`, unified batch governance (`GET /health`, `GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `GET /v1/chains/{id}/armed`, `GET /v1/audit`, `GET /v1/audit/payload/{id}`, `POST /v1/mget`, `POST /v1/ledger/{id}`, `POST /v1/batch/plan`, `POST /v1/batch/apply`).
+- [`api_http.blood`](api_http.blood) — domain-agnostic `http.App` layers (`CmsApi`, `CmsApiAt`, `CmsApiStrict`, `CmsApiWith(HttpApiConfig)`) with server-authoritative clock, injected `BatchRegistry` (`?collection=<name>`), verified gateway identity & delegation headers, DoS caps, dynamic `Cache-Control`, unified batch governance (`GET /health`, `GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `GET /v1/chains/{id}/armed`, `GET /v1/audit`, `GET /v1/audit/payload/{id}`, `POST /v1/mget`, `POST /v1/ledger/{id}`, `POST /v1/batch/plan`, `POST /v1/batch/apply`).
 - [`verify_model_tests.blood`](verify_model_tests.blood) & [`chain_verify_tests.blood`](chain_verify_tests.blood) — exhaustive `pkg/verify` model checking, native-engine `verify.spec.conform` against real `engine.blood` and `chain.blood`, and 6 mutation gates.
-- [`audit_tests.blood`](audit_tests.blood), [`batch_tests.blood`](batch_tests.blood), [`chain_tests.blood`](chain_tests.blood), [`quality_tests.blood`](quality_tests.blood) — unit/HTTP/security/audit regression suites, 500 `verify.property` PBT trials (`merge3`, `ReleaseChain`, and batch permutation invariance), and `SimFs` power-loss/ENOSPC/atomic `commit_batch`/disk-tamper-detection chaos tests.
+- [`audit_tests.blood`](audit_tests.blood), [`batch_tests.blood`](batch_tests.blood), [`chain_tests.blood`](chain_tests.blood), [`quality_tests.blood`](quality_tests.blood) — unit/HTTP/security/audit/multi-domain regression suites (including non-telecom Logistics Shipping Zones), 500 `verify.property` PBT trials (`merge3`, `ReleaseChain`, and batch permutation invariance), and `SimFs` power-loss/ENOSPC/atomic `commit_batch`/disk-tamper-detection chaos tests.
 - [`bench.blood`](bench.blood) — 8 statistical `blood bench` microbenchmarks (`-O3`).
 
 ## Quick Start & Quality Gates
@@ -51,7 +51,7 @@ Every concept in `docs/CONCEPTS.md` has a **compiled, test-verified, runnable ex
 Requires [Blood `0.0.25`](https://blood-lang.org) and Clang 16+:
 
 ```bash
-# Mandatory quality gates (0 errors, 0 lint findings, 46/46 tests)
+# Mandatory quality gates (0 errors, 0 lint findings, 47/47 tests)
 blood check
 blood test
 blood lint

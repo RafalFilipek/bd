@@ -170,6 +170,17 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 
 ---
 
+## ADR-015: Pełne odcięcie rdzenia Batch i HTTP od zahardkodowanych domen (`RangeSeriesSpec` + `BatchRegistry`)
+
+- **Kontekst:** Po porcie silnika wsadowego z `bloodpex` w kodzie rdzenia (`batch_*.blood`, `api_http.blood`) pozostały zahardkodowane pojęcia z domeny telekomowej/ofertowej (`Oferty`, `Oferty › Ceny`, `price:`, `Od miesiąca`, `Do miesiąca`, `Kwota`, `Jednostka`, `PriceTiers`, `default_offer_batch_dictionary`, `default_http_offer_*`), co kłóciło się z założeniem generycznego silnika danych (CMS / PIM / CRM / logistyka / zgody).
+- **Decyzja:** Całkowicie usunęliśmy domeny biznesowe z rdzenia i zastąpiliśmy je deklaratywnymi mechanizmami Schema-as-Code:
+  1. **`RangeSeriesSpec` + `BatchColumnKind.RangeSeries` + `RangeItem { from_val, to_val: Option<u64>, value }`:** zamiast specjalnego typu `PriceTiers` i limitu `from >= 1`, aplikacja deklaruje dowolną liczbę serii przedziałów liczbowych (0-based lub 1-based, typ wartości `Money`/`Int`/`Bool`/`Text`, dowolne etykiety kolumn i podtabeli, dowolny prefiks klucza `key_prefix` oraz opcjonalne pole metadanych `meta_sub_field` z `default_meta`).
+  2. **`BatchProfile` + `BatchRegistry` + `CmsApiWith(HttpApiConfig)`:** HTTP API rozwiązuje kolekcję dynamicznie z wstrzykniętego rejestru (`?collection=<name>`), a domyślne warstwy (`CmsApi`, `CmsApiAt`, `CmsApiStrict`) startują z pustym rejestrem (`404` bez rejestracji profilu).
+  3. **Izolacja konfiguracji przykładowej:** `demo_offer_batch_dictionary()`, `demo_offer_batch_profile()` i `demo_offer_batch_registry()` zostały przeniesione wyłącznie do [`examples.blood`](../examples.blood) (używane przez przykłady, benchmarki i `--seed-demo`).
+- **Weryfikacja:** Audit `rg` na wszystkich 13 plikach rdzenia (`0` wystąpień logiki domenowej) oraz nowy test domeny nietelekomowej — **Logistics Shipping Zones** (`Strefy` / `Strefy › Stawki`, `zone:`, `rate:0-50.cost`, `Int`, `default_meta: "PLN"`, `?collection=shipping_zones` + `404` na niezarejestrowanym `CmsApi`) w [`batch_tests.blood`](../batch_tests.blood).
+
+---
+
 ## Uwaga bezpieczeństwa (Blood pre-alpha)
 
 Zgodnie z dokumentacją Blood `0.0.25`, wbudowane `pkg/tls` oraz kryptografia są **nieaudytowane**. W `rules.blood` i `audit.blood` świadomie użyliśmy deterministycznego hashowania FNV-1a (z prefiksowaniem długości) zamiast nieaudytowanego `std.crypto`. W środowiskach produkcyjnych terminacja TLS, uwierzytelnianie (OIDC/JWT) oraz opcjonalny zewnętrzny podpis/WORM sink (np. S3 Object Lock / KMS) powinny stać na bramce przed silnikiem `bd` (np. Caddy / Envoy / ALB), a sam proces `bd` powinien słuchać na prywatnym interfejsie (`127.0.0.1` / sieć wewnętrzna).

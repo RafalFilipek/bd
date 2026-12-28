@@ -40,7 +40,7 @@ priv fn seed_batch_offers() needs { Storage } fails { KernelError } {
 test "Batch TSV: defaults (*), cell formulas, inline & subtable price tiers, Pozycja, ApprovalRule, idempotent apply, stale guard" {
     provide { Storage.Memory } {
         seed_batch_offers()?
-        let dict = default_offer_batch_dictionary()
+        let dict = demo_offer_batch_dictionary()
 
         let tsv = "Zmiana\tZGL-1024 Ceny zimowe\n\n"
         tsv.push("Internet\tOferty\tdodaj lub zmień\n")
@@ -165,7 +165,7 @@ test "Batch TSV: defaults (*), cell formulas, inline & subtable price tiers, Poz
 test "Batch Script (power-users): macros, like + stale-text warning, @other, conditionals, templates, pipe table, delete" {
     provide { Storage.Memory } {
         seed_batch_offers()?
-        let dict = default_offer_batch_dictionary()
+        let dict = demo_offer_batch_dictionary()
 
         let script = "Zmiana: ZGL-2048 Skrypt Swiateczny\n"
         script.push("$$swieta\n")
@@ -240,7 +240,7 @@ test "Batch Script (power-users): macros, like + stale-text warning, @other, con
 test "Batch Diagnostics: Levenshtein hints, overlapping tiers, dependency cycles, equal-rank conflict, and catalog Ref validation" {
     provide { Storage.Memory } {
         seed_batch_offers()?
-        let dict = default_offer_batch_dictionary()
+        let dict = demo_offer_batch_dictionary()
 
         // 1. Multi-cell TSV errors collected together with Polish Levenshtein hints!
         let bad_tsv = "Oferty\tzmień\nKod oferty\tCnea\tCena\tCeny\nlove-25\tx\tduzo\t1-6: 30; 5-12: 60\n"
@@ -254,7 +254,7 @@ test "Batch Diagnostics: Levenshtein hints, overlapping tiers, dependency cycles
             }
         }
         assert joined_errs.contains("czy chodziło o „Cena”")
-        assert joined_errs.contains("nie kwota")
+        assert joined_errs.contains("wartością dziesiętną")
         assert joined_errs.contains("nachodzą na siebie")
         assert joined_errs.contains("czy chodziło o „offer:love-24”")
 
@@ -321,7 +321,12 @@ test "Batch Diagnostics: Levenshtein hints, overlapping tiers, dependency cycles
 }
 
 test "HTTP POST /v1/batch/plan and /v1/batch/apply: RBAC, UI JSON diff, idempotent retry, and immediate read" {
-    provide { Storage.Memory, CmsApi } {
+    let cfg = HttpApiConfig {
+        server_now: 1500,
+        identity_mode: IdentityMode.Dev,
+        batch_registry: demo_offer_batch_registry(),
+    }
+    provide { Storage.Memory, CmsApiWith(cfg) } {
         seed_batch_offers()?
 
         let tsv = "Zmiana\tZGL-HTTP-1\nOferty\tzmień\nKod oferty\tCena\tWyróżnienie\nlove-24\t79,99\tSuper Cena\n"
@@ -388,7 +393,7 @@ priv fn shuffle_strs(mut t: std.Tape, items: [str]) -> Vec<str> {
 }
 
 priv fn check_batch_permutation_invariance_inner(mut t: std.Tape) -> bool fails { KernelError } {
-    let dict = default_offer_batch_dictionary()
+    let dict = demo_offer_batch_dictionary()
     let p_base = 80 + t.pick(80)
     let delta_1 = 5 + t.pick(25)
     let pct_2 = 5 + t.pick(20)
@@ -456,7 +461,7 @@ test "Batch P0/P1 regressions: collection isolation, * if fixpoint, chained like
         let rp = commit_rev("prod:fiber", "PL", .None, move prod_m, "seed", 100, "prod")?
         publish_live("prod:fiber", "PL", rp, Role.Editor)?
 
-        let dict = default_offer_batch_dictionary()
+        let dict = demo_offer_batch_dictionary()
 
         // 1. Collection isolation: `*` and `Pozycja` on offers MUST NOT touch `prod:fiber`!
         let iso_script = "*\n  haslo: Promo\nlove-12\n  pozycja: początek\n"
@@ -526,7 +531,12 @@ test "Batch P0/P1 regressions: collection isolation, * if fixpoint, chained like
 }
 
 test "HTTP security & Skeleton RFC 8259: ?now=2500 blocked, private /v1/mget, governed batch apply, control bytes & depth guard" {
-    provide { Storage.Memory, CmsApi } {
+    let cfg = HttpApiConfig {
+        server_now: 1500,
+        identity_mode: IdentityMode.Dev,
+        batch_registry: demo_offer_batch_registry(),
+    }
+    provide { Storage.Memory, CmsApiWith(cfg) } {
         let _ = seed_offer_table_scenario()?
         seed_batch_offers()?
 
@@ -552,11 +562,11 @@ test "HTTP security & Skeleton RFC 8259: ?now=2500 blocked, private /v1/mget, go
 
         // 3. POST /v1/batch/apply requires explicit X-Idempotency-Key (400 if omitted) AND enforces >= 30% price-drop ApprovalRule!
         let drop40_tsv = "Zmiana\tDROP40\nOferty\tzmień\nKod oferty\tCena\nlove-24\t50,00\n"
-        let r_nokey = http.call(http.Method.Post, "/v1/batch/apply?format=tsv&scope=PL", "X-Role: Editor\r\n", drop40_tsv)
+        let r_nokey = http.call(http.Method.Post, "/v1/batch/apply?format=tsv&scope=PL&collection=offers", "X-Role: Editor\r\n", drop40_tsv)
         assert r_nokey.status == 400
         let r_blocked = http.call(
             http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL",
+            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
             "X-Role: Editor\r\nX-Idempotency-Key: drop40-key\r\n",
             drop40_tsv,
         )
@@ -564,7 +574,7 @@ test "HTTP security & Skeleton RFC 8259: ?now=2500 blocked, private /v1/mget, go
         // Reviewer CAN apply it; re-using the same key with a DIFFERENT body fails with 409 idempotency_conflict!
         let r_rev = http.call(
             http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL",
+            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
             "X-Role: Reviewer\r\nX-Idempotency-Key: drop40-key\r\n",
             drop40_tsv,
         )
@@ -572,7 +582,7 @@ test "HTTP security & Skeleton RFC 8259: ?now=2500 blocked, private /v1/mget, go
         let diff_tsv = "Zmiana\tDIFF\nOferty\tzmień\nKod oferty\tCena\nlove-24\t55,00\n"
         let r_conflict = http.call(
             http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL",
+            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
             "X-Role: Reviewer\r\nX-Idempotency-Key: drop40-key\r\n",
             diff_tsv,
         )
@@ -597,3 +607,137 @@ test "HTTP security & Skeleton RFC 8259: ?now=2500 blocked, private /v1/mget, go
         assert cyc_s.contains("{\"$$ref\":\"doc:cyc\"}")
     }
 }
+
+priv fn logistics_shipping_zones_profile() -> BatchProfile {
+    let d = BatchDictionary.new("zone:")
+    d.id_column_label = "Kod strefy"
+    d.list_label = "Strefy"
+    d.add_column("Nazwa", "label", BatchColumnKind.Text)
+    d.add_column("Limit kg", "max_kg", BatchColumnKind.Int)
+    d.add_column("Ekspres", "express", BatchColumnKind.Bool)
+    d.add_column("Stawki", "rates", BatchColumnKind.RangeSeries)
+    d.add_column("Pozycja", "order", BatchColumnKind.OrderPos)
+    d.add_range_series(RangeSeriesSpec {
+        field: "rates",
+        subtable_label: "Strefy › Stawki",
+        subtable_short_label: "Stawki",
+        key_prefix: "rate:",
+        value_sub_field: "cost",
+        meta_sub_field: "currency",
+        value_kind: BatchColumnKind.Int,
+        from_col_label: "Od km",
+        to_col_label: "Do km",
+        value_col_label: "Stawka",
+        meta_col_label: "Waluta",
+        default_meta: "PLN",
+    })
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "shipping_zone",
+        id_prefix: "zone:",
+        mode: CollectionMode.Versioned,
+        strict_fields: false,
+        fields: [
+            FieldSpec { pattern: "label", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "max_kg", field_type: FieldType.Int { min: 1, max: 50000 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "express", field_type: FieldType.Bool, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "rate:*.cost", field_type: FieldType.Int { min: 0, max: 100000 }, required: false, allow_tombstone: true },
+        ],
+    })
+    BatchProfile {
+        name: "shipping_zones",
+        entity_type: "shipping_zone",
+        dict: move d,
+        schema: .Some(move reg),
+        validators: [ContentValidator.IntRange { field: "max_kg", min: 1, max: 50000 }],
+        rules: [],
+    }
+}
+
+test "Batch domain-agnostic proof: Logistics Shipping Zones (RangeSeries Int, ?collection=shipping_zones, 404 on unknown/empty)" {
+    // 1. Bare `CmsApi` has ZERO hardcoded collections -> returns 404 on `/v1/batch/plan`!
+    provide { Storage.Memory, CmsApi } {
+        let r_empty = http.call(
+            http.Method.Post,
+            "/v1/batch/plan?format=tsv&scope=PL",
+            "X-Role: Editor\r\n",
+            "Strefy\tdodaj\nKod strefy\tNazwa\neu-north\tPółnoc\n",
+        )
+        assert r_empty.status == 404
+    }
+
+    // 2. Registering a completely non-telecom Logistics profile works end-to-end with ZERO core changes!
+    let reg = BatchRegistry.new()
+    reg.register(logistics_shipping_zones_profile())
+    let cfg = HttpApiConfig {
+        server_now: 1500,
+        identity_mode: IdentityMode.Dev,
+        batch_registry: move reg,
+    }
+    provide { Storage.Memory, CmsApiWith(cfg) } {
+        // Unknown ?collection=offers -> 404 (not hardcoded anywhere in api_http.blood!).
+        let r_unk = http.call(
+            http.Method.Post,
+            "/v1/batch/plan?format=tsv&scope=PL&collection=offers",
+            "X-Role: Editor\r\n",
+            "Oferty\tdodaj\nKod oferty\tCena\nx\t10\n",
+        )
+        assert r_unk.status == 404
+
+        // Valid TSV with inline RangeSeries (Int) + subtable `Strefy › Stawki` + default_meta `"PLN"`!
+        let tsv = "Zmiana\tLOG-42 Taryfy kurierskie\n\n"
+        tsv.push("Strefy\tdodaj lub zmień\n")
+        tsv.push("Kod strefy\tNazwa\tLimit kg\tEkspres\tStawki\tPozycja\n")
+        tsv.push("eu-north\tEuropa Północna\t30\ttak\t0-50: 15; 51-200: 29\tpoczątek\n")
+        tsv.push("eu-south\tEuropa Południowa\t25\tnie\t\tpo:eu-north\n\n")
+        tsv.push("Strefy › Stawki\tzastąp\n")
+        tsv.push("Kod strefy\tOd km\tDo km\tStawka\n")
+        tsv.push("eu-south\t0\t100\t22\n")
+        tsv.push("eu-south\t101\t500\t45\n")
+
+        let r_apply = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=tsv&scope=PL&collection=shipping_zones",
+            "X-Role: Editor\r\nX-Idempotency-Key: LOG-42\r\n",
+            tsv,
+        )
+        assert r_apply.status == 200
+
+        // Script using arbitrary keyed namespace `rate:0-50.cost = rate:0-50.cost + 3`!
+        let sc = "Zmiana: LOG-43 Korekta paliwowa\neu-north\n  rate:0-50.cost = rate:0-50.cost + 3\n"
+        let r_sc = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=script&scope=PL&collection=shipping_zones",
+            "X-Role: Editor\r\nX-Idempotency-Key: LOG-43\r\n",
+            sc,
+        )
+        assert r_sc.status == 200
+
+        let rctx = ReadContext.live(1500, ["PL"])
+        let zn = resolve_entity("zone:eu-north", rctx)?
+        assert zn.fields.lookup("label") == .Some(Val.Text("Europa Północna"))
+        assert zn.fields.lookup("max_kg") == .Some(Val.Int(30))
+        assert zn.fields.lookup("express") == .Some(Val.Bool(true))
+        assert zn.fields.lookup("rate:0-50.cost") == .Some(Val.Int(18))
+        assert zn.fields.lookup("rate:51-200.cost") == .Some(Val.Int(29))
+
+        let zs = resolve_entity("zone:eu-south", rctx)?
+        assert zs.fields.lookup("rate:0-100.cost") == .Some(Val.Int(22))
+        assert zs.fields.lookup("rate:0-100.currency") == .Some(Val.Text("PLN"))
+        assert zs.fields.lookup("rate:101-500.cost") == .Some(Val.Int(45))
+
+        // Overlapping range in Storage caught generically by Phase 7a (`rate:0-50` + `rate:40-100`)!
+        let bad_ov = "Strefy › Stawki\tdodaj lub zmień\nKod strefy\tOd km\tDo km\tStawka\neu-north\t40\t100\t19\n"
+        let r_ov = http.call(
+            http.Method.Post,
+            "/v1/batch/plan?format=tsv&scope=PL&collection=shipping_zones",
+            "X-Role: Editor\r\n",
+            bad_ov,
+        )
+        assert r_ov.status == 422
+        let ov_s = match (r_ov.body) { http.Body.Text(s) => s, _ => "" }
+        let ov_dto = std.json.decode<BatchPlanDto>(ov_s) catch { _ => fail KernelError.ChainRejected { reason: "bad ov json" } }
+        assert !ov_dto.ok
+    }
+}
+

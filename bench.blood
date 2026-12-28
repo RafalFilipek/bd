@@ -221,11 +221,9 @@ pub fn bench_batch_plan_200_offers_governed(mut b: std.perf.Bencher) -> u64 {
         for i in 0..200 {
             tsv.push("o${i}\t= -10%\t\t1-6: 30; 7-24: ${50 + i}\n")
         }
-        let dict = default_offer_batch_dictionary()
-        let ctx = BatchContext.simple("PL", "offer", 1000, "bench")
-        ctx.schema = .Some(default_http_offer_schema())
-        ctx.validators = default_http_offer_validators()
-        ctx.rules = default_http_offer_rules()
+        let prof = demo_offer_batch_profile()
+        let dict = prof.dict.clone()
+        let ctx = BatchContext.for_profile("PL", 1000, "bench", prof)
         while b.step() {
             let prog = parse_tsv_batch(tsv, dict)
             if (try plan_batch_program(prog, ctx)) is .Ok(plan) {
@@ -243,11 +241,9 @@ pub fn bench_batch_plan_1_row_in_1000_catalog(mut b: std.perf.Bencher) -> u64 {
     provide { Storage.Memory } {
         assert (try seed_offer_catalog(1000)) is .Ok(())
         let tsv = "Zmiana\tBENCH-1\nOferty\tzmień\nKod oferty\tCena\tWyróżnienie\no42\t= -10%\tBestseller\n"
-        let dict = default_offer_batch_dictionary()
-        let ctx = BatchContext.simple("PL", "offer", 1000, "bench")
-        ctx.schema = .Some(default_http_offer_schema())
-        ctx.validators = default_http_offer_validators()
-        ctx.rules = default_http_offer_rules()
+        let prof = demo_offer_batch_profile()
+        let dict = prof.dict.clone()
+        let ctx = BatchContext.for_profile("PL", 1000, "bench", prof)
         while b.step() {
             let prog = parse_tsv_batch(tsv, dict)
             if (try plan_batch_program(prog, ctx)) is .Ok(plan) {

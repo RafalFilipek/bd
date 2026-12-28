@@ -184,107 +184,142 @@ pub fn parse_pl_bool(raw: str) -> Option<bool> {
     }
 }
 
-/// One parsed price tier (`from_month..to_month: amount`).
-@derive(Eq, Copy)
-pub struct PriceTier {
-    pub from_month: u64,
-    pub to_month: u64,
-    pub amount: decimal.Decimal,
+/// One parsed numeric range entry (`from_val..to_val: value`, where `to_val == .None` means open-ended `+`).
+@derive(Eq)
+pub struct RangeItem {
+    pub from_val: u64,
+    pub to_val: Option<u64>,
+    pub value: Val,
 }
 
-/// Parses a storage price-tier key (`"price:1-6.amount"` -> `(1, 6)`, `"price:7+.amount"` -> `(7, 0)`).
-pub fn parse_tier_key(field: str) -> Option<(u64, u64)> {
-    if !field.starts_with("price:") || !field.ends_with(".amount") {
+/// Formats a numeric range as `"<from>-<to>"` or `"<from>+"` (when open-ended).
+pub fn format_range_key(from_val: u64, to_val: Option<u64>) -> str {
+    match (to_val) {
+        .Some(tv) => "${from_val}-${tv}",
+        .None => "${from_val}+",
+    }
+}
+
+/// Parses a storage range key (`"<key_prefix><from>-<to>.<value_sub_field>"` -> `(from, .Some(to))`,
+/// `"<key_prefix><from>+.<value_sub_field>"` -> `(from, .None)`). Supports 0-based ranges (`0-50`, `0+`).
+pub fn parse_range_key(field: str, key_prefix: str, value_sub_field: str) -> Option<(u64, Option<u64>)> {
+    let suffix = ".${value_sub_field}"
+    if !field.starts_with(key_prefix) || !field.ends_with(suffix) {
         return .None
     }
-    let body = field[6..(field.len() - 7)]
+    if field.len() <= key_prefix.len() + suffix.len() {
+        return .None
+    }
+    let body = field[key_prefix.len()..(field.len() - suffix.len())]
     if body.is_empty() {
         return .None
     }
     if body.ends_with("+") {
         let f_s = body[0..(body.len() - 1)]
-        let fm = std.num.parse_u64(f_s) catch {
+        let fv = std.num.parse_u64(f_s) catch {
             std.Malformed { .. } | std.Overflow { .. } => return .None,
         }
-        if fm == 0 { return .None }
-        return .Some((fm, 0))
+        return .Some((fv, .None))
     }
     let dash = body.find("-") catch { NotFound { .. } => return .None }
     let f_s = body[0..dash]
     let t_s = body[(dash + 1)..body.len()]
-    let fm = std.num.parse_u64(f_s) catch {
+    let fv = std.num.parse_u64(f_s) catch {
         std.Malformed { .. } | std.Overflow { .. } => return .None,
     }
-    let tm = std.num.parse_u64(t_s) catch {
+    let tv = std.num.parse_u64(t_s) catch {
         std.Malformed { .. } | std.Overflow { .. } => return .None,
     }
-    if fm == 0 || tm < fm {
+    if tv < fv {
         return .None
     }
-    .Some((fm, tm))
+    .Some((fv, .Some(tv)))
 }
 
-/// Parses inline compact tiers like `"1-6: 30; 7-24: 60"` or `"1-6: 30,50; 7-: 60"`.
-/// Validates `from >= 1`, `to >= from` (0 = open-ended), and strictly non-overlapping ranges!
-pub fn parse_inline_tiers(raw: str) -> Result<Vec<PriceTier>, str> {
-    let out: Vec<PriceTier> = []
+/// Parses a scalar range value according to the configured `BatchColumnKind` (`Money`, `Int`, or `Text`).
+pub fn parse_range_value(raw: str, value_kind: BatchColumnKind) -> Result<Val, str> {
+    let t = raw.trim()
+    match (value_kind) {
+        BatchColumnKind.Money => match (parse_pl_decimal(t)) {
+            .Some(d) => .Ok(Val.Money(d)),
+            .None => .Err("„${t}” nie jest poprawną wartością dziesiętną (np. 59,99)"),
+        },
+        BatchColumnKind.Int => {
+            let n = std.num.parse_i64(t) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Err("„${t}” nie jest liczbą całkowitą"),
+            }
+            .Ok(Val.Int(n))
+        },
+        BatchColumnKind.Bool => match (parse_pl_bool(t)) {
+            .Some(b) => .Ok(Val.Bool(b)),
+            .None => .Err("„${t}” nie jest wartością logiczną (tak/nie)"),
+        },
+        _ => .Ok(Val.Text(move t)),
+    }
+}
+
+/// Parses inline compact range entries like `"1-6: 30; 7-24: 60"` or `"0-50: 15; 51-: 29"`.
+/// Validates `from >= 0`, `to >= from` (`.None` = open-ended), and strictly non-overlapping ranges!
+pub fn parse_inline_ranges(raw: str, value_kind: BatchColumnKind) -> Result<Vec<RangeItem>, str> {
+    let out: Vec<RangeItem> = []
     let parts = raw.split(";")
     for i in 0..parts.len() {
         let seg = parts[i].trim()
         if seg.is_empty() { continue }
         let colon = seg.find(":") catch { NotFound { .. } => return .Err("oczekiwano formatu „1-6: 30; 7-24: 60” w „${seg}”") }
         let range_s = seg[0..colon].trim()
-        let amt_s = seg[(colon + 1)..seg.len()].trim()
-        let .Some(amt) = parse_pl_decimal(amt_s) else {
-            return .Err("„${amt_s}” to nie kwota; wpisz np. 59,99")
+        let val_s = seg[(colon + 1)..seg.len()].trim()
+        let val = match (parse_range_value(val_s, value_kind)) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(move e),
         }
         let dash = range_s.find("-") catch { NotFound { .. } => range_s.len() }
         let from_s = range_s[0..dash].trim()
-        let from_m = std.num.parse_u64(from_s) catch {
-            std.Malformed { .. } | std.Overflow { .. } => return .Err("niepoprawny miesiąc początkowy „${from_s}”"),
+        let from_v = std.num.parse_u64(from_s) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .Err("niepoprawny początek przedziału „${from_s}”"),
         }
-        if from_m == 0 {
-            return .Err("miesiąc początkowy musi być >= 1")
-        }
-        let to_m: u64 = if dash < range_s.len() {
+        let to_v: Option<u64> = if dash < range_s.len() {
             let right = range_s[(dash + 1)..range_s.len()].trim()
             if right.is_empty() {
-                0
+                .None
             } else {
-                std.num.parse_u64(right) catch {
-                    std.Malformed { .. } | std.Overflow { .. } => return .Err("niepoprawny miesiąc końcowy „${right}”"),
+                let parsed_to = std.num.parse_u64(right) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return .Err("niepoprawny koniec przedziału „${right}”"),
                 }
+                .Some(parsed_to)
             }
         } else {
-            from_m
+            .Some(from_v)
         }
-        if to_m != 0 && to_m < from_m {
-            return .Err("okres ${from_m}-${to_m}: miesiąc końcowy jest mniejszy niż początkowy")
+        if to_v is .Some(tv) {
+            if tv < from_v {
+                return .Err("przedział ${from_v}-${tv}: koniec jest mniejszy niż początek")
+            }
         }
-        out.push(PriceTier { from_month: from_m, to_month: to_m, amount: amt })
+        out.push(RangeItem { from_val: from_v, to_val: to_v, value: move val })
     }
     if out.is_empty() {
-        return .Err("pusta lista schodków cenowych")
+        return .Err("pusta lista przedziałów")
     }
-    match (check_tiers_non_overlapping(out.view_of())) {
+    match (check_ranges_non_overlapping(out.view_of())) {
         .Some(err) => .Err(move err),
         .None => .Ok(move out),
     }
 }
 
-/// Verifies that no two price periods overlap (`to == 0` represents open-ended `u64::MAX`).
-pub fn check_tiers_non_overlapping(tiers: [PriceTier]) -> Option<str> {
+/// Verifies that no two numeric ranges overlap (`to_val == .None` represents open-ended `u64::MAX`).
+pub fn check_ranges_non_overlapping(items: [RangeItem]) -> Option<str> {
     let inf: u64 = 18446744073709551615u64
-    for i in 0..tiers.len() {
-        let a = tiers[i]
-        let a_end = if a.to_month == 0 { inf } else { a.to_month }
-        for j in (i + 1)..tiers.len() {
-            let b = tiers[j]
-            let b_end = if b.to_month == 0 { inf } else { b.to_month }
-            if a.from_month <= b_end && b.from_month <= a_end {
-                let a_lbl = if a.to_month == 0 { "${a.from_month}+" } else { "${a.from_month}-${a.to_month}" }
-                let b_lbl = if b.to_month == 0 { "${b.from_month}+" } else { "${b.from_month}-${b.to_month}" }
-                return .Some("okresy cenowe ${a_lbl} oraz ${b_lbl} nachodzą na siebie")
+    for i in 0..items.len() {
+        let a = items[i]
+        let a_end = a.to_val ?? inf
+        for j in (i + 1)..items.len() {
+            let b = items[j]
+            let b_end = b.to_val ?? inf
+            if a.from_val <= b_end && b.from_val <= a_end {
+                let a_lbl = format_range_key(a.from_val, a.to_val)
+                let b_lbl = format_range_key(b.from_val, b.to_val)
+                return .Some("przedziały ${a_lbl} oraz ${b_lbl} nachodzą na siebie")
             }
         }
     }
@@ -292,7 +327,7 @@ pub fn check_tiers_non_overlapping(tiers: [PriceTier]) -> Option<str> {
 }
 
 // ---------------------------------------------------------------------------
-// Batch Dictionary & Table Column Whitelist (Schema-as-Code for Editors)
+// Generic Batch Dictionary, RangeSeries & Collection Profiles (Schema-as-Code)
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Copy)
@@ -302,7 +337,7 @@ pub enum BatchColumnKind {
     Int,
     Bool,
     Ref,
-    PriceTiers,
+    RangeSeries,
     OrderPos,
 }
 
@@ -313,24 +348,50 @@ pub struct BatchColumnDef {
     pub kind: BatchColumnKind,
 }
 
-/// Whitelist of editable columns, script aliases, and optional entity ID prefix.
+/// Generic specification of a non-overlapping numeric range series attached to a collection
+/// (e.g. monthly pricing tiers, B2B quantity discounts, distance shipping rates, or SLA windows).
+pub struct RangeSeriesSpec {
+    /// Logical column field name used for inline shorthand (`1-6: 30; 7-24: 60`) and `- <field>` clear.
+    pub field: str,
+    /// Full subtable label (e.g. `"Oferty › Ceny"`, `"Strefy › Stawki"`).
+    pub subtable_label: str,
+    /// Optional short subtable label (e.g. `"Ceny"`, `"Stawki"`).
+    pub subtable_short_label: str,
+    /// Business-key namespace prefix in entity fields (e.g. `"price:"`, `"rate:"`, `"tier:"`).
+    pub key_prefix: str,
+    /// Primary value subfield stored at `<key_prefix><range>.<value_sub_field>` (e.g. `"amount"`, `"rate"`).
+    pub value_sub_field: str,
+    /// Optional metadata subfield stored at `<key_prefix><range>.<meta_sub_field>` (`""` if unused).
+    pub meta_sub_field: str,
+    /// Value type (`Money`, `Int`, `Bool`, or `Text`).
+    pub value_kind: BatchColumnKind,
+    /// Editor-facing subtable column labels.
+    pub from_col_label: str,
+    pub to_col_label: str,
+    pub value_col_label: str,
+    pub meta_col_label: str,
+    /// Optional default metadata value when `meta_col_label` is omitted (`""` if none).
+    pub default_meta: str,
+}
+
+/// Domain-agnostic whitelist of editable columns, script aliases, optional range series, and ID prefix.
 pub struct BatchDictionary {
     pub id_prefix: str,
     pub id_column_label: str,
     pub list_label: str,
     pub aliases: Map<str, str>,
     pub columns: Vec<BatchColumnDef>,
-    pub price_tiers_list_label: str,
+    pub range_series: Vec<RangeSeriesSpec>,
 }
 
 pub fn BatchDictionary.new(id_prefix: str) -> BatchDictionary {
     BatchDictionary {
         id_prefix: id_prefix.clone(),
-        id_column_label: "Kod oferty",
-        list_label: "Oferty",
+        id_column_label: "ID",
+        list_label: "Rekordy",
         aliases: Map.new(),
         columns: [],
-        price_tiers_list_label: "Oferty › Ceny",
+        range_series: [],
     }
 }
 
@@ -345,6 +406,47 @@ pub fn BatchDictionary.add_column(mut d: BatchDictionary, label: str, field: str
         kind,
     })
     d.aliases.insert(std.text.lower(label.trim()), field.clone())
+}
+
+pub fn BatchDictionary.add_range_series(mut d: BatchDictionary, move spec: RangeSeriesSpec) {
+    d.range_series.push(move spec)
+}
+
+pub fn BatchDictionary.find_range_series_by_field(d: BatchDictionary, field: str) -> Option<RangeSeriesSpec> {
+    let low = std.text.lower(field.trim())
+    for i in 0..d.range_series.len() {
+        if d.range_series.get_view(i) is .Some(rs) {
+            if std.text.lower(rs.field) == low {
+                return .Some(rs.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+pub fn BatchDictionary.find_range_series_by_subtable(d: BatchDictionary, label: str) -> Option<RangeSeriesSpec> {
+    let low = std.text.lower(label.trim())
+    for i in 0..d.range_series.len() {
+        if d.range_series.get_view(i) is .Some(rs) {
+            if std.text.lower(rs.subtable_label) == low
+                || (!rs.subtable_short_label.is_empty() && std.text.lower(rs.subtable_short_label) == low)
+            {
+                return .Some(rs.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+pub fn BatchDictionary.find_range_series_for_key(d: BatchDictionary, full_field: str) -> Option<RangeSeriesSpec> {
+    for i in 0..d.range_series.len() {
+        if d.range_series.get_view(i) is .Some(rs) {
+            if full_field.starts_with(rs.key_prefix) {
+                return .Some(rs.to_owned())
+            }
+        }
+    }
+    .None
 }
 
 pub fn BatchDictionary.resolve_field(d: BatchDictionary, name: str) -> str {
@@ -368,16 +470,18 @@ pub fn BatchDictionary.find_column(d: BatchDictionary, label: str) -> Option<Bat
 }
 
 /// Returns `true` if `field` is allowed in scripts for this dictionary (or dictionary is open/empty).
-/// Keyed component fields (`price:*`, `row:*`, `slot:*`) and `order` are always allowed.
+/// Generic component keys (`row:*`, `slot:*`), `order`, and any registered `RangeSeriesSpec.key_prefix` are allowed.
 pub fn BatchDictionary.is_known_field(d: BatchDictionary, field: str) -> bool {
     if d.columns.is_empty() && d.aliases.is_empty() {
         return true
     }
     if field == "order"
-        || field.starts_with("price:")
         || field.starts_with("row:")
         || field.starts_with("slot:")
     {
+        return true
+    }
+    if d.find_range_series_for_key(field).is_some() {
         return true
     }
     let low = std.text.lower(field)
@@ -426,6 +530,50 @@ pub fn BatchDictionary.qualify_id(d: BatchDictionary, raw_id: str) -> str {
         trimmed
     } else {
         "${d.id_prefix}${trimmed}"
+    }
+}
+
+/// Complete domain-configured Batch profile injected into HTTP/CLI adapters (`BatchRegistry`).
+/// Keeps `api_http.blood` and `batch_*.blood` 100% free of hardcoded domain schemas.
+pub struct BatchProfile {
+    pub name: str,
+    pub entity_type: str,
+    pub dict: BatchDictionary,
+    pub schema: Option<SchemaRegistry>,
+    pub validators: Vec<ContentValidator>,
+    pub rules: Vec<ApprovalRule>,
+}
+
+/// Registry of application-defined `BatchProfile`s indexed by `?collection=<name>`.
+pub struct BatchRegistry {
+    pub profiles: Vec<BatchProfile>,
+}
+
+pub fn BatchRegistry.new() -> BatchRegistry {
+    BatchRegistry { profiles: [] }
+}
+
+pub fn BatchRegistry.register(mut r: BatchRegistry, move profile: BatchProfile) {
+    r.profiles.push(move profile)
+}
+
+pub fn BatchRegistry.find(r: BatchRegistry, name: str) -> Option<BatchProfile> {
+    let low = std.text.lower(name.trim())
+    for i in 0..r.profiles.len() {
+        if r.profiles.get_view(i) is .Some(p) {
+            if std.text.lower(p.name) == low {
+                return .Some(p.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+pub fn BatchRegistry.default_profile(r: BatchRegistry) -> Option<BatchProfile> {
+    if r.profiles.is_empty() {
+        .None
+    } else {
+        r.profiles.get_cloned(0)
     }
 }
 
@@ -506,10 +654,10 @@ pub enum BatchWriteOp {
     Remove { field: str },
     ClearPrefix { prefix: str },
     Reorder { pos: RowOrderPos },
-    /// Updates an existing price tier matched by `from_month` when `Do miesiąca` was omitted in `zmień`.
-    SetTierByFrom { from_month: u64, sub_field: str, expr: BatchValueExpr },
-    /// Removes an existing price tier matched by `from_month` when `Do miesiąca` was omitted in `usuń`.
-    RemoveTierByFrom { from_month: u64 },
+    /// Updates an existing range entry matched by `start` when the end bound was omitted in `zmień`.
+    SetRangeByStart { key_prefix: str, value_sub_field: str, start: u64, sub_field: str, expr: BatchValueExpr },
+    /// Removes an existing range entry matched by `start` when the end bound was omitted in `usuń`.
+    RemoveRangeByStart { key_prefix: str, value_sub_field: str, start: u64, sub_fields: Vec<str> },
 }
 
 @derive(Eq)
@@ -529,6 +677,7 @@ pub struct BatchBlock {
 pub struct BatchProgram {
     pub change_name: str,
     pub collection_prefix: str,
+    pub range_series: Vec<RangeSeriesSpec>,
     pub blocks: Vec<BatchBlock>,
     pub problems: Vec<BatchProblem>,
 }

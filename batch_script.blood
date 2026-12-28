@@ -228,20 +228,24 @@ priv fn parse_script_literal(raw: str, field: str, dict: BatchDictionary, loc: B
                 .Err(e) => .Err(move e),
             }
         }
-        if cdef.kind == BatchColumnKind.PriceTiers {
-            return match (parse_inline_tiers(s)) {
-                .Ok(tiers) => {
-                    let stmts: Vec<BatchStatement> = [BatchStatement { loc, op: BatchWriteOp.ClearPrefix { prefix: "price:" } }]
-                    for i in 0..tiers.len() {
-                        let t = tiers[i]
-                        let rkey = if t.to_month == 0 { "${t.from_month}+" } else { "${t.from_month}-${t.to_month}" }
-                        stmts.push(BatchStatement {
-                            loc,
-                            op: BatchWriteOp.Set {
-                                field: "price:${rkey}.amount",
-                                expr: BatchValueExpr.Literal(Val.Money(t.amount)),
-                            },
-                        })
+        if cdef.kind == BatchColumnKind.RangeSeries {
+            let .Some(rs) = dict.find_range_series_by_field(cdef.field) else {
+                return .Err("brak konfiguracji serii przedziałów dla pola „${field}”")
+            }
+            return match (parse_inline_ranges(s, rs.value_kind)) {
+                .Ok(items) => {
+                    let stmts: Vec<BatchStatement> = [BatchStatement { loc, op: BatchWriteOp.ClearPrefix { prefix: rs.key_prefix.clone() } }]
+                    for i in 0..items.len() {
+                        if items.get_view(i) is .Some(t) {
+                            let rkey = format_range_key(t.from_val, t.to_val)
+                            stmts.push(BatchStatement {
+                                loc,
+                                op: BatchWriteOp.Set {
+                                    field: "${rs.key_prefix}${rkey}.${rs.value_sub_field}",
+                                    expr: BatchValueExpr.Literal(t.value.clone()),
+                                },
+                            })
+                        }
                     }
                     .Ok(move stmts)
                 },
@@ -254,7 +258,7 @@ priv fn parse_script_literal(raw: str, field: str, dict: BatchDictionary, loc: B
                     loc,
                     op: BatchWriteOp.Set { field: field.clone(), expr: BatchValueExpr.Literal(Val.Money(d)) },
                 }]),
-                .None => .Err("„${s}” to nie kwota; wpisz np. 59,99"),
+                .None => .Err("„${s}” nie jest poprawną wartością dziesiętną (np. 59,99)"),
             }
         }
         if cdef.kind == BatchColumnKind.Int {
@@ -283,14 +287,16 @@ priv fn parse_script_literal(raw: str, field: str, dict: BatchDictionary, loc: B
         }
     }
 
-    // Keyed price amount fields (`price:1-6.amount: 49,99`) parse directly as Money!
-    if field.starts_with("price:") && field.ends_with(".amount") {
-        return match (parse_pl_decimal(s)) {
-            .Some(d) => .Ok([BatchStatement {
-                loc,
-                op: BatchWriteOp.Set { field: field.clone(), expr: BatchValueExpr.Literal(Val.Money(d)) },
-            }]),
-            .None => .Err("„${s}” to nie kwota; wpisz np. 59,99"),
+    // Keyed range value fields (`<key_prefix><range>.<value_sub_field>`) parse using configured `RangeSeriesSpec.value_kind`.
+    if dict.find_range_series_for_key(field) is .Some(rs) {
+        if field.ends_with(".${rs.value_sub_field}") {
+            return match (parse_range_value(s, rs.value_kind)) {
+                .Ok(v) => .Ok([BatchStatement {
+                    loc,
+                    op: BatchWriteOp.Set { field: field.clone(), expr: BatchValueExpr.Literal(move v) },
+                }]),
+                .Err(e) => .Err(move e),
+            }
         }
     }
 
@@ -309,20 +315,36 @@ priv fn parse_script_literal(raw: str, field: str, dict: BatchDictionary, loc: B
     }])
 }
 
-/// Finds the assignment `:` position, skipping namespace colons inside keyed fields (`price:1-6.amount`, `row:pro.price`, `slot:0`).
+/// Finds the assignment `:` position, skipping namespace colons inside ANY keyed field
+/// (`<ns>:<key>.<sub_field>`, e.g. `price:1-6.amount`, `rate:1-100.rate`, `row:pro.cta`, `slot:0`).
 priv fn find_assignment_colon(trimmed: str) -> u64 {
-    let start: u64 = if trimmed.starts_with("price:") {
-        6
-    } else if trimmed.starts_with("row:") {
-        4
-    } else if trimmed.starts_with("slot:") {
-        5
-    } else {
-        0
+    let first = trimmed.find(":") catch { NotFound { .. } => return trimmed.len() }
+    if first + 1 < trimmed.len() {
+        let next_b = trimmed.byte(first + 1)
+        if next_b != ' ' && next_b != '\t' {
+            // Inspect the first whitespace-delimited token: if it looks like a namespaced key
+            // (`<ns>:<rest>` containing `.` or another `:` before whitespace), skip the namespace colon!
+            let tok_end = trimmed.len()
+            for i in (first + 1)..trimmed.len() {
+                let b = trimmed.byte(i)
+                if b == ' ' || b == '\t' {
+                    tok_end = i
+                    break
+                }
+            }
+            let after_first = trimmed[(first + 1)..tok_end]
+            let sub_colon = after_first.find(":") catch { NotFound { .. } => after_first.len() }
+            if sub_colon < after_first.len() {
+                return first + 1 + sub_colon
+            }
+            if after_first.contains(".") {
+                let rest = trimmed[tok_end..trimmed.len()]
+                let rel = rest.find(":") catch { NotFound { .. } => return trimmed.len() }
+                return tok_end + rel
+            }
+        }
     }
-    let sub = trimmed[start..trimmed.len()]
-    let rel = sub.find(":") catch { NotFound { .. } => return trimmed.len() }
-    start + rel
+    first
 }
 
 priv fn parse_script_stmt_line(
@@ -350,9 +372,11 @@ priv fn parse_script_stmt_line(
             problems.push(make_problem(loc, "brak nazwy pola po „-”"))
         } else if validate_script_field(raw_f, field, dict, loc, mut problems) {
             if dict.find_column(field) is .Some(cdef) {
-                if cdef.kind == BatchColumnKind.PriceTiers {
-                    out_stmts.push(BatchStatement { loc, op: BatchWriteOp.ClearPrefix { prefix: "price:" } })
-                    return
+                if cdef.kind == BatchColumnKind.RangeSeries {
+                    if dict.find_range_series_by_field(cdef.field) is .Some(rs) {
+                        out_stmts.push(BatchStatement { loc, op: BatchWriteOp.ClearPrefix { prefix: rs.key_prefix } })
+                        return
+                    }
                 }
             }
             out_stmts.push(BatchStatement { loc, op: BatchWriteOp.Remove { field } })
@@ -360,7 +384,7 @@ priv fn parse_script_stmt_line(
         return
     }
 
-    // Decide whether `:` or `=` separates LHS and RHS (handling keyed fields like `price:1-6.amount = ...`).
+    // Decide whether `:` or `=` separates LHS and RHS (handling any namespaced keyed field).
     let colon_pos = find_assignment_colon(trimmed)
     let eq_pos = trimmed.find("=") catch { NotFound { .. } => trimmed.len() }
 
@@ -377,7 +401,10 @@ priv fn parse_script_stmt_line(
         }
         let as_int = match (dict.find_column(field)) {
             .Some(cdef) => cdef.kind == BatchColumnKind.Int,
-            .None => false,
+            .None => match (dict.find_range_series_for_key(field)) {
+                .Some(rs) => field.ends_with(".${rs.value_sub_field}") && rs.value_kind == BatchColumnKind.Int,
+                .None => false,
+            },
         }
         // In scripts (`field = expr`), disable TSV shorthand so `rabat = -20` means literal `-20`!
         match (parse_calc_expr(rhs_raw, dict, .Some(field.clone()), CalcParseOpts { allow_shorthand: false, as_int })) {
@@ -573,9 +600,11 @@ pub fn parse_script_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
                             if val_raw.is_empty() { continue }
                             if val_raw == "-" {
                                 if dict.find_column(field) is .Some(cdef) {
-                                    if cdef.kind == BatchColumnKind.PriceTiers {
-                                        stmts.push(BatchStatement { loc: row_loc, op: BatchWriteOp.ClearPrefix { prefix: "price:" } })
-                                        continue
+                                    if cdef.kind == BatchColumnKind.RangeSeries {
+                                        if dict.find_range_series_by_field(cdef.field) is .Some(rs) {
+                                            stmts.push(BatchStatement { loc: row_loc, op: BatchWriteOp.ClearPrefix { prefix: rs.key_prefix } })
+                                            continue
+                                        }
                                     }
                                 }
                                 stmts.push(BatchStatement { loc: row_loc, op: BatchWriteOp.Remove { field: field.clone() } })
@@ -690,6 +719,7 @@ pub fn parse_script_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
     BatchProgram {
         change_name,
         collection_prefix: dict.id_prefix.clone(),
+        range_series: dict.range_series.clone(),
         blocks,
         problems,
     }

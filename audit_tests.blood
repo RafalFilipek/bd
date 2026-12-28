@@ -340,7 +340,12 @@ test "audit: dual-identity GDPR/consent timeline — Day 1 customer self-service
 }
 
 test "audit: CmsApiStrict rejects anonymous writes (401), archives raw Batch TSV, and serves GET /v1/audit/payload/{id}" {
-    provide { Storage.Memory, CmsApiStrict(1500) } {
+    let cfg = HttpApiConfig {
+        server_now: 1500,
+        identity_mode: IdentityMode.Strict,
+        batch_registry: demo_offer_batch_registry(),
+    }
+    provide { Storage.Memory, CmsApiWith(cfg) } {
         let p0: Map<str, Val> = Map.new()
         p0.insert("name", Val.Text("Love 24"))
         p0.insert("price", audit_test_money("100.00")?)
@@ -353,7 +358,7 @@ test "audit: CmsApiStrict rejects anonymous writes (401), archives raw Batch TSV
         // 1. Missing verified IdP headers in CmsApiStrict -> 401 Unauthorized!
         let r_anon = http.call(
             http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL",
+            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
             "X-Role: Editor\r\nX-Idempotency-Key: ZGL-9001\r\n",
             tsv,
         )
@@ -362,7 +367,7 @@ test "audit: CmsApiStrict rejects anonymous writes (401), archives raw Batch TSV
         // 2. Half-bound X-On-Behalf-Sub without X-On-Behalf-Idp -> 400 Bad Request!
         let r_half = http.call(
             http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL",
+            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
             "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: emp-101\r\nX-On-Behalf-Sub: cust-1\r\nX-Idempotency-Key: ZGL-9001\r\n",
             tsv,
         )
@@ -376,7 +381,7 @@ test "audit: CmsApiStrict rejects anonymous writes (401), archives raw Batch TSV
         h_ok.push("X-Ticket-Ref: ZGL-9001\r\n")
         h_ok.push("X-Correlation-Id: trace-9001\r\n")
         h_ok.push("X-Idempotency-Key: ZGL-9001\r\n")
-        let r_ok = http.call(http.Method.Post, "/v1/batch/apply?format=tsv&scope=PL", h_ok, tsv)
+        let r_ok = http.call(http.Method.Post, "/v1/batch/apply?format=tsv&scope=PL&collection=offers", h_ok, tsv)
         assert r_ok.status == 200
 
         // 4. Editor cannot fetch archived payload (403); Admin retrieves exact byte-for-byte TSV (200)!
@@ -424,7 +429,7 @@ test "audit: Storage.Kv + SimFs power-loss crash preserves hash chain and detect
                     at: 1001,
                 })?
 
-                let dict = default_offer_batch_dictionary()
+                let dict = demo_offer_batch_dictionary()
                 let tsv = "Zmiana\tZGL-78 Disk Audit\nOferty\tzmień\nKod oferty\tCena\na\t90\n"
                 let prog = parse_tsv_batch(tsv, dict)
                 let bctx = BatchContext.simple("PL", "offer", 1010, "emp-2")
