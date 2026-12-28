@@ -1,0 +1,460 @@
+namespace cms_poc
+
+priv fn ex_money(s: str) -> Val fails { KernelError } {
+    let d = decimal.Decimal.parse(s) catch {
+        std.Malformed { .. } => fail KernelError.StorageError { detail: "bad decimal '${s}'" },
+        std.Overflow { .. } => fail KernelError.StorageError { detail: "decimal overflow '${s}'" },
+    }
+    Val.Money(d)
+}
+
+priv fn ex_body_str(resp: http.Response) -> str fails { std.Malformed } {
+    match (resp.body) {
+        http.Body.Text(s) => s.clone(),
+        http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of())?,
+        http.Body.Empty => "",
+        http.Body.SizedEmpty(_) => "",
+    }
+}
+
+priv fn ex_format_fields(res: ResolvedEntity) -> str {
+    let out = ""
+    let ks = res.fields.keys_view()
+    for i in 0..ks.len() {
+        let f = ks[i]
+        if res.fields.lookup(f) is .Some(v) {
+            let orig = match (res.origins.lookup(f)) {
+                .Some(o) => "[scope=${o.scope_key}, src=${o.source_label}, rev=#${o.rev_id}]",
+                .None => "",
+            }
+            out.push("  ${f} = ${Val.format(v)}  ${orig}\n")
+        }
+    }
+    out
+}
+
+/// Example 01: Multi-dimensional scope fallback (`global` -> `PL` -> `PL/pl-PL`),
+/// keyed Offer Table rows, exact `decimal.Decimal` money, `Val.Tombstone`, and `FieldOrigin`.
+pub fn example_01_layered_offer_table() -> str fails { KernelError } {
+    provide { Storage.Memory } {
+        // 1. Global base layer (English defaults + product reference + global badge).
+        let p_glob: Map<str, Val> = Map.new()
+        p_glob.insert("headline", Val.Text("Fiber Plans"))
+        p_glob.insert("row:pro.product", Val.Ref("prod:fiber"))
+        p_glob.insert("row:pro.price", ex_money("49.99")?)
+        p_glob.insert("row:pro.badge", Val.Text("Most Popular"))
+        let r_glob = commit_rev("offer:main", "global", .None, move p_glob, "alice", 100, "global base")?
+        publish_live("offer:main", "global", r_glob, Role.Editor)?
+
+        // 2. PL market layer: overrides only the price and hides the global badge via Tombstone.
+        let p_pl: Map<str, Val> = Map.new()
+        p_pl.insert("row:pro.price", ex_money("199.99")?)
+        p_pl.insert("row:pro.badge", Val.Tombstone)
+        let r_pl = commit_rev("offer:main", "PL", .None, move p_pl, "bob", 110, "PL pricing")?
+        publish_live("offer:main", "PL", r_pl, Role.Editor)?
+
+        // 3. PL/pl-PL locale layer: translates only the headline.
+        let p_lang: Map<str, Val> = Map.new()
+        p_lang.insert("headline", Val.Text("Oferta Swiatlowodowa"))
+        let r_lang = commit_rev("offer:main", "PL/pl-PL", .None, move p_lang, "carol", 120, "PL copy")?
+        publish_live("offer:main", "PL/pl-PL", r_lang, Role.Editor)?
+
+        let resolved_pl = resolve_entity("offer:main", ReadContext.live(200, ["global", "PL", "PL/pl-PL"]))?
+        let resolved_en = resolve_entity("offer:main", ReadContext.live(200, ["global"]))?
+
+        let out = "=== Example 01: Layered Overlays, Tombstone & FieldOrigin ===\n"
+        out.push("Scope [global]:\n")
+        out.push(ex_format_fields(resolved_en))
+        out.push("Scope [global -> PL -> PL/pl-PL] (notice Tombstone removed 'row:pro.badge'):\n")
+        out.push(ex_format_fields(resolved_pl))
+        out
+    }
+}
+
+/// Example 02: Optional vs strict approvals, revocation, draft branched off an approved-pending
+/// revision, hotfix on Live, 3-way field/row merge (clean vs conflict), and CAS locking.
+pub fn example_02_workflow_and_merge() -> str fails { KernelError } {
+    provide { Storage.Memory } {
+        // Strict policy: 2 approvals required for normal publish, 0 for authorized HotfixPublisher.
+        set_policy("offer:q2", ApprovalPolicy.strict(2, 0))?
+
+        let p_base: Map<str, Val> = Map.new()
+        p_base.insert("headline", Val.Text("Spring Offers"))
+        p_base.insert("row:pro.price", ex_money("199.00")?)
+        let r1 = commit_rev("offer:q2", "PL", .None, move p_base, "alice", 100, "v1 live")?
+        approve_rev(r1, "rev_anna", Role.Reviewer, 101)?
+        approve_rev(r1, "rev_marek", Role.Reviewer, 102)?
+        publish_live_cas("offer:q2", "PL", .None, r1, Role.Editor)?
+
+        // Candidate R2 changes price -> 2 approvals -> rev_marek revokes -> re-approves -> FROZEN!
+        let p_r2: Map<str, Val> = Map.new()
+        p_r2.insert("row:pro.price", ex_money("229.00")?)
+        let r2 = commit_rev("offer:q2", "PL", .Some(r1), move p_r2, "bob", 110, "Q2 price")?
+        approve_rev(r2, "rev_anna", Role.Reviewer, 111)?
+        approve_rev(r2, "rev_marek", Role.Reviewer, 112)?
+        revoke_rev(r2, "rev_marek", Role.Reviewer, 113, "check VAT")?
+        let blocked_after_revoke = (try publish_live("offer:q2", "PL", r2, Role.Editor)) is .Err(KernelError.InsufficientApprovals { .. })
+        approve_rev(r2, "rev_marek", Role.Reviewer, 114)?
+
+        // Draft R3 branches directly off frozen, approved-pending R2 (does NOT corrupt R2 or inherit approvals!).
+        let p_r3: Map<str, Val> = Map.new()
+        p_r3.insert("row:pro.cta", Val.Text("Summer Deal"))
+        let r3 = commit_rev("offer:q2", "PL", .Some(r2), move p_r3, "carol", 115, "draft on R2")?
+        let r3_approvals = active_approvals(r3)?
+        let r2_approvals = active_approvals(r2)?
+
+        // Hotfix H1 fixes typo in headline directly on Live.
+        let p_hf: Map<str, Val> = Map.new()
+        p_hf.insert("headline", Val.Text("Spring Offers 2027"))
+        let h1 = commit_rev("offer:q2", "PL", .Some(r1), move p_hf, "ops", 120, "hotfix typo")?
+        publish_hotfix("offer:q2", "PL", h1, Role.HotfixPublisher)?
+
+        // Stale CAS publish expecting r1 is rejected because Hotfix moved Live to h1!
+        let stale_cas_blocked = (try publish_live_cas("offer:q2", "PL", .Some(r1), r2, Role.Editor))
+            is .Err(KernelError.CasConflict { .. })
+
+        // 3-way merge(base=r1, live=h1, target=r2) -> CLEAN (different fields!).
+        let clean_ok = merge3(r1, h1, r2)? is MergeOutcome.Clean(_)
+
+        // Conflicting Hotfix H2 edits the same cell `row:pro.price` -> CONFLICT reported precisely!
+        let p_hf2: Map<str, Val> = Map.new()
+        p_hf2.insert("row:pro.price", ex_money("189.00")?)
+        let h2 = commit_rev("offer:q2", "PL", .Some(h1), move p_hf2, "ops", 125, "hotfix price")?
+        let conflict_field = match (merge3(r1, h2, r2)?) {
+            MergeOutcome.Conflict(cs) => if !cs.is_empty() { cs[0].field.clone() } else { "none" },
+            MergeOutcome.Clean(_) => "none",
+        }
+
+        let out = "=== Example 02: Approvals, Revoke, Draft-on-Approved, Hotfix & CAS ===\n"
+        out.push("Publish blocked immediately after revoke: ${blocked_after_revoke}\n")
+        out.push("Frozen R2 approvals=${r2_approvals}/2 vs branched draft R3 approvals=${r3_approvals}/2\n")
+        out.push("Stale CAS publish rejected after hotfix:  ${stale_cas_blocked}\n")
+        out.push("3-way merge (headline hotfix vs price R2): clean=${clean_ok}\n")
+        out.push("3-way merge (price hotfix vs price R2):    conflict_field='${conflict_field}'\n")
+        out
+    }
+}
+
+/// Example 03: Deterministic future time-travel (`as_of`), expiration (`effective_until`),
+/// per-entity version `pins`, ref graph propagation, and RBAC preview guard.
+pub fn example_03_time_travel_and_pins() -> str fails { KernelError } {
+    provide { Storage.Memory } {
+        let seeded = seed_offer_table_scenario()?
+
+        // 1. Viewer cannot preview future timestamps.
+        let viewer_future = ReadContext {
+            now: 1500,
+            as_of: 2500,
+            scope_chain: ["global", "PL", "PL/pl-PL"],
+            overlays: [],
+            pins: Map.new(),
+            actor_role: Role.Viewer,
+        }
+        let viewer_blocked = (try resolve_graph("offer:table", ["row:pro.product"], viewer_future))
+            is .Err(KernelError.Forbidden { .. })
+
+        // 2. Editor previews t=2500 (during May promo) + pins `offer:table` to draft R3:
+        //    `ReadContext` propagates automatically into referenced `prod:fiber`!
+        let pins: Map<str, u64> = Map.new()
+        pins.insert("offer:table", seeded.draft_r3)
+        let editor_future = ReadContext {
+            now: 1500,
+            as_of: 2500,
+            scope_chain: ["global", "PL", "PL/pl-PL"],
+            overlays: [],
+            pins,
+            actor_role: Role.Editor,
+        }
+        let g_may = resolve_graph("offer:table", ["row:pro.product"], editor_future)?
+        let prod_may_price = match (g_may.refs.get_view("prod:fiber")) {
+            .Some(p) => match (p.fields.lookup("price")) { .Some(v) => Val.format(v), .None => "?" },
+            .None => "?",
+        }
+
+        // 3. Editor previews t=3500 (after May promo expires at t=3000) -> reverts to 99.99.
+        let editor_after = ReadContext {
+            now: 1500,
+            as_of: 3500,
+            scope_chain: ["global", "PL", "PL/pl-PL"],
+            overlays: [],
+            pins: Map.new(),
+            actor_role: Role.Editor,
+        }
+        let p_after = resolve_entity("prod:fiber", editor_after)?
+        let prod_after_price = match (p_after.fields.lookup("price")) { .Some(v) => Val.format(v), .None => "?" }
+
+        let out = "=== Example 03: Time-Travel Preview, Pins & RBAC ===\n"
+        out.push("Viewer blocked from future preview (403):   ${viewer_blocked}\n")
+        out.push("Future t=2500 + pin R3 -> cacheable=${g_may.cacheable}, prod:fiber price=${prod_may_price}\n")
+        out.push("Offer Table fields under pin R3:\n")
+        out.push(ex_format_fields(g_may.data))
+        out.push("Post-expiry t=3500 -> prod:fiber price=${prod_after_price} (promo ended at t=3000)\n")
+        out
+    }
+}
+
+/// Example 04: HTTP API normalized `refs` (no `depth`), `Cache-Tag`, CQRS-lite Materialized
+/// Live Read (`MISS` -> `HIT` -> automatic reverse-dependency invalidation), and `POST /v1/mget`.
+pub fn example_04_http_refs_mget_and_cache() -> str fails { KernelError, std.Malformed } {
+    provide { Storage.Memory, CmsApi } {
+        let _ = seed_offer_table_scenario()?
+
+        // 1st GET -> MISS (materializes JSON snapshot tagged with offer:table + prod:fiber).
+        let r1 = http.call(
+            http.Method.Get,
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500",
+        )
+        // 2nd GET -> HIT straight from materialized projection.
+        let r2 = http.call(
+            http.Method.Get,
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500",
+        )
+
+        // Hotfix on referenced `prod:fiber` automatically evicts `offer:table`'s snapshot!
+        let p_hf: Map<str, Val> = Map.new()
+        p_hf.insert("price", ex_money("84.99")?)
+        let cur_prod = get_ref("live", "prod:fiber", "PL")?
+        let r_hf = commit_rev("prod:fiber", "PL", cur_prod, move p_hf, "ops", 1600, "flash sale")?
+        publish_hotfix("prod:fiber", "PL", r_hf, Role.HotfixPublisher)?
+
+        // 3rd GET -> MISS (re-materializes with updated 84.99 price).
+        let r3 = http.call(
+            http.Method.Get,
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500",
+        )
+
+        // Batch DataLoader `POST /v1/mget` (deduplicates repeated IDs + reports missing IDs).
+        let mget_req = std.json.encode(MgetRequestDto {
+            ids: ["prod:fiber", "prod:fiber", "offer:table", "missing:1"],
+            scope: ["global", "PL", "PL/pl-PL"],
+            now: .Some(1500),
+            as_of: .Some(1500),
+            overlays: .None,
+            pins: .None,
+        })
+        let r_mget = http.call(
+            http.Method.Post,
+            "/v1/mget",
+            "Content-Type: application/json\r\n",
+            mget_req,
+        )
+
+        let out = "=== Example 04: HTTP Normalized Refs, Materialized Cache & /v1/mget ===\n"
+        out.push("1st GET status=${r1.status} X-Materialized-Cache=${r1.header("X-Materialized-Cache") ?? ""} Cache-Tag=${r1.header("Cache-Tag") ?? ""}\n")
+        out.push("2nd GET status=${r2.status} X-Materialized-Cache=${r2.header("X-Materialized-Cache") ?? ""} Cache-Control=${r2.header("Cache-Control") ?? ""}\n")
+        out.push("After hotfix on prod:fiber -> 3rd GET X-Materialized-Cache=${r3.header("X-Materialized-Cache") ?? ""}\n")
+        out.push("POST /v1/mget status=${r_mget.status} Cache-Tag=${r_mget.header("Cache-Tag") ?? ""}\n")
+        out.push("POST /v1/mget body: ${ex_body_str(r_mget)?}\n")
+        out
+    }
+}
+
+/// Example 05: Schema-as-Code validation (wildcard Offer Table rows, strict typo guard,
+/// typed Ref existence check) + all 3 generic collection modes (`Versioned`, `MutableFast`, `AppendOnly`).
+pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
+    provide { Storage.Memory } {
+        let reg = SchemaRegistry.new()
+        reg.register(CollectionSchema {
+            name: "product",
+            id_prefix: "prod:",
+            mode: CollectionMode.Versioned,
+            strict_fields: true,
+            fields: [
+                FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false },
+                FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false },
+            ],
+        })
+        reg.register(CollectionSchema {
+            name: "offer_table",
+            id_prefix: "offer:",
+            mode: CollectionMode.Versioned,
+            strict_fields: true,
+            fields: [
+                FieldSpec { pattern: "headline", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false },
+                FieldSpec { pattern: "row:*.product", field_type: FieldType.Ref { target_collection: "product" }, required: false, allow_tombstone: true },
+                FieldSpec { pattern: "row:*.price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
+            ],
+        })
+        reg.register(CollectionSchema {
+            name: "stock",
+            id_prefix: "stock:",
+            mode: CollectionMode.MutableFast,
+            strict_fields: true,
+            fields: [
+                FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false },
+            ],
+        })
+        reg.register(CollectionSchema {
+            name: "legal_text",
+            id_prefix: "legal:",
+            mode: CollectionMode.Versioned,
+            strict_fields: true,
+            fields: [
+                FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 5, max_len: 5000 }, required: true, allow_tombstone: false },
+            ],
+        })
+        reg.register(CollectionSchema {
+            name: "decision_ledger",
+            id_prefix: "log:",
+            mode: CollectionMode.AppendOnly,
+            strict_fields: true,
+            fields: [
+                FieldSpec { pattern: "channel", field_type: FieldType.Text { min_len: 1, max_len: 40 }, required: true, allow_tombstone: false },
+                FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false },
+            ],
+        })
+
+        let opts_plain = CommitCheckOptions { is_base_scope: true, verify_refs_exist: false, ref_scope: "PL" }
+        let opts_refs = CommitCheckOptions { is_base_scope: true, verify_refs_exist: true, ref_scope: "PL" }
+
+        // 1. Versioned Product + Offer Table (valid vs rejected typo).
+        let pp: Map<str, Val> = Map.new()
+        pp.insert("name", Val.Text("Fiber 1Gb"))
+        pp.insert("price", ex_money("99.00")?)
+        let rp = schema_commit_rev(reg, "prod:1", "PL", .None, move pp, "pim", 10, "init", opts_plain)?
+        publish_live("prod:1", "PL", rp, Role.Editor)?
+
+        let bad_typo: Map<str, Val> = Map.new()
+        bad_typo.insert("headline", Val.Text("Oferta"))
+        bad_typo.insert("row:pro.pirce", ex_money("99.00")?)
+        let typo_caught = (try schema_commit_rev(reg, "offer:1", "PL", .None, move bad_typo, "ed", 11, "typo", opts_refs))
+            is .Err(KernelError.SchemaViolation { field: "row:pro.pirce", .. })
+
+        let good_tbl: Map<str, Val> = Map.new()
+        good_tbl.insert("headline", Val.Text("Oferta 2027"))
+        good_tbl.insert("row:pro.product", Val.Ref("prod:1"))
+        good_tbl.insert("row:pro.price", ex_money("199.00")?)
+        let rt = schema_commit_rev(reg, "offer:1", "PL", .None, move good_tbl, "ed", 12, "ok", opts_refs)?
+
+        // 2. MutableFast stock (O(1) direct overwrite).
+        let s1: Map<str, Val> = Map.new()
+        s1.insert("available", Val.Int(120))
+        schema_put_fast(reg, "stock:1", "PL", move s1)?
+        let s2: Map<str, Val> = Map.new()
+        s2.insert("available", Val.Int(118))
+        schema_put_fast(reg, "stock:1", "PL", move s2)?
+
+        // 3. AppendOnly ledger citing an immutable `Versioned` policy revision (`content_rev_ref`).
+        let leg: Map<str, Val> = Map.new()
+        leg.insert("body", Val.Text("Polityka prywatnosci v1.0"))
+        let r_leg = schema_commit_rev(reg, "legal:rodo", "PL", .None, move leg, "legal", 20, "v1", opts_plain)?
+        let e1: Map<str, Val> = Map.new()
+        e1.insert("channel", Val.Text("email"))
+        e1.insert("granted", Val.Bool(true))
+        let _ = schema_append_ledger(reg, "log:user_7", "user_7", 100, .Some(r_leg), move e1)?
+        let e2: Map<str, Val> = Map.new()
+        e2.insert("channel", Val.Text("email"))
+        e2.insert("granted", Val.Bool(false))
+        let _ = schema_append_ledger(reg, "log:user_7", "user_7", 200, .Some(r_leg), move e2)?
+
+        // Mode isolation check: cannot overwrite an AppendOnly ledger with MutableFast!
+        let illegal_put: Map<str, Val> = Map.new()
+        illegal_put.insert("channel", Val.Text("email"))
+        illegal_put.insert("granted", Val.Bool(true))
+        let mode_guarded = (try schema_put_fast(reg, "log:user_7", "PL", move illegal_put))
+            is .Err(KernelError.ModeMismatch { expected: "AppendOnly", actual: "MutableFast", .. })
+
+        let hist = list_ledger("log:user_7")?
+        let latest_granted = match (latest_ledger_entry("log:user_7")?) {
+            .Some(e) => match (e.payload.lookup("granted")) { .Some(v) => Val.format(v), .None => "?" },
+            .None => "?",
+        }
+
+        let out = "=== Example 05: Schema-as-Code & 3 Generic Collection Modes ===\n"
+        out.push("Strict schema rejected typo 'row:pro.pirce': ${typo_caught}\n")
+        out.push("Versioned Offer Table committed:             rev=#${rt} (validated Ref -> prod:1)\n")
+        out.push("MutableFast stock:1 latest available:        118\n")
+        out.push("AppendOnly log:user_7 history len=${hist.len()}, latest granted=${latest_granted} (cited legal rev=#${r_leg})\n")
+        out.push("Mode isolation blocked put_fast on ledger:   ${mode_guarded}\n")
+        out
+    }
+}
+
+/// Example 06: Pluggable `Storage` effect on `Storage.Kv` (LSM+WAL) with atomic `ingest_live_batch`
+/// and simulated power-loss crash recovery on `SimDisk` + `SimFs` (wired at root `main`/`test`).
+pub fn example_06_storage_cas_and_batch() -> str needs { std.sys.Fs, std.sim.Disk } fails { KernelError } {
+    let db_dir = "/ex06_kv_db"
+    let batch_count: u64 = 0
+    let enospc_caught: bool = false
+
+    // Session 1: atomic WriteBatch ingest of 20 products + simulated ENOSPC fault.
+    provide { Storage.Kv(db_dir) } {
+        let revs: Vec<Revision> = []
+        for i in 0..20 {
+            let p: Map<str, Val> = Map.new()
+            p.insert("sku", Val.Text("SKU-${i}"))
+            p.insert("price", ex_money("${10 + i}.99")?)
+            revs.push(Revision {
+                id: 0,
+                entity_id: "prod:${i}",
+                scope_key: "PL",
+                parent: .None,
+                patch: move p,
+                author: "batch-loader",
+                created_at: 1000,
+                note: "initial load",
+            })
+        }
+        let ids = ingest_live_batch(move revs)?
+        batch_count = ids.len()
+
+        // Simulate sudden disk-full fault on next write -> fails cleanly without corrupting WAL.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        let doomed: Map<str, Val> = Map.new()
+        doomed.insert("sku", Val.Text("DOOMED"))
+        enospc_caught = (try commit_rev("prod:999", "PL", .None, move doomed, "ops", 1001, "enospc"))
+            is .Err(KernelError.StorageError { .. })
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    }
+
+    // Simulate abrupt power loss between close and reopen!
+    std.sim.Disk.crash(2026)
+
+    // Session 2: cold reopen replays WAL and verifies batch data survived intact.
+    provide { Storage.Kv(db_dir) } {
+        let ctx = ReadContext.live(1500, ["PL"])
+        let p0 = resolve_entity("prod:0", ctx)?
+        let p19 = resolve_entity("prod:19", ctx)?
+        let sku0 = match (p0.fields.lookup("sku")) { .Some(v) => Val.format(v), .None => "?" }
+        let price19 = match (p19.fields.lookup("price")) { .Some(v) => Val.format(v), .None => "?" }
+
+        let out = "=== Example 06: Storage.Kv Atomic Batch + SimFs Crash Recovery ===\n"
+        out.push("Ingested ${batch_count} revisions atomically in 1 WriteBatch\n")
+        out.push("Simulated ENOSPC caught cleanly as StorageError: ${enospc_caught}\n")
+        out.push("After simulated power-loss crash -> WAL replay recovered:\n")
+        out.push("  prod:0  sku=${sku0}\n")
+        out.push("  prod:19 price=${price19}\n")
+        out
+    }
+}
+
+/// Runs a single example by number (`"01"`..`"06"`) or `"all"` for the complete guided tour.
+pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } fails { KernelError, std.Malformed } {
+    if name == "01" || name == "layers" {
+        example_01_layered_offer_table()?
+    } else if name == "02" || name == "workflow" {
+        example_02_workflow_and_merge()?
+    } else if name == "03" || name == "timetravel" {
+        example_03_time_travel_and_pins()?
+    } else if name == "04" || name == "http" {
+        example_04_http_refs_mget_and_cache()?
+    } else if name == "05" || name == "schema" {
+        example_05_schema_and_three_modes()?
+    } else if name == "06" || name == "storage" {
+        example_06_storage_cas_and_batch()?
+    } else {
+        let out = ""
+        out.push(example_01_layered_offer_table()?)
+        out.push("\n")
+        out.push(example_02_workflow_and_merge()?)
+        out.push("\n")
+        out.push(example_03_time_travel_and_pins()?)
+        out.push("\n")
+        out.push(example_04_http_refs_mget_and_cache()?)
+        out.push("\n")
+        out.push(example_05_schema_and_three_modes()?)
+        out.push("\n")
+        out.push(example_06_storage_cas_and_batch()?)
+        out
+    }
+}

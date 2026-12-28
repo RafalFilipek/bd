@@ -1,0 +1,145 @@
+# Koncepcje, mechanizmy i opcje silnika `bd`
+
+Ten dokument tłumaczy krok po kroku **jak działa rdzeń**, jakie ma **opcje konfiguracji** i gdzie w kodzie szukać konkretnych mechanizmów. Każdy z opisanych mechanizmów ma odpowiadający mu **uruchamialny i testowany przykład** w [`examples.blood`](../examples.blood) (`blood run -- examples`).
+
+---
+
+## 1. Model danych: niemutowalne rewizje + warstwy wymiarów
+
+Zamiast kopiować całe dokumenty dla każdego języka, rynku i środowiska (`Staged`/`Online`), silnik składa wynik z **rzadkich delt (sparse patches)** ułożonych w stos warstw.
+
+```mermaid
+flowchart TD
+    G["Scope: global (rev #3)<br/>headline='Fiber Plans'<br/>row:pro.product=@ref(prod:fiber)<br/>row:pro.badge='Popular'"]
+    PL["Scope: PL (rev #4)<br/>row:pro.price=199.00<br/>row:pro.badge=Tombstone"]
+    PLPL["Scope: PL/pl-PL (rev #5)<br/>headline='Oferta Polska'"]
+    SCH["Scheduled: majowka-2027 (as_of >= 2000)<br/>row:pro.cta='Zgarnij Majowke!'"]
+    OV["Overlay / Pin (opcjonalny podglad)<br/>row:pro.badge='HIT LATA (Draft)'"]
+    OUT["ResolvedEntity + FieldOrigin<br/>kazde pole zna swoje zrodlo i rev_id"]
+
+    G --> PL --> PLPL --> SCH --> OV --> OUT
+```
+
+### Kluczowe prymitywy ([`model.blood`](../model.blood))
+- **`Revision`** — niemutowalny commit (Git-style) z `parent: Option<u64>` i mapą zmian `patch: Map<str, Val>`. Edycja **nigdy nie nadpisuje** poprzedniej rewizji — zawsze tworzy nowy `rev_id`.
+- **Kluczowane pola komponentów** — duże komponenty (np. **Tabela Ofertowa**) trzymają wiersze pod kluczami typu `row:pro.price`, `row:pro.product`, `row:starter.cta`. Dzięki temu:
+  - rynek `PL` może nadpisać tylko jedną cenę,
+  - hotfix i kampania mogą zmieniać różne wiersze bez konfliktu,
+  - `merge3` wykrywa konflikty z dokładnością do pojedynczej komórki.
+- **`Val.Tombstone`** — jawne „usuń odziedziczone pole” w warstwie potomnej (np. ukrycie globalnego badge'a na rynku `PL`).
+- **`FieldOrigin`** — przy każdym rozwiązanym polu silnik zwraca `{ scope_key, source_label, rev_id }`. Przyszłe UI od razu wie, czy wartość jest dziedziczona z `global`, nadpisana w `PL`, zaplanowana w kampanii, czy pochodzi z draftu.
+- **`Val.Money(decimal.Decimal)`** — dokładny 96-bitowy typ dziesiętny (`pkg/decimal`), bez błędów zaokrągleń `f64`.
+
+> Zobacz przykład: `blood run -- example 01` ([`example_01_layered_offer_table`](../examples.blood)).
+
+---
+
+## 2. Akceptacje, cofnięcia, draft na zaakceptowanej wersji i hotfixy
+
+```mermaid
+flowchart LR
+    R1["R1 (Live)<br/>headline='Spring'<br/>row:pro.price=199"]
+    R2["R2 (Approved, Frozen)<br/>2/2 podpisy<br/>row:pro.price=229"]
+    R3["R3 (Draft na R2)<br/>0/2 podpisy<br/>row:pro.badge='HIT'"]
+    HF["H1 (Hotfix -> Live)<br/>headline='Spring 2027'"]
+
+    R1 -->|branch release| R2
+    R2 -->|branch draft| R3
+    R1 -->|fast-track hotfix| HF
+    HF -.->|merge3: CLEAN| R2
+```
+
+### Zasady bezpieczeństwa ([`engine.blood`](../engine.blood))
+1. **Opcjonalność polityk (`ApprovalPolicy`)**:
+   - `ApprovalPolicy.open()` (`required_approvals: 0`) — natychmiastowa publikacja bez kolejki akceptacji.
+   - `ApprovalPolicy.strict(required, hotfix_required)` — np. `strict(2, 0)` wymaga 2 niezależnych recenzentów do zwykłej publikacji, ale pozwala roli `HotfixPublisher` na szybką ścieżkę.
+2. **Atestacje przypięte do `rev_id` (`Attestation.Approve` / `Attestation.Revoke`)**:
+   - Akceptacja jest wpisem `append-only` przypiętym do **konkretnego `rev_id`**, a nie flagą `status: "approved"` na dokumencie.
+   - Edycja tworzy nowy `rev_id` → poprzednie akceptacje **nigdy nie przechodzą** na zmienioną treść.
+   - Cofnięcie (`revoke_rev`) dopisuje zdarzenie `Revoke` → `active_approvals(rev_id)` natychmiast spada i blokuje `publish_live` oraz `schedule_release`.
+3. **Draft na zaakceptowanej, niewydanej wersji**:
+   - `R2` jest zamrożone (ma 2/2 podpisy i czeka na wydanie). Redaktor otwiera `R3` z `parent = Some(R2)`.
+   - `R3` zaczyna z `0` akceptacjami, a edycja `R3` **nie narusza** zamrożonego `R2` — `R2` nadal można wydać.
+4. **Hotfix + `merge3` + `publish_live_cas`**:
+   - `merge3(base, live_hotfix, pending_release)` porównuje każde pole/wiersz: rozłączne zmiany łączą się jako `MergeOutcome.Clean`, a kolizja na tym samym polu zwraca dokładną listę `FieldConflict`.
+   - `publish_live_cas(entity, scope, expected_live, new_rev, role)` używa optymistycznego Compare-And-Swap (`Storage.cas_ref`) — jeśli w międzyczasie wszedł hotfix, nieaktualny publish dostaje `KernelError.CasConflict` (HTTP `409`).
+
+> Zobacz przykład: `blood run -- example 02` ([`example_02_workflow_and_merge`](../examples.blood)).
+
+---
+
+## 3. Podgląd w przyszłości i dowolnej wersji (`ReadContext`)
+
+Każdy odczyt dostaje jawny **`ReadContext`**:
+
+| Pole | Znaczenie | Domyślnie (`Live`) |
+| :--- | :--- | :--- |
+| `now` | Bieżący czas serwera | aktualny timestamp |
+| `as_of` | Czas, na jaki rozwiązujemy stan (przyszłość lub przeszłość!) | `== now` |
+| `scope_chain` | Kolejność dziedziczenia wymiarów, np. `["global", "PL", "PL/pl-PL"]` | `["global"]` |
+| `overlays` | Nazwane nakładki robocze, np. `["release/q2", "draft/carol"]` | `[]` |
+| `pins` | Dokładne przypięcie pojedynczej encji do konkretnej rewizji (`entity_id -> rev_id`) | `{}` |
+| `actor_role` | Rola RBAC (`Viewer`, `Editor`, `Reviewer`, `HotfixPublisher`, `Admin`) | `Viewer` |
+
+### Jak to działa z relacjami i cache'em?
+- Zaplanowana publikacja to [`ScheduledRef`](../model.blood) (`effective_from`, opcjonalne `effective_until`). Gdy pytasz o `as_of = 2500`, silnik nakłada wszystkie aktywne na tę chwilę publikacje chronologicznie (i zdejmuje te po `effective_until`).
+- **Propagacja w głąb grafu:** ten sam `ReadContext` leci do każdej dociąganej relacji w `refs` i w `POST /v1/mget` — jeśli strona/tabela ofertowa linkuje do produktu, któremu 1 maja zmienia się cena, podgląd tabeli na 1 maja automatycznie pokaże nową cenę produktu.
+- **Ochrona RBAC i Cache:** każde zapytanie z `as_of != now`, `overlays` lub `pins`:
+  - wymaga roli z `Role.can_preview` (`Viewer` dostaje **`403 Forbidden`**),
+  - omija zmaterializowaną projekcję `Live`,
+  - zawsze zwraca `Cache-Control: private, no-store` (`cacheable: false`).
+
+> Zobacz przykład: `blood run -- example 03` ([`example_03_time_travel_and_pins`](../examples.blood)).
+
+---
+
+## 4. HTTP API: bez pułapki `depth`, z `Cache-Tag` i Materialized Live Read
+
+Zamiast zagnieżdżonego `depth=3` (który duplikuje obiekty i psuje cache), API daje dwa komplementarne wzorce ([`api_http.blood`](../api_http.blood)):
+
+1. **`GET /v1/entities/{id}?scope=...&include=...`** — **Normalized Graph**:
+   - Bez `include` zwraca tylko ID referencji (maksymalna kontrola cache).
+   - Z `include=row:pro.product,row:featured.product` dociąga relacje **raz** do płaskiej, zdeduplikowanej tablicy `refs` i automatycznie wystawia nagłówek **`Cache-Tag: entity:offer:table,entity:prod:fiber`**.
+   - Dla ruchu `Live` trafia w **CQRS-lite Materialized Live Read** (`X-Materialized-Cache: HIT`, ~2.1 µs dla 79 KB Tabeli Ofertowej). Publikacja lub hotfix na *dowolnej* encji z `refs` (np. `prod:fiber`) automatycznie unieważnia zależne snapshoty przez indeks odwrotny `sdep`.
+2. **`POST /v1/mget`** — **DataLoader Batch Endpoint**:
+   - Pobiera dowolną grupę encji w jednym żądaniu HTTP, deduplikuje powtórzone ID, zgłasza `missing`, propaguje ten sam `ReadContext` i wystawia zbiorczy `Cache-Tag`.
+   - Świetnie łączy się z podziałem wg zmienności: wolno zmienne teksty/media bierzesz w `include`, a gorące ceny/stany jednym strzałem w `mget`.
+
+> Zobacz przykład: `blood run -- example 04` ([`example_04_http_refs_mget_and_cache`](../examples.blood)).
+
+---
+
+## 5. Schema-as-Code i 3 generyczne tryby kolekcji
+
+Silnik **nie zna pojęć domenowych** (takich jak „zgoda RODO”, „produkt” czy „tabela ofertowa”). Zamiast tego udostępnia deklaratywny [`SchemaRegistry`](../schema.blood) i 3 generyczne tryby [`CollectionMode`](../schema.blood):
+
+| Tryb | Zapis / Koszt | Co dostajesz | Przykładowe użycie |
+| :--- | :--- | :--- | :--- |
+| **`Versioned`** | Niemutowalne rewizje + `refs` | Warstwy i18n/rynek, akceptacje, drafty, hotfixy, `merge3`, podgląd w przyszłości | CMS (strony, karuzele, tabele ofertowe), PIM, treści regulaminów |
+| **`MutableFast`** | Bezpośredni zapis `O(1)` | Zero narzutu grafu rewizji, nadal walidowane przez schemat | Szybko zmieniające się dane: stany magazynowe, ceny live, liczniki CRM |
+| **`AppendOnly`** | Monotoniczny, niemutowalny ledger (`seq`) | Pełna historia zdarzeń + opcjonalne `content_rev_ref` (wskazujące dokładny `rev_id` tekstu!) + szybki odczyt ostatniego stanu | Zarządzanie zgodami (RODO), audyt zmian, strumień zdarzeń CRM |
+
+### Opcje walidacji w `SchemaRegistry`
+- `strict_fields: true` — odrzuca literówki (np. `row:pro.pirce`) przed zapisem błędem `SchemaViolation` (HTTP `422`).
+- Wzorce wildcard dla dużych komponentów: `row:*.price`, `row:*.product`, `row:*.cta`.
+- Typowane referencje `FieldType.Ref { target_collection }` — sprawdzają prefiks kolekcji docelowej i opcjonalnie (przez `CommitCheckOptions.verify_refs_exist`) istnienie celu w bazie.
+- Izolacja trybów — próba zapisu `MutableFast` na kolekcji `AppendOnly` zwraca `KernelError.ModeMismatch`.
+
+> Zobacz przykład: `blood run -- example 05` ([`example_05_schema_and_three_modes`](../examples.blood)).
+
+---
+
+## 6. Wymienny `Storage` (efekt w Bloodzie) i gwarancje jakości
+
+Cała logika biznesowa deklaruje wyłącznie `needs { Storage }` ([`storage.blood`](../storage.blood)):
+- **`Storage.Memory`** — czysty RAM (`caps: []`), zero I/O, testy w milisekundach.
+- **`Storage.Kv(dir)`** — wbudowany, crash-safe silnik **LSM + WAL + Blob** (`pkg/kv`), atomowe `WriteBatch` (zarówno pojedyncze commity, jak i hurtowy `ingest_live_batch`).
+- **Gotowość pod korpo:** wąski kontrakt `service Storage` (15 operacji) celowo mapuje się 1:1 na **PostgreSQL** (`pkg/pg` z `COPY IN` + `UPDATE ... WHERE rev = $1`) oraz **MongoDB** (Replica Set + `findOneAndUpdate`).
+
+### Cztery warstwy weryfikacji jakości w repo
+1. **Kompilator + Linter (`blood check`, `blood lint`)** — typy linearne (`Mutex<kv.KvDb>`), kontrola `view`, jawne `caps` i wyczerpujące dopasowanie błędów (`0 lint findings`).
+2. **Formalny model checking + Conformance (`verify_model_tests.blood`)** — `pkg/verify` sprawdza wyczerpująco każdą osiągalną krawędź specyfikacji przeciwko **prawdziwemu `engine.blood`** (`verify.spec.conform`) + 4 mutation gates (celowo wstrzyknięte bugi muszą zostać złapane).
+3. **Property-Based Testing (`quality_tests.blood`)** — 200 losowych prób `std.Tape` ze shrinkingiem na prawach algebraicznych `merge3`.
+4. **Deterministyczny chaos dyskowy (`SimDisk` + `SimFs`)** — wstrzykiwanie `EIO`/`ENOSPC` i nagłej utraty zasilania (`Disk.crash(seed)`) na `Storage.Kv` z weryfikacją odzyskania WAL.
+
+> Zobacz przykład: `blood run -- example 06` ([`example_06_storage_cas_and_batch`](../examples.blood)).

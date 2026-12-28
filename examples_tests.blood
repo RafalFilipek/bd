@@ -1,0 +1,44 @@
+namespace cms_poc
+
+test "all 6 runnable examples execute cleanly and prove documented behavior" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let out1 = run_example_by_name("01")?
+        assert out1.contains("Oferta Swiatlowodowa")
+        assert out1.contains("199.99")
+
+        let out2 = run_example_by_name("02")?
+        assert out2.contains("after revoke: true")
+        assert out2.contains("R2 approvals=2/2 vs branched draft R3 approvals=0/2")
+        assert out2.contains("rejected after hotfix:  true")
+        assert out2.contains("clean=true")
+        assert out2.contains("conflict_field='row:pro.price'")
+
+        let out3 = run_example_by_name("03")?
+        assert out3.contains("preview (403):   true")
+        assert out3.contains("price=79.99")
+        assert out3.contains("price=99.99")
+
+        let out4 = run_example_by_name("04")?
+        assert out4.contains("1st GET status=200 X-Materialized-Cache=MISS")
+        assert out4.contains("2nd GET status=200 X-Materialized-Cache=HIT")
+        assert out4.contains("3rd GET X-Materialized-Cache=MISS")
+        assert out4.contains("POST /v1/mget status=200")
+
+        let out5 = run_example_by_name("05")?
+        assert out5.contains("typo 'row:pro.pirce': true")
+        assert out5.contains("history len=2, latest granted=false")
+        assert out5.contains("put_fast on ledger:   true")
+
+        let out6 = run_example_by_name("06")?
+        assert out6.contains("Ingested 20 revisions atomically")
+        assert out6.contains("ENOSPC caught cleanly as StorageError: true")
+        assert out6.contains("sku=\"SKU-0\"")
+        assert out6.contains("price=29.99")
+    }
+
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let all_out = run_example_by_name("all")?
+        assert all_out.contains("Example 01")
+        assert all_out.contains("Example 06")
+    }
+}
