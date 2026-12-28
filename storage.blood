@@ -13,7 +13,8 @@ pub struct BatchCasCheck {
 }
 
 /// Single atomic storage transaction covering revisions, ref puts/deletes, CAS guards,
-/// snapshot invalidations, and persistent idempotency recording in ONE `WriteBatch` / lock.
+/// snapshot invalidations, persistent idempotency, archived audit payloads, and hash-chained
+/// `AuditEvent`s in ONE `WriteBatch` / lock.
 pub struct AtomicCommitBatch {
     pub revs: Vec<Revision>,
     pub ref_puts: Vec<BatchRefUpdate>,
@@ -22,6 +23,8 @@ pub struct AtomicCommitBatch {
     pub invalidate_entities: Vec<str>,
     pub idempotency_key: Option<str>,
     pub idempotency_record: Option<IdempotencyRecord>,
+    pub audit_events: Vec<AuditEvent>,
+    pub audit_payloads: Vec<AuditPayloadPut>,
 }
 
 /// Pre-materialized live response payload + tags + optional expiry boundary stored in the CQRS-lite read projection.
@@ -73,7 +76,7 @@ pub service Storage {
     fn alloc_and_put_revision(move rev: Revision) -> u64 fails { KernelError }
     /// Atomically allocates IDs and persists a batch of revisions plus optional ref updates.
     fn put_batch(move revs: Vec<Revision>, refs: [BatchRefUpdate]) -> Vec<u64> fails { KernelError }
-    /// Full atomic commit: CAS checks + revisions + ref puts/deletes + snapshot invalidation + idempotency record.
+    /// Full atomic commit: CAS checks + revisions + ref puts/deletes + snapshot invalidation + idempotency + audit events/payloads.
     fn commit_batch(move req: AtomicCommitBatch) -> Vec<u64> fails { KernelError }
     fn get_revision(rev_id: u64) -> Option<Revision> fails { KernelError }
 
@@ -112,7 +115,14 @@ pub service Storage {
 
     /// Immutable monotonic ledger storage for `AppendOnly` collections (audit, CRM, consents).
     fn append_ledger(move entry: LedgerEntry) -> u64 fails { KernelError }
+    /// Atomically appends an `AppendOnly` `LedgerEntry` AND its hash-chained `AuditEvent` in one WAL batch.
+    fn append_ledger_audited(move entry: LedgerEntry, move ev: AuditEvent) -> u64 fails { KernelError }
     fn list_ledger(entity_id: str) -> Vec<LedgerEntry> fails { KernelError }
+
+    /// Tamper-evident hash-chained global audit log & archived immutable batch source payloads.
+    fn append_audit(move ev: AuditEvent) -> u64 fails { KernelError }
+    fn list_audit() -> Vec<AuditEvent> fails { KernelError }
+    fn get_audit_payload(payload_id: str) -> Option<str> fails { KernelError }
 }
 
 // ---------------------------------------------------------------------------
@@ -122,6 +132,8 @@ pub service Storage {
 pub struct MemStore {
     pub next_rev: u64,
     pub next_ledger_seq: u64,
+    pub next_audit_seq: u64,
+    pub audit_head_hash: str,
     pub publish_epoch: u64,
     pub revisions: Map<u64, Revision>,
     pub refs: Map<str, u64>,
@@ -135,12 +147,16 @@ pub struct MemStore {
     pub chains: Map<str, str>,
     pub fast_docs: Map<str, Map<str, Val>>,
     pub ledger_by_entity: Map<str, Vec<LedgerEntry>>,
+    pub audit_events: Vec<AuditEvent>,
+    pub audit_payloads: Map<str, str>,
 }
 
 pub fn MemStore.new() -> MemStore {
     MemStore {
         next_rev: 1,
         next_ledger_seq: 1,
+        next_audit_seq: 1,
+        audit_head_hash: "genesis",
         publish_epoch: 1,
         revisions: Map.new(),
         refs: Map.new(),
@@ -154,7 +170,18 @@ pub fn MemStore.new() -> MemStore {
         chains: Map.new(),
         fast_docs: Map.new(),
         ledger_by_entity: Map.new(),
+        audit_events: [],
+        audit_payloads: Map.new(),
     }
+}
+
+priv fn mem_append_audit(mut s: MemStore, move ev: AuditEvent) -> u64 {
+    let seq = s.next_audit_seq
+    s.next_audit_seq += 1
+    let sealed = seal_audit_event(move ev, seq, s.audit_head_hash)
+    s.audit_head_hash = sealed.event_hash.clone()
+    s.audit_events.push(move sealed)
+    seq
 }
 
 priv fn mem_alloc_put(mut s: MemStore, move rev: Revision) -> u64 {
@@ -279,9 +306,13 @@ priv fn mem_commit_batch(mut s: MemStore, move req: AtomicCommitBatch) -> Vec<u6
         s.publish_epoch += 1
     }
     // 5. Persist idempotency record atomically with exact allocated `rev_ids`.
+    let ids_json = if req.idempotency_key.is_some() || !req.audit_events.is_empty() {
+        std.json.encode(ids)
+    } else {
+        "[]"
+    }
     if req.idempotency_key is .Some(ik) {
         if req.idempotency_record is .Some(irec) {
-            let ids_json = std.json.encode(ids)
             let final_json = irec.result_json.replace("\"__REV_IDS__\"", ids_json)
             let final_rec = IdempotencyRecord {
                 request_hash: irec.request_hash,
@@ -289,6 +320,45 @@ priv fn mem_commit_batch(mut s: MemStore, move req: AtomicCommitBatch) -> Vec<u6
                 result_json: move final_json,
             }
             s.idempotency.insert(move ik, move final_rec)
+        }
+    }
+    // 6. Persist archived audit payloads & hash-chained audit events atomically.
+    for i in 0..req.audit_payloads.len() {
+        if req.audit_payloads.get_view(i) is .Some(ap) {
+            s.audit_payloads.insert(ap.payload_id.clone(), ap.body.clone())
+        }
+    }
+    for i in 0..req.audit_events.len() {
+        if req.audit_events.get_view(i) is .Some(ev_v) {
+            let ev = ev_v.to_owned()
+            let fixed_after: Option<str> = match (ev.after_ref) {
+                .Some(ar) => .Some(ar.replace("__REV_IDS__", ids_json)),
+                .None => .None,
+            }
+            let patched = AuditEvent {
+                seq: ev.seq,
+                prev_hash: ev.prev_hash,
+                event_hash: ev.event_hash,
+                at: ev.at,
+                action: ev.action,
+                outcome: ev.outcome,
+                target_id: ev.target_id,
+                scope_key: ev.scope_key,
+                actor: ev.actor,
+                on_behalf_of: ev.on_behalf_of,
+                actor_role: ev.actor_role,
+                auth_context: ev.auth_context,
+                channel: ev.channel,
+                correlation_id: ev.correlation_id,
+                ticket_ref: ev.ticket_ref,
+                reason: ev.reason,
+                before_ref: ev.before_ref,
+                after_ref: move fixed_after,
+                content_rev_ref: ev.content_rev_ref,
+                payload_ref: ev.payload_ref,
+                detail: ev.detail,
+            }
+            let _ = mem_append_audit(mut s, move patched)
         }
     }
     ids
@@ -502,8 +572,64 @@ pub layer Storage.Memory: Storage {
         })
     }
 
+    fn append_ledger_audited(move entry: LedgerEntry, move ev: AuditEvent) -> u64 fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s =>
+            let seq = s.next_ledger_seq
+            s.next_ledger_seq += 1
+            let eid = entry.entity_id.clone()
+            let stored = LedgerEntry {
+                seq,
+                entity_id: entry.entity_id,
+                actor: entry.actor,
+                at: entry.at,
+                content_rev_ref: entry.content_rev_ref,
+                payload: entry.payload,
+            }
+            let list = s.ledger_by_entity.lookup(eid) ?? []
+            list.push(move stored)
+            s.ledger_by_entity.insert(move eid, move list)
+            let patched = AuditEvent {
+                seq: 0,
+                prev_hash: "",
+                event_hash: "",
+                at: ev.at,
+                action: ev.action,
+                outcome: ev.outcome,
+                target_id: ev.target_id,
+                scope_key: ev.scope_key,
+                actor: ev.actor,
+                on_behalf_of: ev.on_behalf_of,
+                actor_role: ev.actor_role,
+                auth_context: ev.auth_context,
+                channel: ev.channel,
+                correlation_id: ev.correlation_id,
+                ticket_ref: ev.ticket_ref,
+                reason: ev.reason,
+                before_ref: ev.before_ref,
+                after_ref: .Some("seq:${seq}"),
+                content_rev_ref: ev.content_rev_ref,
+                payload_ref: ev.payload_ref,
+                detail: ev.detail,
+            }
+            let _ = mem_append_audit(mut s, move patched)
+            seq
+        })
+    }
+
     fn list_ledger(entity_id: str) -> Vec<LedgerEntry> fails { KernelError } {
         std.sync.Mutex.with(m, { mut s => s.ledger_by_entity.lookup(entity_id) ?? [] })
+    }
+
+    fn append_audit(move ev: AuditEvent) -> u64 fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s => mem_append_audit(mut s, move ev) })
+    }
+
+    fn list_audit() -> Vec<AuditEvent> fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s => s.audit_events.clone() })
+    }
+
+    fn get_audit_payload(payload_id: str) -> Option<str> fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s => s.audit_payloads.lookup(payload_id) })
     }
 }
 
@@ -544,6 +670,16 @@ priv fn kv_read_counter(mut db: kv.KvDb, counter_key: str) -> u64 needs { std.sy
     match (db.get(kbytes.view_of()) catch { e => fail kv_err("get counter", e) }) {
         .Some(bs) => decode_u64_bytes(bs.view_of())?,
         .None => 1,
+    }
+}
+
+priv fn kv_read_audit_head(mut db: kv.KvDb) -> str needs { std.sys.Fs } fails { KernelError } {
+    let kbytes = std.bytes.of_str("meta:audit_head")
+    match (db.get(kbytes.view_of()) catch { e => fail kv_err("get audit_head", e) }) {
+        .Some(bs) => std.text.from_utf8_slice(bs.view_of()) catch {
+            std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 audit_head" },
+        },
+        .None => "genesis",
     }
 }
 
@@ -763,9 +899,13 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             batch.put(ek.view_of(), ev.view_of())
 
             // 5. Stage persistent idempotency record in the SAME WriteBatch with exact allocated `rev_ids`!
+            let ids_json = if req.idempotency_key.is_some() || !req.audit_events.is_empty() {
+                std.json.encode(ids)
+            } else {
+                "[]"
+            }
             if req.idempotency_key is .Some(ik) {
                 if req.idempotency_record is .Some(irec) {
-                    let ids_json = std.json.encode(ids)
                     let final_json = irec.result_json.replace("\"__REV_IDS__\"", ids_json)
                     let final_rec = IdempotencyRecord {
                         request_hash: irec.request_hash,
@@ -776,6 +916,63 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                     let idv = std.bytes.of_str(std.json.encode(final_rec))
                     batch.put(idk.view_of(), idv.view_of())
                 }
+            }
+
+            // 6. Stage archived audit payloads & hash-chained audit events in the SAME WriteBatch!
+            for i in 0..req.audit_payloads.len() {
+                if req.audit_payloads.get_view(i) is .Some(ap) {
+                    let apk = std.bytes.of_str("apay:${ap.payload_id}")
+                    let apv = std.bytes.of_str(ap.body)
+                    batch.put(apk.view_of(), apv.view_of())
+                }
+            }
+            if !req.audit_events.is_empty() {
+                let aseq = kv_read_counter(mut db, "meta:next_audit")?
+                let prev_h = kv_read_audit_head(mut db)?
+                for i in 0..req.audit_events.len() {
+                    if req.audit_events.get_view(i) is .Some(ev_v) {
+                        let ev = ev_v.to_owned()
+                        let fixed_after: Option<str> = match (ev.after_ref) {
+                            .Some(ar) => .Some(ar.replace("__REV_IDS__", ids_json)),
+                            .None => .None,
+                        }
+                        let patched = AuditEvent {
+                            seq: ev.seq,
+                            prev_hash: ev.prev_hash,
+                            event_hash: ev.event_hash,
+                            at: ev.at,
+                            action: ev.action,
+                            outcome: ev.outcome,
+                            target_id: ev.target_id,
+                            scope_key: ev.scope_key,
+                            actor: ev.actor,
+                            on_behalf_of: ev.on_behalf_of,
+                            actor_role: ev.actor_role,
+                            auth_context: ev.auth_context,
+                            channel: ev.channel,
+                            correlation_id: ev.correlation_id,
+                            ticket_ref: ev.ticket_ref,
+                            reason: ev.reason,
+                            before_ref: ev.before_ref,
+                            after_ref: move fixed_after,
+                            content_rev_ref: ev.content_rev_ref,
+                            payload_ref: ev.payload_ref,
+                            detail: ev.detail,
+                        }
+                        let sealed = seal_audit_event(move patched, aseq, prev_h.clone())
+                        prev_h = sealed.event_hash.clone()
+                        let ak = std.bytes.of_str("audit:${pad_seq(aseq)}")
+                        let av = std.bytes.of_str(std.json.encode(sealed))
+                        batch.put(ak.view_of(), av.view_of())
+                        aseq += 1
+                    }
+                }
+                let ack = std.bytes.of_str("meta:next_audit")
+                let acv = std.bytes.of_str("${aseq}")
+                batch.put(ack.view_of(), acv.view_of())
+                let ahk = std.bytes.of_str("meta:audit_head")
+                let ahv = std.bytes.of_str(prev_h)
+                batch.put(ahk.view_of(), ahv.view_of())
             }
 
             db.write_batch(batch) catch { e => fail kv_err("commit_batch", e) }
@@ -1175,6 +1372,69 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
         })
     }
 
+    fn append_ledger_audited(move entry: LedgerEntry, move ev: AuditEvent) -> u64 fails { KernelError } {
+        let eid = entry.entity_id.clone()
+        std.sync.Mutex.with(m, { mut db =>
+            let seq = kv_read_counter(mut db, "meta:next_ledger")?
+            let aseq = kv_read_counter(mut db, "meta:next_audit")?
+            let prev_h = kv_read_audit_head(mut db)?
+            let stored = LedgerEntry {
+                seq,
+                entity_id: entry.entity_id,
+                actor: entry.actor,
+                at: entry.at,
+                content_rev_ref: entry.content_rev_ref,
+                payload: entry.payload,
+            }
+            let patched = AuditEvent {
+                seq: 0,
+                prev_hash: "",
+                event_hash: "",
+                at: ev.at,
+                action: ev.action,
+                outcome: ev.outcome,
+                target_id: ev.target_id,
+                scope_key: ev.scope_key,
+                actor: ev.actor,
+                on_behalf_of: ev.on_behalf_of,
+                actor_role: ev.actor_role,
+                auth_context: ev.auth_context,
+                channel: ev.channel,
+                correlation_id: ev.correlation_id,
+                ticket_ref: ev.ticket_ref,
+                reason: ev.reason,
+                before_ref: ev.before_ref,
+                after_ref: .Some("seq:${seq}"),
+                content_rev_ref: ev.content_rev_ref,
+                payload_ref: ev.payload_ref,
+                detail: ev.detail,
+            }
+            let sealed = seal_audit_event(move patched, aseq, prev_h)
+            let new_head = sealed.event_hash.clone()
+
+            let batch = kv.WriteBatch.new()
+            let ck = std.bytes.of_str("meta:next_ledger")
+            let cv = std.bytes.of_str("${seq + 1}")
+            batch.put(ck.view_of(), cv.view_of())
+            let lk = std.bytes.of_str("ledger:${eid}|${pad_seq(seq)}")
+            let lv = std.bytes.of_str(std.json.encode(LedgerEntry.to_dto(stored)))
+            batch.put(lk.view_of(), lv.view_of())
+
+            let ack = std.bytes.of_str("meta:next_audit")
+            let acv = std.bytes.of_str("${aseq + 1}")
+            batch.put(ack.view_of(), acv.view_of())
+            let ahk = std.bytes.of_str("meta:audit_head")
+            let ahv = std.bytes.of_str(new_head)
+            batch.put(ahk.view_of(), ahv.view_of())
+            let ak = std.bytes.of_str("audit:${pad_seq(aseq)}")
+            let av = std.bytes.of_str(std.json.encode(sealed))
+            batch.put(ak.view_of(), av.view_of())
+
+            db.write_batch(batch) catch { e => fail kv_err("append_ledger_audited", e) }
+            seq
+        })
+    }
+
     fn list_ledger(entity_id: str) -> Vec<LedgerEntry> fails { KernelError } {
         let prefix = "ledger:${entity_id}|"
         let pb = std.bytes.of_str(prefix)
@@ -1194,5 +1454,62 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             }
         }
         out
+    }
+
+    fn append_audit(move ev: AuditEvent) -> u64 fails { KernelError } {
+        std.sync.Mutex.with(m, { mut db =>
+            let aseq = kv_read_counter(mut db, "meta:next_audit")?
+            let prev_h = kv_read_audit_head(mut db)?
+            let sealed = seal_audit_event(move ev, aseq, prev_h)
+            let new_head = sealed.event_hash.clone()
+            let batch = kv.WriteBatch.new()
+            let ack = std.bytes.of_str("meta:next_audit")
+            let acv = std.bytes.of_str("${aseq + 1}")
+            batch.put(ack.view_of(), acv.view_of())
+            let ahk = std.bytes.of_str("meta:audit_head")
+            let ahv = std.bytes.of_str(new_head)
+            batch.put(ahk.view_of(), ahv.view_of())
+            let ak = std.bytes.of_str("audit:${pad_seq(aseq)}")
+            let av = std.bytes.of_str(std.json.encode(sealed))
+            batch.put(ak.view_of(), av.view_of())
+            db.write_batch(batch) catch { e => fail kv_err("append_audit", e) }
+            aseq
+        })
+    }
+
+    fn list_audit() -> Vec<AuditEvent> fails { KernelError } {
+        let pb = std.bytes.of_str("audit:")
+        let entries = std.sync.Mutex.with(m, { mut db =>
+            db.scan_prefix(pb.view_of()) catch { e => fail kv_err("list_audit", e) }
+        })
+        let out: Vec<AuditEvent> = []
+        for i in 0..entries.len() {
+            if entries.get_view(i) is .Some(ent) {
+                let s = std.text.from_utf8_slice(ent.value.view_of()) catch {
+                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 audit" },
+                }
+                let ev = std.json.decode<AuditEvent>(s) catch {
+                    std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json audit" },
+                }
+                out.push(move ev)
+            }
+        }
+        out
+    }
+
+    fn get_audit_payload(payload_id: str) -> Option<str> fails { KernelError } {
+        let kb = std.bytes.of_str("apay:${payload_id}")
+        let raw = std.sync.Mutex.with(m, { mut db =>
+            db.get(kb.view_of()) catch { e => fail kv_err("get_audit_payload", e) }
+        })
+        match (raw) {
+            .None => .None,
+            .Some(bs) => {
+                let s = std.text.from_utf8_slice(bs.view_of()) catch {
+                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 audit payload" },
+                }
+                .Some(move s)
+            },
+        }
     }
 }

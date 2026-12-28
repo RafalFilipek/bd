@@ -230,4 +230,29 @@ W benchmarkach `-O3`:
 
 > Zobacz przykład: `blood run -- example 09` ([`example_09_batch_tsv_and_script`](../examples.blood)).
 
+---
+
+## 11. Audytowalność Enterprise, Podwójna Tożsamość (`actor` + `on_behalf_of`) i Łańcuch Hashy
+
+Pliki: [`audit.blood`](../audit.blood), [`audit_tests.blood`](../audit_tests.blood), [`storage.blood`](../storage.blood), [`api_http.blood`](../api_http.blood)
+
+Aby spełnić twarde wymagania działów bezpieczeństwa (CMS: *kto zmienił, zaakceptował, zaplanował, opublikował, wyłączył politykę?*) oraz zgodności/RODO (*kto kiedy na co się zgodził — oraz że następnego dnia konsultant BOK po telefonie od klienta odznaczył zgodę w jego imieniu?*), **bez zaszywania modelu zgód ani tabel użytkowników w rdzeniu**, `bd` wprowadza generyczną warstwę audytu:
+
+1. **Zewnętrzne wiązanie tożsamości (`PrincipalRef`):**
+   - Zamiast trzymać konta w `bd`, każde zdarzenie wiąże `{ idp, subject, display, kind }` — np. `corp-oidc:emp-402` („Marek Nowak (BOK)”, `human`) albo `ciam:cust-7781` („Klient #7781”, `customer`).
+   - Niemutowalne `(idp, subject)` gwarantuje spójność z firmowym IdP / CIAM / SIEM nawet po zmianie nazwiska, odejściu pracownika czy usunięciu konta, a snapshot `display` pozostaje czytelny po latach bez zapytań do LDAP.
+2. **Podwójna tożsamość (`AuditContext`: `actor` + opcjonalne `on_behalf_of`):**
+   - **Dzień 1 (klient sam na WWW):** `actor = ciam:cust-7781`, `on_behalf_of = None`, `channel = "self-service-web"`, `auth_context = "ciam:oidc:sms-mfa"`, `content_rev_ref = Some(rev_regulaminu_v3)`.
+   - **Dzień 2 (konsultant BOK po telefonie):** `actor = corp-oidc:emp-402`, `on_behalf_of = Some(ciam:cust-7781)`, `channel = "call-center"`, `auth_context = "corp-oidc:mfa+voice-otp"`, `ticket_ref = Some("call-rec:20261229-99182")`, `reason = "Klient wycofal zgode telefonicznie"`, `content_rev_ref = Some(rev_regulaminu_v3)`.
+   - Jedno zapytanie `GET /v1/audit?principal_sub=cust-7781&verify=true` (DSAR / audytor) zwraca oba zdarzenia chronologicznie; `GET /v1/audit?actor_sub=emp-402` pokazuje wszystkie działania konsultanta.
+3. **Atomowość, archiwizacja wsadów Batch i *tamper-evidence*:**
+   - Zdarzenia `AuditEvent` zapisują się **atomowo** w tym samym `Storage.commit_batch` / `Storage.append_ledger_audited` (zero częściowego zapisu po utracie zasilania).
+   - Każde zdarzenie jest spięte łańcuchem hashy `prev_hash -> event_hash` (`ae1:...`, z prefiksowaniem długości każdego pola) — `verify_audit_chain()` wykrywa modyfikację nawet pojedynczego bajtu na dysku w `Storage.Kv`.
+   - `POST /v1/batch/apply` atomowo archiwizuje **surowy plik TSV / skrypt** (`GET /v1/audit/payload/{id}`, tylko `Reviewer`/`Admin`).
+   - Odrzucenia bezpieczeństwa (`403`, `401`, `409` brak akceptacji / konflikt idempotentności) trafiają do strumienia audytu jako `outcome: "denied"` (fail-closed).
+   - Warstwa **`CmsApiStrict`** odrzuca żądania zapisu bez zweryfikowanych nagłówków tożsamości z bramki (`X-Actor-Idp` + `X-Actor-Sub`) kodem **`401 Unauthorized`** (zero anonimowego fallbacku).
+   - Dla `MutableFast` audyt zapisów jest kontrolowany per kolekcja przez `SchemaRegistry.enable_fast_audit(...)` (np. włączony dla cen live, wyłączony dla wysokoczęstotliwościowych stanów magazynowych).
+
+> Zobacz przykład: `blood run -- example 10` ([`example_10_enterprise_audit_and_delegated_identity`](../examples.blood)).
+
 

@@ -1867,6 +1867,25 @@ pub fn apply_batch_plan_with_hash(
     idem_request_hash: str,
     mut runner: CommandRunner,
 ) -> BatchApplyResultDto needs { Storage } fails { KernelError } {
+    let default_ctx = AuditContext.internal(req.author, Role.Editor, req.now, "batch:${plan.dto.change_name}")
+    apply_batch_plan_audited(plan, req, idem_request_hash, default_ctx, .None, mut runner)?
+}
+
+/// Fully audited atomic batch apply: archives optional `raw_source` (TSV/script) AND records
+/// tamper-evident hash-chained `batch.apply` + `entity.delete` `AuditEvent`s inside the SAME
+/// `Storage.commit_batch` transaction (zero partial state on crash or failure).
+pub fn apply_batch_plan_audited(
+    plan: BatchPlan,
+    req: BatchApplyRequest,
+    idem_request_hash: str,
+    audit_ctx: AuditContext,
+    raw_source: Option<str>,
+    mut runner: CommandRunner,
+) -> BatchApplyResultDto needs { Storage } fails { KernelError } {
+    validate_principal(audit_ctx.actor, "actor")?
+    if audit_ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
+    }
     if !plan.dto.ok {
         fail KernelError.ChainRejected {
             reason: "batch plan has ${plan.dto.problems.len()} validation problem(s); refusing to apply",
@@ -1886,12 +1905,36 @@ pub fn apply_batch_plan_with_hash(
         for i in 0..plan.dto.entities.len() {
             if plan.dto.entities.get_view(i) is .Some(ep) {
                 if !ep.required_roles.is_empty() {
+                    let den = build_audit_event(audit_ctx, AuditEventMeta {
+                        action: "batch.apply",
+                        outcome: "denied",
+                        target_id: ep.entity_id.clone(),
+                        scope_key: plan.dto.scope_key.clone(),
+                        before_ref: .None,
+                        after_ref: .None,
+                        content_rev_ref: .None,
+                        payload_ref: .None,
+                        detail: "requires approval role '${ep.required_roles[0]}'",
+                    })
+                    let _ = Storage.append_audit(move den)?
                     fail KernelError.ApprovalRejected {
                         reason: "entity '${ep.entity_id}' requires approval role '${ep.required_roles[0]}' before applying",
                     }
                 }
                 let pol = policy_for(ep.entity_id)?
                 if pol.required_approvals > 0 {
+                    let den = build_audit_event(audit_ctx, AuditEventMeta {
+                        action: "batch.apply",
+                        outcome: "denied",
+                        target_id: ep.entity_id.clone(),
+                        scope_key: plan.dto.scope_key.clone(),
+                        before_ref: .None,
+                        after_ref: .None,
+                        content_rev_ref: .None,
+                        payload_ref: .None,
+                        detail: "Storage policy requires ${pol.required_approvals} approval(s)",
+                    })
+                    let _ = Storage.append_audit(move den)?
                     fail KernelError.ApprovalRejected {
                         reason: "entity '${ep.entity_id}' has Storage policy requiring ${pol.required_approvals} approval(s)",
                     }
@@ -1903,6 +1946,18 @@ pub fn apply_batch_plan_with_hash(
     // 1. Check durable Storage idempotency record FIRST (survives restarts & concurrent retries!).
     if Storage.get_idempotency(req.idempotency_key)? is .Some(existing) {
         if existing.request_hash != idem_request_hash || existing.audit_label != "batch.apply" {
+            let den = build_audit_event(audit_ctx, AuditEventMeta {
+                action: "batch.apply",
+                outcome: "denied",
+                target_id: "batch:${req.idempotency_key}",
+                scope_key: plan.dto.scope_key.clone(),
+                before_ref: .None,
+                after_ref: .None,
+                content_rev_ref: .None,
+                payload_ref: .None,
+                detail: "idempotency conflict on key '${req.idempotency_key}'",
+            })
+            let _ = Storage.append_audit(move den)?
             fail KernelError.IdempotencyConflict { key: req.idempotency_key.clone() }
         }
         let decoded = std.json.decode<BatchApplyResultDto>(existing.result_json) catch {
@@ -1945,6 +2000,20 @@ pub fn apply_batch_plan_with_hash(
     let ref_puts: Vec<BatchRefUpdate> = []
     let ref_deletes: Vec<str> = []
     let invalidate_entities: Vec<str> = []
+    let audit_events: Vec<AuditEvent> = []
+    let audit_payloads: Vec<AuditPayloadPut> = []
+
+    let payload_ref: Option<str> = match (raw_source) {
+        .Some(src) => {
+            let pid = "batch:${req.idempotency_key}"
+            audit_payloads.push(AuditPayloadPut {
+                payload_id: pid.clone(),
+                body: src.clone(),
+            })
+            .Some(move pid)
+        },
+        .None => .None,
+    }
 
     let pkeys: Vec<str> = []
     let raw_pk = plan.entity_patches.keys_view()
@@ -1963,7 +2032,7 @@ pub fn apply_batch_plan_with_hash(
                 scope_key: plan.dto.scope_key.clone(),
                 parent: parent_rev,
                 patch: move patch,
-                author: req.author.clone(),
+                author: PrincipalRef.canonical_id(audit_ctx.actor),
                 created_at: req.now,
                 note: "batch:${plan.dto.change_name}",
             })
@@ -1978,11 +2047,39 @@ pub fn apply_batch_plan_with_hash(
     for i in 0..plan.deleted_ids.len() {
         let did = plan.deleted_ids[i]
         validate_ident("entity_id", did)?
+        let prev_del = plan.expected_refs.lookup(did) ?? .None
+        let before_s: Option<str> = match (prev_del) {
+            .Some(r) => .Some("rev:${r}"),
+            .None => .None,
+        }
         ref_deletes.push(ref_key("live", did, plan.dto.scope_key))
         invalidate_entities.push(did.clone())
+        audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+            action: "entity.delete",
+            outcome: "ok",
+            target_id: did.clone(),
+            scope_key: plan.dto.scope_key.clone(),
+            before_ref: move before_s,
+            after_ref: .None,
+            content_rev_ref: prev_del,
+            payload_ref: payload_ref.clone(),
+            detail: "deleted by batch '${plan.dto.change_name}'",
+        }))
     }
 
     let applied_count = revs.len() + plan.deleted_ids.len()
+    audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+        action: "batch.apply",
+        outcome: "ok",
+        target_id: "batch:${req.idempotency_key}",
+        scope_key: plan.dto.scope_key.clone(),
+        before_ref: .Some(plan.dto.plan_hash.clone()),
+        after_ref: .Some("revs:__REV_IDS__"),
+        content_rev_ref: .None,
+        payload_ref: move payload_ref,
+        detail: "change=${plan.dto.change_name},mutated=${revs.len()},deleted=${plan.deleted_ids.len()}",
+    }))
+
     let tmpl_json = "{\"change_name\":${std.json.encode(plan.dto.change_name)},\"idempotency_key\":${std.json.encode(req.idempotency_key)},\"plan_hash\":${std.json.encode(plan.dto.plan_hash)},\"applied_count\":${applied_count},\"replayed\":false,\"rev_ids\":\"__REV_IDS__\"}"
 
     let batch_req = AtomicCommitBatch {
@@ -1997,6 +2094,8 @@ pub fn apply_batch_plan_with_hash(
             audit_label: "batch.apply",
             result_json: move tmpl_json,
         }),
+        audit_events: move audit_events,
+        audit_payloads: move audit_payloads,
     }
 
     let rev_ids = Storage.commit_batch(move batch_req) catch {

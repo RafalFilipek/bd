@@ -683,7 +683,63 @@ pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malform
     }
 }
 
-/// Runs a single example by number (`"01"`..`"09"`) or `"all"` for the complete guided tour.
+/// Example 10: Enterprise Audit Trail, Dual Identity (`actor` + `on_behalf_of`),
+/// `CmsApiStrict` (401 without verified IdP headers), delegated call-center consent revocation,
+/// and tamper-evident hash-chain verification (`GET /v1/audit?principal_sub=...&verify=true`).
+pub fn example_10_enterprise_audit_and_delegated_identity() -> str fails { KernelError } {
+    provide { Storage.Memory, CmsApiStrict(1500) } {
+        // 0. Per-collection MutableFast audit opt-in (live prices audited, high-frequency stock silent).
+        let fast_reg = SchemaRegistry.new()
+        fast_reg.register(CollectionSchema {
+            name: "live_prices",
+            id_prefix: "price:",
+            mode: CollectionMode.MutableFast,
+            strict_fields: true,
+            fields: [FieldSpec { pattern: "amount", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false }],
+        })
+        fast_reg.enable_fast_audit("live_prices")
+        let fp: Map<str, Val> = Map.new()
+        fp.insert("amount", ex_money("89.99")?)
+        schema_put_fast(fast_reg, "price:fiber-1g", "PL", move fp)?
+
+        // 1. Legal team publishes immutable wording v3 (cited by both consent events).
+        let legal_p: Map<str, Val> = Map.new()
+        legal_p.insert("title", Val.Text("Zgoda marketingowa SMS v3"))
+        let legal_rev = commit_rev_audited("legal:marketing-sms", "PL", .None, move legal_p, AuditContext {
+            actor: PrincipalRef { idp: "corp-oidc", subject: "emp-legal-3", display: "Katarzyna Legal", kind: "human" },
+            on_behalf_of: .None,
+            actor_role: role_label(Role.Admin),
+            auth_context: "oidc:jwt:mfa",
+            channel: "cms-ui",
+            correlation_id: "corr-ex10",
+            ticket_ref: .Some("LEG-2026-03"),
+            reason: "Publish legal wording v3",
+            at: 1000,
+        })?
+
+        // 2. Day 1: Customer grants consent via self-service web (`actor = ciam:cust-7781`).
+        let h1 = "X-Role: Editor\r\nX-Actor-Idp: ciam\r\nX-Actor-Sub: cust-7781\r\nX-Actor-Display: Klient #7781\r\nX-Actor-Kind: customer\r\nX-Auth-Context: ciam:oidc:sms-mfa\r\nX-Channel: self-service-web\r\nX-Reason: Akceptacja w formularzu\r\n"
+        let b1 = "{\"content_rev_ref\":${legal_rev},\"payload\":[{\"field\":\"marketing_sms\",\"value\":{\"kind\":\"bool\",\"bool\":true}}]}"
+        let r1 = http.call(http.Method.Post, "/v1/ledger/consent:cust-7781", h1, b1)
+
+        // 3. Day 2: Call-center consultant revokes consent ON BEHALF OF customer after phone call!
+        let h2 = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: emp-402\r\nX-Actor-Display: Marek Nowak (BOK)\r\nX-Actor-Kind: human\r\nX-On-Behalf-Idp: ciam\r\nX-On-Behalf-Sub: cust-7781\r\nX-On-Behalf-Display: Klient #7781\r\nX-On-Behalf-Kind: customer\r\nX-Auth-Context: corp-oidc:mfa+voice-otp\r\nX-Channel: call-center\r\nX-Ticket-Ref: call-rec:20261229-99182\r\nX-Reason: Wycofanie telefoniczne\r\n"
+        let b2 = "{\"content_rev_ref\":${legal_rev},\"payload\":[{\"field\":\"marketing_sms\",\"value\":{\"kind\":\"bool\",\"bool\":false}}]}"
+        let r2 = http.call(http.Method.Post, "/v1/ledger/consent:cust-7781", h2, b2)
+
+        // 4. Security / DSAR query (`GET /v1/audit?principal_sub=cust-7781&verify=true` as Admin).
+        let r_aud = http.call(http.Method.Get, "/v1/audit?principal_sub=cust-7781&verify=true", "X-Role: Admin\r\n", "")
+        let ver = verify_audit_chain()?
+
+        let out = "=== Example 10: Enterprise Audit Trail, Dual Identity & Hash-Chain Verification ===\n"
+        out.push("Day 1 self-service grant (ciam:cust-7781, legal rev=#${legal_rev}): status=${r1.status}\n")
+        out.push("Day 2 call-center revoke (actor=corp-oidc:emp-402, on_behalf_of=ciam:cust-7781, call-rec:20261229-99182): status=${r2.status}\n")
+        out.push("GET /v1/audit?principal_sub=cust-7781&verify=true: status=${r_aud.status}, chain_valid=${ver.valid}, events=${ver.event_count}, head=${ver.head_hash}\n")
+        out
+    }
+}
+
+/// Runs a single example by number (`"01"`..`"10"`) or `"all"` for the complete guided tour.
 pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } fails { KernelError, std.Malformed } {
     if name == "01" || name == "layers" {
         example_01_layered_offer_table()?
@@ -703,6 +759,8 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         example_08_json_skeleton_rendering()?
     } else if name == "09" || name == "batch" || name == "impex" {
         example_09_batch_tsv_and_script()?
+    } else if name == "10" || name == "audit" {
+        example_10_enterprise_audit_and_delegated_identity()?
     } else {
         let out = ""
         out.push(example_01_layered_offer_table()?)
@@ -722,6 +780,8 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         out.push(example_08_json_skeleton_rendering()?)
         out.push("\n")
         out.push(example_09_batch_tsv_and_script()?)
+        out.push("\n")
+        out.push(example_10_enterprise_audit_and_delegated_identity()?)
         out
     }
 }

@@ -155,6 +155,21 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 
 ---
 
+## ADR-014: Zewnętrzne wiązanie tożsamości (`PrincipalRef` + `on_behalf_of`), atomowy `AuditEvent` hash-chain i `CmsApiStrict`
+
+- **Kontekst:** Działy bezpieczeństwa i compliance (CMS + systemy zgód RODO / BOK) wymagają pełnej odpowiedzi na pytania *kto, co, kiedy, z jakiego kanału, na czyją rzecz, z jakim dowodem i na jakiej wersji treści* — w szczególności przy działaniach delegowanych (np. konsultant BOK wycofujący zgodę klienta po rozmowie telefonicznej), przy jednoczesnym zachowaniu spójności z firmowym systemem Identity (IdP/CIAM) i braku domenowych tabel użytkowników w rdzeniu `bd`.
+- **Decyzja:** W [`audit.blood`](../audit.blood), [`storage.blood`](../storage.blood) (30 operacji) i [`api_http.blood`](../api_http.blood) wprowadziliśmy generyczny, tamper-evident dziennik audytowy:
+  1. **`PrincipalRef { idp, subject, display, kind }` + `AuditContext { actor, on_behalf_of, auth_context, channel, correlation_id, ticket_ref, reason, at }`:** `bd` nie zarządza kontami; wiąże każde zdarzenie z niemutowalnym `(idp, subject)` z firmowego IdP/CIAM oraz opcjonalnym podmiotem delegacji `on_behalf_of` (np. konsultant `corp-oidc:emp-402` działający w imieniu `ciam:cust-7781` z `ticket_ref: "call-rec:..."`).
+  2. **Atomowość w `Storage` + łańcuch hashy (`prev_hash -> event_hash`):** `Storage.commit_batch` (Batch/CMS + archiwizacja surowego pliku TSV/skryptu) oraz `Storage.append_ledger_audited` (`AppendOnly`) zapisują mutację i zapieczętowany `AuditEvent` w **jednym `kv.WriteBatch`**. `verify_audit_chain()` wykrywa usunięcie, przestawienie lub zmianę choćby jednego bajtu na dysku.
+  3. **Ścisła bramka HTTP (`CmsApiStrict`) i fail-closed odmowy:** tryb produkcyjny odrzuca żądania bez zweryfikowanych nagłówków bramki (`X-Actor-Idp` + `X-Actor-Sub`) kodem `401 Unauthorized`, loguje odmowy (`outcome: "denied"`), a odczyt audytu (`GET /v1/audit`, `GET /v1/audit/payload/{id}`) jest dostępny wyłącznie dla `Reviewer`/`Admin` (`private, no-store`).
+  4. **Świadomy opt-in dla `MutableFast`:** `SchemaRegistry.enable_fast_audit(col)` pozwala włączyć audyt dla krytycznych kolekcji `MutableFast` (np. ceny live) bez obciążania liczników wysokoczęstotliwościowych.
+- **Konsekwencje:**
+  - `+` Pełna spójność z korporacyjnym IdP/CIAM i jedno zapytanie DSAR (`?principal_sub=...&verify=true`) łączące akcje własne klienta i działania delegowane przez BOK.
+  - `+` Zero narzutu na gorącej ścieżce odczytu (`GET /v1/entities`, `GET /v1/rendered`).
+  - `−` Wymaga wystawienia `bd` za bramką OIDC/mTLS, która strippuje nagłówki `X-Actor-*` / `X-On-Behalf-*` od klienta i wstrzykuje zweryfikowane wartości z tokena JWT.
+
+---
+
 ## Uwaga bezpieczeństwa (Blood pre-alpha)
 
-Zgodnie z dokumentacją Blood `0.0.25`, wbudowane `pkg/tls` oraz kryptografia są **nieaudytowane**. W `rules.blood` świadomie użyliśmy deterministycznego hashowania FNV-1a (z prefiksowaniem długości) zamiast nieaudytowanego `std.crypto`. W środowiskach produkcyjnych terminacja TLS oraz uwierzytelnianie (OIDC/JWT) powinny stać przed silnikiem `bd` (np. Caddy / Envoy / ALB), a sam proces `bd` powinien słuchać na prywatnym interfejsie (`127.0.0.1` / sieć wewnętrzna).
+Zgodnie z dokumentacją Blood `0.0.25`, wbudowane `pkg/tls` oraz kryptografia są **nieaudytowane**. W `rules.blood` i `audit.blood` świadomie użyliśmy deterministycznego hashowania FNV-1a (z prefiksowaniem długości) zamiast nieaudytowanego `std.crypto`. W środowiskach produkcyjnych terminacja TLS, uwierzytelnianie (OIDC/JWT) oraz opcjonalny zewnętrzny podpis/WORM sink (np. S3 Object Lock / KMS) powinny stać na bramce przed silnikiem `bd` (np. Caddy / Envoy / ALB), a sam proces `bd` powinien słuchać na prywatnym interfejsie (`127.0.0.1` / sieć wewnętrzna).

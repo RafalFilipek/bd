@@ -1,6 +1,6 @@
 namespace cms_poc
 
-test "all 9 runnable examples execute cleanly and prove documented behavior" {
+test "all 10 runnable examples execute cleanly and prove documented behavior" {
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         let out1 = run_example_by_name("01")?
         assert out1.contains("Oferta Swiatlowodowa")
@@ -53,11 +53,16 @@ test "all 9 runnable examples execute cleanly and prove documented behavior" {
         assert out9.contains("POST /v1/batch/apply (Script, status=200)")
         assert out9.contains("ZGL-1024")
         assert out9.contains("ZGL-1025")
+
+        let out10 = run_example_by_name("10")?
+        assert out10.contains("Day 1 self-service grant")
+        assert out10.contains("on_behalf_of=ciam:cust-7781")
+        assert out10.contains("chain_valid=true")
     }
 
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         let all_out = run_example_by_name("all")?
         assert all_out.contains("Example 01")
-        assert all_out.contains("Example 09")
+        assert all_out.contains("Example 10")
     }
 }

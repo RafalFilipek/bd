@@ -8,8 +8,8 @@ High-performance, headless data management engine written in [Blood](https://blo
 
 ## Documentation & Architecture
 
-- **[`docs/CONCEPTS.md`](docs/CONCEPTS.md)** — szczegółowy przewodnik po wszystkich mechanizmach, niezmiennikach (`K2-1`..`K3-3`), silniku wsadowym TSV/skrypt i opcjach silnika (z diagramami Mermaid).
-- **[`docs/DECISIONS.md`](docs/DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-013`): dlaczego wybraliśmy dane rozwiązania, alternatywy i trade-offy.
+- **[`docs/CONCEPTS.md`](docs/CONCEPTS.md)** — szczegółowy przewodnik po wszystkich mechanizmach, niezmiennikach (`K2-1`..`K3-3`), silniku wsadowym TSV/skrypt, audycie i podwójnej tożsamości (z diagramami Mermaid).
+- **[`docs/DECISIONS.md`](docs/DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-014`): dlaczego wybraliśmy dane rozwiązania, alternatywy i trade-offy.
 
 ## Runnable, Tested Examples ([`examples.blood`](examples.blood))
 
@@ -26,22 +26,24 @@ Every concept in `docs/CONCEPTS.md` has a **compiled, test-verified, runnable ex
 | `blood run -- example 07` | **ReleaseChain, ApprovalRules & `PreviewToken`** — `PctChange`/`Changed` rules, `PreviewToken`, `CommandRunner` idempotency, `K2-2` propagation, `resolve_conflict` (`seen_pred`), `K2-3` overlay, `K2-4`/`K3-3` surgical rollback, `K3-1` `next_transition`, `Storage` persistence |
 | `blood run -- example 08` | **JSON Byte Skeletons & `GET /v1/rendered/{id}`** — zero-parse byte stitching & Storage-cached rendering for Live, future `as_of`, and `null` for withdrawn/missing refs (`K2-5`) |
 | `blood run -- example 09` | **Headless Batch / ImpEx (TSV + Power-User Script + HTTP + Embedded CLI)** — Excel TSV (`*` defaults, formulas, inline tiers, `Pozycja`), power-user script (`$macro`, `+like`, `@other`), governed `POST /v1/batch/plan` & atomic idempotent `POST /v1/batch/apply` |
-| `blood run -- examples` | Runs the complete guided tour (`01` through `09`) |
+| `blood run -- example 10` | **Enterprise Audit Trail, Dual Identity & Hash-Chain Verification** — `PrincipalRef` (`actor` + `on_behalf_of`), `CmsApiStrict` (`401`), Day 1 customer self-service grant → Day 2 call-center consultant revocation (`call-rec:...`), `GET /v1/audit?principal_sub=...&verify=true` |
+| `blood run -- examples` | Runs the complete guided tour (`01` through `10`) |
 
 ## Core Layout
 
 - [`model.blood`](model.blood) — revisions, sparse deltas, strict identifier validation, fail-closed `Attestation` DTOs, `ReadContext`, `LedgerEntry`, `KernelError`, JSON DTOs.
-- [`storage.blood`](storage.blood) — 26-op `service Storage` effect + O(1)-indexed `Storage.Memory` (`caps: []`) + crash-safe `Storage.Kv` (`pkg/kv` LSM+WAL, atomic `commit_batch` covering CAS + revisions + ref puts/deletes + snapshot invalidation + durable idempotency in one `WriteBatch`, raw newline-framed `LiveSnapshot`s with `valid_until` + `publish_epoch` TOCTOU guard, `put_chain_json`/`get_chain_json`).
-- [`engine.blood`](engine.blood) — Git-style commits, approvals/revocations, LCA-based `merge3`-guarded `publish_live_cas`, cycle-safe `materialize_lineage`, layered `resolve_entity` with dynamic post-schedule approval re-verification, normalized `resolve_graph`, DataLoader `resolve_mget`, CQRS-lite `resolve_graph_json`.
+- [`audit.blood`](audit.blood) — generic enterprise audit trail: external identity binding `PrincipalRef` (`idp` + immutable `subject` + point-in-time `display` + `kind`), dual-identity `AuditContext` (`actor` + optional `on_behalf_of`, `auth_context`, `channel`, `correlation_id`, `ticket_ref`, `reason`), tamper-evident hash-chained `AuditEvent` (`prev_hash -> event_hash`), `query_audit`, and `verify_audit_chain`.
+- [`storage.blood`](storage.blood) — 30-op `service Storage` effect + O(1)-indexed `Storage.Memory` (`caps: []`) + crash-safe `Storage.Kv` (`pkg/kv` LSM+WAL, atomic `commit_batch` covering CAS + revisions + ref puts/deletes + snapshot invalidation + durable idempotency + archived raw audit payloads + hash-chained `AuditEvent`s in one `WriteBatch`, atomic `append_ledger_audited`, raw newline-framed `LiveSnapshot`s with `valid_until` + `publish_epoch` TOCTOU guard, `put_chain_json`/`get_chain_json`).
+- [`engine.blood`](engine.blood) — Git-style commits, approvals/revocations, LCA-based `merge3`-guarded `publish_live_cas`, audited write pipeline (`*_audited`), cycle-safe `materialize_lineage`, layered `resolve_entity` with dynamic post-schedule approval re-verification, normalized `resolve_graph`, DataLoader `resolve_mget`, CQRS-lite `resolve_graph_json`.
 - [`rules.blood`](rules.blood) — deterministic FNV-1a canonical hashing, `compute_delta`, length-prefixed `PreviewToken` (`pt1:...`) and full-structure `config_hash`, declarative `ApprovalRule` engine (exact `Decimal` cross-multiplication `PctChange`, multi-`*` glob matching, `All`/`Any`).
 - [`command.blood`](command.blood) — mandatory-idempotency `CommandRunner` with replay cache, `audit_label` verification, `IdempotencyConflict`, and zero-trace-on-failure (`P1b`).
-- [`chain.blood`](chain.blood) — `ReleaseChain` aggregate (`based_on`/`candidate`/`armed_live`, `armed_at`, forward propagation, `K2-1`..`K3-3`, `resolve_conflict`, `add_overlay`, `resolve_armed` + `next_transition`, JSON `save_chain`/`load_chain`) and 8 UTF-8-aware declarative `ContentValidator`s.
+- [`chain.blood`](chain.blood) — `ReleaseChain` aggregate (`based_on`/`candidate`/`armed_live`, `armed_at`, forward propagation, `K2-1`..`K3-3`, `resolve_conflict`, `add_overlay`, `resolve_armed` + `next_transition`, JSON `save_chain`/`save_chain_audited`/`load_chain`) and 8 UTF-8-aware declarative `ContentValidator`s.
 - [`skeleton.blood`](skeleton.blood) — RFC 8259-escaped byte-sliced `JsonSkeleton` materialization, bounded cycle-safe recursive stitching (`{"$ref":...}`), and `Storage`-cached `render_entity_stitched`.
-- [`batch_model.blood`](batch_model.blood), [`batch_table.blood`](batch_table.blood), [`batch_script.blood`](batch_script.blood), [`batch_engine.blood`](batch_engine.blood) — headless ImpEx/batch engine (TSV + power-user spreadsheet script → unified IR, collection-isolated O(1) lazy load, ranked precedence + `* if` fixpoint solver, cycle/conflict detection, UTF-8 Polish Levenshtein diagnostics, unified `SchemaRegistry`/`ContentValidator`/`ApprovalRule`/`ApprovalPolicy` checks, atomic `Storage.commit_batch` apply with durable idempotency).
-- [`schema.blood`](schema.blood) — declarative `SchemaRegistry`, wildcard component row specs, typed `Ref` validation, 3 generic `CollectionMode`s.
-- [`api_http.blood`](api_http.blood) — `http.App` layer with server-authoritative clock, DoS caps, dynamic `Cache-Control`, unified batch governance (`GET /health`, `GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `GET /v1/chains/{id}/armed`, `POST /v1/mget`, `POST /v1/batch/plan`, `POST /v1/batch/apply`).
+- [`batch_model.blood`](batch_model.blood), [`batch_table.blood`](batch_table.blood), [`batch_script.blood`](batch_script.blood), [`batch_engine.blood`](batch_engine.blood) — headless ImpEx/batch engine (TSV + power-user spreadsheet script → unified IR, collection-isolated O(1) lazy load, ranked precedence + `* if` fixpoint solver, cycle/conflict detection, UTF-8 Polish Levenshtein diagnostics, unified `SchemaRegistry`/`ContentValidator`/`ApprovalRule`/`ApprovalPolicy` checks, atomic `Storage.commit_batch` apply with durable idempotency & archived raw source).
+- [`schema.blood`](schema.blood) — declarative `SchemaRegistry` (with per-collection `enable_fast_audit` opt-in), wildcard component row specs, typed `Ref` validation, 3 generic `CollectionMode`s.
+- [`api_http.blood`](api_http.blood) — `http.App` layers (`CmsApi`, `CmsApiAt`, `CmsApiStrict`) with server-authoritative clock, verified gateway identity & delegation headers, DoS caps, dynamic `Cache-Control`, unified batch governance (`GET /health`, `GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `GET /v1/chains/{id}/armed`, `GET /v1/audit`, `GET /v1/audit/payload/{id}`, `POST /v1/mget`, `POST /v1/ledger/{id}`, `POST /v1/batch/plan`, `POST /v1/batch/apply`).
 - [`verify_model_tests.blood`](verify_model_tests.blood) & [`chain_verify_tests.blood`](chain_verify_tests.blood) — exhaustive `pkg/verify` model checking, native-engine `verify.spec.conform` against real `engine.blood` and `chain.blood`, and 6 mutation gates.
-- [`batch_tests.blood`](batch_tests.blood), [`chain_tests.blood`](chain_tests.blood), [`quality_tests.blood`](quality_tests.blood) — unit/HTTP/security regression suites, 500 `verify.property` PBT trials (`merge3`, `ReleaseChain`, and batch permutation invariance), and `SimFs` power-loss/ENOSPC/atomic `commit_batch` crash chaos tests.
+- [`audit_tests.blood`](audit_tests.blood), [`batch_tests.blood`](batch_tests.blood), [`chain_tests.blood`](chain_tests.blood), [`quality_tests.blood`](quality_tests.blood) — unit/HTTP/security/audit regression suites, 500 `verify.property` PBT trials (`merge3`, `ReleaseChain`, and batch permutation invariance), and `SimFs` power-loss/ENOSPC/atomic `commit_batch`/disk-tamper-detection chaos tests.
 - [`bench.blood`](bench.blood) — 8 statistical `blood bench` microbenchmarks (`-O3`).
 
 ## Quick Start & Quality Gates
@@ -49,12 +51,12 @@ Every concept in `docs/CONCEPTS.md` has a **compiled, test-verified, runnable ex
 Requires [Blood `0.0.25`](https://blood-lang.org) and Clang 16+:
 
 ```bash
-# Mandatory quality gates (0 errors, 0 lint findings, 42/42 tests)
+# Mandatory quality gates (0 errors, 0 lint findings, 46/46 tests)
 blood check
 blood test
 blood lint
 
-# Run guided runnable examples (01..09)
+# Run guided runnable examples (01..10)
 blood run -- examples
 
 # Run statistical microbenchmarks (-O3, Storage.Memory)

@@ -50,14 +50,23 @@ pub struct CollectionSchema {
 /// Registry holding all declared collections.
 pub struct SchemaRegistry {
     pub collections: Vec<CollectionSchema>,
+    pub audit_fast_collections: Set<str>,
 }
 
 pub fn SchemaRegistry.new() -> SchemaRegistry {
-    SchemaRegistry { collections: [] }
+    SchemaRegistry {
+        collections: [],
+        audit_fast_collections: Set.new(),
+    }
 }
 
 pub fn SchemaRegistry.register(mut reg: SchemaRegistry, move col: CollectionSchema) {
     reg.collections.push(move col)
+}
+
+/// Opts a `MutableFast` collection into recording `fast.put` audit events (e.g. live prices vs un-audited stock counters).
+pub fn SchemaRegistry.enable_fast_audit(mut reg: SchemaRegistry, collection_name: str) {
+    let _ = reg.audit_fast_collections.insert(collection_name.clone())
 }
 
 pub fn SchemaRegistry.find_by_name(reg: SchemaRegistry, name: str) -> Option<CollectionSchema> {
@@ -324,13 +333,18 @@ pub fn schema_commit_rev(
 }
 
 /// Schema-validated direct O(1) write for `CollectionMode.MutableFast` collections
-/// (rapidly changing data: live stock, real-time prices, CRM counters — zero revision graph overhead).
-pub fn schema_put_fast(
+/// with optional per-collection audit trail when `reg.enable_fast_audit(col.name)` is enabled.
+pub fn schema_put_fast_audited(
     reg: SchemaRegistry,
     entity_id: str,
     scope_key: str,
     move fields: Map<str, Val>,
+    ctx: AuditContext,
 ) needs { Storage } fails { KernelError } {
+    validate_principal(ctx.actor, "actor")?
+    if ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
+    }
     let col = reg.resolve_collection(entity_id)?
     if col.mode != CollectionMode.MutableFast {
         fail KernelError.ModeMismatch {
@@ -340,23 +354,55 @@ pub fn schema_put_fast(
         }
     }
     validate_fields(reg, col, fields, true, false, scope_key)?
+    let field_count = fields.len()
     Storage.put_fast_doc(entity_id, scope_key, move fields)?
+    if reg.audit_fast_collections.contains(col.name) {
+        let ev = build_audit_event(ctx, AuditEventMeta {
+            action: "fast.put",
+            outcome: "ok",
+            target_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            before_ref: .None,
+            after_ref: .Some("fields:${field_count}"),
+            content_rev_ref: .None,
+            payload_ref: .None,
+            detail: "collection=${col.name}",
+        })
+        let _ = Storage.append_audit(move ev)?
+    }
+}
+
+/// Schema-validated direct O(1) write for `CollectionMode.MutableFast` collections
+/// (rapidly changing data: live stock, real-time prices, CRM counters — zero revision graph overhead).
+pub fn schema_put_fast(
+    reg: SchemaRegistry,
+    entity_id: str,
+    scope_key: str,
+    move fields: Map<str, Val>,
+) needs { Storage } fails { KernelError } {
+    schema_put_fast_audited(reg, entity_id, scope_key, move fields, AuditContext.internal("system", Role.Editor, 0, "put_fast"))?
 }
 
 pub fn get_fast(entity_id: str, scope_key: str) -> Option<Map<str, Val>> needs { Storage } fails { KernelError } {
     Storage.get_fast_doc(entity_id, scope_key)?
 }
 
-/// Schema-validated immutable append for `CollectionMode.AppendOnly` collections
-/// (generic ledger primitive usable for GDPR consents, CRM event streams, or audit logs).
-pub fn schema_append_ledger(
+/// Schema-validated immutable append for `CollectionMode.AppendOnly` collections that atomically
+/// commits BOTH the `LedgerEntry` AND its tamper-evident hash-chained `AuditEvent` (supporting
+/// dual identity: `actor` = call-center consultant + `on_behalf_of` = customer, `channel`, `ticket_ref`,
+/// `auth_context`, `reason`, and `content_rev_ref` citing the exact immutable legal revision).
+pub fn schema_append_ledger_audited(
     reg: SchemaRegistry,
     entity_id: str,
-    actor: str,
-    at: u64,
     content_rev_ref: Option<u64>,
     move payload: Map<str, Val>,
+    ctx: AuditContext,
 ) -> u64 needs { Storage } fails { KernelError } {
+    validate_ident("entity_id", entity_id)?
+    validate_principal(ctx.actor, "actor")?
+    if ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
+    }
     let col = reg.resolve_collection(entity_id)?
     if col.mode != CollectionMode.AppendOnly {
         fail KernelError.ModeMismatch {
@@ -371,14 +417,41 @@ pub fn schema_append_ledger(
         }
     }
     validate_fields(reg, col, payload, true, false, "global")?
-    Storage.append_ledger(LedgerEntry {
+    let payload_summary = canonical_map_hash(payload)
+    let entry = LedgerEntry {
         seq: 0,
         entity_id: entity_id.clone(),
-        actor: actor.clone(),
-        at,
+        actor: PrincipalRef.canonical_id(ctx.actor),
+        at: ctx.at,
         content_rev_ref,
         payload,
-    })?
+    }
+    let ev = build_audit_event(ctx, AuditEventMeta {
+        action: "ledger.append",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: "global",
+        before_ref: .None,
+        after_ref: .None,
+        content_rev_ref,
+        payload_ref: .None,
+        detail: "collection=${col.name},payload_hash=${payload_summary}",
+    })
+    Storage.append_ledger_audited(move entry, move ev)?
+}
+
+/// Schema-validated immutable append for `CollectionMode.AppendOnly` collections
+/// (generic ledger primitive usable for GDPR consents, CRM event streams, or audit logs).
+pub fn schema_append_ledger(
+    reg: SchemaRegistry,
+    entity_id: str,
+    actor: str,
+    at: u64,
+    content_rev_ref: Option<u64>,
+    move payload: Map<str, Val>,
+) -> u64 needs { Storage } fails { KernelError } {
+    let ctx = AuditContext.internal(actor, Role.Editor, at, "ledger.append")
+    schema_append_ledger_audited(reg, entity_id, content_rev_ref, move payload, ctx)?
 }
 
 pub fn list_ledger(entity_id: str) -> Vec<LedgerEntry> needs { Storage } fails { KernelError } {

@@ -1,0 +1,455 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Enterprise Audit Trail & External Identity Binding (`PrincipalRef`, `AuditContext`,
+// Tamper-Evident Hash-Chained `AuditEvent`).
+//
+// 100% generic — zero domain-specific types (works identically for CMS edits,
+// publication/approval trails, Batch/ImpEx imports, CRM events, and delegated
+// call-center actions such as revoking a customer's consent on their behalf).
+// ---------------------------------------------------------------------------
+
+/// External identity reference binding an event to an immutable subject in a
+/// corporate IdP / CIAM / CRM system without owning user tables inside `bd`.
+@derive(std.Json, Eq)
+pub struct PrincipalRef {
+    /// Identity provider / directory namespace (e.g. `"corp-oidc"`, `"ciam"`, `"crm"`, `"internal"`).
+    pub idp: str,
+    /// Immutable external subject identifier (OIDC `sub`, UUID — never a mutable email alone).
+    pub subject: str,
+    /// Point-in-time human-readable label captured when the event occurred (survives offboarding/renames).
+    pub display: str,
+    /// Principal classification: `"human"`, `"customer"`, `"service"`, or `"system"`.
+    pub kind: str,
+}
+
+pub fn PrincipalRef.internal(actor: str) -> PrincipalRef {
+    let clean = actor.trim()
+    let sub = if clean.is_empty() { "system" } else { clean }
+    PrincipalRef {
+        idp: "internal",
+        subject: sub.clone(),
+        display: move sub,
+        kind: "system",
+    }
+}
+
+pub fn PrincipalRef.canonical_id(p: PrincipalRef) -> str {
+    "${p.idp}:${p.subject}"
+}
+
+pub fn validate_principal(p: PrincipalRef, label: str) fails { KernelError } {
+    validate_ident("${label}.idp", p.idp)?
+    validate_ident("${label}.subject", p.subject)?
+    validate_ident("${label}.kind", p.kind)?
+}
+
+pub fn role_label(r: Role) -> str {
+    match (r) {
+        Role.Viewer => "Viewer",
+        Role.Editor => "Editor",
+        Role.Reviewer => "Reviewer",
+        Role.HotfixPublisher => "HotfixPublisher",
+        Role.Admin => "Admin",
+    }
+}
+
+pub fn role_can_audit(r: Role) -> bool {
+    match (r) {
+        Role.Reviewer => true,
+        Role.Admin => true,
+        _ => false,
+    }
+}
+
+/// Full execution context carried into every audited mutation:
+/// supports BOTH direct actions (`on_behalf_of: .None`) AND delegated actions
+/// (`actor` = call-center consultant, `on_behalf_of` = `.Some(customer)` + `ticket_ref` = call recording ID).
+@derive(std.Json, Eq)
+pub struct AuditContext {
+    pub actor: PrincipalRef,
+    @std.Json(omit_empty: true)
+    pub on_behalf_of: Option<PrincipalRef>,
+    pub actor_role: str,
+    /// Authentication & verification evidence (e.g. `"oidc:jwt:mfa"`, `"corp-oidc:mfa+voice-otp"`, `"ciam:sms-mfa"`).
+    pub auth_context: str,
+    /// Execution channel (e.g. `"cms-ui"`, `"call-center"`, `"self-service-web"`, `"batch-tsv"`, `"api"`, `"internal"`).
+    pub channel: str,
+    /// Trace / request ID tying multi-entity or multi-step operations together.
+    pub correlation_id: str,
+    /// Optional external business/evidence reference (e.g. `"ZGL-1024"`, `"call-rec:20261229-99182"`).
+    @std.Json(omit_empty: true)
+    pub ticket_ref: Option<str>,
+    /// Human-readable reason explaining WHY the change was performed.
+    pub reason: str,
+    /// Authoritative server timestamp.
+    pub at: u64,
+}
+
+pub fn AuditContext.internal(actor: str, role: Role, at: u64, reason: str) -> AuditContext {
+    AuditContext {
+        actor: PrincipalRef.internal(actor),
+        on_behalf_of: .None,
+        actor_role: role_label(role),
+        auth_context: "internal",
+        channel: "internal",
+        correlation_id: "",
+        ticket_ref: .None,
+        reason: reason.clone(),
+        at,
+    }
+}
+
+/// Immutable, tamper-evident audit ledger entry chained via `prev_hash -> event_hash`.
+@derive(std.Json, Eq)
+pub struct AuditEvent {
+    pub seq: u64,
+    pub prev_hash: str,
+    pub event_hash: str,
+    pub at: u64,
+    pub action: str,
+    /// `"ok"` or `"denied"`.
+    pub outcome: str,
+    pub target_id: str,
+    pub scope_key: str,
+    pub actor: PrincipalRef,
+    @std.Json(omit_empty: true)
+    pub on_behalf_of: Option<PrincipalRef>,
+    pub actor_role: str,
+    pub auth_context: str,
+    pub channel: str,
+    pub correlation_id: str,
+    @std.Json(omit_empty: true)
+    pub ticket_ref: Option<str>,
+    pub reason: str,
+    @std.Json(omit_empty: true)
+    pub before_ref: Option<str>,
+    @std.Json(omit_empty: true)
+    pub after_ref: Option<str>,
+    @std.Json(omit_empty: true)
+    pub content_rev_ref: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub payload_ref: Option<str>,
+    pub detail: str,
+}
+
+/// Optional archived immutable payload (e.g. raw Batch TSV/script source) stored atomically in `Storage.commit_batch`.
+pub struct AuditPayloadPut {
+    pub payload_id: str,
+    pub body: str,
+}
+
+/// Event-specific details passed into `build_audit_event` (avoids long positional `str` lists).
+pub struct AuditEventMeta {
+    pub action: str,
+    pub outcome: str,
+    pub target_id: str,
+    pub scope_key: str,
+    pub before_ref: Option<str>,
+    pub after_ref: Option<str>,
+    pub content_rev_ref: Option<u64>,
+    pub payload_ref: Option<str>,
+    pub detail: str,
+}
+
+pub fn build_audit_event(ctx: AuditContext, meta: AuditEventMeta) -> AuditEvent {
+    AuditEvent {
+        seq: 0,
+        prev_hash: "",
+        event_hash: "",
+        at: ctx.at,
+        action: meta.action.clone(),
+        outcome: meta.outcome.clone(),
+        target_id: meta.target_id.clone(),
+        scope_key: meta.scope_key.clone(),
+        actor: ctx.actor.clone(),
+        on_behalf_of: ctx.on_behalf_of.clone(),
+        actor_role: ctx.actor_role.clone(),
+        auth_context: ctx.auth_context.clone(),
+        channel: ctx.channel.clone(),
+        correlation_id: ctx.correlation_id.clone(),
+        ticket_ref: ctx.ticket_ref.clone(),
+        reason: ctx.reason.clone(),
+        before_ref: meta.before_ref.clone(),
+        after_ref: meta.after_ref.clone(),
+        content_rev_ref: meta.content_rev_ref,
+        payload_ref: meta.payload_ref.clone(),
+        detail: meta.detail.clone(),
+    }
+}
+
+priv fn push_lp(mut buf: str, s: str) {
+    buf.push("|${s.len()}:${s}")
+}
+
+priv fn push_lp_opt(mut buf: str, opt: Option<str>) {
+    match (opt) {
+        .Some(s) => {
+            buf.push("|1:${s.len()}:${s}")
+        },
+        .None => buf.push("|0"),
+    }
+}
+
+priv fn push_lp_principal(mut buf: str, p: PrincipalRef) {
+    push_lp(mut buf, p.idp)
+    push_lp(mut buf, p.subject)
+    push_lp(mut buf, p.display)
+    push_lp(mut buf, p.kind)
+}
+
+/// Computes the deterministic, length-prefixed canonical hash of `ev` covering EVERY field
+/// (including `seq` and `prev_hash`) so any tampering, reordering, or deletion breaks the chain.
+pub fn compute_audit_event_hash(ev: AuditEvent) -> str {
+    let buf = "audit:v1|${ev.seq}"
+    push_lp(mut buf, ev.prev_hash)
+    buf.push("|${ev.at}")
+    push_lp(mut buf, ev.action)
+    push_lp(mut buf, ev.outcome)
+    push_lp(mut buf, ev.target_id)
+    push_lp(mut buf, ev.scope_key)
+    push_lp_principal(mut buf, ev.actor)
+    match (ev.on_behalf_of) {
+        .Some(obo) => {
+            buf.push("|1")
+            push_lp_principal(mut buf, obo)
+        },
+        .None => buf.push("|0"),
+    }
+    push_lp(mut buf, ev.actor_role)
+    push_lp(mut buf, ev.auth_context)
+    push_lp(mut buf, ev.channel)
+    push_lp(mut buf, ev.correlation_id)
+    push_lp_opt(mut buf, ev.ticket_ref)
+    push_lp(mut buf, ev.reason)
+    push_lp_opt(mut buf, ev.before_ref)
+    push_lp_opt(mut buf, ev.after_ref)
+    match (ev.content_rev_ref) {
+        .Some(rid) => buf.push("|1:${rid}"),
+        .None => buf.push("|0"),
+    }
+    push_lp_opt(mut buf, ev.payload_ref)
+    push_lp(mut buf, ev.detail)
+    "ae1:${canonical_str_hash(buf)}"
+}
+
+/// Seals `ev` with monotonic `seq`, `prev_hash`, and computed `event_hash`.
+pub fn seal_audit_event(move ev: AuditEvent, seq: u64, prev_hash: str) -> AuditEvent {
+    let staged = AuditEvent {
+        seq,
+        prev_hash: prev_hash.clone(),
+        event_hash: "",
+        at: ev.at,
+        action: ev.action,
+        outcome: ev.outcome,
+        target_id: ev.target_id,
+        scope_key: ev.scope_key,
+        actor: ev.actor,
+        on_behalf_of: ev.on_behalf_of,
+        actor_role: ev.actor_role,
+        auth_context: ev.auth_context,
+        channel: ev.channel,
+        correlation_id: ev.correlation_id,
+        ticket_ref: ev.ticket_ref,
+        reason: ev.reason,
+        before_ref: ev.before_ref,
+        after_ref: ev.after_ref,
+        content_rev_ref: ev.content_rev_ref,
+        payload_ref: ev.payload_ref,
+        detail: ev.detail,
+    }
+    let h = compute_audit_event_hash(staged)
+    AuditEvent {
+        seq: staged.seq,
+        prev_hash: staged.prev_hash,
+        event_hash: move h,
+        at: staged.at,
+        action: staged.action,
+        outcome: staged.outcome,
+        target_id: staged.target_id,
+        scope_key: staged.scope_key,
+        actor: staged.actor,
+        on_behalf_of: staged.on_behalf_of,
+        actor_role: staged.actor_role,
+        auth_context: staged.auth_context,
+        channel: staged.channel,
+        correlation_id: staged.correlation_id,
+        ticket_ref: staged.ticket_ref,
+        reason: staged.reason,
+        before_ref: staged.before_ref,
+        after_ref: staged.after_ref,
+        content_rev_ref: staged.content_rev_ref,
+        payload_ref: staged.payload_ref,
+        detail: staged.detail,
+    }
+}
+
+/// Filter criteria for `query_audit` / `GET /v1/audit`.
+pub struct AuditQuery {
+    pub target_id: Option<str>,
+    pub actor_sub: Option<str>,
+    pub on_behalf_sub: Option<str>,
+    /// Matches EITHER `actor.subject` OR `on_behalf_of.subject` (e.g. full GDPR DSAR / customer timeline).
+    pub principal_sub: Option<str>,
+    pub correlation_id: Option<str>,
+    pub action: Option<str>,
+    pub outcome: Option<str>,
+    pub from_ts: Option<u64>,
+    pub to_ts: Option<u64>,
+    pub limit: u64,
+}
+
+pub fn AuditQuery.empty() -> AuditQuery {
+    AuditQuery {
+        target_id: .None,
+        actor_sub: .None,
+        on_behalf_sub: .None,
+        principal_sub: .None,
+        correlation_id: .None,
+        action: .None,
+        outcome: .None,
+        from_ts: .None,
+        to_ts: .None,
+        limit: 500,
+    }
+}
+
+priv fn audit_event_matches(ev: AuditEvent, q: AuditQuery) -> bool {
+    if q.target_id is .Some(tid) && ev.target_id != tid {
+        return false
+    }
+    if q.actor_sub is .Some(sub) && ev.actor.subject != sub {
+        return false
+    }
+    if q.on_behalf_sub is .Some(sub) {
+        match (ev.on_behalf_of) {
+            .Some(obo) => if obo.subject != sub { return false },
+            .None => return false,
+        }
+    }
+    if q.principal_sub is .Some(sub) {
+        let hit_actor = ev.actor.subject == sub
+        let hit_obo = match (ev.on_behalf_of) {
+            .Some(obo) => obo.subject == sub,
+            .None => false,
+        }
+        if !hit_actor && !hit_obo {
+            return false
+        }
+    }
+    if q.correlation_id is .Some(cid) && ev.correlation_id != cid {
+        return false
+    }
+    if q.action is .Some(act) && ev.action != act {
+        return false
+    }
+    if q.outcome is .Some(outc) && ev.outcome != outc {
+        return false
+    }
+    if q.from_ts is .Some(f) && ev.at < f {
+        return false
+    }
+    if q.to_ts is .Some(t) && ev.at > t {
+        return false
+    }
+    true
+}
+
+/// Result of verifying the tamper-evident audit hash chain from genesis to head.
+@derive(std.Json, Eq)
+pub struct AuditChainVerification {
+    pub valid: bool,
+    pub event_count: u64,
+    pub head_seq: u64,
+    pub head_hash: str,
+    @std.Json(omit_empty: true)
+    pub broken_at_seq: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub error: Option<str>,
+}
+
+/// Pure verifier for an ordered slice of `AuditEvent`s: detects missing sequences,
+/// broken `prev_hash` links, or any modified field.
+pub fn verify_audit_events(events: [AuditEvent]) -> AuditChainVerification {
+    let expected_seq: u64 = 1
+    let expected_prev = "genesis"
+    let last_seq: u64 = 0
+    for i in 0..events.len() {
+        let ev = events[i]
+        if ev.seq != expected_seq {
+            return AuditChainVerification {
+                valid: false,
+                event_count: events.len(),
+                head_seq: last_seq,
+                head_hash: expected_prev,
+                broken_at_seq: .Some(expected_seq),
+                error: .Some("sequence gap or reorder: expected seq=${expected_seq}, got seq=${ev.seq}"),
+            }
+        }
+        if ev.prev_hash != expected_prev {
+            return AuditChainVerification {
+                valid: false,
+                event_count: events.len(),
+                head_seq: last_seq,
+                head_hash: expected_prev,
+                broken_at_seq: .Some(ev.seq),
+                error: .Some("broken prev_hash link at seq=${ev.seq}"),
+            }
+        }
+        let recomputed = compute_audit_event_hash(ev)
+        if ev.event_hash != recomputed {
+            return AuditChainVerification {
+                valid: false,
+                event_count: events.len(),
+                head_seq: last_seq,
+                head_hash: expected_prev,
+                broken_at_seq: .Some(ev.seq),
+                error: .Some("tampered event_hash at seq=${ev.seq}"),
+            }
+        }
+        expected_prev = ev.event_hash.clone()
+        last_seq = ev.seq
+        expected_seq += 1
+    }
+    AuditChainVerification {
+        valid: true,
+        event_count: events.len(),
+        head_seq: last_seq,
+        head_hash: expected_prev,
+        broken_at_seq: .None,
+        error: .None,
+    }
+}
+
+/// Verifies the entire persisted audit log in `Storage`.
+pub fn verify_audit_chain() -> AuditChainVerification needs { Storage } fails { KernelError } {
+    let events = Storage.list_audit()?
+    verify_audit_events(events.view_of())
+}
+
+/// Filters persisted audit events by `AuditQuery`.
+pub fn query_audit(q: AuditQuery) -> Vec<AuditEvent> needs { Storage } fails { KernelError } {
+    let all = Storage.list_audit()?
+    let cap = if q.limit == 0 || q.limit > 2000 { 2000 } else { q.limit }
+    let out: Vec<AuditEvent> = []
+    for i in 0..all.len() {
+        if out.len() >= cap {
+            break
+        }
+        if all.get_view(i) is .Some(ev) {
+            if audit_event_matches(ev, q) {
+                out.push(ev.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// JSON response DTO for `GET /v1/audit`.
+@derive(std.Json)
+pub struct AuditQueryResponseDto {
+    pub events: Vec<AuditEvent>,
+    pub total: u64,
+    @std.Json(omit_empty: true)
+    pub verification: Option<AuditChainVerification>,
+}

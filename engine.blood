@@ -4,8 +4,45 @@ priv fn ref_key(ref_name: str, entity_id: str, scope_key: str) -> str {
     "${ref_name}|${entity_id}|${scope_key}"
 }
 
-pub fn set_policy(entity_id: str, policy: ApprovalPolicy) needs { Storage } fails { KernelError } {
+priv fn policy_summary(p: ApprovalPolicy) -> str {
+    "required=${p.required_approvals},allow_hotfix=${p.allow_hotfix},hotfix_approvals=${p.hotfix_approvals}"
+}
+
+priv fn opt_rev_ref(r: Option<u64>) -> Option<str> {
+    match (r) {
+        .Some(id) => .Some("rev:${id}"),
+        .None => .None,
+    }
+}
+
+pub fn set_policy_audited(
+    entity_id: str,
+    policy: ApprovalPolicy,
+    ctx: AuditContext,
+) needs { Storage } fails { KernelError } {
+    validate_ident("entity_id", entity_id)?
+    validate_principal(ctx.actor, "actor")?
+    if ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
+    }
+    let before = policy_for(entity_id)?
     Storage.set_policy(entity_id, policy)?
+    let ev = build_audit_event(ctx, AuditEventMeta {
+        action: "policy.set",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: "*",
+        before_ref: .Some(policy_summary(before)),
+        after_ref: .Some(policy_summary(policy)),
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: "approval policy updated",
+    })
+    let _ = Storage.append_audit(move ev)?
+}
+
+pub fn set_policy(entity_id: str, policy: ApprovalPolicy) needs { Storage } fails { KernelError } {
+    set_policy_audited(entity_id, policy, AuditContext.internal("system", Role.Admin, 0, "set_policy"))?
 }
 
 pub fn policy_for(entity_id: str) -> ApprovalPolicy needs { Storage } fails { KernelError } {
@@ -39,6 +76,62 @@ priv fn verify_rev_target(
     }
 }
 
+/// Creates a new immutable revision AND atomically records a hash-chained `AuditEvent`.
+pub fn commit_rev_audited(
+    entity_id: str,
+    scope_key: str,
+    parent: Option<u64>,
+    move patch: Map<str, Val>,
+    ctx: AuditContext,
+) -> u64 needs { Storage } fails { KernelError } {
+    validate_ident("entity_id", entity_id)?
+    validate_ident("scope_key", scope_key)?
+    validate_principal(ctx.actor, "actor")?
+    if ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
+    }
+    if parent is .Some(pid) {
+        verify_rev_target(pid, entity_id, scope_key)?
+    }
+    let field_count = patch.len()
+    let rev = Revision {
+        id: 0,
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        parent,
+        patch,
+        author: PrincipalRef.canonical_id(ctx.actor),
+        created_at: ctx.at,
+        note: ctx.reason.clone(),
+    }
+    let ev = build_audit_event(ctx, AuditEventMeta {
+        action: "revision.commit",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        before_ref: opt_rev_ref(parent),
+        after_ref: .Some("revs:__REV_IDS__"),
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: "fields=${field_count}",
+    })
+    let ids = Storage.commit_batch(AtomicCommitBatch {
+        revs: [move rev],
+        ref_puts: [],
+        ref_deletes: [],
+        cas_checks: [],
+        invalidate_entities: [],
+        idempotency_key: .None,
+        idempotency_record: .None,
+        audit_events: [move ev],
+        audit_payloads: [],
+    })?
+    if ids.is_empty() {
+        fail KernelError.StorageError { detail: "commit_rev_audited returned empty rev id" }
+    }
+    ids[0]
+}
+
 /// Creates a new immutable revision. Does not mutate any parent or move `live`.
 pub fn commit_rev(
     entity_id: str,
@@ -68,15 +161,22 @@ pub fn commit_rev(
 }
 
 /// High-throughput atomic batch commit + live publish via `Storage.commit_batch` (`kv.WriteBatch`)
-/// with identifier validation and atomic snapshot invalidation.
+/// with identifier validation, atomic snapshot invalidation, and batch-level audit event.
 pub fn ingest_live_batch(move revs: Vec<Revision>) -> Vec<u64> needs { Storage } fails { KernelError } {
     let ref_updates: Vec<BatchRefUpdate> = Vec.with_capacity(revs.len())
     let inv_seen: Set<str> = Set.new()
     let inv_entities: Vec<str> = []
+    let batch_author = "batch"
+    let batch_at: u64 = 0
+    let batch_count = revs.len()
     for i in 0..revs.len() {
         if revs.get_view(i) is .Some(r) {
             validate_ident("entity_id", r.entity_id)?
             validate_ident("scope_key", r.scope_key)?
+            if i == 0 {
+                batch_author = r.author.clone()
+                batch_at = r.created_at
+            }
             ref_updates.push(BatchRefUpdate {
                 ref_key: ref_key("live", r.entity_id, r.scope_key),
                 rev_index: i,
@@ -87,6 +187,21 @@ pub fn ingest_live_batch(move revs: Vec<Revision>) -> Vec<u64> needs { Storage }
             }
         }
     }
+    let audit_evs: Vec<AuditEvent> = []
+    if batch_count > 0 {
+        let ctx = AuditContext.internal(batch_author, Role.Editor, batch_at, "ingest_live_batch")
+        audit_evs.push(build_audit_event(ctx, AuditEventMeta {
+            action: "batch.ingest",
+            outcome: "ok",
+            target_id: "batch:${batch_count}",
+            scope_key: "*",
+            before_ref: .None,
+            after_ref: .Some("count:${batch_count}"),
+            content_rev_ref: .None,
+            payload_ref: .None,
+            detail: "ingested=${batch_count} entities=${inv_entities.len()}",
+        }))
+    }
     Storage.commit_batch(AtomicCommitBatch {
         revs,
         ref_puts: ref_updates,
@@ -95,6 +210,8 @@ pub fn ingest_live_batch(move revs: Vec<Revision>) -> Vec<u64> needs { Storage }
         invalidate_entities: inv_entities,
         idempotency_key: .None,
         idempotency_record: .None,
+        audit_events: move audit_evs,
+        audit_payloads: [],
     })?
 }
 
@@ -121,6 +238,62 @@ pub fn get_ref(ref_name: str, entity_id: str, scope_key: str) -> Option<u64> nee
     Storage.get_ref(key)?
 }
 
+priv fn attestation_actor_str(p: PrincipalRef) -> str {
+    if p.idp == "internal" {
+        p.subject.clone()
+    } else {
+        PrincipalRef.canonical_id(p)
+    }
+}
+
+/// Appends an approval attestation bound strictly to `rev_id` and records a hash-chained `AuditEvent`.
+pub fn approve_rev_audited(
+    rev_id: u64,
+    role: Role,
+    ctx: AuditContext,
+) needs { Storage } fails { KernelError } {
+    validate_principal(ctx.actor, "actor")?
+    if ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
+    }
+    if !Role.can_approve(role) {
+        let den = build_audit_event(ctx, AuditEventMeta {
+            action: "attestation.approve",
+            outcome: "denied",
+            target_id: "rev:${rev_id}",
+            scope_key: "*",
+            before_ref: .None,
+            after_ref: .None,
+            content_rev_ref: .Some(rev_id),
+            payload_ref: .None,
+            detail: "role cannot approve",
+        })
+        let _ = Storage.append_audit(move den)?
+        fail KernelError.Forbidden { reason: "role cannot approve" }
+    }
+    let .Some(rev) = Storage.get_revision(rev_id)? else {
+        fail KernelError.NotFound { what: "revision ${rev_id}" }
+    }
+    Storage.append_attestation(Attestation {
+        rev_id,
+        actor: attestation_actor_str(ctx.actor),
+        at: ctx.at,
+        kind: AttestationKind.Approve,
+    })?
+    let ev = build_audit_event(ctx, AuditEventMeta {
+        action: "attestation.approve",
+        outcome: "ok",
+        target_id: rev.entity_id,
+        scope_key: rev.scope_key,
+        before_ref: .None,
+        after_ref: .Some("rev:${rev_id}"),
+        content_rev_ref: .Some(rev_id),
+        payload_ref: .None,
+        detail: "approved revision #${rev_id}",
+    })
+    let _ = Storage.append_audit(move ev)?
+}
+
 /// Appends an approval attestation bound strictly to `rev_id`.
 pub fn approve_rev(
     rev_id: u64,
@@ -128,18 +301,56 @@ pub fn approve_rev(
     role: Role,
     at: u64,
 ) needs { Storage } fails { KernelError } {
-    if !Role.can_approve(role) {
-        fail KernelError.Forbidden { reason: "role cannot approve" }
+    approve_rev_audited(rev_id, role, AuditContext.internal(actor, role, at, "approve_rev"))?
+}
+
+/// Appends a revocation attestation for `rev_id`, invalidates snapshots, and records a hash-chained `AuditEvent`.
+pub fn revoke_rev_audited(
+    rev_id: u64,
+    role: Role,
+    ctx: AuditContext,
+) needs { Storage } fails { KernelError } {
+    validate_principal(ctx.actor, "actor")?
+    if ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
     }
-    if Storage.get_revision(rev_id)?.is_none() {
+    if !Role.can_approve(role) {
+        let den = build_audit_event(ctx, AuditEventMeta {
+            action: "attestation.revoke",
+            outcome: "denied",
+            target_id: "rev:${rev_id}",
+            scope_key: "*",
+            before_ref: .None,
+            after_ref: .None,
+            content_rev_ref: .Some(rev_id),
+            payload_ref: .None,
+            detail: "role cannot revoke approval",
+        })
+        let _ = Storage.append_audit(move den)?
+        fail KernelError.Forbidden { reason: "role cannot revoke approval" }
+    }
+    let .Some(rev) = Storage.get_revision(rev_id)? else {
         fail KernelError.NotFound { what: "revision ${rev_id}" }
     }
     Storage.append_attestation(Attestation {
         rev_id,
-        actor: actor.clone(),
-        at,
-        kind: AttestationKind.Approve,
+        actor: attestation_actor_str(ctx.actor),
+        at: ctx.at,
+        kind: AttestationKind.Revoke { reason: ctx.reason.clone() },
     })?
+    Storage.invalidate_entity_snapshots(rev.entity_id)?
+    let ev = build_audit_event(ctx, AuditEventMeta {
+        action: "attestation.revoke",
+        outcome: "ok",
+        target_id: rev.entity_id,
+        scope_key: rev.scope_key,
+        before_ref: .Some("rev:${rev_id}"),
+        after_ref: .None,
+        content_rev_ref: .Some(rev_id),
+        payload_ref: .None,
+        detail: "revoked approval on revision #${rev_id}",
+    })
+    let _ = Storage.append_audit(move ev)?
 }
 
 /// Appends a revocation attestation for `rev_id`, immediately invalidating that actor's approval
@@ -151,19 +362,7 @@ pub fn revoke_rev(
     at: u64,
     reason: str,
 ) needs { Storage } fails { KernelError } {
-    if !Role.can_approve(role) {
-        fail KernelError.Forbidden { reason: "role cannot revoke approval" }
-    }
-    let .Some(rev) = Storage.get_revision(rev_id)? else {
-        fail KernelError.NotFound { what: "revision ${rev_id}" }
-    }
-    Storage.append_attestation(Attestation {
-        rev_id,
-        actor: actor.clone(),
-        at,
-        kind: AttestationKind.Revoke { reason: reason.clone() },
-    })?
-    Storage.invalidate_entity_snapshots(rev.entity_id)?
+    revoke_rev_audited(rev_id, role, AuditContext.internal(actor, role, at, reason))?
 }
 
 /// Counts distinct actors whose latest attestation for `rev_id` is `Approve`.
@@ -189,14 +388,31 @@ pub fn active_approvals(rev_id: u64) -> u64 needs { Storage } fails { KernelErro
     count
 }
 
-/// Publishes `rev_id` to `live`, enforcing RBAC and the entity's approval policy.
-pub fn publish_live(
+/// Publishes `rev_id` to `live`, enforcing RBAC & approval policy and recording a hash-chained `AuditEvent`.
+pub fn publish_live_audited(
     entity_id: str,
     scope_key: str,
     rev_id: u64,
     role: Role,
+    ctx: AuditContext,
 ) needs { Storage } fails { KernelError } {
+    validate_principal(ctx.actor, "actor")?
+    if ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
+    }
     if !Role.can_publish(role) {
+        let den = build_audit_event(ctx, AuditEventMeta {
+            action: "live.publish",
+            outcome: "denied",
+            target_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            before_ref: .None,
+            after_ref: .Some("rev:${rev_id}"),
+            content_rev_ref: .Some(rev_id),
+            payload_ref: .None,
+            detail: "role cannot publish",
+        })
+        let _ = Storage.append_audit(move den)?
         fail KernelError.Forbidden { reason: "role cannot publish" }
     }
     validate_ident("entity_id", entity_id)?
@@ -205,6 +421,18 @@ pub fn publish_live(
     let pol = policy_for(entity_id)?
     let have = active_approvals(rev_id)?
     if have < pol.required_approvals {
+        let den = build_audit_event(ctx, AuditEventMeta {
+            action: "live.publish",
+            outcome: "denied",
+            target_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            before_ref: .None,
+            after_ref: .Some("rev:${rev_id}"),
+            content_rev_ref: .Some(rev_id),
+            payload_ref: .None,
+            detail: "insufficient approvals: have=${have}, need=${pol.required_approvals}",
+        })
+        let _ = Storage.append_audit(move den)?
         fail KernelError.InsufficientApprovals {
             rev_id,
             have,
@@ -212,11 +440,33 @@ pub fn publish_live(
         }
     }
     let key = ref_key("live", entity_id, scope_key)
+    let before = Storage.get_ref(key)?
     Storage.set_ref(key, rev_id)?
     Storage.invalidate_entity_snapshots(entity_id)?
+    let ev = build_audit_event(ctx, AuditEventMeta {
+        action: "live.publish",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        before_ref: opt_rev_ref(before),
+        after_ref: .Some("rev:${rev_id}"),
+        content_rev_ref: .Some(rev_id),
+        payload_ref: .None,
+        detail: "published live (approvals=${have}/${pol.required_approvals})",
+    })
+    let _ = Storage.append_audit(move ev)?
 }
 
-/// Optimistic-concurrency publish to `live` using Compare-And-Swap (`Storage.cas_ref`).
+/// Publishes `rev_id` to `live`, enforcing RBAC and the entity's approval policy.
+pub fn publish_live(
+    entity_id: str,
+    scope_key: str,
+    rev_id: u64,
+    role: Role,
+) needs { Storage } fails { KernelError } {
+    publish_live_audited(entity_id, scope_key, rev_id, role, AuditContext.internal("system", role, 0, "publish_live"))?
+}
+
 /// Computes the Lowest Common Ancestor revision ID of `a` and `b` (bounded by `MAX_LINEAGE_DEPTH`).
 pub fn find_lca_rev(a: u64, b: u64) -> Option<u64> needs { Storage } fails { KernelError } {
     let anc_a: Set<u64> = Set.new()
@@ -257,15 +507,19 @@ pub fn find_lca_rev(a: u64, b: u64) -> Option<u64> needs { Storage } fails { Ker
     .None
 }
 
-/// Rejects stale publishes with `KernelError.CasConflict` if another release or hotfix moved `live`,
-/// or if `rev_id`'s lineage has a field-level 3-way merge conflict with `expected_live` relative to their LCA.
-pub fn publish_live_cas(
+/// Optimistic-concurrency publish to `live` using CAS + LCA `merge3` guard + hash-chained `AuditEvent`.
+pub fn publish_live_cas_audited(
     entity_id: str,
     scope_key: str,
     expected_live: Option<u64>,
     rev_id: u64,
     role: Role,
+    ctx: AuditContext,
 ) needs { Storage } fails { KernelError } {
+    validate_principal(ctx.actor, "actor")?
+    if ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
+    }
     if !Role.can_publish(role) {
         fail KernelError.Forbidden { reason: "role cannot publish" }
     }
@@ -300,15 +554,51 @@ pub fn publish_live_cas(
     let key = ref_key("live", entity_id, scope_key)
     Storage.cas_ref(key, expected_live, rev_id)?
     Storage.invalidate_entity_snapshots(entity_id)?
+    let ev = build_audit_event(ctx, AuditEventMeta {
+        action: "live.publish",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        before_ref: opt_rev_ref(expected_live),
+        after_ref: .Some("rev:${rev_id}"),
+        content_rev_ref: .Some(rev_id),
+        payload_ref: .None,
+        detail: "published live via CAS",
+    })
+    let _ = Storage.append_audit(move ev)?
 }
 
-/// Fast-track hotfix publish to `live` using the entity's hotfix policy & RBAC.
-pub fn publish_hotfix(
+/// Rejects stale publishes with `KernelError.CasConflict` if another release or hotfix moved `live`,
+/// or if `rev_id`'s lineage has a field-level 3-way merge conflict with `expected_live` relative to their LCA.
+pub fn publish_live_cas(
+    entity_id: str,
+    scope_key: str,
+    expected_live: Option<u64>,
+    rev_id: u64,
+    role: Role,
+) needs { Storage } fails { KernelError } {
+    publish_live_cas_audited(
+        entity_id,
+        scope_key,
+        expected_live,
+        rev_id,
+        role,
+        AuditContext.internal("system", role, 0, "publish_live_cas"),
+    )?
+}
+
+/// Fast-track hotfix publish to `live` using hotfix policy & RBAC + hash-chained `AuditEvent`.
+pub fn publish_hotfix_audited(
     entity_id: str,
     scope_key: str,
     rev_id: u64,
     role: Role,
+    ctx: AuditContext,
 ) needs { Storage } fails { KernelError } {
+    validate_principal(ctx.actor, "actor")?
+    if ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
+    }
     if !Role.can_hotfix(role) {
         fail KernelError.Forbidden { reason: "role cannot publish hotfix" }
     }
@@ -328,8 +618,89 @@ pub fn publish_hotfix(
         }
     }
     let key = ref_key("live", entity_id, scope_key)
+    let before = Storage.get_ref(key)?
     Storage.set_ref(key, rev_id)?
     Storage.invalidate_entity_snapshots(entity_id)?
+    let ev = build_audit_event(ctx, AuditEventMeta {
+        action: "live.hotfix",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        before_ref: opt_rev_ref(before),
+        after_ref: .Some("rev:${rev_id}"),
+        content_rev_ref: .Some(rev_id),
+        payload_ref: .None,
+        detail: "fast-track hotfix published",
+    })
+    let _ = Storage.append_audit(move ev)?
+}
+
+/// Fast-track hotfix publish to `live` using the entity's hotfix policy & RBAC.
+pub fn publish_hotfix(
+    entity_id: str,
+    scope_key: str,
+    rev_id: u64,
+    role: Role,
+) needs { Storage } fails { KernelError } {
+    publish_hotfix_audited(entity_id, scope_key, rev_id, role, AuditContext.internal("system", role, 0, "publish_hotfix"))?
+}
+
+/// Schedules a future release pointer move and records a hash-chained `AuditEvent`.
+pub fn schedule_release_audited(
+    sc: ScheduledRef,
+    role: Role,
+    ctx: AuditContext,
+) needs { Storage } fails { KernelError } {
+    validate_principal(ctx.actor, "actor")?
+    if ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
+    }
+    if !Role.can_publish(role) {
+        fail KernelError.Forbidden { reason: "role cannot schedule release" }
+    }
+    validate_ident("release_id", sc.release_id)?
+    validate_ident("entity_id", sc.entity_id)?
+    validate_ident("scope_key", sc.scope_key)?
+    if sc.effective_until is .Some(until_ts) {
+        if until_ts <= sc.effective_from {
+            fail KernelError.InvalidSchedule { reason: "effective_until must be after effective_from" }
+        }
+    }
+    verify_rev_target(sc.rev_id, sc.entity_id, sc.scope_key)?
+    let pol = policy_for(sc.entity_id)?
+    let have = active_approvals(sc.rev_id)?
+    if have < pol.required_approvals {
+        fail KernelError.InsufficientApprovals {
+            rev_id: sc.rev_id,
+            have,
+            need: pol.required_approvals,
+        }
+    }
+    let until_s = match (sc.effective_until) {
+        .Some(u) => "${u}",
+        .None => "none",
+    }
+    Storage.add_scheduled(ScheduledRef {
+        release_id: sc.release_id.clone(),
+        entity_id: sc.entity_id.clone(),
+        scope_key: sc.scope_key.clone(),
+        rev_id: sc.rev_id,
+        effective_from: sc.effective_from,
+        effective_until: sc.effective_until,
+    })?
+    Storage.invalidate_entity_snapshots(sc.entity_id)?
+    let ev = build_audit_event(ctx, AuditEventMeta {
+        action: "release.schedule",
+        outcome: "ok",
+        target_id: sc.entity_id.clone(),
+        scope_key: sc.scope_key.clone(),
+        before_ref: .None,
+        after_ref: .Some("rev:${sc.rev_id}"),
+        content_rev_ref: .Some(sc.rev_id),
+        payload_ref: .None,
+        detail: "release=${sc.release_id},from=${sc.effective_from},until=${until_s}",
+    })
+    let _ = Storage.append_audit(move ev)?
 }
 
 /// Schedules a future release pointer move (subject to approval policy) and invalidates snapshots.
@@ -342,36 +713,18 @@ pub fn schedule_release(
     effective_until: Option<u64>,
     role: Role,
 ) needs { Storage } fails { KernelError } {
-    if !Role.can_publish(role) {
-        fail KernelError.Forbidden { reason: "role cannot schedule release" }
-    }
-    validate_ident("release_id", release_id)?
-    validate_ident("entity_id", entity_id)?
-    validate_ident("scope_key", scope_key)?
-    if effective_until is .Some(until_ts) {
-        if until_ts <= effective_from {
-            fail KernelError.InvalidSchedule { reason: "effective_until must be after effective_from" }
-        }
-    }
-    verify_rev_target(rev_id, entity_id, scope_key)?
-    let pol = policy_for(entity_id)?
-    let have = active_approvals(rev_id)?
-    if have < pol.required_approvals {
-        fail KernelError.InsufficientApprovals {
+    schedule_release_audited(
+        ScheduledRef {
+            release_id: release_id.clone(),
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
             rev_id,
-            have,
-            need: pol.required_approvals,
-        }
-    }
-    Storage.add_scheduled(ScheduledRef {
-        release_id: release_id.clone(),
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        rev_id,
-        effective_from,
-        effective_until,
-    })?
-    Storage.invalidate_entity_snapshots(entity_id)?
+            effective_from,
+            effective_until,
+        },
+        role,
+        AuditContext.internal("system", role, 0, "schedule_release"),
+    )?
 }
 
 priv const MAX_LINEAGE_DEPTH: u64 = 256

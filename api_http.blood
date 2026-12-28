@@ -7,6 +7,9 @@ priv const ROUTE_GET_RENDERED: u32 = 4
 priv const ROUTE_POST_BATCH_PLAN: u32 = 5
 priv const ROUTE_POST_BATCH_APPLY: u32 = 6
 priv const ROUTE_GET_CHAIN_ARMED: u32 = 7
+priv const ROUTE_GET_AUDIT: u32 = 8
+priv const ROUTE_GET_AUDIT_PAYLOAD: u32 = 9
+priv const ROUTE_POST_LEDGER: u32 = 10
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -19,6 +22,22 @@ priv const MAX_BATCH_BYTES: u64 = 524_288
 /// Default authoritative server clock used by deterministic tests (`CmsApi`).
 /// Clients can NEVER override `now` via query params or JSON body (prevents RBAC bypass & cache poisoning).
 priv const DEFAULT_SERVER_NOW: u64 = 1500
+
+@derive(std.Json)
+pub struct LedgerAppendRequestDto {
+    pub content_rev_ref: Option<u64>,
+    pub payload: Vec<PatchEntryDto>,
+}
+
+@derive(std.Json)
+pub struct LedgerAppendResponseDto {
+    pub entity_id: str,
+    pub seq: u64,
+    pub actor: str,
+    @std.Json(omit_empty: true)
+    pub on_behalf_of: Option<str>,
+    pub at: u64,
+}
 
 @derive(std.Json)
 pub struct ArmedChainResponseDto {
@@ -495,13 +514,211 @@ priv struct ParsedBatchHttp {
     pub ctx: BatchContext,
 }
 
-priv fn parse_batch_http_inputs(req: http.Request, server_now: u64) -> Result<ParsedBatchHttp, http.Response> {
-    // Enforce RBAC FIRST before allocating/decoding untrusted request bodies!
+@derive(Eq, Copy)
+priv enum IdentityMode {
+    Dev,
+    Strict,
+}
+
+@derive(Copy)
+priv struct HttpDispatchCfg {
+    pub server_now: u64,
+    pub identity_mode: IdentityMode,
+}
+
+priv struct HttpAuditDefaults {
+    pub channel: str,
+    pub reason: str,
+}
+
+/// Extracts structured external identity & delegation headers injected by the corporate API gateway/OIDC proxy:
+/// - `X-Actor-Idp`, `X-Actor-Sub`, `X-Actor-Display`, `X-Actor-Kind` (required in `IdentityMode.Strict` -> `401`)
+/// - Optional delegated subject: `X-On-Behalf-Idp`, `X-On-Behalf-Sub`, `X-On-Behalf-Display`, `X-On-Behalf-Kind`
+/// - Evidence & tracing: `X-Auth-Context`, `X-Channel`, `X-Correlation-Id`, `X-Ticket-Ref`, `X-Reason`
+priv fn extract_http_audit_context(
+    req: http.Request,
+    role: Role,
+    cfg: HttpDispatchCfg,
+    defaults: HttpAuditDefaults,
+) -> Result<AuditContext, http.Response> {
+    let raw_idp = match (req.header("X-Actor-Idp")) {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    let raw_sub = match (req.header("X-Actor-Sub")) {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    let actor = if !raw_idp.is_empty() && !raw_sub.is_empty() {
+        let disp = match (req.header("X-Actor-Display")) {
+            .Some(v) => if v.trim().is_empty() { raw_sub.clone() } else { v.trim() },
+            .None => raw_sub.clone(),
+        }
+        let kind = match (req.header("X-Actor-Kind")) {
+            .Some(v) => if v.trim().is_empty() { "human" } else { v.trim() },
+            .None => "human",
+        }
+        PrincipalRef {
+            idp: raw_idp,
+            subject: raw_sub,
+            display: disp,
+            kind,
+        }
+    } else if cfg.identity_mode == IdentityMode.Strict {
+        return .Err(http.Response.json(401, ApiErrorDto {
+            error: "unauthenticated",
+            message: "strict identity mode requires verified X-Actor-Idp and X-Actor-Sub headers",
+        }))
+    } else {
+        let legacy = match (req.header("X-Actor")) {
+            .Some(v) => if v.trim().is_empty() { "http-editor" } else { v.trim() },
+            .None => "http-editor",
+        }
+        PrincipalRef {
+            idp: "http-dev",
+            subject: legacy.clone(),
+            display: legacy,
+            kind: "human",
+        }
+    }
+
+    let obo_idp = match (req.header("X-On-Behalf-Idp")) {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    let obo_sub = match (req.header("X-On-Behalf-Sub")) {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    let on_behalf_of: Option<PrincipalRef> = if obo_idp.is_empty() && obo_sub.is_empty() {
+        .None
+    } else if obo_idp.is_empty() || obo_sub.is_empty() {
+        return .Err(http.Response.json(400, ApiErrorDto {
+            error: "bad_identity",
+            message: "both X-On-Behalf-Idp and X-On-Behalf-Sub must be provided together",
+        }))
+    } else {
+        let obo_disp = match (req.header("X-On-Behalf-Display")) {
+            .Some(v) => if v.trim().is_empty() { obo_sub.clone() } else { v.trim() },
+            .None => obo_sub.clone(),
+        }
+        let obo_kind = match (req.header("X-On-Behalf-Kind")) {
+            .Some(v) => if v.trim().is_empty() { "customer" } else { v.trim() },
+            .None => "customer",
+        }
+        .Some(PrincipalRef {
+            idp: obo_idp,
+            subject: obo_sub,
+            display: obo_disp,
+            kind: obo_kind,
+        })
+    }
+
+    validate_principal(actor, "actor") catch {
+        err => return .Err(kernel_error_response(err)),
+    }
+    if on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of") catch {
+            err => return .Err(kernel_error_response(err)),
+        }
+    }
+
+    let auth_ctx = match (req.header("X-Auth-Context")) {
+        .Some(v) => if v.trim().is_empty() { "http-header" } else { v.trim() },
+        .None => if cfg.identity_mode == IdentityMode.Strict { "gateway-oidc" } else { "http-dev" },
+    }
+    let channel = match (req.header("X-Channel")) {
+        .Some(v) => if v.trim().is_empty() { defaults.channel.clone() } else { v.trim() },
+        .None => defaults.channel.clone(),
+    }
+    let corr_id = match (req.header("X-Correlation-Id")) {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    let ticket_ref: Option<str> = match (req.header("X-Ticket-Ref")) {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        },
+        .None => .None,
+    }
+    let reason = match (req.header("X-Reason")) {
+        .Some(v) => if v.trim().is_empty() { defaults.reason.clone() } else { v.trim() },
+        .None => defaults.reason.clone(),
+    }
+
+    .Ok(AuditContext {
+        actor,
+        on_behalf_of,
+        actor_role: role_label(role),
+        auth_context: auth_ctx,
+        channel,
+        correlation_id: corr_id,
+        ticket_ref,
+        reason,
+        at: cfg.server_now,
+    })
+}
+
+priv fn record_http_security_denial(
+    req: http.Request,
+    role: Role,
+    server_now: u64,
+    action: str,
+    target_id: str,
+    detail: str,
+) -> Option<http.Response> needs { Storage } {
+    let sub = match (req.header("X-Actor-Sub")) {
+        .Some(v) => if v.trim().is_empty() { "anonymous" } else { v.trim() },
+        .None => match (req.header("X-Actor")) {
+            .Some(v) => if v.trim().is_empty() { "anonymous" } else { v.trim() },
+            .None => "anonymous",
+        },
+    }
+    let idp = match (req.header("X-Actor-Idp")) {
+        .Some(v) => if v.trim().is_empty() { "http" } else { v.trim() },
+        .None => "http",
+    }
+    let ctx = AuditContext {
+        actor: PrincipalRef { idp, subject: sub.clone(), display: sub, kind: "human" },
+        on_behalf_of: .None,
+        actor_role: role_label(role),
+        auth_context: req.header("X-Auth-Context") ?? "http",
+        channel: req.header("X-Channel") ?? "api",
+        correlation_id: req.header("X-Correlation-Id") ?? "",
+        ticket_ref: req.header("X-Ticket-Ref"),
+        reason: "access denied",
+        at: server_now,
+    }
+    let ev = build_audit_event(ctx, AuditEventMeta {
+        action: action.clone(),
+        outcome: "denied",
+        target_id: target_id.clone(),
+        scope_key: "*",
+        before_ref: .None,
+        after_ref: .None,
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: detail.clone(),
+    })
+    let _ = Storage.append_audit(move ev) catch {
+        err => return .Some(kernel_error_response(err)),
+    }
+    .None
+}
+
+priv fn parse_batch_http_inputs(
+    req: http.Request,
+    cfg: HttpDispatchCfg,
+) -> Result<ParsedBatchHttp, http.Response> needs { Storage } {
     let role = match (req.header("X-Role")) {
         .Some(r) => Role.parse(r),
         .None => Role.Viewer,
     }
     if role == Role.Viewer {
+        if record_http_security_denial(req, role, cfg.server_now, "batch.access", "batch", "Viewer denied batch access") is .Some(er) {
+            return .Err(er)
+        }
         return .Err(http.Response.json(403, ApiErrorDto {
             error: "forbidden",
             message: "batch endpoints require Editor or higher role",
@@ -537,7 +754,8 @@ priv fn parse_batch_http_inputs(req: http.Request, server_now: u64) -> Result<Pa
     }
 
     // Wire unified governance (SchemaRegistry + ContentValidators + ApprovalRules) into HTTP batch pipeline!
-    let ctx = BatchContext.simple(scope_key, "offer", server_now, req.header("X-Actor") ?? "http-editor")
+    let author_label = req.header("X-Actor-Sub") ?? (req.header("X-Actor") ?? "http-editor")
+    let ctx = BatchContext.simple(scope_key, "offer", cfg.server_now, author_label)
     ctx.schema = .Some(default_http_offer_schema())
     ctx.validators = default_http_offer_validators()
     ctx.rules = default_http_offer_rules()
@@ -551,8 +769,8 @@ priv fn parse_batch_http_inputs(req: http.Request, server_now: u64) -> Result<Pa
     })
 }
 
-priv fn handle_post_batch_plan(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
-    let parsed = match (parse_batch_http_inputs(req, server_now)) {
+priv fn handle_post_batch_plan(req: http.Request, cfg: HttpDispatchCfg) -> http.Response needs { Storage } {
+    let parsed = match (parse_batch_http_inputs(req, cfg)) {
         .Ok(p) => p,
         .Err(resp) => return resp,
     }
@@ -563,10 +781,23 @@ priv fn handle_post_batch_plan(req: http.Request, server_now: u64) -> http.Respo
     http.Response.json(status, plan.dto)
 }
 
-priv fn handle_post_batch_apply(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
-    let parsed = match (parse_batch_http_inputs(req, server_now)) {
+priv fn handle_post_batch_apply(req: http.Request, cfg: HttpDispatchCfg) -> http.Response needs { Storage } {
+    let parsed = match (parse_batch_http_inputs(req, cfg)) {
         .Ok(p) => p,
         .Err(resp) => return resp,
+    }
+
+    let audit_ctx = match (extract_http_audit_context(req, parsed.role, cfg, HttpAuditDefaults {
+        channel: "batch-${parsed.format}",
+        reason: parsed.prog.change_name.clone(),
+    })) {
+        .Ok(c) => c,
+        .Err(resp) => {
+            if record_http_security_denial(req, parsed.role, cfg.server_now, "batch.apply", "batch", "identity validation failed") is .Some(er) {
+                return er
+            }
+            return resp
+        },
     }
 
     // Require explicit non-empty `X-Idempotency-Key` (never default to colliding `"batch-tsv"`!).
@@ -590,6 +821,9 @@ priv fn handle_post_batch_apply(req: http.Request, server_now: u64) -> http.Resp
     }
     if stored_opt is .Some(rec) {
         if rec.request_hash != raw_req_hash || rec.audit_label != "batch.apply" {
+            if record_http_security_denial(req, parsed.role, cfg.server_now, "batch.apply", "batch:${idem_key}", "idempotency conflict") is .Some(er) {
+                return er
+            }
             return kernel_error_response(KernelError.IdempotencyConflict { key: idem_key })
         }
         let decoded = std.json.decode<BatchApplyResultDto>(rec.result_json) catch {
@@ -613,31 +847,233 @@ priv fn handle_post_batch_apply(req: http.Request, server_now: u64) -> http.Resp
         return http.Response.json(422, plan.dto)
     }
 
-    // 3. Apply atomically in ONE `Storage.commit_batch` (enforcing approval gates for non-Reviewer/Admin roles!).
+    // 3. Apply atomically in ONE `Storage.commit_batch` with archived raw TSV/script + hash-chained `AuditEvent`!
     let require_zero = parsed.role != Role.Reviewer && parsed.role != Role.Admin
     let apply_req = BatchApplyRequest {
         idempotency_key: idem_key,
         expected_plan_hash: move expected_hash,
-        author: req.header("X-Actor") ?? "http-editor",
-        now: server_now,
+        author: PrincipalRef.canonical_id(audit_ctx.actor),
+        now: cfg.server_now,
         require_zero_approvals: require_zero,
     }
     let dummy_runner = CommandRunner.new()
-    let res = apply_batch_plan_with_hash(plan, apply_req, raw_req_hash, mut dummy_runner) catch {
+    let res = apply_batch_plan_audited(
+        plan,
+        apply_req,
+        raw_req_hash,
+        audit_ctx,
+        .Some(parsed.body_raw),
+        mut dummy_runner,
+    ) catch {
         err => return kernel_error_response(err),
     }
     http.Response.json(200, res)
 }
 
-priv fn dispatch_cms_request(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
+/// Generic `POST /v1/ledger/{id}` endpoint for `AppendOnly` collections (e.g. consents, CRM events)
+/// supporting full external identity binding + delegated call-center actions (`X-On-Behalf-*`, `X-Ticket-Ref`).
+priv fn handle_post_ledger(req: http.Request, cfg: HttpDispatchCfg) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    if role == Role.Viewer {
+        if record_http_security_denial(req, role, cfg.server_now, "ledger.append", entity_id, "Viewer denied ledger write") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto {
+            error: "forbidden",
+            message: "ledger write requires Editor or higher role",
+        })
+    }
+    let audit_ctx = match (extract_http_audit_context(req, role, cfg, HttpAuditDefaults {
+        channel: "api",
+        reason: "ledger.append",
+    })) {
+        .Ok(c) => c,
+        .Err(resp) => {
+            if record_http_security_denial(req, role, cfg.server_now, "ledger.append", entity_id, "identity validation failed") is .Some(er) {
+                return er
+            }
+            return resp
+        },
+    }
+    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
+    }
+    let dto = std.json.decode<LedgerAppendRequestDto>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid ledger append JSON" }),
+    }
+    validate_ident("entity_id", entity_id) catch {
+        err => return kernel_error_response(err),
+    }
+    if dto.content_rev_ref is .Some(rid) {
+        let rev_opt = Storage.get_revision(rid) catch {
+            err => return kernel_error_response(err),
+        }
+        if rev_opt.is_none() {
+            return kernel_error_response(KernelError.NotFound { what: "referenced content revision #${rid}" })
+        }
+    }
+    let payload: Map<str, Val> = Map.new()
+    for i in 0..dto.payload.len() {
+        if dto.payload.get_view(i) is .Some(pe) {
+            let v = Val.from_dto(pe.value) catch {
+                err => return kernel_error_response(err),
+            }
+            payload.insert(pe.field.clone(), move v)
+        }
+    }
+    let payload_hash = canonical_map_hash(payload)
+    let actor_canon = PrincipalRef.canonical_id(audit_ctx.actor)
+    let obo_canon: Option<str> = match (audit_ctx.on_behalf_of) {
+        .Some(o) => .Some(PrincipalRef.canonical_id(o)),
+        .None => .None,
+    }
+    let entry = LedgerEntry {
+        seq: 0,
+        entity_id: entity_id.clone(),
+        actor: actor_canon.clone(),
+        at: audit_ctx.at,
+        content_rev_ref: dto.content_rev_ref,
+        payload,
+    }
+    let ev = build_audit_event(audit_ctx, AuditEventMeta {
+        action: "ledger.append",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: "global",
+        before_ref: .None,
+        after_ref: .None,
+        content_rev_ref: dto.content_rev_ref,
+        payload_ref: .None,
+        detail: "payload_hash=${payload_hash}",
+    })
+    let seq = Storage.append_ledger_audited(move entry, move ev) catch {
+        err => return kernel_error_response(err),
+    }
+    http.Response.json(201, LedgerAppendResponseDto {
+        entity_id,
+        seq,
+        actor: move actor_canon,
+        on_behalf_of: move obo_canon,
+        at: cfg.server_now,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// Security & Compliance Audit Query endpoint (`GET /v1/audit`, Reviewer/Admin only).
+/// Supports filtering by `target_id`, `actor_sub`, `on_behalf_sub`, `principal_sub`,
+/// `correlation_id`, `action`, `outcome`, `from_ts`, `to_ts`, `limit`, and `?verify=true`.
+priv fn handle_get_audit(req: http.Request, cfg: HttpDispatchCfg) -> http.Response needs { Storage } {
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    if !role_can_audit(role) {
+        if record_http_security_denial(req, role, cfg.server_now, "audit.read", "audit", "audit log requires Reviewer or Admin role") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto {
+            error: "forbidden",
+            message: "audit log requires Reviewer or Admin role",
+        })
+    }
+    let qm = parse_query_map(req.query())
+    let aq = AuditQuery.empty()
+    aq.target_id = qm.lookup("target_id")
+    aq.actor_sub = qm.lookup("actor_sub")
+    aq.on_behalf_sub = qm.lookup("on_behalf_sub")
+    aq.principal_sub = qm.lookup("principal_sub")
+    aq.correlation_id = qm.lookup("correlation_id")
+    aq.action = qm.lookup("action")
+    aq.outcome = qm.lookup("outcome")
+    if qm.lookup("from_ts") is .Some(s) {
+        let v = std.num.parse_u64(s) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'from_ts'" }),
+        }
+        aq.from_ts = .Some(v)
+    }
+    if qm.lookup("to_ts") is .Some(s) {
+        let v = std.num.parse_u64(s) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'to_ts'" }),
+        }
+        aq.to_ts = .Some(v)
+    }
+    if qm.lookup("limit") is .Some(s) {
+        let v = std.num.parse_u64(s) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'limit'" }),
+        }
+        aq.limit = v
+    }
+    let want_verify = (qm.lookup("verify") ?? "") == "true"
+
+    let events = query_audit(aq) catch {
+        err => return kernel_error_response(err),
+    }
+    let ver: Option<AuditChainVerification> = if want_verify {
+        let v = verify_audit_chain() catch {
+            err => return kernel_error_response(err),
+        }
+        .Some(move v)
+    } else {
+        .None
+    }
+    let total = events.len()
+    http.Response.json(200, AuditQueryResponseDto {
+        events: move events,
+        total,
+        verification: move ver,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// Retrieves an archived immutable Batch TSV/script source payload (`GET /v1/audit/payload/{id}`, Reviewer/Admin only).
+priv fn handle_get_audit_payload(req: http.Request, cfg: HttpDispatchCfg) -> http.Response needs { Storage } {
+    let pid = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing payload id" }),
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    if !role_can_audit(role) {
+        if record_http_security_denial(req, role, cfg.server_now, "audit.payload", pid, "audit payload requires Reviewer or Admin role") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto {
+            error: "forbidden",
+            message: "audit payload requires Reviewer or Admin role",
+        })
+    }
+    let raw_opt = Storage.get_audit_payload(pid) catch {
+        err => return kernel_error_response(err),
+    }
+    match (raw_opt) {
+        .None => http.Response.json(404, ApiErrorDto { error: "not_found", message: "audit payload '${pid}' not found" }),
+        .Some(body) => http.Response.bytes(200, std.bytes.of_str(body))
+            .with_content_type("text/plain; charset=utf-8")
+            .with_added_header("Cache-Control", "private, no-store"),
+    }
+}
+
+priv fn dispatch_cms_request(req: http.Request, cfg: HttpDispatchCfg) -> http.Response needs { Storage } {
     match (req.route_id()) {
         ROUTE_HEALTH => http.Response.json(200, HealthDto { status: "ok" }),
-        ROUTE_GET_ENTITY => handle_get_entity(req, server_now),
-        ROUTE_GET_RENDERED => handle_get_rendered(req, server_now),
-        ROUTE_POST_MGET => handle_post_mget(req, server_now),
-        ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req, server_now),
-        ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, server_now),
-        ROUTE_GET_CHAIN_ARMED => handle_get_chain_armed(req, server_now),
+        ROUTE_GET_ENTITY => handle_get_entity(req, cfg.server_now),
+        ROUTE_GET_RENDERED => handle_get_rendered(req, cfg.server_now),
+        ROUTE_POST_MGET => handle_post_mget(req, cfg.server_now),
+        ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req, cfg),
+        ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, cfg),
+        ROUTE_GET_CHAIN_ARMED => handle_get_chain_armed(req, cfg.server_now),
+        ROUTE_GET_AUDIT => handle_get_audit(req, cfg),
+        ROUTE_GET_AUDIT_PAYLOAD => handle_get_audit_payload(req, cfg),
+        ROUTE_POST_LEDGER => handle_post_ledger(req, cfg),
         _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
     }
 }
@@ -650,6 +1086,9 @@ priv fn register_cms_routes(mut b: http.RouterBuilder) fails { http.RouteConflic
     b.add(http.Method.Post, "/v1/batch/plan", ROUTE_POST_BATCH_PLAN)?
     b.add(http.Method.Post, "/v1/batch/apply", ROUTE_POST_BATCH_APPLY)?
     b.add(http.Method.Get, "/v1/chains/{id}/armed", ROUTE_GET_CHAIN_ARMED)?
+    b.add(http.Method.Get, "/v1/audit", ROUTE_GET_AUDIT)?
+    b.add(http.Method.Get, "/v1/audit/payload/{id}", ROUTE_GET_AUDIT_PAYLOAD)?
+    b.add(http.Method.Post, "/v1/ledger/{id}", ROUTE_POST_LEDGER)?
 }
 
 /// Composable `http.App` layer using authoritative server clock (`DEFAULT_SERVER_NOW = 1500`):
@@ -657,16 +1096,22 @@ priv fn register_cms_routes(mut b: http.RouterBuilder) fails { http.RouteConflic
 /// - `GET  /v1/entities/{id}?scope=...&include=...&as_of=...&overlay=...&pin=...`
 /// - `GET  /v1/rendered/{id}?scope=...&as_of=...&pin=...` (cached byte-stitched JSON skeleton)
 /// - `GET  /v1/chains/{id}/armed?scope=...&as_of=...` (persistent ReleaseChain armed resolution)
+/// - `GET  /v1/audit?target_id=...&principal_sub=...&verify=true` (Reviewer/Admin tamper-evident audit query)
+/// - `GET  /v1/audit/payload/{id}` (Reviewer/Admin archived raw Batch TSV/script retrieval)
 /// - `POST /v1/mget` (DataLoader batch fetch, always `private, no-store`)
+/// - `POST /v1/ledger/{id}` (generic `AppendOnly` audited write with optional `X-On-Behalf-*` delegation)
 /// - `POST /v1/batch/plan?format=tsv|script&scope=...` (governed UI-ready "was -> will be" batch plan)
-/// - `POST /v1/batch/apply?format=tsv|script&scope=...` (atomic, crash-safe idempotent batch apply)
+/// - `POST /v1/batch/apply?format=tsv|script&scope=...` (atomic, crash-safe idempotent audited batch apply)
 pub layer CmsApi: http.App needs { Storage } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_cms_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        dispatch_cms_request(req, DEFAULT_SERVER_NOW)
+        dispatch_cms_request(req, HttpDispatchCfg {
+            server_now: DEFAULT_SERVER_NOW,
+            identity_mode: IdentityMode.Dev,
+        })
     }
 }
 
@@ -677,6 +1122,24 @@ pub layer CmsApiAt(server_now: u64): http.App needs { Storage } {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        dispatch_cms_request(req, server_now)
+        dispatch_cms_request(req, HttpDispatchCfg {
+            server_now,
+            identity_mode: IdentityMode.Dev,
+        })
+    }
+}
+
+/// Production-hardened `http.App` layer enforcing verified external identity headers (`X-Actor-Idp` + `X-Actor-Sub`,
+/// returning `401 Unauthorized` when missing — zero anonymous fallback).
+pub layer CmsApiStrict(server_now: u64): http.App needs { Storage } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_cms_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch_cms_request(req, HttpDispatchCfg {
+            server_now,
+            identity_mode: IdentityMode.Strict,
+        })
     }
 }
