@@ -1,0 +1,322 @@
+namespace cms_poc
+
+priv fn dec(s: str) -> Val {
+    let d = decimal.Decimal.parse(s) catch {
+        std.Malformed { .. } => decimal.Decimal.ZERO,
+        std.Overflow { .. } => decimal.Decimal.ZERO,
+    }
+    Val.Money(d)
+}
+
+@derive(Copy)
+pub struct SeededScenario {
+    pub live_pl: u64,
+    pub scheduled_r2: u64,
+    pub draft_r3: u64,
+    pub hotfix_rev: u64,
+    pub after_revoke_approvals: u64,
+}
+
+/// Seeds the Offer Table + Fiber Product scenario into whichever `Storage` layer is active.
+pub fn seed_offer_table_scenario() -> SeededScenario needs { Storage } fails { KernelError } {
+    set_policy("offer:table", ApprovalPolicy.strict(2, 0))?
+    set_policy("prod:fiber", ApprovalPolicy.strict(1, 0))?
+
+    // 1. Referenced Product (live + scheduled May promo).
+    let p_prod1: Map<str, Val> = Map.new()
+    p_prod1.insert("name", Val.Text("Swiatlowod 1 Gb/s"))
+    p_prod1.insert("price", dec("99.99"))
+    let rp1 = commit_rev("prod:fiber", "PL", .None, move p_prod1, "pim-sync", 1000, "live product")?
+    approve_rev(rp1, "pm_anna", Role.Reviewer, 1001)?
+    publish_live("prod:fiber", "PL", rp1, Role.Editor)?
+
+    let p_prod2: Map<str, Val> = Map.new()
+    p_prod2.insert("price", dec("79.99"))
+    let rp2 = commit_rev("prod:fiber", "PL", .Some(rp1), move p_prod2, "pim-sync", 1050, "majowka promo")?
+    approve_rev(rp2, "pm_anna", Role.Reviewer, 1051)?
+    schedule_release("majowka-2027", "prod:fiber", "PL", rp2, 2000, .Some(3000), Role.Editor)?
+
+    // 2. Offer Table: Global base -> PL/pl-PL copy.
+    let g_base: Map<str, Val> = Map.new()
+    g_base.insert("headline", Val.Text("Fiber Plans"))
+    g_base.insert("row:pro.product", Val.Ref("prod:fiber"))
+    g_base.insert("row:pro.cta", Val.Text("Order now"))
+    let rg = commit_rev("offer:table", "global", .None, move g_base, "alice", 1000, "global base")?
+    approve_rev(rg, "rev_1", Role.Reviewer, 1001)?
+    approve_rev(rg, "rev_2", Role.Reviewer, 1002)?
+    publish_live("offer:table", "global", rg, Role.Editor)?
+
+    let pl_base: Map<str, Val> = Map.new()
+    pl_base.insert("headline", Val.Text("Oferta Swiatlowodowa"))
+    pl_base.insert("row:pro.cta", Val.Text("Zamow teraz"))
+    let r_pl = commit_rev("offer:table", "PL/pl-PL", .None, move pl_base, "bob", 1010, "pl copy")?
+    approve_rev(r_pl, "rev_1", Role.Reviewer, 1011)?
+    approve_rev(r_pl, "rev_2", Role.Reviewer, 1012)?
+    publish_live("offer:table", "PL/pl-PL", r_pl, Role.Editor)?
+
+    // 3. Scheduled May campaign (R2) with revocation + re-approval, plus Draft branched off approved R2 (R3).
+    let r2_patch: Map<str, Val> = Map.new()
+    r2_patch.insert("row:pro.cta", Val.Text("Zgarnij Majowke!"))
+    let r2 = commit_rev("offer:table", "PL/pl-PL", .Some(r_pl), move r2_patch, "bob", 1100, "may campaign")?
+    approve_rev(r2, "rev_1", Role.Reviewer, 1101)?
+    approve_rev(r2, "rev_2", Role.Reviewer, 1102)?
+    revoke_rev(r2, "rev_2", Role.Reviewer, 1103, "verify legal footer")?
+    let after_revoke = active_approvals(r2)?
+    approve_rev(r2, "rev_2", Role.Reviewer, 1104)?
+    schedule_release("majowka-2027", "offer:table", "PL/pl-PL", r2, 2000, .Some(3000), Role.Editor)?
+
+    let r3_patch: Map<str, Val> = Map.new()
+    r3_patch.insert("row:pro.badge", Val.Text("HIT LATA (Draft)"))
+    let r3 = commit_rev("offer:table", "PL/pl-PL", .Some(r2), move r3_patch, "carol", 1120, "summer draft on R2")?
+    set_ref("draft/carol", "offer:table", "PL/pl-PL", r3)?
+
+    // 4. Hotfix lands directly on Live (`headline`) without breaking R2 (`row:pro.cta`).
+    let hf_patch: Map<str, Val> = Map.new()
+    hf_patch.insert("headline", Val.Text("Oferta Swiatlowodowa 2027"))
+    let r_hf = commit_rev("offer:table", "PL/pl-PL", .Some(r_pl), move hf_patch, "ops", 1200, "hotfix typo")?
+    publish_hotfix("offer:table", "PL/pl-PL", r_hf, Role.HotfixPublisher)?
+
+    SeededScenario {
+        live_pl: r_pl,
+        scheduled_r2: r2,
+        draft_r3: r3,
+        hotfix_rev: r_hf,
+        after_revoke_approvals: after_revoke,
+    }
+}
+
+priv fn resp_body_str(resp: http.Response) -> str fails { std.Malformed } {
+    match (resp.body) {
+        http.Body.Text(s) => s.clone(),
+        http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of())?,
+        http.Body.Empty => "",
+        http.Body.SizedEmpty(_) => "",
+    }
+}
+
+pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Malformed } {
+    let seeded = seed_offer_table_scenario()?
+
+    let merge_status = match (merge3(seeded.live_pl, seeded.hotfix_rev, seeded.scheduled_r2)?) {
+        MergeOutcome.Clean(_) => "CLEAN (hotfix 'headline' + campaign 'row:pro.cta' merged automatically)",
+        MergeOutcome.Conflict(cs) => "CONFLICT (${cs.len()} fields)",
+    }
+
+    let out = "=== Blood CMS Core PoC (Storage Effect + HTTP API) ===\n\n"
+    out.push("R2 approvals after revoke: ${seeded.after_revoke_approvals}/2 (publish blocked until re-approved)\n")
+    out.push("Hotfix vs Scheduled R2 3-way merge: ${merge_status}\n\n")
+
+    // 1. Live HTTP GET with normalized `refs` & CDN `Cache-Tag`.
+    let r_live = http.call(
+        http.Method.Get,
+        "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500",
+    )
+    out.push("--- 1) GET /v1/entities/offer:table (LIVE, status=${r_live.status}) ---\n")
+    out.push("Cache-Control: ${r_live.header("Cache-Control") ?? ""}\n")
+    out.push("Cache-Tag:     ${r_live.header("Cache-Tag") ?? ""}\n")
+    out.push("${resp_body_str(r_live)?}\n\n")
+
+    // 2. Viewer future preview denied by RBAC.
+    let r_denied = http.call(
+        http.Method.Get,
+        "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&now=1500&as_of=2500",
+    )
+    out.push("--- 2) GET future preview as Viewer (status=${r_denied.status}) ---\n")
+    out.push("${resp_body_str(r_denied)?}\n\n")
+
+    // 3. Editor future preview + overlay `draft/carol` (propagating as_of=2500 into `refs`).
+    let r_future = http.call(
+        http.Method.Get,
+        "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500&as_of=2500&overlay=draft/carol",
+        "X-Role: Editor\r\n",
+        "",
+    )
+    out.push("--- 3) GET future preview (as_of=2500 + overlay=draft/carol, status=${r_future.status}) ---\n")
+    out.push("Cache-Control: ${r_future.header("Cache-Control") ?? ""}\n")
+    out.push("Cache-Tag:     ${r_future.header("Cache-Tag") ?? ""}\n")
+    out.push("${resp_body_str(r_future)?}\n\n")
+
+    // 4. POST /v1/mget DataLoader batch fetch.
+    let mget_body = std.json.encode(MgetRequestDto {
+        ids: ["prod:fiber", "offer:table"],
+        scope: ["global", "PL", "PL/pl-PL"],
+        now: .Some(1500),
+        as_of: .Some(2500),
+        overlays: .None,
+        pins: .None,
+    })
+    let r_mget = http.call(
+        http.Method.Post,
+        "/v1/mget",
+        "Content-Type: application/json\r\nX-Role: Editor\r\n",
+        mget_body,
+    )
+    out.push("--- 4) POST /v1/mget DataLoader batch (as_of=2500, status=${r_mget.status}) ---\n")
+    out.push("Cache-Tag: ${r_mget.header("Cache-Tag") ?? ""}\n")
+    out.push("${resp_body_str(r_mget)?}\n\n")
+
+    // 5. Schema-as-Code + 3 generic collection modes (Versioned, MutableFast, AppendOnly).
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "stock",
+        id_prefix: "stock:",
+        mode: CollectionMode.MutableFast,
+        strict_fields: true,
+        fields: [FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false }],
+    })
+    reg.register(CollectionSchema {
+        name: "audit_log",
+        id_prefix: "log:",
+        mode: CollectionMode.AppendOnly,
+        strict_fields: true,
+        fields: [FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false }],
+    })
+    reg.register(CollectionSchema {
+        name: "legal",
+        id_prefix: "legal:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        fields: [FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: true, allow_tombstone: false }],
+    })
+
+    let leg_p: Map<str, Val> = Map.new()
+    leg_p.insert("body", Val.Text("Terms v1"))
+    let leg_rev = schema_commit_rev(
+        reg,
+        "legal:terms",
+        "PL",
+        .None,
+        move leg_p,
+        "legal",
+        1500,
+        "v1",
+        CommitCheckOptions { is_base_scope: true, verify_refs_exist: false, ref_scope: "PL" },
+    )?
+    publish_live_cas("legal:terms", "PL", .None, leg_rev, Role.Editor)?
+
+    let st_p: Map<str, Val> = Map.new()
+    st_p.insert("available", Val.Int(42))
+    schema_put_fast(reg, "stock:fiber", "PL", move st_p)?
+    let st_val = match (get_fast("stock:fiber", "PL")?) {
+        .Some(m) => match (m.lookup("available")) { .Some(v) => Val.format(v), .None => "none" },
+        .None => "none",
+    }
+
+    let ev_p: Map<str, Val> = Map.new()
+    ev_p.insert("granted", Val.Bool(true))
+    let _ = schema_append_ledger(reg, "log:u1", "u1", 1501, .Some(leg_rev), move ev_p)?
+    let log_count = list_ledger("log:u1")?.len()
+    let last_seq = match (latest_ledger_entry("log:u1")?) { .Some(e) => e.seq, .None => 0 }
+
+    out.push("--- 5) Schema-as-Code & 3 Collection Modes ---\n")
+    out.push("Versioned (CAS live):  legal:terms -> rev=#${leg_rev}\n")
+    out.push("MutableFast (O(1)):    stock:fiber available=${st_val}\n")
+    out.push("AppendOnly (ledger):   log:u1 entries=${log_count}, latest_seq=${last_seq} (cited rev=#${leg_rev})\n")
+
+    out
+}
+
+priv fn run_kv_bench(db_dir: str) -> str needs { std.sys.Fs } fails { KernelError } {
+    provide { Storage.Kv(db_dir) } {
+        let total: u64 = 10_000
+        let chunk: u64 = 1_000
+        let t0 = std.perf.now_ns()
+        let allocs0 = std.perf.heap_allocs()
+
+        let ingested: u64 = 0
+        for c in 0..(total / chunk) {
+            let batch: Vec<Revision> = Vec.with_capacity(chunk)
+            for j in 0..chunk {
+                let idx = c * chunk + j
+                let p: Map<str, Val> = Map.new()
+                p.insert("sku", Val.Text("SKU-${idx}"))
+                p.insert("price", Val.Int(100 + idx.to_i64()))
+                p.insert("active", Val.Bool(true))
+                batch.push(Revision {
+                    id: 0,
+                    entity_id: "prod:${idx}",
+                    scope_key: "PL",
+                    parent: .None,
+                    patch: move p,
+                    author: "impex",
+                    created_at: 1000,
+                    note: "batch",
+                })
+            }
+            let ids = ingest_live_batch(move batch)?
+            ingested += ids.len()
+        }
+        let t1 = std.perf.now_ns()
+        let allocs1 = std.perf.heap_allocs()
+
+        let ctx = ReadContext.live(1500, ["PL"])
+        let t2 = std.perf.now_ns()
+        let read_ok: u64 = 0
+        for i in 0..1000 {
+            let res = resolve_entity("prod:${i * 10}", ctx)?
+            if !res.fields.is_empty() {
+                read_ok += 1
+            }
+        }
+        let t3 = std.perf.now_ns()
+
+        // Compare 200-row Offer Table on-the-fly vs materialized allocs.
+        seed_big_offer_table(200)?
+        let ctx_big = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
+        let a_otf_0 = std.perf.heap_allocs()
+        let g_otf = resolve_graph("offer:big", [], ctx_big)?
+        let j_otf = std.json.encode(GraphResponse.to_dto(g_otf))
+        let a_otf_1 = std.perf.heap_allocs()
+
+        // Warm materialized snapshot in Storage.Kv, then measure hit allocs.
+        let _ = resolve_graph_json("offer:big", [], ctx_big)?
+        let a_mat_0 = std.perf.heap_allocs()
+        let r_mat = resolve_graph_json("offer:big", [], ctx_big)?
+        let a_mat_1 = std.perf.heap_allocs()
+
+        let ingest_ms = (t1 - t0) / 1_000_000
+        let ingest_us = (t1 - t0) / 1_000
+        let reads_us = (t3 - t2) / 1_000
+        let ops_per_s = if ingest_us > 0 { (ingested * 1_000_000) / ingest_us } else { 0 }
+
+        let out = "=== Storage.Kv (LSM+WAL on disk) Benchmark ===\n"
+        out.push("Batch ingest: ${ingested} revs (10x1000 WriteBatch) in ${ingest_ms} ms (~${ops_per_s} rev/s, allocs=${allocs1 - allocs0})\n")
+        out.push("Cold point reads: ${read_ok} entities in ${reads_us} us (${reads_us / 1000} us/read)\n")
+        out.push("200-row Offer Table on-the-fly:   json=${j_otf.len()} B, heap_allocs=${a_otf_1 - a_otf_0}\n")
+        out.push("200-row Offer Table materialized: json=${r_mat.json_body.len()} B, heap_allocs=${a_mat_1 - a_mat_0} (hit=${r_mat.hit_materialized})\n")
+        out
+    }
+}
+
+pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "serve" {
+            let port: u16 = if args.len() > 1 {
+                (std.num.parse_u64(args[1]) catch {
+                    std.Malformed { .. } => 8080,
+                    std.Overflow { .. } => 8080,
+                }).to_u16()
+            } else {
+                8080
+            }
+            let db_dir = if args.len() > 2 { args[2].clone() } else { "./cms_data" }
+            provide { Storage.Kv(db_dir), CmsApi } {
+                if get_ref("live", "offer:table", "global")?.is_none() {
+                    let _ = seed_offer_table_scenario()?
+                }
+                std.sys.Stdio.eprintln("Serving Blood CMS PoC on http://127.0.0.1:${port} (kv=${db_dir})")
+                http.serve(port)?
+            }
+        } else if args.len() > 0 && args[0] == "bench-kv" {
+            let db_dir = if args.len() > 1 { args[1].clone() } else { "/tmp/cms_bench_kv" }
+            let report = run_kv_bench(db_dir)?
+            std.sys.Stdio.write_out(report)?
+        } else {
+            provide { Storage.Memory, CmsApi } {
+                let report = run_demo()?
+                std.sys.Stdio.write_out(report)?
+            }
+        }
+    }
+}

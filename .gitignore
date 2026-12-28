@@ -1,0 +1,10 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/cms_poc
+/cms_data/

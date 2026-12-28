@@ -1,0 +1,250 @@
+namespace cms_poc
+
+priv const ROUTE_HEALTH: u32 = 1
+priv const ROUTE_GET_ENTITY: u32 = 2
+priv const ROUTE_POST_MGET: u32 = 3
+
+priv fn parse_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() {
+        return out
+    }
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if !item.is_empty() {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+priv fn parse_query_map(raw_bytes: [u8]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let q = std.text.from_utf8_slice(raw_bytes) catch {
+        std.Malformed { .. } => return out,
+    }
+    if q.is_empty() {
+        return out
+    }
+    let pairs = q.split("&")
+    for i in 0..pairs.len() {
+        let pair = pairs[i]
+        let eq_pos = pair.find("=") catch { NotFound { .. } => pair.len() }
+        if eq_pos < pair.len() {
+            let k = pair[0..eq_pos].clone()
+            let v = pair[(eq_pos + 1)..pair.len()].clone()
+            out.insert(move k, move v)
+        } else if !pair.is_empty() {
+            out.insert(pair.clone(), "")
+        }
+    }
+    out
+}
+
+/// Parses `pin=entity_id:rev_id,other:4` (splitting on the LAST `:` so entity IDs like `offer:table:6` work).
+priv fn parse_pins_csv(raw: str) -> Map<str, u64> fails { std.Malformed, std.Overflow } {
+    let out: Map<str, u64> = Map.new()
+    let items = parse_csv(raw)
+    for i in 0..items.len() {
+        let item = items[i]
+        // Find the last ':' in item.
+        let last_colon: Option<u64> = .None
+        for pos in 0..item.len() {
+            if item.byte(pos) == ':' {
+                last_colon = .Some(pos)
+            }
+        }
+        match (last_colon) {
+            .None => fail std.Malformed { at: 0 },
+            .Some(cpos) => {
+                if cpos == 0 || cpos + 1 >= item.len() {
+                    fail std.Malformed { at: cpos }
+                }
+                let ent = item[0..cpos].clone()
+                let rev_s = item[(cpos + 1)..item.len()]
+                let rev_id = std.num.parse_u64(rev_s)?
+                out.insert(move ent, rev_id)
+            },
+        }
+    }
+    out
+}
+
+priv fn cache_control_header(cacheable: bool) -> str {
+    if cacheable {
+        "public, max-age=60, stale-while-revalidate=300"
+    } else {
+        "private, no-store"
+    }
+}
+
+priv fn kernel_error_response(err: KernelError) -> http.Response {
+    match (err) {
+        KernelError.NotFound { what } =>
+            http.Response.json(404, ApiErrorDto { error: "not_found", message: what.clone() }),
+        KernelError.Forbidden { reason } =>
+            http.Response.json(403, ApiErrorDto { error: "forbidden", message: reason.clone() }),
+        KernelError.InsufficientApprovals { rev_id, have, need } =>
+            http.Response.json(409, ApiErrorDto {
+                error: "insufficient_approvals",
+                message: "revision #${rev_id} has ${have}/${need} approvals",
+            }),
+        KernelError.ScopeMismatch { expected, actual } =>
+            http.Response.json(400, ApiErrorDto {
+                error: "scope_mismatch",
+                message: "expected scope '${expected}', got '${actual}'",
+            }),
+        KernelError.EntityMismatch { expected, actual } =>
+            http.Response.json(400, ApiErrorDto {
+                error: "entity_mismatch",
+                message: "expected entity '${expected}', got '${actual}'",
+            }),
+        KernelError.InvalidSchedule { reason } =>
+            http.Response.json(400, ApiErrorDto { error: "invalid_schedule", message: reason.clone() }),
+        KernelError.CasConflict { key, .. } =>
+            http.Response.json(409, ApiErrorDto { error: "cas_conflict", message: "concurrent update on ref '${key}'" }),
+        KernelError.SchemaViolation { collection, field, reason } =>
+            http.Response.json(422, ApiErrorDto { error: "schema_violation", message: "${collection}.${field}: ${reason}" }),
+        KernelError.ModeMismatch { collection, expected, actual } =>
+            http.Response.json(400, ApiErrorDto { error: "mode_mismatch", message: "${collection} expects ${expected}, got ${actual}" }),
+        KernelError.StorageError { detail } =>
+            http.Response.json(500, ApiErrorDto { error: "storage_error", message: detail.clone() }),
+    }
+}
+
+priv fn handle_get_entity(req: http.Request) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+
+    let q = parse_query_map(req.query())
+    let scope_chain: Vec<str> = match (q.lookup("scope")) {
+        .Some(s) => parse_csv(s),
+        .None => ["global"],
+    }
+    let includes: Vec<str> = match (q.lookup("include")) {
+        .Some(s) => parse_csv(s),
+        .None => [],
+    }
+    let overlays: Vec<str> = match (q.lookup("overlay")) {
+        .Some(s) => parse_csv(s),
+        .None => [],
+    }
+
+    let now_ts: u64 = match (q.lookup("now")) {
+        .Some(s) => std.num.parse_u64(s) catch {
+            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'now' timestamp" }),
+            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'now' timestamp overflow" }),
+        },
+        .None => 1500,
+    }
+
+    let as_of_ts: u64 = match (q.lookup("as_of")) {
+        .Some(s) => std.num.parse_u64(s) catch {
+            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'as_of' timestamp" }),
+            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'as_of' timestamp overflow" }),
+        },
+        .None => now_ts,
+    }
+
+    let pins: Map<str, u64> = match (q.lookup("pin")) {
+        .Some(s) => parse_pins_csv(s) catch {
+            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'pin' format (use entity:rev)" }),
+            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'pin' revision overflow" }),
+        },
+        .None => Map.new(),
+    }
+
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+
+    let ctx = ReadContext.live(now_ts, move scope_chain)
+    ctx.as_of = as_of_ts
+    ctx.overlays = move overlays
+    ctx.pins = move pins
+    ctx.actor_role = role
+
+    let res = resolve_graph_json(entity_id, includes.view_of(), ctx) catch {
+        err => return kernel_error_response(err),
+    }
+
+    let cc = cache_control_header(res.cacheable)
+    let x_cache = if res.hit_materialized { "HIT" } else { "MISS" }
+    http.Response.text(200, move res.json_body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_added_header("Cache-Control", cc)
+        .with_added_header("Cache-Tag", res.cache_tags_csv)
+        .with_added_header("X-Materialized-Cache", x_cache)
+}
+
+priv fn handle_post_mget(req: http.Request) -> http.Response needs { Storage } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_body", message: "request body is not valid UTF-8" }),
+    }
+    let payload = std.json.decode<MgetRequestDto>(body_str) catch {
+        std.json.Bad { .. } => return http.Response.json(422, ApiErrorDto { error: "bad_json", message: "invalid MgetRequestDto JSON" }),
+    }
+
+    let now_ts = payload.now ?? 1500
+    let as_of_ts = payload.as_of ?? now_ts
+    let scope_chain: Vec<str> = if payload.scope.is_empty() { ["global"] } else { payload.scope.clone() }
+    let overlays = payload.overlays ?? []
+    let pins: Map<str, u64> = Map.new()
+    if payload.pins is .Some(ps) {
+        for i in 0..ps.len() {
+            if ps.get_view(i) is .Some(p) {
+                pins.insert(p.entity_id.clone(), p.rev_id)
+            }
+        }
+    }
+
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+
+    let ctx = ReadContext {
+        now: now_ts,
+        as_of: as_of_ts,
+        scope_chain,
+        overlays,
+        pins,
+        actor_role: role,
+    }
+
+    let res = resolve_mget(payload.ids.view_of(), ctx) catch {
+        err => return kernel_error_response(err),
+    }
+
+    let tags_header = std.text.join(res.cache_tags, ",")
+    let cc = cache_control_header(res.cacheable)
+    let dto = MgetResponse.to_dto(res)
+    http.Response.json(200, dto)
+        .with_added_header("Cache-Control", cc)
+        .with_added_header("Cache-Tag", tags_header)
+}
+
+/// Composable `http.App` layer exposing:
+/// - `GET  /health`
+/// - `GET  /v1/entities/{id}?scope=...&include=...&as_of=...&overlay=...&pin=...`
+/// - `POST /v1/mget` (DataLoader batch fetch)
+pub layer CmsApi: http.App needs { Storage } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
+        b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
+        b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match (req.route_id()) {
+            ROUTE_HEALTH => http.Response.json(200, HealthDto { status: "ok" }),
+            ROUTE_GET_ENTITY => handle_get_entity(req),
+            ROUTE_POST_MGET => handle_post_mget(req),
+            _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
+        }
+    }
+}

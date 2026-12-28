@@ -1,0 +1,672 @@
+namespace cms_poc
+
+priv fn ref_key(ref_name: str, entity_id: str, scope_key: str) -> str {
+    "${ref_name}|${entity_id}|${scope_key}"
+}
+
+pub fn set_policy(entity_id: str, policy: ApprovalPolicy) needs { Storage } fails { KernelError } {
+    Storage.set_policy(entity_id, policy)?
+}
+
+pub fn policy_for(entity_id: str) -> ApprovalPolicy needs { Storage } fails { KernelError } {
+    match (Storage.get_policy(entity_id)?) {
+        .Some(p) => p,
+        .None => ApprovalPolicy.open(),
+    }
+}
+
+priv fn verify_rev_target(
+    rev_id: u64,
+    entity_id: str,
+    scope_key: str,
+) needs { Storage } fails { KernelError } {
+    match (Storage.get_revision(rev_id)?) {
+        .None => fail KernelError.NotFound { what: "revision ${rev_id}" },
+        .Some(rev) => {
+            if rev.entity_id != entity_id {
+                fail KernelError.EntityMismatch {
+                    expected: entity_id.clone(),
+                    actual: rev.entity_id.clone(),
+                }
+            }
+            if rev.scope_key != scope_key {
+                fail KernelError.ScopeMismatch {
+                    expected: scope_key.clone(),
+                    actual: rev.scope_key.clone(),
+                }
+            }
+        },
+    }
+}
+
+/// Creates a new immutable revision. Does not mutate any parent or move `live`.
+pub fn commit_rev(
+    entity_id: str,
+    scope_key: str,
+    parent: Option<u64>,
+    move patch: Map<str, Val>,
+    author: str,
+    created_at: u64,
+    note: str,
+) -> u64 needs { Storage } fails { KernelError } {
+    if parent is .Some(pid) {
+        verify_rev_target(pid, entity_id, scope_key)?
+    }
+    let rev = Revision {
+        id: 0,
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        parent,
+        patch,
+        author: author.clone(),
+        created_at,
+        note: note.clone(),
+    }
+    Storage.alloc_and_put_revision(move rev)?
+}
+
+/// High-throughput atomic batch commit + live publish via `Storage.put_batch` (`kv.WriteBatch`).
+pub fn ingest_live_batch(move revs: Vec<Revision>) -> Vec<u64> needs { Storage } fails { KernelError } {
+    let ref_updates: Vec<BatchRefUpdate> = Vec.with_capacity(revs.len())
+    for i in 0..revs.len() {
+        if revs.get_view(i) is .Some(r) {
+            ref_updates.push(BatchRefUpdate {
+                ref_key: ref_key("live", r.entity_id, r.scope_key),
+                rev_index: i,
+            })
+        }
+    }
+    Storage.put_batch(move revs, ref_updates.view_of())?
+}
+
+/// Moves a named ref (e.g. "draft/alice", "release/q2") to point at `rev_id`.
+pub fn set_ref(
+    ref_name: str,
+    entity_id: str,
+    scope_key: str,
+    rev_id: u64,
+) needs { Storage } fails { KernelError } {
+    verify_rev_target(rev_id, entity_id, scope_key)?
+    let key = ref_key(ref_name, entity_id, scope_key)
+    Storage.set_ref(key, rev_id)?
+}
+
+pub fn get_ref(ref_name: str, entity_id: str, scope_key: str) -> Option<u64> needs { Storage } fails { KernelError } {
+    let key = ref_key(ref_name, entity_id, scope_key)
+    Storage.get_ref(key)?
+}
+
+/// Appends an approval attestation bound strictly to `rev_id`.
+pub fn approve_rev(
+    rev_id: u64,
+    actor: str,
+    role: Role,
+    at: u64,
+) needs { Storage } fails { KernelError } {
+    if !Role.can_approve(role) {
+        fail KernelError.Forbidden { reason: "role cannot approve" }
+    }
+    if Storage.get_revision(rev_id)?.is_none() {
+        fail KernelError.NotFound { what: "revision ${rev_id}" }
+    }
+    Storage.append_attestation(Attestation {
+        rev_id,
+        actor: actor.clone(),
+        at,
+        kind: AttestationKind.Approve,
+    })?
+}
+
+/// Appends a revocation attestation for `rev_id`, immediately invalidating that actor's approval.
+pub fn revoke_rev(
+    rev_id: u64,
+    actor: str,
+    role: Role,
+    at: u64,
+    reason: str,
+) needs { Storage } fails { KernelError } {
+    if !Role.can_approve(role) {
+        fail KernelError.Forbidden { reason: "role cannot revoke approval" }
+    }
+    if Storage.get_revision(rev_id)?.is_none() {
+        fail KernelError.NotFound { what: "revision ${rev_id}" }
+    }
+    Storage.append_attestation(Attestation {
+        rev_id,
+        actor: actor.clone(),
+        at,
+        kind: AttestationKind.Revoke { reason: reason.clone() },
+    })?
+}
+
+/// Counts distinct actors whose latest attestation for `rev_id` is `Approve`.
+pub fn active_approvals(rev_id: u64) -> u64 needs { Storage } fails { KernelError } {
+    let atts = Storage.list_attestations(rev_id)?
+    let latest: Map<str, bool> = Map.new()
+    for i in 0..atts.len() {
+        if atts.get_view(i) is .Some(a) {
+            let is_approved = match (a.kind) {
+                AttestationKind.Approve => true,
+                AttestationKind.Revoke { .. } => false,
+            }
+            latest.insert(a.actor.clone(), is_approved)
+        }
+    }
+    let count: u64 = 0
+    let keys = latest.keys_view()
+    for i in 0..keys.len() {
+        if latest.lookup(keys[i]) ?? false {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Publishes `rev_id` to `live`, enforcing RBAC and the entity's approval policy.
+pub fn publish_live(
+    entity_id: str,
+    scope_key: str,
+    rev_id: u64,
+    role: Role,
+) needs { Storage } fails { KernelError } {
+    if !Role.can_publish(role) {
+        fail KernelError.Forbidden { reason: "role cannot publish" }
+    }
+    verify_rev_target(rev_id, entity_id, scope_key)?
+    let pol = policy_for(entity_id)?
+    let have = active_approvals(rev_id)?
+    if have < pol.required_approvals {
+        fail KernelError.InsufficientApprovals {
+            rev_id,
+            have,
+            need: pol.required_approvals,
+        }
+    }
+    let key = ref_key("live", entity_id, scope_key)
+    Storage.set_ref(key, rev_id)?
+    Storage.invalidate_entity_snapshots(entity_id)?
+}
+
+/// Optimistic-concurrency publish to `live` using Compare-And-Swap (`Storage.cas_ref`).
+/// Rejects stale publishes with `KernelError.CasConflict` if another release or hotfix moved `live`.
+pub fn publish_live_cas(
+    entity_id: str,
+    scope_key: str,
+    expected_live: Option<u64>,
+    rev_id: u64,
+    role: Role,
+) needs { Storage } fails { KernelError } {
+    if !Role.can_publish(role) {
+        fail KernelError.Forbidden { reason: "role cannot publish" }
+    }
+    verify_rev_target(rev_id, entity_id, scope_key)?
+    let pol = policy_for(entity_id)?
+    let have = active_approvals(rev_id)?
+    if have < pol.required_approvals {
+        fail KernelError.InsufficientApprovals {
+            rev_id,
+            have,
+            need: pol.required_approvals,
+        }
+    }
+    let key = ref_key("live", entity_id, scope_key)
+    Storage.cas_ref(key, expected_live, rev_id)?
+    Storage.invalidate_entity_snapshots(entity_id)?
+}
+
+/// Fast-track hotfix publish to `live` using the entity's hotfix policy & RBAC.
+pub fn publish_hotfix(
+    entity_id: str,
+    scope_key: str,
+    rev_id: u64,
+    role: Role,
+) needs { Storage } fails { KernelError } {
+    if !Role.can_hotfix(role) {
+        fail KernelError.Forbidden { reason: "role cannot publish hotfix" }
+    }
+    verify_rev_target(rev_id, entity_id, scope_key)?
+    let pol = policy_for(entity_id)?
+    if !pol.allow_hotfix {
+        fail KernelError.Forbidden { reason: "hotfix disabled by policy" }
+    }
+    let have = active_approvals(rev_id)?
+    if have < pol.hotfix_approvals {
+        fail KernelError.InsufficientApprovals {
+            rev_id,
+            have,
+            need: pol.hotfix_approvals,
+        }
+    }
+    let key = ref_key("live", entity_id, scope_key)
+    Storage.set_ref(key, rev_id)?
+    Storage.invalidate_entity_snapshots(entity_id)?
+}
+
+/// Schedules a future release pointer move (subject to approval policy).
+pub fn schedule_release(
+    release_id: str,
+    entity_id: str,
+    scope_key: str,
+    rev_id: u64,
+    effective_from: u64,
+    effective_until: Option<u64>,
+    role: Role,
+) needs { Storage } fails { KernelError } {
+    if !Role.can_publish(role) {
+        fail KernelError.Forbidden { reason: "role cannot schedule release" }
+    }
+    if effective_until is .Some(until_ts) {
+        if until_ts <= effective_from {
+            fail KernelError.InvalidSchedule { reason: "effective_until must be after effective_from" }
+        }
+    }
+    verify_rev_target(rev_id, entity_id, scope_key)?
+    let pol = policy_for(entity_id)?
+    let have = active_approvals(rev_id)?
+    if have < pol.required_approvals {
+        fail KernelError.InsufficientApprovals {
+            rev_id,
+            have,
+            need: pol.required_approvals,
+        }
+    }
+    Storage.add_scheduled(ScheduledRef {
+        release_id: release_id.clone(),
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        rev_id,
+        effective_from,
+        effective_until,
+    })?
+}
+
+/// Materializes the cumulative field map of a single revision by walking its `parent` chain.
+pub fn materialize_lineage(rev_id: u64) -> Map<str, Val> needs { Storage } fails { KernelError } {
+    let revs: Vec<Revision> = []
+    loop (cur: Option<u64> = .Some(rev_id)) {
+        match (cur) {
+            .None => break,
+            .Some(id) => {
+                match (Storage.get_revision(id)?) {
+                    .None => fail KernelError.NotFound { what: "revision ${id}" },
+                    .Some(r) => {
+                        let next_parent = r.parent
+                        revs.push(move r)
+                        continue(next_parent)
+                    },
+                }
+            },
+        }
+    }
+    let out: Map<str, Val> = Map.new()
+    let n = revs.len()
+    for idx in 0..n {
+        if revs.get_view(n - 1 - idx) is .Some(r) {
+            let ks = r.patch.keys_view()
+            for j in 0..ks.len() {
+                let field = ks[j]
+                if r.patch.lookup(field) is .Some(val) {
+                    out.insert(field.clone(), move val)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Field/row-level 3-way merge (`base` vs `live_rev` vs `target_rev`).
+pub fn merge3(
+    base_rev: u64,
+    live_rev: u64,
+    target_rev: u64,
+) -> MergeOutcome needs { Storage } fails { KernelError } {
+    let base_map = materialize_lineage(base_rev)?
+    let live_map = materialize_lineage(live_rev)?
+    let target_map = materialize_lineage(target_rev)?
+
+    let all_keys: Set<str> = Set.new()
+    let bks = base_map.keys_view()
+    for i in 0..bks.len() { let _ = all_keys.insert(bks[i].clone()) }
+    let lks = live_map.keys_view()
+    for i in 0..lks.len() { let _ = all_keys.insert(lks[i].clone()) }
+    let tks = target_map.keys_view()
+    for i in 0..tks.len() { let _ = all_keys.insert(tks[i].clone()) }
+
+    let merged: Map<str, Val> = Map.new()
+    let conflicts: Vec<FieldConflict> = []
+
+    let ks = all_keys.items_view()
+    for i in 0..ks.len() {
+        let field = ks[i]
+        let bv = base_map.lookup(field)
+        let lv = live_map.lookup(field)
+        let tv = target_map.lookup(field)
+
+        let live_changed = lv != bv
+        let target_changed = tv != bv
+
+        if !live_changed && !target_changed {
+            if bv is .Some(v) { merged.insert(field.clone(), move v) }
+        } else if live_changed && !target_changed {
+            if lv is .Some(v) { merged.insert(field.clone(), move v) }
+        } else if !live_changed && target_changed {
+            if tv is .Some(v) { merged.insert(field.clone(), move v) }
+        } else {
+            if lv == tv {
+                if lv is .Some(v) { merged.insert(field.clone(), move v) }
+            } else {
+                conflicts.push(FieldConflict {
+                    field: field.clone(),
+                    base: move bv,
+                    live: move lv,
+                    target: move tv,
+                })
+            }
+        }
+    }
+
+    if conflicts.is_empty() {
+        MergeOutcome.Clean(move merged)
+    } else {
+        MergeOutcome.Conflict(move conflicts)
+    }
+}
+
+priv fn apply_rev_to_resolved(
+    rev_id: u64,
+    scope_key: str,
+    source_label: str,
+    mut fields: Map<str, Val>,
+    mut origins: Map<str, FieldOrigin>,
+    mut active_revs: Vec<u64>,
+) needs { Storage } fails { KernelError } {
+    let mat = materialize_lineage(rev_id)?
+    active_revs.push(rev_id)
+    let ks = mat.keys_view()
+    for i in 0..ks.len() {
+        let field = ks[i]
+        if mat.lookup(field) is .Some(val) {
+            if val == Val.Tombstone {
+                let _ = fields.remove(field)
+                let _ = origins.remove(field)
+            } else {
+                fields.insert(field.clone(), move val)
+                origins.insert(
+                    field.clone(),
+                    FieldOrigin {
+                        scope_key: scope_key.clone(),
+                        source_label: source_label.clone(),
+                        rev_id,
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// Resolves an entity under an explicit `ReadContext`:
+/// - Enforces RBAC for future time-travel / overlay / pin previews
+/// - Composes dimensions in `scope_chain` order (e.g. global -> PL -> PL/pl-PL)
+/// - Applies active `ScheduledRef`s with `effective_from <= ctx.as_of` in chronological order
+/// - Applies requested `overlays` (e.g. unreleased releases/drafts)
+/// - Applies exact entity `pins` (preview any single element at any revision)
+pub fn resolve_entity(
+    entity_id: str,
+    ctx: ReadContext,
+) -> ResolvedEntity needs { Storage } fails { KernelError } {
+    let pol = policy_for(entity_id)?
+    if ReadContext.is_preview(ctx) && pol.require_preview_role && !Role.can_preview(ctx.actor_role) {
+        fail KernelError.Forbidden { reason: "preview requires elevated role" }
+    }
+
+    let fields: Map<str, Val> = Map.new()
+    let origins: Map<str, FieldOrigin> = Map.new()
+    let active_revs: Vec<u64> = []
+
+    for s_idx in 0..ctx.scope_chain.len() {
+        let scope_key = ctx.scope_chain[s_idx]
+
+        if get_ref("live", entity_id, scope_key)? is .Some(live_id) {
+            apply_rev_to_resolved(
+                live_id,
+                scope_key,
+                "live",
+                mut fields,
+                mut origins,
+                mut active_revs,
+            )?
+        }
+
+        let scheds = Storage.list_scheduled(entity_id, scope_key)?
+        let due_indices: Vec<u64> = []
+        for i in 0..scheds.len() {
+            if scheds.get_view(i) is .Some(sc) {
+                if sc.effective_from <= ctx.as_of {
+                    let expired = match (sc.effective_until) {
+                        .Some(until_ts) => ctx.as_of >= until_ts,
+                        .None => false,
+                    }
+                    if !expired {
+                        due_indices.push(i)
+                    }
+                }
+            }
+        }
+        due_indices.sort_by { a, b =>
+            let ta = match (scheds.get_view(a)) { .Some(x) => x.effective_from, .None => 0 }
+            let tb = match (scheds.get_view(b)) { .Some(x) => x.effective_from, .None => 0 }
+            if ta < tb {
+                Ordering.Less
+            } else if ta > tb {
+                Ordering.Greater
+            } else if a < b {
+                Ordering.Less
+            } else if a > b {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+        for i in 0..due_indices.len() {
+            let idx = due_indices[i]
+            if scheds.get_view(idx) is .Some(sc) {
+                apply_rev_to_resolved(
+                    sc.rev_id,
+                    scope_key,
+                    "scheduled:${sc.release_id}",
+                    mut fields,
+                    mut origins,
+                    mut active_revs,
+                )?
+            }
+        }
+
+        for o_idx in 0..ctx.overlays.len() {
+            let ov = ctx.overlays[o_idx]
+            if get_ref(ov, entity_id, scope_key)? is .Some(ov_rev) {
+                apply_rev_to_resolved(
+                    ov_rev,
+                    scope_key,
+                    "overlay:${ov}",
+                    mut fields,
+                    mut origins,
+                    mut active_revs,
+                )?
+            }
+        }
+    }
+
+    if ctx.pins.lookup(entity_id) is .Some(pinned_rev) {
+        match (Storage.get_revision(pinned_rev)?) {
+            .None => fail KernelError.NotFound { what: "pinned revision ${pinned_rev}" },
+            .Some(r) => {
+                if r.entity_id != entity_id {
+                    fail KernelError.EntityMismatch {
+                        expected: entity_id.clone(),
+                        actual: r.entity_id.clone(),
+                    }
+                }
+                apply_rev_to_resolved(
+                    pinned_rev,
+                    r.scope_key,
+                    "pin:rev#${pinned_rev}",
+                    mut fields,
+                    mut origins,
+                    mut active_revs,
+                )?
+            },
+        }
+    }
+
+    ResolvedEntity {
+        entity_id: entity_id.clone(),
+        fields,
+        origins,
+        active_revs,
+    }
+}
+
+/// Resolves a root entity plus an explicit list of ref-holding fields into a deduplicated
+/// normalized `refs` map + CDN `cache_tags`, propagating `ctx` (including `as_of` & `overlays`)
+/// to every referenced entity (DataLoader-style batching without `depth` bloat).
+pub fn resolve_graph(
+    root_id: str,
+    include_fields: [str],
+    ctx: ReadContext,
+) -> GraphResponse needs { Storage } fails { KernelError } {
+    let root = resolve_entity(root_id, ctx)?
+    if root.active_revs.is_empty() {
+        fail KernelError.NotFound { what: "entity '${root_id}'" }
+    }
+    let refs_map: Map<str, ResolvedEntity> = Map.new()
+    let seen: Set<str> = Set.new()
+    let tags: Vec<str> = ["entity:${root_id}"]
+    let _ = seen.insert(root_id.clone())
+
+    for i in 0..include_fields.len() {
+        let field_name = include_fields[i]
+        if root.fields.lookup(field_name) is .Some(val) {
+            if val is Val.Ref(target_id) {
+                if !seen.contains(target_id) {
+                    let _ = seen.insert(target_id.clone())
+                    let resolved_ref = resolve_entity(target_id, ctx)?
+                    tags.push("entity:${target_id}")
+                    refs_map.insert(target_id.clone(), move resolved_ref)
+                }
+            }
+        }
+    }
+
+    GraphResponse {
+        data: move root,
+        refs: move refs_map,
+        cache_tags: move tags,
+        cacheable: !ReadContext.is_preview(ctx),
+    }
+}
+
+/// Batch DataLoader resolution (`POST /v1/mget`): deduplicates requested IDs and resolves all
+/// entities under one shared `ReadContext`, returning found entities, missing IDs, and `cache_tags`.
+pub fn resolve_mget(
+    ids: [str],
+    ctx: ReadContext,
+) -> MgetResponse needs { Storage } fails { KernelError } {
+    let entities: Vec<ResolvedEntity> = []
+    let missing: Vec<str> = []
+    let tags: Vec<str> = []
+    let seen: Set<str> = Set.new()
+
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if !seen.contains(id) {
+            let _ = seen.insert(id.clone())
+            let ent = resolve_entity(id, ctx)?
+            if ent.active_revs.is_empty() {
+                missing.push(id.clone())
+            } else {
+                tags.push("entity:${id}")
+                entities.push(move ent)
+            }
+        }
+    }
+
+    MgetResponse {
+        entities: move entities,
+        missing: move missing,
+        cache_tags: move tags,
+        cacheable: !ReadContext.is_preview(ctx),
+    }
+}
+
+/// Result of `resolve_graph_json`: pre-serialized JSON payload + CDN tags + cacheability flag.
+pub struct GraphJsonResult {
+    pub json_body: str,
+    pub cache_tags_csv: str,
+    pub cacheable: bool,
+    pub hit_materialized: bool,
+}
+
+priv fn build_snap_key(root_id: str, scope_chain: [str], include_fields: [str]) -> str {
+    let sc_vec: Vec<str> = []
+    for i in 0..scope_chain.len() { sc_vec.push(scope_chain[i].clone()) }
+    let inc_vec: Vec<str> = []
+    for i in 0..include_fields.len() { inc_vec.push(include_fields[i].clone()) }
+    "${root_id}|s=${std.text.join(sc_vec, ",")}|i=${std.text.join(inc_vec, ",")}"
+}
+
+/// CQRS-lite hot read path:
+/// - For non-preview `Live` requests, serves a pre-composed, pre-encoded `LiveSnapshot`
+///   with O(1) lookup and automatic reverse-dependency invalidation on publish/hotfix.
+/// - For preview (`as_of != now`, `overlays`, `pins`), bypasses the materialized projection
+///   and resolves dynamically with full RBAC enforcement.
+pub fn resolve_graph_json(
+    root_id: str,
+    include_fields: [str],
+    ctx: ReadContext,
+) -> GraphJsonResult needs { Storage } fails { KernelError } {
+    let is_live_fast = !ReadContext.is_preview(ctx)
+    let snap_key = if is_live_fast {
+        build_snap_key(root_id, ctx.scope_chain.view_of(), include_fields)
+    } else {
+        ""
+    }
+
+    if is_live_fast {
+        if Storage.get_live_snapshot(snap_key)? is .Some(snap) {
+            return GraphJsonResult {
+                json_body: snap.json_body,
+                cache_tags_csv: snap.cache_tags_csv,
+                cacheable: true,
+                hit_materialized: true,
+            }
+        }
+    }
+
+    let graph = resolve_graph(root_id, include_fields, ctx)?
+    let tags_csv = std.text.join(graph.cache_tags, ",")
+    let dep_entities: Vec<str> = [root_id.clone()]
+    let ref_keys = graph.refs.keys_view()
+    for i in 0..ref_keys.len() {
+        dep_entities.push(ref_keys[i].clone())
+    }
+    let cacheable = graph.cacheable
+    let json_body = std.json.encode(GraphResponse.to_dto(graph))
+
+    if is_live_fast {
+        Storage.put_live_snapshot(
+            snap_key,
+            dep_entities.view_of(),
+            LiveSnapshot {
+                json_body: json_body.clone(),
+                cache_tags_csv: tags_csv.clone(),
+            },
+        )?
+    }
+
+    GraphJsonResult {
+        json_body,
+        cache_tags_csv: tags_csv,
+        cacheable,
+        hit_materialized: false,
+    }
+}

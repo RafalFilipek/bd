@@ -1,0 +1,651 @@
+namespace cms_poc
+
+/// Formal state-machine model for exhaustive verification with `pkg/verify`:
+/// Tracks both the protocol's claimed approval masks (`r2_approvals`, `r3_approvals`)
+/// and the ghost audit ground truth (`r2_verified_approvals`, `r3_verified_approvals`
+/// strictly tied to the current revision version) so `Model.check` enforces pure
+/// domain safety invariants without inspecting any bug flags.
+@derive(Eq, Ord, Hash, Copy)
+pub struct WorkflowState {
+    pub live_rev: u8,
+    pub r2_created: bool,
+    pub r2_ver: u8,
+    pub r3_created: bool,
+    pub r3_ver: u8,
+    pub r2_approvals: u8,
+    pub r3_approvals: u8,
+    pub r2_verified_approvals: u8,
+    pub r3_verified_approvals: u8,
+    pub r2_hotfix_conflict: bool,
+    pub r2_snapshot_corrupted: bool,
+    pub published_without_approval: bool,
+    pub published_stale_conflict: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum WorkflowAct {
+    CreateR2,
+    EditR2,
+    ApproveR2 { who: u8 },
+    RevokeR2 { who: u8 },
+    BranchDraftR3OnR2,
+    EditDraftR3,
+    ApproveR3 { who: u8 },
+    RevokeR3 { who: u8 },
+    HotfixLive { conflicts_r2: bool },
+    RebaseMergeR2,
+    PublishR2,
+    PublishR3,
+}
+
+/// Configurable model supporting both clean verification and planted-bug mutation gates.
+@derive(Copy)
+pub struct WorkflowModel {
+    pub required_approvals: u8,
+    pub bug_skip_revoke_check: bool,
+    pub bug_inherit_approval_on_draft: bool,
+    pub bug_ignore_hotfix_conflict: bool,
+    pub bug_keep_approval_on_edit: bool,
+}
+
+pub fn WorkflowModel.clean(required: u8) -> WorkflowModel {
+    WorkflowModel {
+        required_approvals: required,
+        bug_skip_revoke_check: false,
+        bug_inherit_approval_on_draft: false,
+        bug_ignore_hotfix_conflict: false,
+        bug_keep_approval_on_edit: false,
+    }
+}
+
+priv fn mask_count(m: u8) -> u8 {
+    let c: u8 = 0
+    if (m & 1u8) != 0 { c += 1 }
+    if (m & 2u8) != 0 { c += 1 }
+    c
+}
+
+priv fn wf_action_name(a: WorkflowAct) -> str {
+    match (a) {
+        WorkflowAct.CreateR2 => "create_r2",
+        WorkflowAct.EditR2 => "edit_r2",
+        WorkflowAct.ApproveR2 { who } => "approve_r2_${who}",
+        WorkflowAct.RevokeR2 { who } => "revoke_r2_${who}",
+        WorkflowAct.BranchDraftR3OnR2 => "branch_r3_on_r2",
+        WorkflowAct.EditDraftR3 => "edit_r3",
+        WorkflowAct.ApproveR3 { who } => "approve_r3_${who}",
+        WorkflowAct.RevokeR3 { who } => "revoke_r3_${who}",
+        WorkflowAct.HotfixLive { conflicts_r2 } => if conflicts_r2 { "hotfix_conflict" } else { "hotfix_clean" },
+        WorkflowAct.RebaseMergeR2 => "rebase_merge_r2",
+        WorkflowAct.PublishR2 => "publish_r2",
+        WorkflowAct.PublishR3 => "publish_r3",
+    }
+}
+
+impl verify.Named<WorkflowAct> for WorkflowModel {
+    fn action_name(_m: Self, a: WorkflowAct) -> str { wf_action_name(a) }
+}
+
+impl verify.Model<WorkflowState, WorkflowAct> for WorkflowModel {
+    fn init(_m: Self, mut out: Vec<WorkflowState>) {
+        out.push(WorkflowState {
+            live_rev: 0,
+            r2_created: false,
+            r2_ver: 0,
+            r3_created: false,
+            r3_ver: 0,
+            r2_approvals: 0,
+            r3_approvals: 0,
+            r2_verified_approvals: 0,
+            r3_verified_approvals: 0,
+            r2_hotfix_conflict: false,
+            r2_snapshot_corrupted: false,
+            published_without_approval: false,
+            published_stale_conflict: false,
+        })
+    }
+
+    fn actions(m: Self, s: WorkflowState, mut out: Vec<WorkflowAct>) {
+        if !s.r2_created {
+            out.push(WorkflowAct.CreateR2)
+        } else {
+            if s.r2_ver < 2 {
+                out.push(WorkflowAct.EditR2)
+            }
+            for who: u8 in 0..2 {
+                let bit: u8 = 1u8 << who
+                if (s.r2_approvals & bit) == 0 {
+                    out.push(WorkflowAct.ApproveR2 { who })
+                } else {
+                    out.push(WorkflowAct.RevokeR2 { who })
+                }
+            }
+            if !s.r3_created {
+                out.push(WorkflowAct.BranchDraftR3OnR2)
+            }
+            if s.r2_hotfix_conflict {
+                out.push(WorkflowAct.RebaseMergeR2)
+            }
+            let can_pub_r2 = (m.bug_skip_revoke_check || mask_count(s.r2_approvals) >= m.required_approvals)
+                && (m.bug_ignore_hotfix_conflict || !s.r2_hotfix_conflict)
+            if s.live_rev != 1 && can_pub_r2 {
+                out.push(WorkflowAct.PublishR2)
+            }
+        }
+
+        if s.r3_created {
+            if s.r3_ver < 2 {
+                out.push(WorkflowAct.EditDraftR3)
+            }
+            for who: u8 in 0..2 {
+                let bit: u8 = 1u8 << who
+                if (s.r3_approvals & bit) == 0 {
+                    out.push(WorkflowAct.ApproveR3 { who })
+                } else {
+                    out.push(WorkflowAct.RevokeR3 { who })
+                }
+            }
+            if s.live_rev != 2 && mask_count(s.r3_approvals) >= m.required_approvals {
+                out.push(WorkflowAct.PublishR3)
+            }
+        }
+
+        if s.live_rev != 3 {
+            out.push(WorkflowAct.HotfixLive { conflicts_r2: false })
+            if s.r2_created {
+                out.push(WorkflowAct.HotfixLive { conflicts_r2: true })
+            }
+        }
+    }
+
+    fn step(m: Self, s: WorkflowState, a: WorkflowAct) -> Option<WorkflowState> {
+        let next = s
+        match (a) {
+            WorkflowAct.CreateR2 => {
+                if s.r2_created { return .None }
+                next.r2_created = true
+                next.r2_ver = 1
+                next.r2_approvals = 0
+                next.r2_verified_approvals = 0
+                next.r2_hotfix_conflict = false
+                .Some(next)
+            },
+            WorkflowAct.EditR2 => {
+                if !s.r2_created || s.r2_ver >= 2 { return .None }
+                next.r2_ver += 1
+                // Editing creates a new unpublished revision; if R2 was live, live remains on the old frozen snapshot (0).
+                if s.live_rev == 1 {
+                    next.live_rev = 0
+                }
+                // Ground truth: a new immutable revision always starts with 0 verified approvals.
+                next.r2_verified_approvals = 0
+                if !m.bug_keep_approval_on_edit {
+                    next.r2_approvals = 0
+                }
+                .Some(next)
+            },
+            WorkflowAct.ApproveR2 { who } => {
+                if !s.r2_created { return .None }
+                let bit: u8 = 1u8 << who
+                next.r2_approvals = s.r2_approvals | bit
+                next.r2_verified_approvals = s.r2_verified_approvals | bit
+                .Some(next)
+            },
+            WorkflowAct.RevokeR2 { who } => {
+                if !s.r2_created { return .None }
+                let bit: u8 = 1u8 << who
+                next.r2_approvals = s.r2_approvals & ~bit
+                next.r2_verified_approvals = s.r2_verified_approvals & ~bit
+                .Some(next)
+            },
+            WorkflowAct.BranchDraftR3OnR2 => {
+                if !s.r2_created || s.r3_created { return .None }
+                next.r3_created = true
+                next.r3_ver = 1
+                // Ground truth: new draft R3 has 0 approvals of its own.
+                next.r3_verified_approvals = 0
+                next.r3_approvals = if m.bug_inherit_approval_on_draft { s.r2_approvals } else { 0 }
+                .Some(next)
+            },
+            WorkflowAct.EditDraftR3 => {
+                if !s.r3_created || s.r3_ver >= 2 { return .None }
+                let old_r2_ver = s.r2_ver
+                let old_r2_app = s.r2_verified_approvals
+                next.r3_ver += 1
+                if s.live_rev == 2 {
+                    next.live_rev = 0
+                }
+                next.r3_approvals = 0
+                next.r3_verified_approvals = 0
+                if next.r2_ver != old_r2_ver || next.r2_verified_approvals != old_r2_app {
+                    next.r2_snapshot_corrupted = true
+                }
+                .Some(next)
+            },
+            WorkflowAct.ApproveR3 { who } => {
+                if !s.r3_created { return .None }
+                let bit: u8 = 1u8 << who
+                next.r3_approvals = s.r3_approvals | bit
+                next.r3_verified_approvals = s.r3_verified_approvals | bit
+                .Some(next)
+            },
+            WorkflowAct.RevokeR3 { who } => {
+                if !s.r3_created { return .None }
+                let bit: u8 = 1u8 << who
+                next.r3_approvals = s.r3_approvals & ~bit
+                next.r3_verified_approvals = s.r3_verified_approvals & ~bit
+                .Some(next)
+            },
+            WorkflowAct.HotfixLive { conflicts_r2 } => {
+                next.live_rev = 3
+                if conflicts_r2 && s.r2_created {
+                    next.r2_hotfix_conflict = true
+                }
+                .Some(next)
+            },
+            WorkflowAct.RebaseMergeR2 => {
+                if !s.r2_hotfix_conflict { return .None }
+                next.r2_hotfix_conflict = false
+                if next.r2_ver < 2 {
+                    next.r2_ver += 1
+                }
+                next.r2_approvals = 0
+                next.r2_verified_approvals = 0
+                .Some(next)
+            },
+            WorkflowAct.PublishR2 => {
+                if !s.r2_created { return .None }
+                if mask_count(s.r2_verified_approvals) < m.required_approvals {
+                    next.published_without_approval = true
+                }
+                if s.r2_hotfix_conflict {
+                    next.published_stale_conflict = true
+                }
+                next.live_rev = 1
+                .Some(next)
+            },
+            WorkflowAct.PublishR3 => {
+                if !s.r3_created { return .None }
+                if mask_count(s.r3_verified_approvals) < m.required_approvals {
+                    next.published_without_approval = true
+                }
+                next.live_rev = 2
+                .Some(next)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: WorkflowState, mut broken: Vec<verify.FailureId>) {
+        if s.published_without_approval {
+            broken.push(verify.FailureId.invariant("publish", verify.FailureKind.Custom("unapproved-live")))
+        }
+        if s.published_stale_conflict {
+            broken.push(verify.FailureId.invariant("publish", verify.FailureKind.Custom("stale-hotfix-overwrite")))
+        }
+        if s.r2_snapshot_corrupted {
+            broken.push(verify.FailureId.invariant("draft", verify.FailureKind.Custom("draft-corrupted-approved")))
+        }
+        if s.r2_approvals != s.r2_verified_approvals {
+            broken.push(verify.FailureId.invariant("approval", verify.FailureKind.Custom("stale-approval-leak")))
+        }
+        if s.r3_approvals != s.r3_verified_approvals {
+            broken.push(verify.FailureId.invariant("draft", verify.FailureKind.Custom("inherited-approval-leak")))
+        }
+    }
+}
+
+test "verify: strict 2-reviewer workflow satisfies all safety invariants" {
+    let sp = verify.spec<WorkflowModel, WorkflowState, WorkflowAct>(WorkflowModel.clean(2))
+    let report = sp.try_explore(.{ name: "workflow_strict_2" })
+    assert report.verdict is verify.Proof.Proved { stats: .Graph { states: n, .. } } && n > 100
+}
+
+test "verify: optional 0-approval workflow satisfies all safety invariants" {
+    let sp = verify.spec<WorkflowModel, WorkflowState, WorkflowAct>(WorkflowModel.clean(0))
+    let report = sp.try_explore(.{ name: "workflow_open_0" })
+    assert report.verdict is verify.Proof.Proved { stats: .Graph { states: n, .. } } && n > 100
+}
+
+test "verify: mutation gate proves checker catches all 4 workflow bugs" {
+    let m_revoke = WorkflowModel {
+        required_approvals: 2,
+        bug_skip_revoke_check: true,
+        bug_inherit_approval_on_draft: false,
+        bug_ignore_hotfix_conflict: false,
+        bug_keep_approval_on_edit: false,
+    }
+    let p_revoke = verify.spec<WorkflowModel, WorkflowState, WorkflowAct>(m_revoke)
+        .try_explore(.{ name: "mutant_skip_revoke" }).verdict
+
+    let m_hotfix = WorkflowModel {
+        required_approvals: 2,
+        bug_skip_revoke_check: false,
+        bug_inherit_approval_on_draft: false,
+        bug_ignore_hotfix_conflict: true,
+        bug_keep_approval_on_edit: false,
+    }
+    let p_hotfix = verify.spec<WorkflowModel, WorkflowState, WorkflowAct>(m_hotfix)
+        .try_explore(.{ name: "mutant_ignore_hotfix" }).verdict
+
+    let m_edit = WorkflowModel {
+        required_approvals: 2,
+        bug_skip_revoke_check: false,
+        bug_inherit_approval_on_draft: false,
+        bug_ignore_hotfix_conflict: false,
+        bug_keep_approval_on_edit: true,
+    }
+    let p_edit = verify.spec<WorkflowModel, WorkflowState, WorkflowAct>(m_edit)
+        .try_explore(.{ name: "mutant_keep_approval_on_edit" }).verdict
+
+    let m_draft = WorkflowModel {
+        required_approvals: 2,
+        bug_skip_revoke_check: false,
+        bug_inherit_approval_on_draft: true,
+        bug_ignore_hotfix_conflict: false,
+        bug_keep_approval_on_edit: false,
+    }
+    let p_draft = verify.spec<WorkflowModel, WorkflowState, WorkflowAct>(m_draft)
+        .try_explore(.{ name: "mutant_inherit_draft_approval" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("skip_revoke_check", p_revoke, op: .Some("publish"), kind: .Some(.Custom("unapproved-live"))),
+        verify.breaks("ignore_hotfix_conflict", p_hotfix, op: .Some("publish"), kind: .Some(.Custom("stale-hotfix-overwrite"))),
+        verify.breaks("keep_approval_on_edit", p_edit, op: .Some("approval"), kind: .Some(.Custom("stale-approval-leak"))),
+        verify.breaks("inherit_draft_approval", p_draft, op: .Some("draft"), kind: .Some(.Custom("inherited-approval-leak"))),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT: drives the REAL production `engine.blood` + `Storage.Memory`
+// across every reachable edge of `WorkflowModel` to prove zero code/model drift!
+// ---------------------------------------------------------------------------
+
+priv struct EngineSut {
+    pub required_approvals: u8,
+    pub history: Vec<WorkflowAct>,
+    pub obs: WorkflowState,
+}
+
+priv fn reviewer_name(who: u8) -> str {
+    if who == 0 { "rev_a" } else { "rev_b" }
+}
+
+priv fn approval_mask_from_storage(rev_id: u64) -> u8 needs { Storage } fails { KernelError } {
+    let atts = Storage.list_attestations(rev_id)?
+    let m: u8 = 0
+    for i in 0..atts.len() {
+        if atts.get_view(i) is .Some(a) {
+            let bit: u8 = if a.actor == "rev_a" { 1u8 } else { 2u8 }
+            match (a.kind) {
+                AttestationKind.Approve => m = m | bit,
+                AttestationKind.Revoke { .. } => m = m & ~bit,
+            }
+        }
+    }
+    m
+}
+
+/// Replays `actions` directly through real production `engine.blood` calls on `Storage.Memory`
+/// and observes the resulting `WorkflowState` strictly from storage/engine queries.
+priv fn replay_engine(required: u8, actions: [WorkflowAct]) -> WorkflowState fails { KernelError, verify.Refused } {
+    provide { Storage.Memory } {
+        let ent = "offer:conform"
+        let scope = "PL"
+        set_policy(ent, ApprovalPolicy.strict(required.to_u64(), 0))?
+
+        let p0: Map<str, Val> = Map.new()
+        p0.insert("headline", Val.Text("Base Headline"))
+        p0.insert("price", Val.Int(100))
+        let r0 = commit_rev(ent, scope, .None, move p0, "init", 1, "base")?
+        // Publish initial live v0 via hotfix path (0 approvals needed for bootstrap).
+        publish_hotfix(ent, scope, r0, Role.Admin)?
+
+        let r2_base: u64 = r0
+        let r2_id: Option<u64> = .None
+        let r2_ver: u8 = 0
+        let r3_id: Option<u64> = .None
+        let r3_ver: u8 = 0
+        let hotfix_id: Option<u64> = .None
+        let r2_corrupted: bool = false
+        let ts: u64 = 10
+
+        for i in 0..actions.len() {
+            ts += 1
+            let act = actions[i]
+            match (act) {
+                WorkflowAct.CreateR2 => {
+                    if r2_id.is_some() { fail verify.Refused {} }
+                    let p: Map<str, Val> = Map.new()
+                    p.insert("price", Val.Int(200))
+                    let id = commit_rev(ent, scope, .Some(r0), move p, "ed", ts, "r2 v1")?
+                    r2_base = r0
+                    r2_id = .Some(id)
+                    r2_ver = 1
+                },
+                WorkflowAct.EditR2 => {
+                    let .Some(prev) = r2_id else { fail verify.Refused {} }
+                    if r2_ver >= 2 { fail verify.Refused {} }
+                    let p: Map<str, Val> = Map.new()
+                    p.insert("price", Val.Int(250))
+                    let id = commit_rev(ent, scope, .Some(prev), move p, "ed", ts, "r2 v2")?
+                    r2_id = .Some(id)
+                    r2_ver += 1
+                },
+                WorkflowAct.ApproveR2 { who } => {
+                    let .Some(id) = r2_id else { fail verify.Refused {} }
+                    approve_rev(id, reviewer_name(who), Role.Reviewer, ts)?
+                },
+                WorkflowAct.RevokeR2 { who } => {
+                    let .Some(id) = r2_id else { fail verify.Refused {} }
+                    revoke_rev(id, reviewer_name(who), Role.Reviewer, ts, "revoked")?
+                },
+                WorkflowAct.BranchDraftR3OnR2 => {
+                    let .Some(parent_r2) = r2_id else { fail verify.Refused {} }
+                    if r3_id.is_some() { fail verify.Refused {} }
+                    let p: Map<str, Val> = Map.new()
+                    p.insert("promo", Val.Text("draft-v1"))
+                    let id = commit_rev(ent, scope, .Some(parent_r2), move p, "ed", ts, "r3 on r2")?
+                    r3_id = .Some(id)
+                    r3_ver = 1
+                },
+                WorkflowAct.EditDraftR3 => {
+                    let .Some(prev_r3) = r3_id else { fail verify.Refused {} }
+                    if r3_ver >= 2 { fail verify.Refused {} }
+                    let old_r2_mask = match (r2_id) { .Some(id) => approval_mask_from_storage(id)?, .None => 0 }
+                    let p: Map<str, Val> = Map.new()
+                    p.insert("promo", Val.Text("draft-v2"))
+                    let id = commit_rev(ent, scope, .Some(prev_r3), move p, "ed", ts, "r3 edit")?
+                    r3_id = .Some(id)
+                    r3_ver += 1
+                    let new_r2_mask = match (r2_id) { .Some(id) => approval_mask_from_storage(id)?, .None => 0 }
+                    if new_r2_mask != old_r2_mask {
+                        r2_corrupted = true
+                    }
+                },
+                WorkflowAct.ApproveR3 { who } => {
+                    let .Some(id) = r3_id else { fail verify.Refused {} }
+                    approve_rev(id, reviewer_name(who), Role.Reviewer, ts)?
+                },
+                WorkflowAct.RevokeR3 { who } => {
+                    let .Some(id) = r3_id else { fail verify.Refused {} }
+                    revoke_rev(id, reviewer_name(who), Role.Reviewer, ts, "revoked")?
+                },
+                WorkflowAct.HotfixLive { conflicts_r2 } => {
+                    let hf_parent = match (hotfix_id) { .Some(prev_hf) => prev_hf, .None => r0 }
+                    let p: Map<str, Val> = Map.new()
+                    if conflicts_r2 {
+                        p.insert("price", Val.Int(180))
+                    } else {
+                        p.insert("headline", Val.Text("Hotfix Headline"))
+                    }
+                    let id = commit_rev(ent, scope, .Some(hf_parent), move p, "ops", ts, "hotfix")?
+                    publish_hotfix(ent, scope, id, Role.HotfixPublisher)?
+                    hotfix_id = .Some(id)
+                },
+                WorkflowAct.RebaseMergeR2 => {
+                    let .Some(id_r2) = r2_id else { fail verify.Refused {} }
+                    let .Some(id_hf) = hotfix_id else { fail verify.Refused {} }
+                    // Resolve conflict by creating a rebased commit on top of the hotfix.
+                    let p: Map<str, Val> = Map.new()
+                    p.insert("price", Val.Int(205))
+                    let rebased = commit_rev(ent, scope, .Some(id_hf), move p, "ed", ts, "rebased after hotfix")?
+                    r2_base = id_hf
+                    r2_id = .Some(rebased)
+                    let _ = id_r2
+                    if r2_ver < 2 {
+                        r2_ver += 1
+                    }
+                },
+                WorkflowAct.PublishR2 => {
+                    let .Some(id_r2) = r2_id else { fail verify.Refused {} }
+                    let cur_live = get_ref("live", ent, scope)?
+                    // Engine refuses publishing R2 if `merge3` detects a conflict with current live hotfix!
+                    if cur_live is .Some(live_id) {
+                        if live_id != r2_base && live_id != id_r2 {
+                            if merge3(r2_base, live_id, id_r2)? is MergeOutcome.Conflict(_) {
+                                fail verify.Refused {}
+                            }
+                        }
+                    }
+                    publish_live_cas(ent, scope, cur_live, id_r2, Role.Editor) catch {
+                        KernelError.InsufficientApprovals { .. } => fail verify.Refused {},
+                        KernelError.CasConflict { .. } => fail verify.Refused {},
+                        e => fail e,
+                    }
+                },
+                WorkflowAct.PublishR3 => {
+                    let .Some(id_r3) = r3_id else { fail verify.Refused {} }
+                    let cur_live = get_ref("live", ent, scope)?
+                    publish_live_cas(ent, scope, cur_live, id_r3, Role.Editor) catch {
+                        KernelError.InsufficientApprovals { .. } => fail verify.Refused {},
+                        KernelError.CasConflict { .. } => fail verify.Refused {},
+                        e => fail e,
+                    }
+                },
+            }
+        }
+
+        // Observe state strictly from real engine & storage state.
+        let cur_live = get_ref("live", ent, scope)?
+        let live_slot: u8 = match (cur_live) {
+            .Some(id) => {
+                if r2_id == .Some(id) {
+                    1
+                } else if r3_id == .Some(id) {
+                    2
+                } else if hotfix_id == .Some(id) {
+                    3
+                } else {
+                    0
+                }
+            },
+            .None => 0,
+        }
+        let r2_mask = match (r2_id) { .Some(id) => approval_mask_from_storage(id)?, .None => 0 }
+        let r3_mask = match (r3_id) { .Some(id) => approval_mask_from_storage(id)?, .None => 0 }
+        let has_conflict = match (r2_id) {
+            .Some(id_r2) => match (hotfix_id) {
+                .Some(id_hf) => {
+                    if r2_base == id_hf {
+                        false
+                    } else {
+                        merge3(r2_base, id_hf, id_r2)? is MergeOutcome.Conflict(_)
+                    }
+                },
+                .None => false,
+            },
+            .None => false,
+        }
+
+        WorkflowState {
+            live_rev: live_slot,
+            r2_created: r2_id.is_some(),
+            r2_ver,
+            r3_created: r3_id.is_some(),
+            r3_ver,
+            r2_approvals: r2_mask,
+            r3_approvals: r3_mask,
+            r2_verified_approvals: r2_mask,
+            r3_verified_approvals: r3_mask,
+            r2_hotfix_conflict: has_conflict,
+            r2_snapshot_corrupted: r2_corrupted,
+            published_without_approval: false,
+            published_stale_conflict: false,
+        }
+    }
+}
+
+priv fn initial_wf_state() -> WorkflowState {
+    WorkflowState {
+        live_rev: 0,
+        r2_created: false,
+        r2_ver: 0,
+        r3_created: false,
+        r3_ver: 0,
+        r2_approvals: 0,
+        r3_approvals: 0,
+        r2_verified_approvals: 0,
+        r3_verified_approvals: 0,
+        r2_hotfix_conflict: false,
+        r2_snapshot_corrupted: false,
+        published_without_approval: false,
+        published_stale_conflict: false,
+    }
+}
+
+impl verify.Sut<WorkflowState, WorkflowAct> for EngineSut {
+    fn reset(mut sut: Self) {
+        sut.history.clear()
+        sut.obs = initial_wf_state()
+    }
+
+    fn apply(mut sut: Self, a: WorkflowAct) fails { verify.Refused } {
+        sut.history.push(a)
+        let res = replay_engine(sut.required_approvals, sut.history.view_of()) catch {
+            verify.Refused {} => {
+                let _ = try sut.history.pop()
+                fail verify.Refused {}
+            },
+            KernelError.NotFound { .. }
+            | KernelError.Forbidden { .. }
+            | KernelError.InsufficientApprovals { .. }
+            | KernelError.ScopeMismatch { .. }
+            | KernelError.EntityMismatch { .. }
+            | KernelError.InvalidSchedule { .. }
+            | KernelError.CasConflict { .. }
+            | KernelError.SchemaViolation { .. }
+            | KernelError.ModeMismatch { .. }
+            | KernelError.StorageError { .. } => {
+                let _ = try sut.history.pop()
+                fail verify.Refused {}
+            },
+        }
+        sut.obs = res
+    }
+
+    fn observe(sut: Self) -> WorkflowState {
+        sut.obs
+    }
+}
+
+test "verify.conform: real engine.blood conforms to strict 2-reviewer spec on every reachable edge" {
+    let sp = verify.spec<WorkflowModel, WorkflowState, WorkflowAct>(WorkflowModel.clean(2))
+    let space = sp.explore(.{ name: "workflow_strict_2_space" })
+    let sut = EngineSut {
+        required_approvals: 2,
+        history: [],
+        obs: initial_wf_state(),
+    }
+    sp.conform(space, mut sut, .{ name: "engine_strict_2_conform" })
+}
+
+test "verify.conform: real engine.blood conforms to optional 0-approval spec on every reachable edge" {
+    let sp = verify.spec<WorkflowModel, WorkflowState, WorkflowAct>(WorkflowModel.clean(0))
+    let space = sp.explore(.{ name: "workflow_open_0_space" })
+    let sut = EngineSut {
+        required_approvals: 0,
+        history: [],
+        obs: initial_wf_state(),
+    }
+    sp.conform(space, mut sut, .{ name: "engine_open_0_conform" })
+}

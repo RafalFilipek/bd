@@ -1,0 +1,125 @@
+namespace cms_poc
+
+priv fn seed_big_offer_table(rows: u64) needs { Storage } fails { KernelError } {
+    let g_patch: Map<str, Val> = Map.new()
+    g_patch.insert("headline", Val.Text("Enterprise Offer Table"))
+    for i in 0..rows {
+        g_patch.insert("row:${i}.name", Val.Text("Plan #${i}"))
+        g_patch.insert("row:${i}.price", Val.Int(100 + i.to_i64()))
+        g_patch.insert("row:${i}.cta", Val.Text("Select"))
+    }
+    let rg = commit_rev("offer:big", "global", .None, move g_patch, "seed", 1, "global")?
+    publish_live("offer:big", "global", rg, Role.Editor)?
+
+    let pl_patch: Map<str, Val> = Map.new()
+    for i in 0..(rows / 2) {
+        pl_patch.insert("row:${i}.price", Val.Int(400 + i.to_i64() * 4))
+    }
+    let rpl = commit_rev("offer:big", "PL", .None, move pl_patch, "seed", 2, "pl")?
+    publish_live("offer:big", "PL", rpl, Role.Editor)?
+
+    let lang_patch: Map<str, Val> = Map.new()
+    lang_patch.insert("headline", Val.Text("Tabela Ofertowa 200 Wierszy"))
+    let rlang = commit_rev("offer:big", "PL/pl-PL", .None, move lang_patch, "seed", 3, "pl-PL")?
+    publish_live("offer:big", "PL/pl-PL", rlang, Role.Editor)?
+}
+
+/// Benchmark 1: On-the-fly layered resolution + JSON encode for a 200-row Offer Table (3 scopes).
+pub fn bench_offer_200_rows_on_the_fly(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    provide { Storage.Memory } {
+        if (try seed_big_offer_table(200)) is .Ok(()) {
+            let ctx = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
+            while b.step() {
+                if (try resolve_graph("offer:big", [], ctx)) is .Ok(g) {
+                    let json = std.json.encode(GraphResponse.to_dto(g))
+                    acc = acc.wrapping_add(json.len())
+                }
+            }
+        }
+    }
+    acc
+}
+
+/// Benchmark 2: Materialized Live Read (CQRS-lite hit) for the exact same 200-row Offer Table.
+pub fn bench_offer_200_rows_materialized(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    provide { Storage.Memory } {
+        if (try seed_big_offer_table(200)) is .Ok(()) {
+            let ctx = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
+            if (try resolve_graph_json("offer:big", [], ctx)) is .Ok(_) {
+                while b.step() {
+                    if (try resolve_graph_json("offer:big", [], ctx)) is .Ok(res) {
+                        acc = acc.wrapping_add(res.json_body.len())
+                    }
+                }
+            }
+        }
+    }
+    acc
+}
+
+/// Benchmark 3: DataLoader batch `resolve_mget` of 100 entities in one call.
+pub fn bench_mget_100_entities(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    provide { Storage.Memory } {
+        let revs: Vec<Revision> = []
+        let ids: Vec<str> = []
+        for i in 0..100 {
+            let p: Map<str, Val> = Map.new()
+            p.insert("sku", Val.Text("SKU-${i}"))
+            p.insert("price", Val.Int(50 + i.to_i64()))
+            let eid = "prod:${i}"
+            ids.push(eid.clone())
+            revs.push(Revision {
+                id: 0,
+                entity_id: move eid,
+                scope_key: "PL",
+                parent: .None,
+                patch: move p,
+                author: "seed",
+                created_at: 1,
+                note: "init",
+            })
+        }
+        if (try ingest_live_batch(move revs)) is .Ok(_) {
+            let ctx = ReadContext.live(1500, ["PL"])
+            while b.step() {
+                if (try resolve_mget(ids.view_of(), ctx)) is .Ok(m) {
+                    acc = acc.wrapping_add(m.entities.len())
+                }
+            }
+        }
+    }
+    acc
+}
+
+/// Benchmark 4: 3-way field/row merge on a 200-row Offer Table (hotfix vs release).
+pub fn bench_merge3_200_rows(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    provide { Storage.Memory } {
+        let base_p: Map<str, Val> = Map.new()
+        for i in 0..200 {
+            base_p.insert("row:${i}.price", Val.Int(100 + i.to_i64()))
+        }
+        if (try commit_rev("offer:m3", "PL", .None, move base_p, "a", 1, "base")) is .Ok(r_base) {
+            let hf_p: Map<str, Val> = Map.new()
+            hf_p.insert("row:0.price", Val.Int(99))
+            hf_p.insert("headline", Val.Text("Hotfix"))
+            let rel_p: Map<str, Val> = Map.new()
+            for i in 100..150 {
+                rel_p.insert("row:${i}.price", Val.Int(200 + i.to_i64()))
+            }
+            if (try commit_rev("offer:m3", "PL", .Some(r_base), move hf_p, "ops", 2, "hf")) is .Ok(r_hf) {
+                if (try commit_rev("offer:m3", "PL", .Some(r_base), move rel_p, "ed", 3, "rel")) is .Ok(r_rel) {
+                    while b.step() {
+                        if (try merge3(r_base, r_hf, r_rel)) is .Ok(MergeOutcome.Clean(m)) {
+                            acc = acc.wrapping_add(m.len())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    acc
+}

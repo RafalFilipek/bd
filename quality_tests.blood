@@ -1,0 +1,245 @@
+namespace cms_poc
+
+priv fn draw_val(mut t: std.Tape) -> Val {
+    let tag = t.pick(5)
+    if tag == 0 {
+        Val.Text("t_${t.pick(6)}")
+    } else if tag == 1 {
+        Val.Int(t.int_span(-10, 10))
+    } else if tag == 2 {
+        let cents = t.pick(500)
+        let d = decimal.Decimal.parse("${cents}.99") catch {
+            std.Malformed { .. } => decimal.Decimal.ZERO,
+            std.Overflow { .. } => decimal.Decimal.ZERO,
+        }
+        Val.Money(d)
+    } else if tag == 3 {
+        Val.Ref("prod:${t.pick(4)}")
+    } else {
+        Val.Tombstone
+    }
+}
+
+priv fn draw_patch(mut t: std.Tape, prefix: str, max_keys: u64) -> Map<str, Val> {
+    let p: Map<str, Val> = Map.new()
+    let count = t.pick(max_keys + 1)
+    for _ in 0..count {
+        let k = "${prefix}${t.pick(max_keys)}"
+        p.insert(move k, draw_val(mut t))
+    }
+    p
+}
+
+priv fn conflict_fields(cs: [FieldConflict]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in 0..cs.len() {
+        let _ = out.insert(cs[i].field.clone())
+    }
+    out
+}
+
+priv fn map_eq(a: Map<str, Val>, b: Map<str, Val>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ks = a.keys_view()
+    for i in 0..ks.len() {
+        if a.lookup(ks[i]) != b.lookup(ks[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_merge3_laws_inner(mut t: std.Tape) -> bool fails { KernelError } {
+    let base_p = draw_patch(mut t, "f", 5)
+    let a_p = draw_patch(mut t, "f", 5)
+    let b_p = draw_patch(mut t, "f", 5)
+    let disj_a = draw_patch(mut t, "row_a:", 4)
+    let disj_b = draw_patch(mut t, "row_b:", 4)
+
+    provide { Storage.Memory } {
+        let r_base = commit_rev("pbt:ent", "PL", .None, move base_p, "pbt", 1, "base")?
+        let r_a = commit_rev("pbt:ent", "PL", .Some(r_base), move a_p, "pbt", 2, "a")?
+        let r_b = commit_rev("pbt:ent", "PL", .Some(r_base), move b_p, "pbt", 3, "b")?
+        let mat_a = materialize_lineage(r_a)?
+
+        // Law 1: Identity — merging with unchanged base always cleanly returns the other branch.
+        match (merge3(r_base, r_base, r_a)?) {
+            MergeOutcome.Clean(m) => { if !map_eq(m, mat_a) { return false } },
+            MergeOutcome.Conflict(_) => return false,
+        }
+        match (merge3(r_base, r_a, r_base)?) {
+            MergeOutcome.Clean(m) => { if !map_eq(m, mat_a) { return false } },
+            MergeOutcome.Conflict(_) => return false,
+        }
+
+        // Law 2: Convergence — identical changes on both branches never conflict.
+        match (merge3(r_base, r_a, r_a)?) {
+            MergeOutcome.Clean(m) => { if !map_eq(m, mat_a) { return false } },
+            MergeOutcome.Conflict(_) => return false,
+        }
+
+        // Law 3: Symmetry — merge3(base, A, B) and merge3(base, B, A) agree on clean vs conflict fields.
+        let ab = merge3(r_base, r_a, r_b)?
+        let ba = merge3(r_base, r_b, r_a)?
+        match (ab) {
+            MergeOutcome.Clean(mab) => match (ba) {
+                MergeOutcome.Clean(mba) => { if !map_eq(mab, mba) { return false } },
+                MergeOutcome.Conflict(_) => return false,
+            },
+            MergeOutcome.Conflict(cab) => match (ba) {
+                MergeOutcome.Clean(_) => return false,
+                MergeOutcome.Conflict(cba) => {
+                    let s1 = conflict_fields(cab.view_of())
+                    let s2 = conflict_fields(cba.view_of())
+                    if s1.len() != s2.len() { return false }
+                    let items = s1.items_view()
+                    for i in 0..items.len() {
+                        if !s2.contains(items[i]) { return false }
+                    }
+                },
+            },
+        }
+
+        // Law 4: Disjoint row edits (Offer Table row_a:* vs row_b:*) ALWAYS merge cleanly.
+        let r_da = commit_rev("pbt:ent", "PL", .Some(r_base), move disj_a, "pbt", 4, "da")?
+        let r_db = commit_rev("pbt:ent", "PL", .Some(r_base), move disj_b, "pbt", 5, "db")?
+        match (merge3(r_base, r_da, r_db)?) {
+            MergeOutcome.Clean(_) => true,
+            MergeOutcome.Conflict(_) => false,
+        }
+    }
+}
+
+priv fn check_merge3_laws(mut t: std.Tape) -> bool {
+    match (try check_merge3_laws_inner(mut t)) {
+        .Ok(ok) => ok,
+        .Err(_) => false,
+    }
+}
+
+test "PBT: merge3 satisfies identity, convergence, symmetry, and disjoint-row laws (200 trials)" {
+    verify.property(.{ name: "merge3_algebra", seed: 20261227, trials: 200 }) { mut t =>
+        check_merge3_laws(mut t)
+    }
+}
+
+test "CAS optimistic locking blocks stale publish after concurrent hotfix" {
+    provide { Storage.Memory } {
+        let p0: Map<str, Val> = Map.new()
+        p0.insert("title", Val.Text("v0"))
+        let r0 = commit_rev("offer:cas", "PL", .None, move p0, "a", 1, "init")?
+        publish_live_cas("offer:cas", "PL", .None, r0, Role.Editor)?
+
+        let p_rel: Map<str, Val> = Map.new()
+        p_rel.insert("price", Val.Int(200))
+        let r_rel = commit_rev("offer:cas", "PL", .Some(r0), move p_rel, "a", 2, "rel")?
+
+        // Hotfix lands concurrently, advancing live from r0 -> r_hf.
+        let p_hf: Map<str, Val> = Map.new()
+        p_hf.insert("title", Val.Text("v0 hotfix"))
+        let r_hf = commit_rev("offer:cas", "PL", .Some(r0), move p_hf, "ops", 3, "hf")?
+        publish_hotfix("offer:cas", "PL", r_hf, Role.HotfixPublisher)?
+
+        // Stale publish expecting r0 MUST fail with CasConflict!
+        let stale = try publish_live_cas("offer:cas", "PL", .Some(r0), r_rel, Role.Editor)
+        assert stale is .Err(KernelError.CasConflict { expected: .Some(_), actual: .Some(_), .. })
+
+        // Re-publishing with observed live pointer r_hf succeeds cleanly.
+        publish_live_cas("offer:cas", "PL", .Some(r_hf), r_rel, Role.Editor)?
+        assert get_ref("live", "offer:cas", "PL")? == .Some(r_rel)
+    }
+}
+
+test "Storage.Kv atomic ingest_live_batch survives cold reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cms_batch_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let db_dir = std.path.join(tmp.path(), "db")
+
+        provide { Storage.Kv(db_dir) } {
+            let batch: Vec<Revision> = []
+            for i in 0..50 {
+                let p: Map<str, Val> = Map.new()
+                p.insert("sku", Val.Text("SKU-${i}"))
+                p.insert("stock", Val.Int(i.to_i64() * 10))
+                batch.push(Revision {
+                    id: 0,
+                    entity_id: "prod:${i}",
+                    scope_key: "PL",
+                    parent: .None,
+                    patch: move p,
+                    author: "batch",
+                    created_at: 1000,
+                    note: "bulk",
+                })
+            }
+            let ids = ingest_live_batch(move batch)?
+            assert ids.len() == 50
+        }
+
+        provide { Storage.Kv(db_dir) } {
+            let ctx = ReadContext.live(1500, ["PL"])
+            let r0 = resolve_entity("prod:0", ctx)?
+            let r49 = resolve_entity("prod:49", ctx)?
+            assert r0.fields.lookup("sku") == .Some(Val.Text("SKU-0"))
+            assert r49.fields.lookup("stock") == .Some(Val.Int(490))
+        }
+    }
+}
+
+test "Chaos SimFs: randomized disk faults + power-loss crashes preserve every acknowledged live revision" {
+    // Run 8 independent deterministic chaos seeds with EIO/ENOSPC injection + power-loss crashes.
+    for seed_idx in 0..8 {
+        let seed: u64 = 9001 + seed_idx
+        provide { std.sim.SimDisk(), std.sys.SimFs } {
+            let db_dir = "/chaos_db_${seed_idx}"
+            let acked_live_rev: Option<u64> = .None
+            let acked_title: str = ""
+
+            // Phase 1: commit + publish valid baseline cleanly.
+            provide { Storage.Kv(db_dir) } {
+                let p0: Map<str, Val> = Map.new()
+                p0.insert("title", Val.Text("baseline-${seed}"))
+                let r0 = commit_rev("doc:chaos", "global", .None, move p0, "alice", 10, "base")?
+                publish_live_cas("doc:chaos", "global", .None, r0, Role.Editor)?
+                acked_live_rev = .Some(r0)
+                acked_title = "baseline-${seed}"
+
+                // Phase 2: inject faults mid-stream (tight space or early EIO) and attempt updates.
+                let fault = if (seed_idx % 2) == 0 {
+                    std.sim.SimFsFaults { eio_at: 0, space: 1 }
+                } else {
+                    std.sim.SimFsFaults { eio_at: 12 + seed_idx, space: 0 }
+                }
+                std.sim.Disk.faults(fault)
+
+                for step in 0..4 {
+                    let p: Map<str, Val> = Map.new()
+                    let next_title = "v${step + 1}-${seed}"
+                    p.insert("title", Val.Text(next_title.clone()))
+                    let c_res = try commit_rev("doc:chaos", "global", acked_live_rev, move p, "alice", 20 + step, "step")
+                    if c_res is .Ok(new_id) {
+                        let pub_res = try publish_live_cas("doc:chaos", "global", acked_live_rev, new_id, Role.Editor)
+                        if pub_res is .Ok(()) {
+                            acked_live_rev = .Some(new_id)
+                            acked_title = move next_title
+                        }
+                    }
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            }
+
+            // Phase 3: sudden power-loss crash on the simulated disk!
+            std.sim.Disk.crash(seed)
+
+            // Phase 4: reopen KV store and prove the last acknowledged live state survived intact!
+            provide { Storage.Kv(db_dir) } {
+                assert get_ref("live", "doc:chaos", "global")? == acked_live_rev
+                let res = resolve_entity("doc:chaos", ReadContext.live(500, ["global"]))?
+                assert res.fields.lookup("title") == .Some(Val.Text(acked_title.clone()))
+            }
+        }
+    }
+}

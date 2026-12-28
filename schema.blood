@@ -1,0 +1,381 @@
+namespace cms_poc
+
+/// Three generic storage/lifecycle modes available to any collection defined in Schema-as-Code.
+/// Domain concepts (CMS pages, PIM products, live stock, CRM events, GDPR consents) are modeled
+/// purely through schema declarations — never hardcoded into the kernel.
+@derive(Eq, Copy)
+pub enum CollectionMode {
+    Versioned,
+    MutableFast,
+    AppendOnly,
+}
+
+pub fn CollectionMode.label(m: CollectionMode) -> str {
+    match (m) {
+        CollectionMode.Versioned => "Versioned",
+        CollectionMode.MutableFast => "MutableFast",
+        CollectionMode.AppendOnly => "AppendOnly",
+    }
+}
+
+/// Typed field constraints validated before any write reaches `Storage`.
+@derive(Eq)
+pub enum FieldType {
+    Text { min_len: u64, max_len: u64 },
+    Int { min: i64, max: i64 },
+    Money { allow_negative: bool },
+    Bool,
+    Ref { target_collection: str },
+}
+
+/// Declarative field specification.
+/// Supports both exact keys (`"headline"`) and single-wildcard component row patterns
+/// (`"row:*.price"`, `"row:*.product"`) for large keyed components like Offer Tables.
+pub struct FieldSpec {
+    pub pattern: str,
+    pub field_type: FieldType,
+    pub required: bool,
+    pub allow_tombstone: bool,
+}
+
+/// Declarative collection definition in Schema-as-Code.
+pub struct CollectionSchema {
+    pub name: str,
+    pub id_prefix: str,
+    pub mode: CollectionMode,
+    pub fields: Vec<FieldSpec>,
+    pub strict_fields: bool,
+}
+
+/// Registry holding all declared collections.
+pub struct SchemaRegistry {
+    pub collections: Vec<CollectionSchema>,
+}
+
+pub fn SchemaRegistry.new() -> SchemaRegistry {
+    SchemaRegistry { collections: [] }
+}
+
+pub fn SchemaRegistry.register(mut reg: SchemaRegistry, move col: CollectionSchema) {
+    reg.collections.push(move col)
+}
+
+pub fn SchemaRegistry.find_by_name(reg: SchemaRegistry, name: str) -> Option<CollectionSchema> {
+    for i in 0..reg.collections.len() {
+        if reg.collections.get_view(i) is .Some(c) {
+            if c.name == name {
+                return .Some(c.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+pub fn SchemaRegistry.resolve_collection(reg: SchemaRegistry, entity_id: str) -> CollectionSchema fails { KernelError } {
+    for i in 0..reg.collections.len() {
+        if reg.collections.get_view(i) is .Some(c) {
+            if entity_id.starts_with(c.id_prefix) {
+                return c.to_owned()
+            }
+        }
+    }
+    fail KernelError.SchemaViolation {
+        collection: "<unknown>",
+        field: "entity_id",
+        reason: "no collection schema matches entity '${entity_id}'",
+    }
+}
+
+/// Matches either an exact field name (`"title"`) or a single `*` wildcard pattern (`"row:*.price"`).
+priv fn pattern_matches(pattern: str, field: str) -> bool {
+    let star_pos = pattern.find("*") catch { NotFound { .. } => return pattern == field }
+    let prefix = pattern[0..star_pos]
+    let suffix = pattern[(star_pos + 1)..pattern.len()]
+    if field.len() <= prefix.len() + suffix.len() {
+        return false
+    }
+    field.starts_with(prefix) && field.ends_with(suffix)
+}
+
+priv fn find_field_spec(col: CollectionSchema, field: str) -> Option<FieldSpec> {
+    for i in 0..col.fields.len() {
+        if col.fields.get_view(i) is .Some(fs) {
+            if pattern_matches(fs.pattern, field) {
+                return .Some(fs.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn validate_val(
+    reg: SchemaRegistry,
+    col_name: str,
+    field: str,
+    spec: FieldSpec,
+    val: Val,
+    verify_refs_exist: bool,
+    ref_scope: str,
+) needs { Storage } fails { KernelError } {
+    if val == Val.Tombstone {
+        if !spec.allow_tombstone {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "tombstone deletion is forbidden on this field",
+            }
+        }
+        return
+    }
+
+    match (spec.field_type) {
+        FieldType.Text { min_len, max_len } => match (val) {
+            Val.Text(s) => {
+                if s.len() < min_len || s.len() > max_len {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "text length ${s.len()} outside [${min_len}, ${max_len}]",
+                    }
+                }
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "expected Text value",
+            },
+        },
+        FieldType.Int { min, max } => match (val) {
+            Val.Int(n) => {
+                if n < min || n > max {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "int ${n} outside [${min}, ${max}]",
+                    }
+                }
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "expected Int value",
+            },
+        },
+        FieldType.Money { allow_negative } => match (val) {
+            Val.Money(d) => {
+                if !allow_negative && d < decimal.Decimal.ZERO {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "negative Money value ${d.to_str()} not allowed",
+                    }
+                }
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "expected Money (Decimal) value",
+            },
+        },
+        FieldType.Bool => match (val) {
+            Val.Bool(_) => (),
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "expected Bool value",
+            },
+        },
+        FieldType.Ref { target_collection } => match (val) {
+            Val.Ref(target_id) => {
+                let target_col = match (reg.find_by_name(target_collection)) {
+                    .Some(tc) => tc,
+                    .None => fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "unknown target collection '${target_collection}'",
+                    },
+                }
+                if !target_id.starts_with(target_col.id_prefix) {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "ref '${target_id}' must target collection '${target_collection}' (prefix '${target_col.id_prefix}')",
+                    }
+                }
+                if verify_refs_exist {
+                    let exists = match (target_col.mode) {
+                        CollectionMode.Versioned => get_ref("live", target_id, ref_scope)?.is_some(),
+                        CollectionMode.MutableFast => Storage.get_fast_doc(target_id, ref_scope)?.is_some(),
+                        CollectionMode.AppendOnly => !Storage.list_ledger(target_id)?.is_empty(),
+                    }
+                    if !exists {
+                        fail KernelError.SchemaViolation {
+                            collection: col_name.clone(),
+                            field: field.clone(),
+                            reason: "dangling ref '${target_id}' not found in scope '${ref_scope}'",
+                        }
+                    }
+                }
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "expected Ref value targeting '${target_collection}'",
+            },
+        },
+    }
+}
+
+priv fn validate_fields(
+    reg: SchemaRegistry,
+    col: CollectionSchema,
+    patch: Map<str, Val>,
+    check_required: bool,
+    verify_refs_exist: bool,
+    ref_scope: str,
+) needs { Storage } fails { KernelError } {
+    let ks = patch.keys_view()
+    for i in 0..ks.len() {
+        let field = ks[i]
+        if patch.lookup(field) is .Some(val) {
+            match (find_field_spec(col, field)) {
+                .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
+                .None => {
+                    if col.strict_fields {
+                        fail KernelError.SchemaViolation {
+                            collection: col.name.clone(),
+                            field: field.clone(),
+                            reason: "unknown field rejected by strict schema",
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    if check_required {
+        for i in 0..col.fields.len() {
+            if col.fields.get_view(i) is .Some(fs) {
+                let is_wildcard = fs.pattern.contains("*")
+                if fs.required && !is_wildcard {
+                    match (patch.lookup(fs.pattern)) {
+                        .None => fail KernelError.SchemaViolation {
+                            collection: col.name.clone(),
+                            field: fs.pattern.clone(),
+                            reason: "required field missing",
+                        },
+                        .Some(Val.Tombstone) => fail KernelError.SchemaViolation {
+                            collection: col.name.clone(),
+                            field: fs.pattern.clone(),
+                            reason: "required field cannot be Tombstone on base write",
+                        },
+                        .Some(_) => (),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Explicit validation options for `schema_commit_rev` (avoids ambiguous positional booleans).
+pub struct CommitCheckOptions {
+    pub is_base_scope: bool,
+    pub verify_refs_exist: bool,
+    pub ref_scope: str,
+}
+
+/// Schema-validated commit for `CollectionMode.Versioned` collections.
+pub fn schema_commit_rev(
+    reg: SchemaRegistry,
+    entity_id: str,
+    scope_key: str,
+    parent: Option<u64>,
+    move patch: Map<str, Val>,
+    author: str,
+    created_at: u64,
+    note: str,
+    opts: CommitCheckOptions,
+) -> u64 needs { Storage } fails { KernelError } {
+    let col = reg.resolve_collection(entity_id)?
+    if col.mode != CollectionMode.Versioned {
+        fail KernelError.ModeMismatch {
+            collection: col.name,
+            expected: CollectionMode.label(col.mode),
+            actual: "Versioned",
+        }
+    }
+    let check_req = opts.is_base_scope && parent.is_none()
+    validate_fields(reg, col, patch, check_req, opts.verify_refs_exist, opts.ref_scope)?
+    commit_rev(entity_id, scope_key, parent, move patch, author, created_at, note)?
+}
+
+/// Schema-validated direct O(1) write for `CollectionMode.MutableFast` collections
+/// (rapidly changing data: live stock, real-time prices, CRM counters — zero revision graph overhead).
+pub fn schema_put_fast(
+    reg: SchemaRegistry,
+    entity_id: str,
+    scope_key: str,
+    move fields: Map<str, Val>,
+) needs { Storage } fails { KernelError } {
+    let col = reg.resolve_collection(entity_id)?
+    if col.mode != CollectionMode.MutableFast {
+        fail KernelError.ModeMismatch {
+            collection: col.name,
+            expected: CollectionMode.label(col.mode),
+            actual: "MutableFast",
+        }
+    }
+    validate_fields(reg, col, fields, true, false, scope_key)?
+    Storage.put_fast_doc(entity_id, scope_key, move fields)?
+}
+
+pub fn get_fast(entity_id: str, scope_key: str) -> Option<Map<str, Val>> needs { Storage } fails { KernelError } {
+    Storage.get_fast_doc(entity_id, scope_key)?
+}
+
+/// Schema-validated immutable append for `CollectionMode.AppendOnly` collections
+/// (generic ledger primitive usable for GDPR consents, CRM event streams, or audit logs).
+pub fn schema_append_ledger(
+    reg: SchemaRegistry,
+    entity_id: str,
+    actor: str,
+    at: u64,
+    content_rev_ref: Option<u64>,
+    move payload: Map<str, Val>,
+) -> u64 needs { Storage } fails { KernelError } {
+    let col = reg.resolve_collection(entity_id)?
+    if col.mode != CollectionMode.AppendOnly {
+        fail KernelError.ModeMismatch {
+            collection: col.name,
+            expected: CollectionMode.label(col.mode),
+            actual: "AppendOnly",
+        }
+    }
+    if content_rev_ref is .Some(rid) {
+        if Storage.get_revision(rid)?.is_none() {
+            fail KernelError.NotFound { what: "referenced content revision #${rid}" }
+        }
+    }
+    validate_fields(reg, col, payload, true, false, "global")?
+    Storage.append_ledger(LedgerEntry {
+        seq: 0,
+        entity_id: entity_id.clone(),
+        actor: actor.clone(),
+        at,
+        content_rev_ref,
+        payload,
+    })?
+}
+
+pub fn list_ledger(entity_id: str) -> Vec<LedgerEntry> needs { Storage } fails { KernelError } {
+    Storage.list_ledger(entity_id)?
+}
+
+pub fn latest_ledger_entry(entity_id: str) -> Option<LedgerEntry> needs { Storage } fails { KernelError } {
+    let all = Storage.list_ledger(entity_id)?
+    if all.is_empty() {
+        .None
+    } else {
+        all.get_cloned(all.len() - 1)
+    }
+}

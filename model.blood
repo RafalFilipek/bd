@@ -1,0 +1,579 @@
+namespace cms_poc
+
+/// Typed field value stored in sparse revisions and resolved documents.
+@derive(Eq)
+pub enum Val {
+    Text(str),
+    Int(i64),
+    Money(decimal.Decimal),
+    Bool(bool),
+    Ref(str),
+    Tombstone,
+}
+
+pub fn Val.format(v: Val) -> str {
+    match (v) {
+        Val.Text(s) => "\"$s\"",
+        Val.Int(n) => "${n}",
+        Val.Money(d) => d.to_str(),
+        Val.Bool(b) => if b { "true" } else { "false" },
+        Val.Ref(id) => "@ref($id)",
+        Val.Tombstone => "<deleted>",
+    }
+}
+
+/// Basic RBAC roles (extensible to policy predicates).
+@derive(Eq, Copy)
+pub enum Role {
+    Viewer,
+    Editor,
+    Reviewer,
+    HotfixPublisher,
+    Admin,
+}
+
+pub fn Role.parse(s: str) -> Role {
+    if s == "Admin" || s == "admin" {
+        Role.Admin
+    } else if s == "HotfixPublisher" || s == "hotfix" {
+        Role.HotfixPublisher
+    } else if s == "Reviewer" || s == "reviewer" {
+        Role.Reviewer
+    } else if s == "Editor" || s == "editor" {
+        Role.Editor
+    } else {
+        Role.Viewer
+    }
+}
+
+pub fn Role.can_preview(r: Role) -> bool {
+    match (r) {
+        Role.Viewer => false,
+        Role.Editor => true,
+        Role.Reviewer => true,
+        Role.HotfixPublisher => true,
+        Role.Admin => true,
+    }
+}
+
+pub fn Role.can_approve(r: Role) -> bool {
+    match (r) {
+        Role.Reviewer => true,
+        Role.Admin => true,
+        _ => false,
+    }
+}
+
+pub fn Role.can_hotfix(r: Role) -> bool {
+    match (r) {
+        Role.HotfixPublisher => true,
+        Role.Admin => true,
+        _ => false,
+    }
+}
+
+pub fn Role.can_publish(r: Role) -> bool {
+    match (r) {
+        Role.Editor => true,
+        Role.Reviewer => true,
+        Role.HotfixPublisher => true,
+        Role.Admin => true,
+        Role.Viewer => false,
+    }
+}
+
+/// Optional approval & preview policy per collection/entity.
+/// Setting `required_approvals: 0` disables approval gating with zero workflow friction.
+@derive(Eq, Copy, std.Json)
+pub struct ApprovalPolicy {
+    pub required_approvals: u64,
+    pub hotfix_approvals: u64,
+    pub allow_hotfix: bool,
+    pub require_preview_role: bool,
+}
+
+pub fn ApprovalPolicy.open() -> ApprovalPolicy {
+    ApprovalPolicy {
+        required_approvals: 0,
+        hotfix_approvals: 0,
+        allow_hotfix: true,
+        require_preview_role: true,
+    }
+}
+
+pub fn ApprovalPolicy.strict(required: u64, hotfix_required: u64) -> ApprovalPolicy {
+    ApprovalPolicy {
+        required_approvals: required,
+        hotfix_approvals: hotfix_required,
+        allow_hotfix: true,
+        require_preview_role: true,
+    }
+}
+
+/// Immutable Git-style revision storing a sparse field/row delta.
+pub struct Revision {
+    pub id: u64,
+    pub entity_id: str,
+    pub scope_key: str,
+    pub parent: Option<u64>,
+    pub patch: Map<str, Val>,
+    pub author: str,
+    pub created_at: u64,
+    pub note: str,
+}
+
+/// Append-only approval/revocation attestation bound to a specific immutable revision ID.
+/// Editing creates a new revision ID, so prior approvals never leak onto edited content.
+@derive(Eq)
+pub enum AttestationKind {
+    Approve,
+    Revoke { reason: str },
+}
+
+pub struct Attestation {
+    pub rev_id: u64,
+    pub actor: str,
+    pub at: u64,
+    pub kind: AttestationKind,
+}
+
+/// Scheduled pointer move enabling deterministic future time-travel preview.
+@derive(std.Json)
+pub struct ScheduledRef {
+    pub release_id: str,
+    pub entity_id: str,
+    pub scope_key: str,
+    pub rev_id: u64,
+    pub effective_from: u64,
+    pub effective_until: Option<u64>,
+}
+
+/// Explicit read context propagated across both root resolution and DataLoader ref fetches.
+pub struct ReadContext {
+    pub now: u64,
+    pub as_of: u64,
+    pub scope_chain: Vec<str>,
+    pub overlays: Vec<str>,
+    pub pins: Map<str, u64>,
+    pub actor_role: Role,
+}
+
+pub fn ReadContext.live(now: u64, move scope_chain: Vec<str>) -> ReadContext {
+    ReadContext {
+        now,
+        as_of: now,
+        scope_chain,
+        overlays: [],
+        pins: Map.new(),
+        actor_role: Role.Viewer,
+    }
+}
+
+pub fn ReadContext.is_preview(ctx: ReadContext) -> bool {
+    ctx.as_of != ctx.now || !ctx.overlays.is_empty() || !ctx.pins.is_empty()
+}
+
+/// Provenance for a single resolved field (for UI indicators: inherited / overridden / scheduled / pinned).
+@derive(Eq, std.Json)
+pub struct FieldOrigin {
+    pub scope_key: str,
+    pub source_label: str,
+    pub rev_id: u64,
+}
+
+/// Resolved entity after composing dimensions, scheduled releases, overlays, and pins.
+pub struct ResolvedEntity {
+    pub entity_id: str,
+    pub fields: Map<str, Val>,
+    pub origins: Map<str, FieldOrigin>,
+    pub active_revs: Vec<u64>,
+}
+
+/// Cache-aware normalized response: root entity + deduplicated `refs` map + CDN `cache_tags`.
+pub struct GraphResponse {
+    pub data: ResolvedEntity,
+    pub refs: Map<str, ResolvedEntity>,
+    pub cache_tags: Vec<str>,
+    pub cacheable: bool,
+}
+
+/// Batch DataLoader response for `POST /v1/mget`.
+pub struct MgetResponse {
+    pub entities: Vec<ResolvedEntity>,
+    pub missing: Vec<str>,
+    pub cache_tags: Vec<str>,
+    pub cacheable: bool,
+}
+
+/// Field-level 3-way merge conflict (e.g. hotfix vs pending approved release).
+@derive(Eq)
+pub struct FieldConflict {
+    pub field: str,
+    pub base: Option<Val>,
+    pub live: Option<Val>,
+    pub target: Option<Val>,
+}
+
+pub enum MergeOutcome {
+    Clean(Map<str, Val>),
+    Conflict(Vec<FieldConflict>),
+}
+
+/// One immutable entry in an `AppendOnly` collection ledger (audit trail, CRM events, consents).
+pub struct LedgerEntry {
+    pub seq: u64,
+    pub entity_id: str,
+    pub actor: str,
+    pub at: u64,
+    pub content_rev_ref: Option<u64>,
+    pub payload: Map<str, Val>,
+}
+
+/// Domain & storage errors returned by the kernel.
+@derive(Eq)
+pub enum KernelError {
+    NotFound { what: str },
+    Forbidden { reason: str },
+    InsufficientApprovals { rev_id: u64, have: u64, need: u64 },
+    ScopeMismatch { expected: str, actual: str },
+    EntityMismatch { expected: str, actual: str },
+    InvalidSchedule { reason: str },
+    CasConflict { key: str, expected: Option<u64>, actual: Option<u64> },
+    SchemaViolation { collection: str, field: str, reason: str },
+    ModeMismatch { collection: str, expected: str, actual: str },
+    StorageError { detail: str },
+}
+
+// ---------------------------------------------------------------------------
+// JSON DTOs shared between persistent storage (`Storage.Kv`) and HTTP API
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct ValDto {
+    pub kind: str,
+    @std.Json(omit_empty: true)
+    pub text: Option<str>,
+    @std.Json(omit_empty: true)
+    pub int: Option<i64>,
+    @std.Json(omit_empty: true)
+    pub money: Option<str>,
+    @std.Json(omit_empty: true)
+    pub flag: Option<bool>,
+    @std.Json(omit_empty: true)
+    pub ref_id: Option<str>,
+}
+
+pub fn Val.to_dto(v: Val) -> ValDto {
+    match (v) {
+        Val.Text(s) => ValDto { kind: "text", text: .Some(s.clone()), int: .None, money: .None, flag: .None, ref_id: .None },
+        Val.Int(n) => ValDto { kind: "int", text: .None, int: .Some(n), money: .None, flag: .None, ref_id: .None },
+        Val.Money(d) => ValDto { kind: "money", text: .None, int: .None, money: .Some(d.to_str()), flag: .None, ref_id: .None },
+        Val.Bool(b) => ValDto { kind: "bool", text: .None, int: .None, money: .None, flag: .Some(b), ref_id: .None },
+        Val.Ref(id) => ValDto { kind: "ref", text: .None, int: .None, money: .None, flag: .None, ref_id: .Some(id.clone()) },
+        Val.Tombstone => ValDto { kind: "tombstone", text: .None, int: .None, money: .None, flag: .None, ref_id: .None },
+    }
+}
+
+pub fn Val.from_dto(dto: ValDto) -> Val fails { KernelError } {
+    if dto.kind == "text" {
+        let s = (dto.text ?? "").clone()
+        Val.Text(move s)
+    } else if dto.kind == "int" {
+        Val.Int(dto.int ?? 0)
+    } else if dto.kind == "money" {
+        let s = dto.money ?? "0"
+        let d = decimal.Decimal.parse(s) catch {
+            std.Malformed { .. } => fail KernelError.StorageError { detail: "invalid decimal '${s}'" },
+            std.Overflow { .. } => fail KernelError.StorageError { detail: "decimal overflow '${s}'" },
+        }
+        Val.Money(d)
+    } else if dto.kind == "bool" {
+        Val.Bool(dto.flag ?? false)
+    } else if dto.kind == "ref" {
+        let id = (dto.ref_id ?? "").clone()
+        Val.Ref(move id)
+    } else if dto.kind == "tombstone" {
+        Val.Tombstone
+    } else {
+        fail KernelError.StorageError { detail: "unknown val kind '${dto.kind}'" }
+    }
+}
+
+@derive(std.Json)
+pub struct PatchEntryDto {
+    pub field: str,
+    pub value: ValDto,
+}
+
+@derive(std.Json)
+pub struct RevisionDto {
+    pub id: u64,
+    pub entity_id: str,
+    pub scope_key: str,
+    @std.Json(omit_empty: true)
+    pub parent: Option<u64>,
+    pub patch: Vec<PatchEntryDto>,
+    pub author: str,
+    pub created_at: u64,
+    pub note: str,
+}
+
+pub fn Revision.to_dto(rev: Revision) -> RevisionDto {
+    let entries: Vec<PatchEntryDto> = []
+    let ks = rev.patch.keys_view()
+    for i in 0..ks.len() {
+        let f = ks[i]
+        if rev.patch.lookup(f) is .Some(v) {
+            entries.push(PatchEntryDto { field: f.clone(), value: Val.to_dto(v) })
+        }
+    }
+    RevisionDto {
+        id: rev.id,
+        entity_id: rev.entity_id.clone(),
+        scope_key: rev.scope_key.clone(),
+        parent: rev.parent,
+        patch: move entries,
+        author: rev.author.clone(),
+        created_at: rev.created_at,
+        note: rev.note.clone(),
+    }
+}
+
+pub fn Revision.from_dto(dto: RevisionDto) -> Revision fails { KernelError } {
+    let patch: Map<str, Val> = Map.new()
+    for i in 0..dto.patch.len() {
+        if dto.patch.get_view(i) is .Some(entry) {
+            let val = Val.from_dto(entry.value)?
+            patch.insert(entry.field.clone(), move val)
+        }
+    }
+    Revision {
+        id: dto.id,
+        entity_id: dto.entity_id.clone(),
+        scope_key: dto.scope_key.clone(),
+        parent: dto.parent,
+        patch,
+        author: dto.author.clone(),
+        created_at: dto.created_at,
+        note: dto.note.clone(),
+    }
+}
+
+@derive(std.Json)
+pub struct AttestationDto {
+    pub rev_id: u64,
+    pub actor: str,
+    pub at: u64,
+    pub kind: str,
+    @std.Json(omit_empty: true)
+    pub reason: Option<str>,
+}
+
+pub fn Attestation.to_dto(att: Attestation) -> AttestationDto {
+    match (att.kind) {
+        AttestationKind.Approve => AttestationDto {
+            rev_id: att.rev_id,
+            actor: att.actor.clone(),
+            at: att.at,
+            kind: "approve",
+            reason: .None,
+        },
+        AttestationKind.Revoke { reason } => AttestationDto {
+            rev_id: att.rev_id,
+            actor: att.actor.clone(),
+            at: att.at,
+            kind: "revoke",
+            reason: .Some(reason.clone()),
+        },
+    }
+}
+
+pub fn Attestation.from_dto(dto: AttestationDto) -> Attestation {
+    let kind = if dto.kind == "revoke" {
+        AttestationKind.Revoke { reason: (dto.reason ?? "").clone() }
+    } else {
+        AttestationKind.Approve
+    }
+    Attestation {
+        rev_id: dto.rev_id,
+        actor: dto.actor.clone(),
+        at: dto.at,
+        kind,
+    }
+}
+
+@derive(std.Json)
+pub struct ResolvedFieldDto {
+    pub field: str,
+    pub value: ValDto,
+    @std.Json(omit_empty: true)
+    pub origin: Option<FieldOrigin>,
+}
+
+@derive(std.Json)
+pub struct ResolvedEntityDto {
+    pub entity_id: str,
+    pub fields: Vec<ResolvedFieldDto>,
+    pub active_revs: Vec<u64>,
+}
+
+pub fn ResolvedEntity.to_dto(res: ResolvedEntity) -> ResolvedEntityDto {
+    let out_fields: Vec<ResolvedFieldDto> = []
+    let ks = res.fields.keys_view()
+    for i in 0..ks.len() {
+        let f = ks[i]
+        if res.fields.lookup(f) is .Some(v) {
+            let orig = res.origins.lookup(f)
+            out_fields.push(ResolvedFieldDto {
+                field: f.clone(),
+                value: Val.to_dto(v),
+                origin: move orig,
+            })
+        }
+    }
+    ResolvedEntityDto {
+        entity_id: res.entity_id.clone(),
+        fields: move out_fields,
+        active_revs: res.active_revs.clone(),
+    }
+}
+
+@derive(std.Json)
+pub struct GraphResponseDto {
+    pub data: ResolvedEntityDto,
+    pub refs: Vec<ResolvedEntityDto>,
+    pub cache_tags: Vec<str>,
+    pub cacheable: bool,
+}
+
+pub fn GraphResponse.to_dto(g: GraphResponse) -> GraphResponseDto {
+    let ref_list: Vec<ResolvedEntityDto> = []
+    let ks = g.refs.keys_view()
+    for i in 0..ks.len() {
+        if g.refs.get_view(ks[i]) is .Some(ent) {
+            ref_list.push(ResolvedEntity.to_dto(ent))
+        }
+    }
+    GraphResponseDto {
+        data: ResolvedEntity.to_dto(g.data),
+        refs: move ref_list,
+        cache_tags: g.cache_tags.clone(),
+        cacheable: g.cacheable,
+    }
+}
+
+@derive(std.Json)
+pub struct PinDto {
+    pub entity_id: str,
+    pub rev_id: u64,
+}
+
+@derive(std.Json)
+pub struct MgetRequestDto {
+    pub ids: Vec<str>,
+    pub scope: Vec<str>,
+    @std.Json(omit_empty: true)
+    pub now: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub as_of: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub overlays: Option<Vec<str>>,
+    @std.Json(omit_empty: true)
+    pub pins: Option<Vec<PinDto>>,
+}
+
+@derive(std.Json)
+pub struct MgetResponseDto {
+    pub entities: Vec<ResolvedEntityDto>,
+    pub missing: Vec<str>,
+    pub cache_tags: Vec<str>,
+    pub cacheable: bool,
+}
+
+pub fn MgetResponse.to_dto(m: MgetResponse) -> MgetResponseDto {
+    let ents: Vec<ResolvedEntityDto> = []
+    for i in 0..m.entities.len() {
+        if m.entities.get_view(i) is .Some(e) {
+            ents.push(ResolvedEntity.to_dto(e))
+        }
+    }
+    MgetResponseDto {
+        entities: move ents,
+        missing: m.missing.clone(),
+        cache_tags: m.cache_tags.clone(),
+        cacheable: m.cacheable,
+    }
+}
+
+@derive(std.Json)
+pub struct HealthDto {
+    pub status: str,
+}
+
+@derive(std.Json)
+pub struct ApiErrorDto {
+    pub error: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+pub struct FastDocDto {
+    pub fields: Vec<PatchEntryDto>,
+}
+
+pub fn fast_doc_to_dto(fields: Map<str, Val>) -> FastDocDto {
+    let out: Vec<PatchEntryDto> = []
+    let ks = fields.keys_view()
+    for i in 0..ks.len() {
+        let f = ks[i]
+        if fields.lookup(f) is .Some(v) {
+            out.push(PatchEntryDto { field: f.clone(), value: Val.to_dto(v) })
+        }
+    }
+    FastDocDto { fields: move out }
+}
+
+pub fn fast_doc_from_dto(dto: FastDocDto) -> Map<str, Val> fails { KernelError } {
+    let out: Map<str, Val> = Map.new()
+    for i in 0..dto.fields.len() {
+        if dto.fields.get_view(i) is .Some(e) {
+            out.insert(e.field.clone(), Val.from_dto(e.value)?)
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct LedgerEntryDto {
+    pub seq: u64,
+    pub entity_id: str,
+    pub actor: str,
+    pub at: u64,
+    @std.Json(omit_empty: true)
+    pub content_rev_ref: Option<u64>,
+    pub payload: Vec<PatchEntryDto>,
+}
+
+pub fn LedgerEntry.to_dto(e: LedgerEntry) -> LedgerEntryDto {
+    let pl = fast_doc_to_dto(e.payload).fields
+    LedgerEntryDto {
+        seq: e.seq,
+        entity_id: e.entity_id.clone(),
+        actor: e.actor.clone(),
+        at: e.at,
+        content_rev_ref: e.content_rev_ref,
+        payload: move pl,
+    }
+}
+
+pub fn LedgerEntry.from_dto(dto: LedgerEntryDto) -> LedgerEntry fails { KernelError } {
+    let payload = fast_doc_from_dto(FastDocDto { fields: dto.payload.clone() })?
+    LedgerEntry {
+        seq: dto.seq,
+        entity_id: dto.entity_id.clone(),
+        actor: dto.actor.clone(),
+        at: dto.at,
+        content_rev_ref: dto.content_rev_ref,
+        payload,
+    }
+}

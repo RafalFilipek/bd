@@ -1,0 +1,206 @@
+namespace cms_poc
+
+priv fn money(s: str) -> Val {
+    let d = decimal.Decimal.parse(s) catch {
+        std.Malformed { .. } => decimal.Decimal.ZERO,
+        std.Overflow { .. } => decimal.Decimal.ZERO,
+    }
+    Val.Money(d)
+}
+
+test "layered scope fallback, provenance, and tombstone" {
+    provide { Storage.Memory } {
+        let p_global: Map<str, Val> = Map.new()
+        p_global.insert("title", Val.Text("Global Offer"))
+        p_global.insert("row:pro.price", money("49.00"))
+        p_global.insert("row:pro.badge", Val.Text("Popular"))
+        let r_glob = commit_rev("offer:1", "global", .None, move p_global, "alice", 100, "base")?
+        publish_live("offer:1", "global", r_glob, Role.Editor)?
+
+        // PL market overrides price and removes badge via Tombstone.
+        let p_pl: Map<str, Val> = Map.new()
+        p_pl.insert("row:pro.price", money("199.00"))
+        p_pl.insert("row:pro.badge", Val.Tombstone)
+        let r_pl = commit_rev("offer:1", "PL", .None, move p_pl, "bob", 110, "pl pricing")?
+        publish_live("offer:1", "PL", r_pl, Role.Editor)?
+
+        // PL/pl-PL locale translates only the title.
+        let p_pl_lang: Map<str, Val> = Map.new()
+        p_pl_lang.insert("title", Val.Text("Oferta Polska"))
+        let r_lang = commit_rev("offer:1", "PL/pl-PL", .None, move p_pl_lang, "carol", 120, "pl copy")?
+        publish_live("offer:1", "PL/pl-PL", r_lang, Role.Editor)?
+
+        let ctx = ReadContext.live(200, ["global", "PL", "PL/pl-PL"])
+        let res = resolve_entity("offer:1", ctx)?
+
+        assert res.fields.lookup("title") == .Some(Val.Text("Oferta Polska"))
+        assert res.fields.lookup("row:pro.price") == .Some(money("199.00"))
+        assert res.fields.lookup("row:pro.badge") == .None
+
+        assert res.origins.lookup("title") == .Some(FieldOrigin { scope_key: "PL/pl-PL", source_label: "live", rev_id: r_lang })
+        assert res.origins.lookup("row:pro.price") == .Some(FieldOrigin { scope_key: "PL", source_label: "live", rev_id: r_pl })
+    }
+}
+
+test "optional approvals vs strict approvals, revocation, and draft on approved" {
+    provide { Storage.Memory } {
+        // Entity A has open policy (default required = 0): instant publish works.
+        let pa: Map<str, Val> = Map.new()
+        pa.insert("title", Val.Text("Quick note"))
+        let ra = commit_rev("note:1", "global", .None, move pa, "alice", 10, "init")?
+        publish_live("note:1", "global", ra, Role.Editor)?
+
+        // Entity B requires 2 approvals.
+        set_policy("offer:strict", ApprovalPolicy.strict(2, 0))?
+        let p1: Map<str, Val> = Map.new()
+        p1.insert("row:pro.price", money("199.00"))
+        let r1 = commit_rev("offer:strict", "PL", .None, move p1, "alice", 20, "v1")?
+
+        assert (try publish_live("offer:strict", "PL", r1, Role.Editor)) is .Err(KernelError.InsufficientApprovals { have: 0, need: 2, .. })
+
+        approve_rev(r1, "rev_anna", Role.Reviewer, 21)?
+        approve_rev(r1, "rev_marek", Role.Reviewer, 22)?
+        assert active_approvals(r1)? == 2
+
+        revoke_rev(r1, "rev_marek", Role.Reviewer, 23, "typo in SLA")?
+        assert active_approvals(r1)? == 1
+        assert (try publish_live("offer:strict", "PL", r1, Role.Editor)) is .Err(KernelError.InsufficientApprovals { have: 1, need: 2, .. })
+
+        approve_rev(r1, "rev_marek", Role.Reviewer, 24)?
+        assert active_approvals(r1)? == 2
+
+        // Draft branched directly off the approved-but-unreleased revision `r1`.
+        let p_draft: Map<str, Val> = Map.new()
+        p_draft.insert("row:pro.promo", Val.Text("Summer -10%"))
+        let r_draft = commit_rev("offer:strict", "PL", .Some(r1), move p_draft, "alice", 25, "next draft on approved")?
+
+        assert active_approvals(r_draft)? == 0
+        assert active_approvals(r1)? == 2
+        assert (try publish_live("offer:strict", "PL", r_draft, Role.Editor)) is .Err(KernelError.InsufficientApprovals { have: 0, need: 2, .. })
+        publish_live("offer:strict", "PL", r1, Role.Editor)?
+    }
+}
+
+test "hotfix on live and 3-way field/row merge (clean vs conflict)" {
+    provide { Storage.Memory } {
+        set_policy("offer:merge", ApprovalPolicy.strict(1, 0))?
+
+        let p_base: Map<str, Val> = Map.new()
+        p_base.insert("headline", Val.Text("Spring Offers"))
+        p_base.insert("row:pro.price", money("199.00"))
+        p_base.insert("row:starter.price", money("49.00"))
+        let r_base = commit_rev("offer:merge", "PL", .None, move p_base, "alice", 100, "base")?
+        approve_rev(r_base, "rev_1", Role.Reviewer, 101)?
+        publish_live("offer:merge", "PL", r_base, Role.Editor)?
+
+        let p_r2: Map<str, Val> = Map.new()
+        p_r2.insert("row:pro.price", money("229.00"))
+        let r2 = commit_rev("offer:merge", "PL", .Some(r_base), move p_r2, "alice", 110, "new pro price")?
+
+        let p_h1: Map<str, Val> = Map.new()
+        p_h1.insert("headline", Val.Text("Spring Offers 2027"))
+        let h1 = commit_rev("offer:merge", "PL", .Some(r_base), move p_h1, "ops", 115, "hotfix headline")?
+        publish_hotfix("offer:merge", "PL", h1, Role.HotfixPublisher)?
+
+        let m1 = merge3(r_base, h1, r2)?
+        match (m1) {
+            MergeOutcome.Clean(merged) => {
+                assert merged.lookup("headline") == .Some(Val.Text("Spring Offers 2027"))
+                assert merged.lookup("row:pro.price") == .Some(money("229.00"))
+                assert merged.lookup("row:starter.price") == .Some(money("49.00"))
+            },
+            MergeOutcome.Conflict(_) => assert false,
+        }
+
+        let p_h2: Map<str, Val> = Map.new()
+        p_h2.insert("row:pro.price", money("189.00"))
+        let h2 = commit_rev("offer:merge", "PL", .Some(h1), move p_h2, "ops", 120, "hotfix pro price")?
+        let m2 = merge3(r_base, h2, r2)?
+        match (m2) {
+            MergeOutcome.Clean(_) => assert false,
+            MergeOutcome.Conflict(cs) => {
+                assert cs.len() == 1
+                assert cs[0].field == "row:pro.price"
+                assert cs[0].live == .Some(money("189.00"))
+                assert cs[0].target == .Some(money("229.00"))
+            },
+        }
+    }
+}
+
+test "time-travel future preview, ref propagation, exact pin, and preview RBAC" {
+    provide { Storage.Memory } {
+        let prod_v1: Map<str, Val> = Map.new()
+        prod_v1.insert("name", Val.Text("Fiber 1Gb"))
+        prod_v1.insert("price", money("99.00"))
+        let rp1 = commit_rev("prod:fiber", "PL", .None, move prod_v1, "alice", 1000, "live")?
+        publish_live("prod:fiber", "PL", rp1, Role.Editor)?
+
+        let prod_v2: Map<str, Val> = Map.new()
+        prod_v2.insert("price", money("79.00"))
+        let rp2 = commit_rev("prod:fiber", "PL", .Some(rp1), move prod_v2, "alice", 1050, "may promo")?
+        schedule_release("may-campaign", "prod:fiber", "PL", rp2, 2000, .Some(3000), Role.Editor)?
+
+        let tbl_v1: Map<str, Val> = Map.new()
+        tbl_v1.insert("title", Val.Text("Oferta Standard"))
+        tbl_v1.insert("row:1.product", Val.Ref("prod:fiber"))
+        tbl_v1.insert("row:featured.product", Val.Ref("prod:fiber"))
+        let rt1 = commit_rev("offer:home", "PL", .None, move tbl_v1, "alice", 1000, "live")?
+        publish_live("offer:home", "PL", rt1, Role.Editor)?
+
+        let tbl_draft: Map<str, Val> = Map.new()
+        tbl_draft.insert("title", Val.Text("Oferta VIP (Draft)"))
+        let rt_draft = commit_rev("offer:home", "PL", .Some(rt1), move tbl_draft, "bob", 1100, "draft")?
+
+        let ctx_live = ReadContext.live(1500, ["PL"])
+        let g_live = resolve_graph("offer:home", ["row:1.product", "row:featured.product"], ctx_live)?
+        assert g_live.cacheable
+        assert g_live.refs.len() == 1
+        assert g_live.cache_tags.len() == 2
+        if g_live.refs.get_view("prod:fiber") is .Some(p_now) {
+            assert p_now.fields.lookup("price") == .Some(money("99.00"))
+        } else {
+            assert false
+        }
+
+        let ctx_viewer_future = ReadContext {
+            now: 1500,
+            as_of: 2500,
+            scope_chain: ["PL"],
+            overlays: [],
+            pins: Map.new(),
+            actor_role: Role.Viewer,
+        }
+        assert (try resolve_graph("offer:home", ["row:1.product"], ctx_viewer_future)) is .Err(KernelError.Forbidden { .. })
+
+        let pins: Map<str, u64> = Map.new()
+        pins.insert("offer:home", rt_draft)
+        let ctx_future_pin = ReadContext {
+            now: 1500,
+            as_of: 2500,
+            scope_chain: ["PL"],
+            overlays: [],
+            pins,
+            actor_role: Role.Editor,
+        }
+        let g_future = resolve_graph("offer:home", ["row:1.product", "row:featured.product"], ctx_future_pin)?
+        assert !g_future.cacheable
+        assert g_future.data.fields.lookup("title") == .Some(Val.Text("Oferta VIP (Draft)"))
+        if g_future.refs.get_view("prod:fiber") is .Some(p_may) {
+            assert p_may.fields.lookup("price") == .Some(money("79.00"))
+        } else {
+            assert false
+        }
+
+        let ctx_after = ReadContext {
+            now: 1500,
+            as_of: 3500,
+            scope_chain: ["PL"],
+            overlays: [],
+            pins: Map.new(),
+            actor_role: Role.Editor,
+        }
+        let p_after = resolve_entity("prod:fiber", ctx_after)?
+        assert p_after.fields.lookup("price") == .Some(money("99.00"))
+    }
+}
