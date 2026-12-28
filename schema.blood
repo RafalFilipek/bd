@@ -38,6 +38,18 @@ pub struct FieldSpec {
     pub allow_tombstone: bool,
 }
 
+/// Declarative per-collection audit policy configured directly inside `CollectionSchema`.
+/// - `Versioned` and `AppendOnly` collections are ALWAYS audited.
+/// - `MutableFast` collections default to silent (`Default`), or can opt into auditing every write
+///   (`AllWrites`) or ONLY writes that actually modify fields matching exact/wildcard patterns
+///   (`OnlyFields`, e.g. `["desc:*", "channel:*.label"]`) while ignoring noisy ERP stock syncs.
+@derive(Eq)
+pub enum AuditPolicy {
+    Default,
+    AllWrites,
+    OnlyFields(Vec<str>),
+}
+
 /// Declarative collection definition in Schema-as-Code.
 pub struct CollectionSchema {
     pub name: str,
@@ -45,28 +57,22 @@ pub struct CollectionSchema {
     pub mode: CollectionMode,
     pub fields: Vec<FieldSpec>,
     pub strict_fields: bool,
+    pub audit: AuditPolicy,
 }
 
 /// Registry holding all declared collections.
 pub struct SchemaRegistry {
     pub collections: Vec<CollectionSchema>,
-    pub audit_fast_collections: Set<str>,
 }
 
 pub fn SchemaRegistry.new() -> SchemaRegistry {
     SchemaRegistry {
         collections: [],
-        audit_fast_collections: Set.new(),
     }
 }
 
 pub fn SchemaRegistry.register(mut reg: SchemaRegistry, move col: CollectionSchema) {
     reg.collections.push(move col)
-}
-
-/// Opts a `MutableFast` collection into recording `fast.put` audit events (e.g. live prices vs un-audited stock counters).
-pub fn SchemaRegistry.enable_fast_audit(mut reg: SchemaRegistry, collection_name: str) {
-    let _ = reg.audit_fast_collections.insert(collection_name.clone())
 }
 
 pub fn SchemaRegistry.find_by_name(reg: SchemaRegistry, name: str) -> Option<CollectionSchema> {
@@ -332,8 +338,57 @@ pub fn schema_commit_rev(
     commit_rev(entity_id, scope_key, parent, move patch, author, created_at, note)?
 }
 
+priv fn field_matches_any_pattern(field: str, patterns: [str]) -> bool {
+    for i in 0..patterns.len() {
+        if pattern_matches(patterns[i], field) {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes sorted field keys matching `patterns` whose value actually changed (added, updated, or removed)
+/// compared to the previous `MutableFast` document. High-frequency ERP syncs that rewrite unchanged
+/// descriptions produce an empty diff and emit ZERO audit noise!
+priv fn changed_audited_fast_fields(
+    prev_opt: Option<Map<str, Val>>,
+    next_fields: Map<str, Val>,
+    patterns: [str],
+) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let nks = next_fields.keys_view()
+    for i in 0..nks.len() {
+        let k = nks[i]
+        if field_matches_any_pattern(k, patterns) {
+            let prev_v: Option<Val> = match (prev_opt) {
+                .Some(pm) => pm.lookup(k),
+                .None => .None,
+            }
+            if prev_v != next_fields.lookup(k) {
+                let _ = seen.insert(k.clone())
+            }
+        }
+    }
+    if prev_opt is .Some(pm) {
+        let pks = pm.keys_view()
+        for i in 0..pks.len() {
+            let k = pks[i]
+            if field_matches_any_pattern(k, patterns) && next_fields.lookup(k).is_none() {
+                let _ = seen.insert(k.clone())
+            }
+        }
+    }
+    let out: Vec<str> = []
+    let items = seen.items_view()
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out.sort()
+    out
+}
+
 /// Schema-validated direct O(1) write for `CollectionMode.MutableFast` collections
-/// with optional per-collection audit trail when `reg.enable_fast_audit(col.name)` is enabled.
+/// enforcing `CollectionSchema.audit` (`Default`, `AllWrites`, or field-delta `OnlyFields`).
 pub fn schema_put_fast_audited(
     reg: SchemaRegistry,
     entity_id: str,
@@ -355,8 +410,24 @@ pub fn schema_put_fast_audited(
     }
     validate_fields(reg, col, fields, true, false, scope_key)?
     let field_count = fields.len()
+
+    let audit_detail: Option<str> = match (col.audit) {
+        AuditPolicy.Default => .None,
+        AuditPolicy.AllWrites => .Some("collection=${col.name}"),
+        AuditPolicy.OnlyFields(patterns) => {
+            let prev_opt = Storage.get_fast_doc(entity_id, scope_key)?
+            let changed = changed_audited_fast_fields(prev_opt, fields, patterns.view_of())
+            if changed.is_empty() {
+                .None
+            } else {
+                let joined = std.text.join(changed, ",")
+                .Some("collection=${col.name}, changed=${joined}")
+            }
+        },
+    }
+
     Storage.put_fast_doc(entity_id, scope_key, move fields)?
-    if reg.audit_fast_collections.contains(col.name) {
+    if audit_detail is .Some(detail) {
         let ev = build_audit_event(ctx, AuditEventMeta {
             action: "fast.put",
             outcome: "ok",
@@ -366,7 +437,7 @@ pub fn schema_put_fast_audited(
             after_ref: .Some("fields:${field_count}"),
             content_rev_ref: .None,
             payload_ref: .None,
-            detail: "collection=${col.name}",
+            detail,
         })
         let _ = Storage.append_audit(move ev)?
     }

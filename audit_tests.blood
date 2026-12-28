@@ -186,13 +186,17 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
             at: 1070,
         })?
 
-        // 7. MutableFast per-collection audit opt-in (`live_prices` audited, `stock` silent).
+        // 7. MutableFast per-collection `CollectionSchema.audit` policy:
+        //    - `live_prices`: `AuditPolicy.AllWrites` (every write audited)
+        //    - `stock`: `AuditPolicy.Default` (silent high-frequency counters)
+        //    - `mixed_catalog`: `AuditPolicy.OnlyFields(["desc:*", "channel:*"])` (ERP `qty` ticks silent, description/channel edits audited!)
         let reg = SchemaRegistry.new()
         reg.register(CollectionSchema {
             name: "live_prices",
             id_prefix: "price:",
             mode: CollectionMode.MutableFast,
             strict_fields: true,
+            audit: AuditPolicy.AllWrites,
             fields: [FieldSpec { pattern: "amount", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false }],
         })
         reg.register(CollectionSchema {
@@ -200,9 +204,21 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
             id_prefix: "stock:",
             mode: CollectionMode.MutableFast,
             strict_fields: true,
+            audit: AuditPolicy.Default,
             fields: [FieldSpec { pattern: "qty", field_type: FieldType.Int { min: 0, max: 100000 }, required: true, allow_tombstone: false }],
         })
-        reg.enable_fast_audit("live_prices")
+        reg.register(CollectionSchema {
+            name: "mixed_catalog",
+            id_prefix: "mix:",
+            mode: CollectionMode.MutableFast,
+            strict_fields: true,
+            audit: AuditPolicy.OnlyFields(["desc:*", "channel:*"]),
+            fields: [
+                FieldSpec { pattern: "qty", field_type: FieldType.Int { min: 0, max: 100000 }, required: true, allow_tombstone: false },
+                FieldSpec { pattern: "desc:*", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: false },
+                FieldSpec { pattern: "channel:*", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: false },
+            ],
+        })
 
         let fm1: Map<str, Val> = Map.new()
         fm1.insert("amount", audit_test_money("79.99")?)
@@ -231,9 +247,65 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
             at: 1081,
         })?
 
-        // Verify entire tamper-evident chain!
+        // Mixed collection: initial write with `desc:pl-PL` + `channel:b2b` -> AUDITED (1 event).
+        let mx1: Map<str, Val> = Map.new()
+        mx1.insert("qty", Val.Int(100))
+        mx1.insert("desc:pl-PL", Val.Text("Router 5G"))
+        mx1.insert("channel:b2b", Val.Text("Dla firm"))
+        schema_put_fast_audited(reg, "mix:sku1", "PL", move mx1, AuditContext {
+            actor: ops_p.clone(),
+            on_behalf_of: .None,
+            actor_role: role_label(Role.Editor),
+            auth_context: "oidc:jwt",
+            channel: "pim-ui",
+            correlation_id: "corr-mix-1",
+            ticket_ref: .None,
+            reason: "Initial mixed item",
+            at: 1082,
+        })?
+        // ERP stock sync updates `qty` (100 -> 97) while repeating UNCHANGED `desc:pl-PL` & `channel:b2b` -> SILENT (0 events)!
+        let mx2: Map<str, Val> = Map.new()
+        mx2.insert("qty", Val.Int(97))
+        mx2.insert("desc:pl-PL", Val.Text("Router 5G"))
+        mx2.insert("channel:b2b", Val.Text("Dla firm"))
+        schema_put_fast_audited(reg, "mix:sku1", "PL", move mx2, AuditContext {
+            actor: ops_p.clone(),
+            on_behalf_of: .None,
+            actor_role: role_label(Role.Admin),
+            auth_context: "service:erp",
+            channel: "erp-sync",
+            correlation_id: "corr-mix-erp",
+            ticket_ref: .None,
+            reason: "ERP qty tick",
+            at: 1083,
+        })?
+        // Editor updates `desc:pl-PL` -> AUDITED (1 event listing `changed=desc:pl-PL`)!
+        let mx3: Map<str, Val> = Map.new()
+        mx3.insert("qty", Val.Int(97))
+        mx3.insert("desc:pl-PL", Val.Text("Router 5G Pro"))
+        mx3.insert("channel:b2b", Val.Text("Dla firm"))
+        schema_put_fast_audited(reg, "mix:sku1", "PL", move mx3, AuditContext {
+            actor: ops_p.clone(),
+            on_behalf_of: .None,
+            actor_role: role_label(Role.Editor),
+            auth_context: "oidc:jwt",
+            channel: "pim-ui",
+            correlation_id: "corr-mix-edit",
+            ticket_ref: .Some("PIM-77"),
+            reason: "Updated Polish description",
+            at: 1084,
+        })?
+
+        let q_mix = AuditQuery.empty()
+        q_mix.target_id = .Some("mix:sku1")
+        let mix_evs = query_audit(q_mix)?
+        assert mix_evs.len() == 2
+        assert mix_evs[0].detail.contains("channel:b2b,desc:pl-PL")
+        assert mix_evs[1].detail.contains("changed=desc:pl-PL")
+
+        // Verify entire tamper-evident chain! (13 previous + 2 audited mixed_catalog events = 15)
         let ver = verify_audit_chain()?
-        assert ver.valid && ver.event_count == 13 && ver.head_seq == 13
+        assert ver.valid && ver.event_count == 15 && ver.head_seq == 15
 
         let q_corr = AuditQuery.empty()
         q_corr.correlation_id = .Some("corr-cms-1")
@@ -246,7 +318,7 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
         let q_fast = AuditQuery.empty()
         q_fast.action = .Some("fast.put")
         let fast_evs = query_audit(q_fast)?
-        assert fast_evs.len() == 1 && fast_evs[0].target_id == "price:sku1"
+        assert fast_evs.len() == 3 && fast_evs[0].target_id == "price:sku1" && fast_evs[1].target_id == "mix:sku1" && fast_evs[2].target_id == "mix:sku1"
     }
 }
 

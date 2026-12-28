@@ -162,6 +162,7 @@ pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Ma
         id_prefix: "stock:",
         mode: CollectionMode.MutableFast,
         strict_fields: true,
+        audit: AuditPolicy.Default,
         fields: [FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false }],
     })
     reg.register(CollectionSchema {
@@ -169,6 +170,7 @@ pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Ma
         id_prefix: "log:",
         mode: CollectionMode.AppendOnly,
         strict_fields: true,
+        audit: AuditPolicy.Default,
         fields: [FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false }],
     })
     reg.register(CollectionSchema {
@@ -176,6 +178,7 @@ pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Ma
         id_prefix: "legal:",
         mode: CollectionMode.Versioned,
         strict_fields: true,
+        audit: AuditPolicy.Default,
         fields: [FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: true, allow_tombstone: false }],
     })
 

@@ -9,6 +9,7 @@ priv fn build_sample_schema() -> SchemaRegistry {
         id_prefix: "prod:",
         mode: CollectionMode.Versioned,
         strict_fields: true,
+        audit: AuditPolicy.Default,
         fields: [
             FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false },
             FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false },
@@ -21,6 +22,7 @@ priv fn build_sample_schema() -> SchemaRegistry {
         id_prefix: "offer:",
         mode: CollectionMode.Versioned,
         strict_fields: true,
+        audit: AuditPolicy.Default,
         fields: [
             FieldSpec { pattern: "headline", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
             FieldSpec { pattern: "row:*.product", field_type: FieldType.Ref { target_collection: "product" }, required: false, allow_tombstone: true },
@@ -35,6 +37,7 @@ priv fn build_sample_schema() -> SchemaRegistry {
         id_prefix: "stock:",
         mode: CollectionMode.MutableFast,
         strict_fields: true,
+        audit: AuditPolicy.Default,
         fields: [
             FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false },
             FieldSpec { pattern: "reserved", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: false, allow_tombstone: false },
@@ -47,6 +50,7 @@ priv fn build_sample_schema() -> SchemaRegistry {
         id_prefix: "log:",
         mode: CollectionMode.AppendOnly,
         strict_fields: true,
+        audit: AuditPolicy.Default,
         fields: [
             FieldSpec { pattern: "channel", field_type: FieldType.Text { min_len: 1, max_len: 40 }, required: true, allow_tombstone: false },
             FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false },
@@ -59,6 +63,7 @@ priv fn build_sample_schema() -> SchemaRegistry {
         id_prefix: "legal:",
         mode: CollectionMode.Versioned,
         strict_fields: true,
+        audit: AuditPolicy.Default,
         fields: [
             FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 5, max_len: 5000 }, required: true, allow_tombstone: false },
         ],

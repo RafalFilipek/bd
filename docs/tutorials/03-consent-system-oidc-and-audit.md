@@ -157,13 +157,39 @@ curl -sS "http://127.0.0.1:8080/v1/audit/payload/batch:LOG-42" \
 
 ---
 
-## Opcjonalny audyt dla kolekcji `MutableFast`
+## Audyt w kolekcjach `MutableFast` i przypadek mieszany (częste stany + opisy per język/kanał)
 
-Dla kolekcji szybko zmiennych (`MutableFast`) domyślnie audyt jest wyłączony (żeby nie zalewać logów licznikami stanów magazynowych). Dla krytycznych kolekcji (np. ceny live z ERP) włączasz go jedną linią w swoim schemacie:
+Kolekcje `Versioned` i `AppendOnly` są audytowane **zawsze**. Dla kolekcji `MutableFast` politykę audytu deklarujesz bezpośrednio w swojej definicji [`CollectionSchema`](../../schema.blood#L53-L61) przez pole `audit: AuditPolicy`:
 
-```blood
-schema_registry.enable_fast_audit("live_prices")
-```
+- **`AuditPolicy.Default`** — bez audytu (idealne dla czystych liczników / stanów magazynowych aktualizowanych 1000×/s).
+- **`AuditPolicy.AllWrites`** — audytuje każdy zapis w kolekcji (np. krytyczne ceny live z ERP).
+- **`AuditPolicy.OnlyFields(["desc:*", "channel:*"])`** — audytuje zapis **wyłącznie wtedy, gdy faktycznie zmieniła się wartość** któregoś z pasujących pól (delta względem poprzedniego dokumentu).
+
+### Co zrobić, jeśli masz jednocześnie częste stany z ERP oraz opisy per język lub kanał?
+
+Masz dwa czyste wzorce — wybierz zależnie od wymagań:
+
+1. **Wzorzec A (zalecany dla CMS / PIM z tłumaczeniami, draftami i akceptacjami): rozdziel po tempie zmian + `@ref`**
+   - `prod:*` (`CollectionMode.Versioned`) trzyma opisy, warstwy `global → PL → PL/pl-PL`, akceptacje, drafty, podgląd `as_of` i jest **w 100% audytowany**.
+   - `stock:*` (`CollectionMode.MutableFast`, `audit: AuditPolicy.Default`) trzyma stany z ERP w `O(1)` — nie tworzy rewizji, nie robi konfliktów `CAS` redaktorom i nie zaśmieca audytu.
+   - Na odczycie łączysz je jednym zapytaniem (`GET /v1/entities/prod:1?include=stock`, `GET /v1/rendered/prod:1` lub `POST /v1/mget`).
+
+2. **Wzorzec B (płaski feed PIM/ERP w jednej kolekcji `MutableFast`, bez warstw i workflow): `AuditPolicy.OnlyFields(...)`**
+   ```blood
+   schema_registry.register(CollectionSchema {
+       name: "erp_catalog",             // Twoja dowolna nazwa kolekcji
+       id_prefix: "item:",
+       mode: CollectionMode.MutableFast,
+       strict_fields: true,
+       audit: AuditPolicy.OnlyFields(["desc:*", "channel:*"]),
+       fields: [
+           FieldSpec { pattern: "qty", field_type: FieldType.Int { min: 0, max: 100000 }, required: true, allow_tombstone: false },
+           FieldSpec { pattern: "desc:*", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: false },
+           FieldSpec { pattern: "channel:*", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: false },
+       ],
+   })
+   ```
+   Gdy ERP nadpisuje co minutę `{ qty: 97, desc:pl-PL: "Router 5G" }` (ten sam opis!), silnik widzi brak zmiany w `desc:*` i **nie generuje żadnego wpisu audytu**. Gdy redaktor zmieni `desc:pl-PL` lub `channel:b2b`, silnik natychmiast zapisuje `AuditEvent` z listą zmienionych pól (`changed=desc:pl-PL`).
 
 ---
 

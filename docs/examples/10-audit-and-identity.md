@@ -42,7 +42,7 @@ Zamiast trzymać konta w `bd`, każde zdarzenie zapisuje dwa niezależne bloki t
 
 | Zdarzenie | `actor` *(kto kliknął)* | `on_behalf_of` *(w czyim imieniu)* | `auth_context` & `channel` | Dowód i wersja treści |
 | :--- | :--- | :--- | :--- | :--- |
-| **0. Cena live (`MutableFast`)** | opt-in audytu `enable_fast_audit("live_prices")` | *(brak)* | `internal` | Świadomy audyt krytycznej kolekcji `MutableFast` |
+| **0. Cena live (`MutableFast`)** | `audit: AuditPolicy.AllWrites` w `CollectionSchema` | *(brak)* | `internal` | Świadomy audyt krytycznej kolekcji `MutableFast` |
 | **1. Regulamin v3 (`Versioned`)** | `corp-oidc:emp-legal-3` („Katarzyna Legal”, `human`) | *(brak)* | `oidc:jwt:mfa`, `cms-ui` | `ticket_ref: "LEG-2026-03"`, tworzy `rev #1` |
 | **2. Dzień 1 — zgoda klienta** | `ciam:cust-7781` („Klient #7781”, `customer`) | *(brak)* | `ciam:oidc:sms-mfa`, `self-service-web` | `content_rev_ref: #1`, `marketing_sms: true` |
 | **3. Dzień 2 — wycofanie przez BOK** | `corp-oidc:emp-402` („Marek Nowak (BOK)”, `human`) | **`ciam:cust-7781`** („Klient #7781”, `customer`) | `corp-oidc:mfa+voice-otp`, `call-center` | `ticket_ref: "call-rec:20261229-99182"`, `content_rev_ref: #1`, `marketing_sms: false` |

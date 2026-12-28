@@ -252,7 +252,7 @@ Aby spełnić twarde wymagania działów bezpieczeństwa (CMS: *kto zmienił, za
    - `POST /v1/batch/apply` atomowo archiwizuje **surowy plik TSV / skrypt** (`GET /v1/audit/payload/{id}`, tylko `Reviewer`/`Admin`).
    - Odrzucenia bezpieczeństwa (`403`, `401`, `409` brak akceptacji / konflikt idempotentności) trafiają do strumienia audytu jako `outcome: "denied"` (fail-closed).
    - Tryb **`IdentityMode.Strict`** (`BdApi(ApiConfig.strict(server_now))`) odrzuca żądania zapisu bez zweryfikowanych nagłówków tożsamości z bramki (`X-Actor-Idp` + `X-Actor-Sub`) kodem **`401 Unauthorized`** (zero anonimowego fallbacku).
-   - Dla `MutableFast` audyt zapisów jest kontrolowany per kolekcja przez `SchemaRegistry.enable_fast_audit(...)` (np. włączony dla cen live, wyłączony dla wysokoczęstotliwościowych stanów magazynowych).
+   - Dla `MutableFast` politykę audytu deklarujesz bezpośrednio w `CollectionSchema.audit`: `AuditPolicy.Default` (bez audytu dla czystych stanów), `AuditPolicy.AllWrites` (audyt każdego zapisu, np. ceny live) lub `AuditPolicy.OnlyFields(["desc:*", "channel:*"])` (audyt wyłącznie przy faktycznej zmianie wartości pasujących pól, ignorując szum z synchronizacji ERP).
 
 > Zobacz przykład: `blood run -- example 10` ([`example_10_enterprise_audit_and_delegated_identity`](../examples.blood)).
 
