@@ -54,6 +54,9 @@ blood run -- example 10        # albo: blood run -- example audit
 blood run -- examples
 ```
 
+Chcesz teraz podłączyć `bd` w **swoim własnym projekcie**? Przejdź do tutoriali wdrożeniowych:
+- [`docs/tutorials/README.md`](../tutorials/README.md) — 4 praktyczne tutoriale end-to-end (własna domena + `BatchRegistry`, frontend + CDN, system zgód RODO + OIDC, migracje CI/CD + Ops).
+
 Jeśli szukasz pełnej specyfikacji architektury i uzasadnień projektowych, zajrzyj również do:
 - [`docs/CONCEPTS.md`](../CONCEPTS.md) — zbiorcze omówienie mechanizmów i niezmienników (`K2-1`..`K3-3`),
 - [`docs/DECISIONS.md`](../DECISIONS.md) — dziennik decyzji architektonicznych (`ADR-001`..`ADR-015`).

@@ -8,6 +8,11 @@ High-performance, headless data management engine written in [Blood](https://blo
 
 ## Documentation & Architecture
 
+- **[`docs/tutorials/README.md`](docs/tutorials/README.md)** — **tutoriale wdrożeniowe (jak używać `bd` w swoim projekcie)**:
+  - [01. Własny katalog PIM / Logistyka od zera](docs/tutorials/01-own-domain-pim-and-batch.md) (`SchemaRegistry`, `RangeSeriesSpec`, `BatchRegistry`, `CmsApiWith`, `curl`)
+  - [02. Podpięcie frontendu CMS, CDN `Cache-Tag` i podglądu w przyszłości](docs/tutorials/02-cms-frontend-cache-and-preview.md) (`/v1/rendered`, `/v1/mget`, `as_of`, `pins`, `FieldOrigin`)
+  - [03. System zgód RODO + BOK za bramką OIDC](docs/tutorials/03-consent-system-oidc-and-audit.md) (`CmsApiStrict`, `AppendOnly`, `on_behalf_of`, DSAR `/v1/audit`)
+  - [04. Migracje między środowiskami (`DEV → STAGE → PROD`), `ReleaseChain` i Ops](docs/tutorials/04-migrations-releases-and-ops.md) (GitOps `plan`/`apply`, backup `Storage.Kv`)
 - **[`docs/examples/README.md`](docs/examples/README.md)** — **punkt wejścia do przykładów**: ścieżki czytania (CMS, Backend, Batch/ImpEx, Security/RODO) oraz osobne przewodniki krok po kroku (`01`..`10`) z diagramami, danymi wejściowymi i wynikami.
 - **[`docs/CONCEPTS.md`](docs/CONCEPTS.md)** — szczegółowy przewodnik po wszystkich mechanizmach, niezmiennikach (`K2-1`..`K3-3`), generycznym silniku wsadowym TSV/skrypt (`RangeSeriesSpec` + `BatchRegistry`), audycie i podwójnej tożsamości (z diagramami Mermaid).
 - **[`docs/DECISIONS.md`](docs/DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-015`): dlaczego wybraliśmy dane rozwiązania, alternatywy i trade-offy.
