@@ -3,6 +3,7 @@ namespace cms_poc
 priv const ROUTE_HEALTH: u32 = 1
 priv const ROUTE_GET_ENTITY: u32 = 2
 priv const ROUTE_POST_MGET: u32 = 3
+priv const ROUTE_GET_RENDERED: u32 = 4
 
 priv fn parse_csv(raw: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -108,6 +109,16 @@ priv fn kernel_error_response(err: KernelError) -> http.Response {
             http.Response.json(422, ApiErrorDto { error: "schema_violation", message: "${collection}.${field}: ${reason}" }),
         KernelError.ModeMismatch { collection, expected, actual } =>
             http.Response.json(400, ApiErrorDto { error: "mode_mismatch", message: "${collection} expects ${expected}, got ${actual}" }),
+        KernelError.StaleToken { reason } =>
+            http.Response.json(409, ApiErrorDto { error: "stale_token", message: reason.clone() }),
+        KernelError.ApprovalRejected { reason } =>
+            http.Response.json(409, ApiErrorDto { error: "approval_rejected", message: reason.clone() }),
+        KernelError.IdempotencyConflict { key } =>
+            http.Response.json(409, ApiErrorDto { error: "idempotency_conflict", message: "different payload for idempotency key '${key}'" }),
+        KernelError.RestoreNeedsApproval { reason } =>
+            http.Response.json(409, ApiErrorDto { error: "restore_needs_approval", message: reason.clone() }),
+        KernelError.ChainRejected { reason } =>
+            http.Response.json(400, ApiErrorDto { error: "chain_rejected", message: reason.clone() }),
         KernelError.StorageError { detail } =>
             http.Response.json(500, ApiErrorDto { error: "storage_error", message: detail.clone() }),
     }
@@ -228,14 +239,65 @@ priv fn handle_post_mget(req: http.Request) -> http.Response needs { Storage } {
         .with_added_header("Cache-Tag", tags_header)
 }
 
+priv fn handle_get_rendered(req: http.Request) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let q = parse_query_map(req.query())
+    let scope_chain: Vec<str> = match (q.lookup("scope")) {
+        .Some(s) => parse_csv(s),
+        .None => ["global"],
+    }
+    let overlays: Vec<str> = match (q.lookup("overlay")) {
+        .Some(s) => parse_csv(s),
+        .None => [],
+    }
+    let now_ts: u64 = match (q.lookup("now")) {
+        .Some(s) => std.num.parse_u64(s) catch {
+            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'now'" }),
+            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'now' overflow" }),
+        },
+        .None => 1500,
+    }
+    let as_of_ts: u64 = match (q.lookup("as_of")) {
+        .Some(s) => std.num.parse_u64(s) catch {
+            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'as_of'" }),
+            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'as_of' overflow" }),
+        },
+        .None => now_ts,
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+
+    let ctx = ReadContext.live(now_ts, move scope_chain)
+    ctx.as_of = as_of_ts
+    ctx.overlays = move overlays
+    ctx.actor_role = role
+
+    let (bytes, tags, cacheable) = render_entity_stitched(entity_id, ctx) catch {
+        err => return kernel_error_response(err),
+    }
+    let cc = cache_control_header(cacheable)
+    let tags_csv = std.text.join(tags, ",")
+    http.Response.bytes(200, move bytes)
+        .with_content_type("application/json; charset=utf-8")
+        .with_added_header("Cache-Control", cc)
+        .with_added_header("Cache-Tag", tags_csv)
+}
+
 /// Composable `http.App` layer exposing:
 /// - `GET  /health`
 /// - `GET  /v1/entities/{id}?scope=...&include=...&as_of=...&overlay=...&pin=...`
+/// - `GET  /v1/rendered/{id}?scope=...&as_of=...` (byte-stitched JSON skeleton)
 /// - `POST /v1/mget` (DataLoader batch fetch)
 pub layer CmsApi: http.App needs { Storage } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
         b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
+        b.add(http.Method.Get, "/v1/rendered/{id}", ROUTE_GET_RENDERED)?
         b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
     }
 
@@ -243,6 +305,7 @@ pub layer CmsApi: http.App needs { Storage } {
         match (req.route_id()) {
             ROUTE_HEALTH => http.Response.json(200, HealthDto { status: "ok" }),
             ROUTE_GET_ENTITY => handle_get_entity(req),
+            ROUTE_GET_RENDERED => handle_get_rendered(req),
             ROUTE_POST_MGET => handle_post_mget(req),
             _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
         }

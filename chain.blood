@@ -1,0 +1,1129 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Declarative Cross-Field & Business Validators (checked on write & propagation)
+// ---------------------------------------------------------------------------
+
+/// Declarative content validator run on every create, add, edit, hotfix,
+/// conflict resolution, rollback, AND every downstream future release item
+/// affected by forward propagation (`uber-cms` validation-after-propagation rule).
+@derive(Eq)
+pub enum ContentValidator {
+    RequiredField { field: str },
+    RequiredIf { when_field: str, equals: Val, requires_field: str },
+    TextMinLen { field: str, min_len: u64 },
+    TextMaxLen { field: str, max_len: u64 },
+    NonNegativeMoney { field: str },
+    PriceAtMost { promo_field: str, base_field: str },
+    IntRange { field: str, min: i64, max: i64 },
+    AllowedValues { field: str, allowed: Vec<Val> },
+}
+
+pub fn run_validators(
+    collection: str,
+    validators: [ContentValidator],
+    content: Map<str, Val>,
+) fails { KernelError } {
+    for i in 0..validators.len() {
+        match (validators[i]) {
+            ContentValidator.RequiredField { field } => {
+                match (content.lookup(field)) {
+                    .None | .Some(Val.Tombstone) => fail KernelError.SchemaViolation {
+                        collection: collection.clone(),
+                        field: field.clone(),
+                        reason: "required field missing",
+                    },
+                    .Some(_) => (),
+                }
+            },
+            ContentValidator.RequiredIf { when_field, equals, requires_field } => {
+                if content.lookup(when_field) is .Some(v) {
+                    if v == equals {
+                        match (content.lookup(requires_field)) {
+                            .None | .Some(Val.Tombstone) => fail KernelError.SchemaViolation {
+                                collection: collection.clone(),
+                                field: requires_field.clone(),
+                                reason: "required when ${when_field} matches condition",
+                            },
+                            .Some(_) => (),
+                        }
+                    }
+                }
+            },
+            ContentValidator.TextMinLen { field, min_len } => {
+                if content.lookup(field) is .Some(Val.Text(s)) {
+                    if s.len() < min_len {
+                        fail KernelError.SchemaViolation {
+                            collection: collection.clone(),
+                            field: field.clone(),
+                            reason: "text length ${s.len()} < min ${min_len}",
+                        }
+                    }
+                }
+            },
+            ContentValidator.TextMaxLen { field, max_len } => {
+                if content.lookup(field) is .Some(Val.Text(s)) {
+                    if s.len() > max_len {
+                        fail KernelError.SchemaViolation {
+                            collection: collection.clone(),
+                            field: field.clone(),
+                            reason: "text length ${s.len()} > max ${max_len}",
+                        }
+                    }
+                }
+            },
+            ContentValidator.NonNegativeMoney { field } => {
+                if content.lookup(field) is .Some(Val.Money(d)) {
+                    if d < decimal.Decimal.ZERO {
+                        fail KernelError.SchemaViolation {
+                            collection: collection.clone(),
+                            field: field.clone(),
+                            reason: "money value ${d.to_str()} must be >= 0",
+                        }
+                    }
+                }
+            },
+            ContentValidator.PriceAtMost { promo_field, base_field } => {
+                if content.lookup(promo_field) is .Some(Val.Money(promo)) {
+                    if content.lookup(base_field) is .Some(Val.Money(base_p)) {
+                        if promo > base_p {
+                            fail KernelError.SchemaViolation {
+                                collection: collection.clone(),
+                                field: promo_field.clone(),
+                                reason: "promo price ${promo.to_str()} exceeds base price ${base_p.to_str()}",
+                            }
+                        }
+                    }
+                }
+            },
+            ContentValidator.IntRange { field, min, max } => {
+                if content.lookup(field) is .Some(Val.Int(n)) {
+                    if n < min || n > max {
+                        fail KernelError.SchemaViolation {
+                            collection: collection.clone(),
+                            field: field.clone(),
+                            reason: "int ${n} outside [${min}, ${max}]",
+                        }
+                    }
+                }
+            },
+            ContentValidator.AllowedValues { field, allowed } => {
+                if content.lookup(field) is .Some(v) {
+                    if v != Val.Tombstone {
+                        let ok = for j in 0..allowed.len() {
+                            if allowed.get_view(j) is .Some(av) {
+                                if av == v {
+                                    break true
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                        if !ok {
+                            fail KernelError.SchemaViolation {
+                                collection: collection.clone(),
+                                field: field.clone(),
+                                reason: "value not in allowed set",
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Map Merge3 & Patch Application
+// ---------------------------------------------------------------------------
+
+pub fn apply_patch_map(base: Map<str, Val>, patch: Map<str, Val>) -> Map<str, Val> {
+    let out: Map<str, Val> = Map.new()
+    let bks = base.keys_view()
+    for i in 0..bks.len() {
+        let k = bks[i]
+        if base.lookup(k) is .Some(v) {
+            if v != Val.Tombstone {
+                out.insert(k.clone(), move v)
+            }
+        }
+    }
+    let pks = patch.keys_view()
+    for i in 0..pks.len() {
+        let k = pks[i]
+        if patch.lookup(k) is .Some(v) {
+            if v == Val.Tombstone {
+                let _ = out.remove(k)
+            } else {
+                out.insert(k.clone(), move v)
+            }
+        }
+    }
+    out
+}
+
+/// Iterative linear field-level 3-way merge (`base` vs `ours` vs `theirs`, `W3-8`).
+pub fn merge3_maps(base: Map<str, Val>, ours: Map<str, Val>, theirs: Map<str, Val>) -> MergeOutcome {
+    let all_keys: Set<str> = Set.new()
+    let bks = base.keys_view()
+    for i in 0..bks.len() { let _ = all_keys.insert(bks[i].clone()) }
+    let oks = ours.keys_view()
+    for i in 0..oks.len() { let _ = all_keys.insert(oks[i].clone()) }
+    let tks = theirs.keys_view()
+    for i in 0..tks.len() { let _ = all_keys.insert(tks[i].clone()) }
+
+    let sorted: Vec<str> = []
+    let raw = all_keys.items_view()
+    for i in 0..raw.len() { sorted.push(raw[i].clone()) }
+    sorted.sort()
+
+    let merged: Map<str, Val> = Map.new()
+    let conflicts: Vec<FieldConflict> = []
+
+    for i in 0..sorted.len() {
+        let field = sorted[i]
+        let bv: Option<Val> = match (base.lookup(field)) { .Some(Val.Tombstone) => .None, x => x }
+        let ov: Option<Val> = match (ours.lookup(field)) { .Some(Val.Tombstone) => .None, x => x }
+        let tv: Option<Val> = match (theirs.lookup(field)) { .Some(Val.Tombstone) => .None, x => x }
+
+        let ours_changed = ov != bv
+        let theirs_changed = tv != bv
+
+        if !ours_changed && !theirs_changed {
+            if bv is .Some(v) { merged.insert(field.clone(), move v) }
+        } else if ours_changed && !theirs_changed {
+            if ov is .Some(v) { merged.insert(field.clone(), move v) }
+        } else if !ours_changed && theirs_changed {
+            if tv is .Some(v) { merged.insert(field.clone(), move v) }
+        } else if ov == tv {
+            if ov is .Some(v) { merged.insert(field.clone(), move v) }
+        } else {
+            conflicts.push(FieldConflict {
+                field: field.clone(),
+                base: move bv,
+                live: move ov,
+                target: move tv,
+            })
+        }
+    }
+
+    if conflicts.is_empty() {
+        MergeOutcome.Clean(move merged)
+    } else {
+        MergeOutcome.Conflict(move conflicts)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReleaseChain Aggregate (adapted from uber-cms `chain.ts`, `armed.ts`, `ReleaseChain.tla`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum EntryKind {
+    Initial,
+    Release,
+    Hotfix,
+    Rollback,
+    Withdrawal,
+}
+
+@derive(Eq, Copy)
+pub enum WithdrawalKind {
+    Temporary,
+    Permanent,
+    Urgent,
+}
+
+@derive(Eq)
+pub struct WithdrawalInfo {
+    pub kind: WithdrawalKind,
+    pub redirect_hint: Option<str>,
+}
+
+/// One append-only event on the element's immutable timeline (`K2-4.2`: past reads never mutate).
+pub struct TimelineEntry {
+    pub at: u64,
+    pub seq: u64,
+    pub kind: EntryKind,
+    pub content: Option<Map<str, Val>>,
+    pub withdrawal: Option<WithdrawalInfo>,
+    pub source_release: Option<str>,
+}
+
+/// One future release item in the chain (`basedOn` / `candidate` / `armed_live`).
+pub struct ReleaseItem {
+    pub release_id: str,
+    pub at: u64,
+    pub based_on: Map<str, Val>,
+    pub candidate: Map<str, Val>,
+    pub armed_live: Option<Map<str, Val>>,
+    pub armed_at: u64,
+    pub conflicts: Vec<FieldConflict>,
+    pub approvals: Vec<RuleApproval>,
+    pub epoch: u64,
+    pub entered: bool,
+    pub entered_base: Option<Map<str, Val>>,
+    pub entered_content: Option<Map<str, Val>>,
+}
+
+/// Time-bounded overlay delta (`K2-3`: applies only its delta fields over the chain, never reverts hotfixes).
+pub struct TimeOverlay {
+    pub overlay_id: str,
+    pub from_ts: u64,
+    pub to_ts: u64,
+    pub priority: u64,
+    pub patch: Map<str, Val>,
+    pub approved: bool,
+}
+
+/// Result of `chain.preview(release_id)`.
+pub struct ChainPreview {
+    pub release_id: str,
+    pub token: str,
+    pub delta_hash: str,
+    pub missing: Vec<ApprovalRequirement>,
+    pub has_conflict: bool,
+}
+
+/// Result of `chain.head(now)`.
+pub struct ChainHead {
+    pub content: Option<Map<str, Val>>,
+    pub withdrawn: Option<WithdrawalInfo>,
+    pub seen_head: str,
+}
+
+/// Result of `chain.conflict(release_id)`.
+pub struct ChainConflictInfo {
+    pub release_id: str,
+    pub seen_pred: str,
+    pub conflicts: Vec<FieldConflict>,
+    pub candidate: Map<str, Val>,
+}
+
+/// Result of `chain.revoke(now, release_id)`.
+@derive(Eq)
+pub enum RevokeOutcome {
+    Already,
+    Disarmed,
+    RolledBack { collisions: Vec<str> },
+    Withdrawn { reason: str },
+}
+
+/// Public armed resolution at timestamp `at` with exact `next_transition` for CDN `max-age` (`K3-1`).
+pub enum ArmedState {
+    Empty,
+    Visible(Map<str, Val>),
+    Withdrawn(WithdrawalInfo),
+}
+
+pub struct ArmedResolution {
+    pub state: ArmedState,
+    pub next_transition: Option<u64>,
+}
+
+/// Complete ReleaseChain aggregate for one versioned element.
+pub struct ReleaseChain {
+    pub element_id: str,
+    pub type_name: str,
+    pub tags: Vec<str>,
+    pub rules: Vec<ApprovalRule>,
+    pub validators: Vec<ContentValidator>,
+    pub config_hash: str,
+    pub next_seq: u64,
+    pub timeline: Vec<TimelineEntry>,
+    pub items: Vec<ReleaseItem>,
+    pub overlays: Vec<TimeOverlay>,
+}
+
+pub fn ReleaseChain.create(
+    element_id: str,
+    type_name: str,
+    move tags: Vec<str>,
+    move rules: Vec<ApprovalRule>,
+    move validators: Vec<ContentValidator>,
+    schema_tag: str,
+    created_at: u64,
+    move initial_content: Map<str, Val>,
+) -> ReleaseChain fails { KernelError } {
+    run_validators(type_name, validators.view_of(), initial_content)?
+    let cfg_hash = compute_config_hash(rules.view_of(), schema_tag)
+    let entry = TimelineEntry {
+        at: created_at,
+        seq: 1,
+        kind: EntryKind.Initial,
+        content: .Some(move initial_content),
+        withdrawal: .None,
+        source_release: .None,
+    }
+    ReleaseChain {
+        element_id: element_id.clone(),
+        type_name: type_name.clone(),
+        tags,
+        rules,
+        validators,
+        config_hash: move cfg_hash,
+        next_seq: 2,
+        timeline: [move entry],
+        items: [],
+        overlays: [],
+    }
+}
+
+priv fn chain_subject(c: ReleaseChain) -> RuleSubject {
+    RuleSubject {
+        element_id: c.element_id.clone(),
+        type_name: c.type_name.clone(),
+        tags: c.tags.clone(),
+    }
+}
+
+priv fn latest_timeline_state(c: ReleaseChain) -> (Option<Map<str, Val>>, Option<WithdrawalInfo>) {
+    if c.timeline.is_empty() {
+        return (.None, .None)
+    }
+    if c.timeline.get_view(c.timeline.len() - 1) is .Some(last) {
+        (last.content.clone(), last.withdrawal.clone())
+    } else {
+        (.None, .None)
+    }
+}
+
+priv fn sort_items(mut items: Vec<ReleaseItem>) {
+    items.sort_by { a, b =>
+        if a.at < b.at {
+            Ordering.Less
+        } else if a.at > b.at {
+            Ordering.Greater
+        } else if a.release_id < b.release_id {
+            Ordering.Less
+        } else if a.release_id > b.release_id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}
+
+priv fn find_item_idx(c: ReleaseChain, release_id: str) -> Option<u64> {
+    for i in 0..c.items.len() {
+        if c.items.get_view(i) is .Some(it) {
+            if it.release_id == release_id {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Evaluates whether item `idx` satisfies all 4 arming conditions (`docs/architektura.md` §4.2):
+/// 1. All required rules for `based_on -> candidate` are satisfied under current `config_hash`,
+/// 2. No active conflict,
+/// 3. Non-empty own delta,
+/// 4. Synced with predecessor (enforced by chain invariant).
+priv fn try_arm_item(c: ReleaseChain, now: u64, mut item: ReleaseItem) {
+    if !item.conflicts.is_empty() {
+        item.armed_live = .None
+        return
+    }
+    let delta = compute_delta(item.based_on, item.candidate)
+    if delta.is_empty() {
+        item.armed_live = .None
+        return
+    }
+    let d_hash = delta_hash(delta.view_of())
+    let reqs = evaluate_required_approvals(c.rules.view_of(), chain_subject(c), "publish", delta.view_of())
+    let miss = missing_approvals(reqs.view_of(), item.approvals.view_of(), d_hash, c.config_hash)
+    if miss.is_empty() {
+        if item.armed_live.is_none() {
+            item.armed_at = now
+        }
+        item.armed_live = .Some(item.candidate.clone())
+    }
+}
+
+priv fn replace_item_at(mut items: Vec<ReleaseItem>, idx: u64, move it: ReleaseItem) {
+    if (try items.replace(idx, move it)) is .Err(NotFound { .. }) {
+        assert false
+    }
+}
+
+priv fn latest_timeline_at(c: ReleaseChain) -> u64 {
+    let max_at: u64 = 0
+    for i in 0..c.timeline.len() {
+        if c.timeline.get_view(i) is .Some(e) {
+            if e.at > max_at { max_at = e.at }
+        }
+    }
+    max_at
+}
+
+/// Advances the aggregate clock to `now`, folding every due & armed item in chain order.
+/// Enforces **`K2-1`** (stops at the first un-armed/conflicted predecessor) and
+/// **`K2-4.2`** (late approvals enter at `max(it.at, it.armed_at, last_timeline_at)` so past reads stay immutable).
+pub fn ReleaseChain.advance_clock(mut c: ReleaseChain, now: u64) {
+    sort_items(mut c.items)
+    for i in 0..c.items.len() {
+        let should_stop = false
+        if c.items.get_cloned(i) is .Some(it) {
+            if it.entered { continue }
+            if it.at > now { break }
+            let (cur_opt, _) = latest_timeline_state(c)
+            let cur_base = cur_opt ?? Map.new()
+            let base_matches = canonical_map_hash(it.based_on) == canonical_map_hash(cur_base)
+            let armed_opt = it.armed_live.clone()
+            if it.conflicts.is_empty() && base_matches && armed_opt is .Some(armed_content) {
+                let last_tl_at = latest_timeline_at(c)
+                let entered_at = if it.armed_at > it.at { it.armed_at } else { it.at }
+                let final_entered_at = if last_tl_at > entered_at { last_tl_at } else { entered_at }
+                let rel_id = it.release_id.clone()
+                let entered_b = it.based_on.clone()
+                let seq = c.next_seq
+                c.next_seq += 1
+                c.timeline.push(TimelineEntry {
+                    at: final_entered_at,
+                    seq,
+                    kind: EntryKind.Release,
+                    content: .Some(armed_content.clone()),
+                    withdrawal: .None,
+                    source_release: .Some(rel_id),
+                })
+                // Mark item entered with immutable snapshot of its base and entered content (for K2-4 rollback).
+                let updated = it
+                updated.entered = true
+                updated.entered_base = .Some(move entered_b)
+                updated.entered_content = .Some(armed_content.clone())
+                replace_item_at(mut c.items, i, move updated)
+            } else {
+                // K2-1: un-armed or conflicted predecessor blocks downstream items!
+                should_stop = true
+            }
+        }
+        if should_stop { break }
+    }
+}
+
+/// Propagates `pred_content` forward across all non-entered items starting at `start_idx`.
+/// Atomic: operates on a staging copy and validates EVERY affected candidate before committing!
+/// Preserves approvals on clean merge (**`K2-2`**).
+priv fn propagate_items_atomic(
+    c: ReleaseChain,
+    now: u64,
+    move staged: Vec<ReleaseItem>,
+    start_idx: u64,
+    move initial_pred: Map<str, Val>,
+) -> Vec<ReleaseItem> fails { KernelError } {
+    let out_items = staged
+    let pred = initial_pred
+    for i in start_idx..out_items.len() {
+        if out_items.get_view(i) is .Some(it) {
+            if it.entered { continue }
+            let next_it = it.to_owned()
+            let had_armed = next_it.armed_live.clone()
+            match (merge3_maps(next_it.based_on, pred, next_it.candidate)) {
+                MergeOutcome.Clean(merged) => {
+                    run_validators(c.type_name, c.validators.view_of(), merged)?
+                    // Re-merge frozen `armed_live` too if an earlier approved version existed!
+                    let next_armed: Option<Map<str, Val>> = match (had_armed) {
+                        .Some(prev_armed) => match (merge3_maps(next_it.based_on, pred, prev_armed)) {
+                            MergeOutcome.Clean(am) => {
+                                run_validators(c.type_name, c.validators.view_of(), am)?
+                                .Some(move am)
+                            },
+                            MergeOutcome.Conflict(_) => .None,
+                        },
+                        .None => .None,
+                    }
+                    next_it.based_on = pred.clone()
+                    next_it.candidate = merged.clone()
+                    next_it.conflicts = []
+                    next_it.armed_live = move next_armed
+                    // K2-2: approvals stay valid because item's own delta (based_on -> candidate) is unchanged!
+                    try_arm_item(c, now, mut next_it)
+                    pred = move merged
+                },
+                MergeOutcome.Conflict(cs) => {
+                    // Conflict: never silently overwrite; disarm until human resolves!
+                    next_it.conflicts = move cs
+                    next_it.armed_live = .None
+                    pred = next_it.candidate.clone()
+                },
+            }
+            replace_item_at(mut out_items, i, move next_it)
+        }
+    }
+    out_items
+}
+
+/// Finds the predecessor content for an item placed at `(at, release_id)`.
+priv fn predecessor_content_before(c: ReleaseChain, at: u64, release_id: str) -> (Map<str, Val>, u64) {
+    let (cur_opt, _) = latest_timeline_state(c)
+    let pred = cur_opt ?? Map.new()
+    let insert_idx: u64 = 0
+    for i in 0..c.items.len() {
+        if c.items.get_view(i) is .Some(it) {
+            if it.entered {
+                insert_idx = i + 1
+                continue
+            }
+            let earlier = it.at < at || (it.at == at && it.release_id < release_id)
+            if earlier {
+                pred = it.candidate.clone()
+                insert_idx = i + 1
+            }
+        }
+    }
+    (pred, insert_idx)
+}
+
+/// Adds a future release item to the chain built on its predecessor's state.
+pub fn ReleaseChain.add(
+    mut c: ReleaseChain,
+    now: u64,
+    release_id: str,
+    at: u64,
+    patch: Map<str, Val>,
+) fails { KernelError } {
+    c.advance_clock(now)
+    if at < now {
+        fail KernelError.ChainRejected { reason: "release timestamp ${at} is in the past (now=${now})" }
+    }
+    if find_item_idx(c, release_id).is_some() {
+        fail KernelError.ChainRejected { reason: "release '${release_id}' already exists" }
+    }
+    let (pred, insert_idx) = predecessor_content_before(c, at, release_id)
+    let candidate = apply_patch_map(pred, patch)
+    let delta = compute_delta(pred, candidate)
+    if delta.is_empty() {
+        fail KernelError.ChainRejected { reason: "empty change rejected" }
+    }
+    run_validators(c.type_name, c.validators.view_of(), candidate)?
+
+    let new_item = ReleaseItem {
+        release_id: release_id.clone(),
+        at,
+        based_on: pred,
+        candidate: candidate.clone(),
+        armed_live: .None,
+        armed_at: 0,
+        conflicts: [],
+        approvals: [],
+        epoch: 1,
+        entered: false,
+        entered_base: .None,
+        entered_content: .None,
+    }
+    try_arm_item(c, now, mut new_item)
+
+    // Stage insertion + propagate forward atomically through later items in the chain!
+    let staged: Vec<ReleaseItem> = []
+    for i in 0..c.items.len() {
+        if i == insert_idx {
+            staged.push(new_item.clone())
+        }
+        if c.items.get_view(i) is .Some(it) {
+            staged.push(it.to_owned())
+        }
+    }
+    if insert_idx >= c.items.len() {
+        staged.push(move new_item)
+    }
+
+    let propagated = propagate_items_atomic(c, now, move staged, insert_idx + 1, move candidate)?
+    c.items = move propagated
+}
+
+/// Edits `candidate` of an un-entered release item while keeping its frozen `armed_live` intact,
+/// then propagates changes forward through all downstream items atomically!
+pub fn ReleaseChain.edit(
+    mut c: ReleaseChain,
+    now: u64,
+    release_id: str,
+    patch: Map<str, Val>,
+) fails { KernelError } {
+    c.advance_clock(now)
+    let .Some(idx) = find_item_idx(c, release_id) else {
+        fail KernelError.NotFound { what: "release '${release_id}'" }
+    }
+    let staged: Vec<ReleaseItem> = c.items.clone()
+    let Some(cur_it_view) = staged.get_view(idx) else {
+        fail KernelError.NotFound { what: "release '${release_id}'" }
+    }
+    if cur_it_view.entered {
+        fail KernelError.ChainRejected { reason: "release '${release_id}' has already entered" }
+    }
+    let edited = cur_it_view.to_owned()
+    let new_cand = apply_patch_map(edited.candidate, patch)
+    if compute_delta(edited.candidate, new_cand).is_empty() {
+        fail KernelError.ChainRejected { reason: "empty edit rejected" }
+    }
+    run_validators(c.type_name, c.validators.view_of(), new_cand)?
+
+    // Note: `edited.armed_live` stays armed (draft on approved-pending version!)
+    // until the newly edited `candidate` satisfies all approval rules.
+    edited.candidate = new_cand.clone()
+    try_arm_item(c, now, mut edited)
+    replace_item_at(mut staged, idx, move edited)
+
+    let propagated = propagate_items_atomic(c, now, move staged, idx + 1, move new_cand)?
+    c.items = move propagated
+}
+
+/// Read-only preview returning the canonical `PreviewToken` and missing approval requirements.
+pub fn ReleaseChain.preview(c: ReleaseChain, release_id: str) -> ChainPreview fails { KernelError } {
+    let .Some(idx) = find_item_idx(c, release_id) else {
+        fail KernelError.NotFound { what: "release '${release_id}'" }
+    }
+    let .Some(it) = c.items.get_view(idx) else {
+        fail KernelError.NotFound { what: "release '${release_id}'" }
+    }
+    let delta = compute_delta(it.based_on, it.candidate)
+    let d_hash = delta_hash(delta.view_of())
+    let b_hash = canonical_map_hash(it.based_on)
+    let token = compute_preview_token(PreviewTokenContext {
+        item_id: "${c.element_id}:${release_id}",
+        delta_hash: d_hash.clone(),
+        base_hash: b_hash,
+        epoch: it.epoch,
+        config_hash: c.config_hash.clone(),
+    })
+    let reqs = evaluate_required_approvals(c.rules.view_of(), chain_subject(c), "publish", delta.view_of())
+    let miss = missing_approvals(reqs.view_of(), it.approvals.view_of(), d_hash, c.config_hash)
+    ChainPreview {
+        release_id: release_id.clone(),
+        token,
+        delta_hash: d_hash,
+        missing: move miss,
+        has_conflict: !it.conflicts.is_empty(),
+    }
+}
+
+/// Typed request for `ReleaseChain.approve`, preventing accidental transposition of `release_id`/`actor`/`role`/`token`.
+pub struct ApprovalRequest {
+    pub release_id: str,
+    pub actor: str,
+    pub role: str,
+    pub token: str,
+}
+
+/// Approves a release item for `req.role` using the exact `PreviewToken` from `preview()`.
+/// Returns `true` if the item is now armed (`armed_live` set).
+/// Rejects stale tokens, unneeded roles, or conflicted items (`ApprovalRejected`).
+pub fn ReleaseChain.approve(
+    mut c: ReleaseChain,
+    now: u64,
+    req: ApprovalRequest,
+) -> bool fails { KernelError } {
+    c.advance_clock(now)
+    let .Some(idx) = find_item_idx(c, req.release_id) else {
+        fail KernelError.NotFound { what: "release '${req.release_id}'" }
+    }
+    let prev = c.preview(req.release_id)?
+    if prev.has_conflict {
+        fail KernelError.ApprovalRejected { reason: "cannot approve conflicted release '${req.release_id}'" }
+    }
+    if prev.token != req.token {
+        fail KernelError.ApprovalRejected { reason: "stale or mismatched preview token" }
+    }
+
+    // Check that `req.role` is actually required by at least one missing requirement!
+    let matching_reqs: Vec<ApprovalRequirement> = []
+    for i in 0..prev.missing.len() {
+        if prev.missing.get_view(i) is .Some(mreq) {
+            if mreq.role == req.role {
+                matching_reqs.push(mreq.to_owned())
+            }
+        }
+    }
+    if matching_reqs.is_empty() {
+        fail KernelError.ApprovalRejected { reason: "role '${req.role}' is not required by any missing rule" }
+    }
+
+    let .Some(it_view) = c.items.get_view(idx) else {
+        fail KernelError.NotFound { what: "release '${req.release_id}'" }
+    }
+    if it_view.entered {
+        fail KernelError.ApprovalRejected { reason: "release '${req.release_id}' has already entered" }
+    }
+    let updated = it_view.to_owned()
+    for i in 0..matching_reqs.len() {
+        if matching_reqs.get_view(i) is .Some(mreq) {
+            updated.approvals.push(RuleApproval {
+                rule_id: mreq.rule_id.clone(),
+                rule_version: mreq.rule_version,
+                role: req.role.clone(),
+                delta_hash: prev.delta_hash.clone(),
+                delta_version: DELTA_VERSION,
+                config_hash: c.config_hash.clone(),
+                by: req.actor.clone(),
+                at: now,
+            })
+        }
+    }
+    try_arm_item(c, now, mut updated)
+    let is_armed = updated.armed_live.is_some()
+    replace_item_at(mut c.items, idx, move updated)
+
+    // Late approval (after scheduled `at`): enters immediately at `now` as latest change!
+    c.advance_clock(now)
+    is_armed
+}
+
+/// Read-only `head(now)` returning current visible content + `seen_head` token for `hotfix`.
+pub fn ReleaseChain.head(mut c: ReleaseChain, now: u64) -> ChainHead {
+    c.advance_clock(now)
+    let (content, withdrawn) = latest_timeline_state(c)
+    let seen_head = match (content) {
+        .Some(m) => "hd:${canonical_map_hash(m)}:${c.timeline.len()}",
+        .None => "hd:withdrawn:${c.timeline.len()}",
+    }
+    ChainHead { content, withdrawn, seen_head }
+}
+
+/// Immediate hotfix on Live with `seen_head` stale protection and atomic forward propagation (`K2-2`).
+/// Blocks restoring a `Withdrawn` element if approval rules require `before` approval (`RestoreNeedsApproval`).
+pub fn ReleaseChain.hotfix(
+    mut c: ReleaseChain,
+    now: u64,
+    patch: Map<str, Val>,
+    seen_head: str,
+) fails { KernelError } {
+    let hd = c.head(now)
+    if seen_head.is_empty() {
+        fail KernelError.ChainRejected { reason: "seen_head token is required for hotfix" }
+    }
+    if hd.seen_head != seen_head {
+        fail KernelError.StaleToken { reason: "head changed since preview (expected ${seen_head}, got ${hd.seen_head})" }
+    }
+
+    let base_map = hd.content ?? Map.new()
+    let next_content = apply_patch_map(base_map, patch)
+    let delta = compute_delta(base_map, next_content)
+    if delta.is_empty() {
+        fail KernelError.ChainRejected { reason: "empty hotfix rejected" }
+    }
+
+    // If element is currently Withdrawn, hotfix may restore ONLY when no approval rules match!
+    if hd.withdrawn.is_some() {
+        let reqs = evaluate_required_approvals(c.rules.view_of(), chain_subject(c), "publish", delta.view_of())
+        if !reqs.is_empty() {
+            fail KernelError.RestoreNeedsApproval {
+                reason: "restoring withdrawn element requires approval (${reqs[0].role})",
+            }
+        }
+    }
+
+    run_validators(c.type_name, c.validators.view_of(), next_content)?
+
+    // Find first un-entered item and propagate atomically BEFORE mutating timeline!
+    let first_future: u64 = c.items.len()
+    for i in 0..c.items.len() {
+        if c.items.get_view(i) is .Some(it) {
+            if !it.entered {
+                first_future = i
+                break
+            }
+        }
+    }
+    let staged = c.items.clone()
+    let propagated = propagate_items_atomic(c, now, move staged, first_future, next_content.clone())?
+
+    let seq = c.next_seq
+    c.next_seq += 1
+    c.timeline.push(TimelineEntry {
+        at: now,
+        seq,
+        kind: EntryKind.Hotfix,
+        content: .Some(move next_content),
+        withdrawal: .None,
+        source_release: .None,
+    })
+    c.items = move propagated
+}
+
+/// Revokes approval for `release_id` both BEFORE entry (`Disarmed`, blocking downstream via `K2-1`)
+/// and AFTER entry (`K2-4`, `K3-3`: surgical rollback preserving later hotfixes, or `Withdrawn`
+/// if rollback violates validators!).
+pub fn ReleaseChain.revoke(
+    mut c: ReleaseChain,
+    now: u64,
+    release_id: str,
+) -> RevokeOutcome fails { KernelError } {
+    c.advance_clock(now)
+    let .Some(idx) = find_item_idx(c, release_id) else {
+        fail KernelError.NotFound { what: "release '${release_id}'" }
+    }
+    let .Some(it_view) = c.items.get_view(idx) else {
+        fail KernelError.NotFound { what: "release '${release_id}'" }
+    }
+
+    // Case 1: Pre-entry revoke -> Disarm and bump epoch!
+    if !it_view.entered {
+        if it_view.approvals.is_empty() && it_view.armed_live.is_none() {
+            return RevokeOutcome.Already
+        }
+        let updated = it_view.to_owned()
+        updated.approvals = []
+        updated.armed_live = .None
+        updated.epoch += 1
+        replace_item_at(mut c.items, idx, move updated)
+        return RevokeOutcome.Disarmed
+    }
+
+    // Case 2: Post-entry revoke (`K2-4`, `K3-3`) -> surgical rollback keeping later hotfixes!
+    if it_view.approvals.is_empty() {
+        return RevokeOutcome.Already
+    }
+    let .Some(ent_base) = it_view.entered_base.clone() else {
+        return RevokeOutcome.Already
+    }
+    let .Some(ent_content) = it_view.entered_content.clone() else {
+        return RevokeOutcome.Already
+    }
+    let (cur_opt, _) = latest_timeline_state(c)
+    let cur = cur_opt ?? Map.new()
+
+    // Revert ONLY fields changed by this release that have NOT been subsequently overwritten.
+    let rolled = cur.clone()
+    let collisions: Vec<str> = []
+    let item_delta = compute_delta(ent_base, ent_content)
+    for i in 0..item_delta.len() {
+        let d = item_delta[i]
+        let cur_val: Option<Val> = match (cur.lookup(d.path)) { .Some(Val.Tombstone) => .None, x => x }
+        if cur_val == d.after {
+            match (d.before) {
+                .Some(prev_v) => rolled.insert(d.path.clone(), prev_v.clone()),
+                .None => { let _ = rolled.remove(d.path) },
+            }
+        } else {
+            collisions.push(d.path.clone())
+        }
+    }
+
+    // Mark approvals cleared & epoch bumped.
+    let updated = it_view.to_owned()
+    updated.approvals = []
+    updated.epoch += 1
+    replace_item_at(mut c.items, idx, move updated)
+
+    // Validate rolled-back content: if invalid -> transition cleanly to `Withdrawn` (`K2-5`)!
+    let val_res = try run_validators(c.type_name, c.validators.view_of(), rolled)
+    if val_res is .Err(KernelError.SchemaViolation { reason, .. }) {
+        let seq = c.next_seq
+        c.next_seq += 1
+        c.timeline.push(TimelineEntry {
+            at: now,
+            seq,
+            kind: EntryKind.Withdrawal,
+            content: .None,
+            withdrawal: .Some(WithdrawalInfo {
+                kind: WithdrawalKind.Temporary,
+                redirect_hint: .Some("/unavailable"),
+            }),
+            source_release: .Some(release_id.clone()),
+        })
+        return RevokeOutcome.Withdrawn { reason }
+    }
+
+    // Valid rollback: append Rollback entry to immutable timeline and propagate forward!
+    let first_future: u64 = c.items.len()
+    for i in 0..c.items.len() {
+        if c.items.get_view(i) is .Some(it) {
+            if !it.entered {
+                first_future = i
+                break
+            }
+        }
+    }
+    let staged = c.items.clone()
+    let prop_res = try propagate_items_atomic(c, now, move staged, first_future, rolled.clone())
+    if prop_res is .Ok(propagated) {
+        c.items = move propagated
+    }
+    let seq = c.next_seq
+    c.next_seq += 1
+    c.timeline.push(TimelineEntry {
+        at: now,
+        seq,
+        kind: EntryKind.Rollback,
+        content: .Some(move rolled),
+        withdrawal: .None,
+        source_release: .Some(release_id.clone()),
+    })
+    RevokeOutcome.RolledBack { collisions }
+}
+
+/// Inspects a conflicted release item and returns `seen_pred` token for `resolve_conflict`.
+pub fn ReleaseChain.conflict_info(c: ReleaseChain, release_id: str) -> ChainConflictInfo fails { KernelError } {
+    let .Some(idx) = find_item_idx(c, release_id) else {
+        fail KernelError.NotFound { what: "release '${release_id}'" }
+    }
+    let .Some(it) = c.items.get_view(idx) else {
+        fail KernelError.NotFound { what: "release '${release_id}'" }
+    }
+    let (pred, _) = predecessor_content_before(c, it.at, it.release_id)
+    let seen_pred = "pred:${canonical_map_hash(pred)}"
+    ChainConflictInfo {
+        release_id: release_id.clone(),
+        seen_pred,
+        conflicts: it.conflicts.clone(),
+        candidate: it.candidate.clone(),
+    }
+}
+
+/// Resolves a conflict on `release_id` with `seen_pred` token check.
+/// Always clears approvals & increments `epoch` (human must re-approve resolved merge!).
+pub fn ReleaseChain.resolve_conflict(
+    mut c: ReleaseChain,
+    now: u64,
+    release_id: str,
+    resolution_patch: Map<str, Val>,
+    seen_pred: str,
+) fails { KernelError } {
+    c.advance_clock(now)
+    let .Some(idx) = find_item_idx(c, release_id) else {
+        fail KernelError.NotFound { what: "release '${release_id}'" }
+    }
+    let info = c.conflict_info(release_id)?
+    if info.conflicts.is_empty() {
+        fail KernelError.ChainRejected { reason: "release '${release_id}' has no active conflict" }
+    }
+    if info.seen_pred != seen_pred {
+        fail KernelError.StaleToken { reason: "predecessor changed since conflict preview" }
+    }
+
+    let .Some(it_view) = c.items.get_view(idx) else {
+        fail KernelError.NotFound { what: "release '${release_id}'" }
+    }
+    let (pred, _) = predecessor_content_before(c, it_view.at, it_view.release_id)
+    let resolved = apply_patch_map(pred, resolution_patch)
+    run_validators(c.type_name, c.validators.view_of(), resolved)?
+
+    let staged = c.items.clone()
+    let updated = it_view.to_owned()
+    updated.based_on = move pred
+    updated.candidate = resolved.clone()
+    updated.conflicts = []
+    updated.approvals = []
+    updated.armed_live = .None
+    updated.epoch += 1
+    try_arm_item(c, now, mut updated)
+    replace_item_at(mut staged, idx, move updated)
+
+    let propagated = propagate_items_atomic(c, now, move staged, idx + 1, move resolved)?
+    c.items = move propagated
+}
+
+/// Registers a time-bounded overlay delta (`K2-3`).
+pub fn ReleaseChain.add_overlay(mut c: ReleaseChain, move ov: TimeOverlay) fails { KernelError } {
+    if ov.to_ts <= ov.from_ts {
+        fail KernelError.InvalidSchedule { reason: "overlay to_ts must be after from_ts" }
+    }
+    c.overlays.push(move ov)
+}
+
+/// Pure read-only resolution at ANY timestamp `at` (past, present, or future, `K3-1`, `K2-3`, `K2-5`):
+/// - Past reads are immutable (`K2-4.2`)
+/// - Future reads project armed chain items up to `at` (stopping at un-armed items per `K2-1`)
+/// - Applies active approved `TimeOverlay`s in priority order as sparse deltas (`K2-3`)
+/// - Withdrawal beats overlays (`K2-5`)
+/// - Computes exact `next_transition: Option<u64>` for CDN `Cache-Control: max-age`!
+pub fn ReleaseChain.resolve_armed(c: ReleaseChain, at: u64) -> ArmedResolution {
+    // 1. Find latest timeline entry with `entry.at <= at`.
+    let state: ArmedState = ArmedState.Empty
+    let base_map: Map<str, Val> = Map.new()
+    let next_tr: Option<u64> = .None
+
+    for i in 0..c.timeline.len() {
+        if c.timeline.get_view(i) is .Some(e) {
+            if e.at <= at {
+                if e.withdrawal is .Some(w) {
+                    state = ArmedState.Withdrawn(w.clone())
+                } else if e.content is .Some(m) {
+                    base_map = m.clone()
+                    state = ArmedState.Visible(m.clone())
+                }
+            } else {
+                next_tr = match (next_tr) {
+                    .Some(cur_min) => .Some(if e.at < cur_min { e.at } else { cur_min }),
+                    .None => .Some(e.at),
+                }
+            }
+        }
+    }
+
+    // 2. Project un-entered armed future items in chain order (respecting K2-1 gate).
+    let cur_hash = canonical_map_hash(base_map)
+    for i in 0..c.items.len() {
+        if c.items.get_view(i) is .Some(it) {
+            if it.entered { continue }
+            let can_enter = it.conflicts.is_empty()
+                && it.armed_live.is_some()
+                && canonical_map_hash(it.based_on) == cur_hash
+            if !can_enter {
+                // K2-1: un-armed item blocks downstream projection!
+                break
+            }
+            if it.at <= at {
+                if it.armed_live is .Some(am) {
+                    base_map = am.clone()
+                    cur_hash = canonical_map_hash(base_map)
+                    state = ArmedState.Visible(am.clone())
+                }
+            } else {
+                next_tr = match (next_tr) {
+                    .Some(cur_min) => .Some(if it.at < cur_min { it.at } else { cur_min }),
+                    .None => .Some(it.at),
+                }
+                break
+            }
+        }
+    }
+
+    // 3. Apply active approved overlays as sparse deltas in ascending priority order (`K2-3`),
+    //    unless element is Withdrawn (`K2-5`: withdrawal beats overlays!).
+    if state is ArmedState.Visible(vis_init) {
+        let vis = vis_init.clone()
+        let active_ovs: Vec<TimeOverlay> = []
+        for i in 0..c.overlays.len() {
+            if c.overlays.get_view(i) is .Some(ov) {
+                if !ov.approved { continue }
+                if ov.from_ts <= at && at < ov.to_ts {
+                    active_ovs.push(ov.to_owned())
+                    next_tr = match (next_tr) {
+                        .Some(cur_min) => .Some(if ov.to_ts < cur_min { ov.to_ts } else { cur_min }),
+                        .None => .Some(ov.to_ts),
+                    }
+                } else if ov.from_ts > at {
+                    next_tr = match (next_tr) {
+                        .Some(cur_min) => .Some(if ov.from_ts < cur_min { ov.from_ts } else { cur_min }),
+                        .None => .Some(ov.from_ts),
+                    }
+                }
+            }
+        }
+        active_ovs.sort_by { a, b =>
+            if a.priority < b.priority {
+                Ordering.Less
+            } else if a.priority > b.priority {
+                Ordering.Greater
+            } else if a.overlay_id < b.overlay_id {
+                Ordering.Less
+            } else if a.overlay_id > b.overlay_id {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+        for i in 0..active_ovs.len() {
+            if active_ovs.get_view(i) is .Some(ov) {
+                vis = apply_patch_map(vis, ov.patch)
+            }
+        }
+        state = ArmedState.Visible(move vis)
+    }
+
+    ArmedResolution {
+        state,
+        next_transition: next_tr,
+    }
+}

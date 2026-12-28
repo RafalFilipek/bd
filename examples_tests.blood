@@ -34,11 +34,23 @@ test "all 6 runnable examples execute cleanly and prove documented behavior" {
         assert out6.contains("ENOSPC caught cleanly as StorageError: true")
         assert out6.contains("sku=\"SKU-0\"")
         assert out6.contains("price=29.99")
+
+        let out7 = run_example_by_name("07")?
+        assert out7.contains("pt1:")
+        assert out7.contains("price=80.00")
+        assert out7.contains("badge=\"WEEKEND\"")
+        assert out7.contains("next_transition=1500")
+        assert out7.contains("surgical rollback: true")
+
+        let out8 = run_example_by_name("08")?
+        assert out8.contains("Skeleton slots: 1 ref(s)")
+        assert out8.contains("\"price\":99.99")
+        assert out8.contains("\"price\":79.99")
     }
 
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         let all_out = run_example_by_name("all")?
         assert all_out.contains("Example 01")
-        assert all_out.contains("Example 06")
+        assert all_out.contains("Example 08")
     }
 }

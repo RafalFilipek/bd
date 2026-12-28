@@ -1,0 +1,153 @@
+namespace cms_poc
+
+/// Pre-materialized JSON byte skeleton sliced at every `Val.Ref(target_id)` slot
+/// (adapted from uber-cms Prototyp P1 `skeleton.ts`).
+///
+/// Invariant: `parts.len() == refs.len() + 1`.
+/// Delivery stitches: `parts[0] + target_bytes(refs[0]) + parts[1] + ... + parts[n]`
+/// directly into a byte buffer with ZERO JSON parsing and ZERO serialization!
+pub struct JsonSkeleton {
+    pub parts: Vec<Vec<u8>>,
+    pub refs: Vec<str>,
+}
+
+priv fn push_json_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() {
+        let ch = bs[i]
+        if ch == '"' {
+            out.push_bytes(b"\\\"")
+        } else if ch == '\\' {
+            out.push_bytes(b"\\\\")
+        } else if ch == '\n' {
+            out.push_bytes(b"\\n")
+        } else if ch == '\r' {
+            out.push_bytes(b"\\r")
+        } else if ch == '\t' {
+            out.push_bytes(b"\\t")
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_scalar_val_json(mut out: std.bytes.Bytes, v: Val) {
+    match (v) {
+        Val.Text(s) => push_json_escaped_str(mut out, s),
+        Val.Int(n) => out.push_i64(n),
+        Val.Money(d) => out.push_str(d.to_str()),
+        Val.Bool(b) => if b { out.push_bytes(b"true") } else { out.push_bytes(b"false") },
+        Val.Ref(id) => push_json_escaped_str(mut out, id),
+        Val.Tombstone => out.push_bytes(b"null"),
+    }
+}
+
+/// Serializes `ent` into pre-baked UTF-8 JSON bytes once, cutting the byte stream
+/// wherever a `Val.Ref(target_id)` appears so delivery can stitch referenced payloads in O(bytes).
+pub fn materialize_skeleton(ent: ResolvedEntity) -> JsonSkeleton {
+    let parts: Vec<Vec<u8>> = []
+    let refs: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(256)
+
+    cur.push_bytes(b"{\"entity_id\":")
+    push_json_escaped_str(mut cur, ent.entity_id)
+    cur.push_bytes(b",\"fields\":{")
+
+    let ks = sorted_keys(ent.fields)
+    for i in 0..ks.len() {
+        let f = ks[i]
+        if ent.fields.lookup(f) is .Some(v) {
+            if i > 0 {
+                cur.push_byte(',')
+            }
+            push_json_escaped_str(mut cur, f)
+            cur.push_byte(':')
+            match (v) {
+                Val.Ref(target_id) => {
+                    // Cut byte chunk right before the referenced slot!
+                    let chunk = std.bytes.Bytes.into_vec(move cur)
+                    parts.push(move chunk)
+                    refs.push(target_id.clone())
+                    cur = std.bytes.Bytes.with_capacity(128)
+                },
+                other => push_scalar_val_json(mut cur, other),
+            }
+        }
+    }
+
+    cur.push_bytes(b"}}")
+    parts.push(std.bytes.Bytes.into_vec(move cur))
+    JsonSkeleton { parts, refs }
+}
+
+/// Materializes a leaf entity (with no nested refs) straight into raw JSON bytes.
+pub fn materialize_leaf_bytes(ent: ResolvedEntity) -> Vec<u8> {
+    let sk = materialize_skeleton(ent)
+    if sk.parts.len() == 1 {
+        sk.parts[0].clone()
+    } else {
+        let out = std.bytes.Bytes.with_capacity(256)
+        stitch_skeleton(sk, Map.new(), mut out)
+        std.bytes.Bytes.into_vec(move out)
+    }
+}
+
+/// Zero-parse, zero-serialization byte stitching:
+/// combines `skel.parts` with pre-materialized `ref_blobs` into `out`.
+/// Missing or withdrawn references stitch cleanly as `null` (`K2-5`).
+pub fn stitch_skeleton(
+    skel: JsonSkeleton,
+    ref_blobs: Map<str, Vec<u8>>,
+    mut out: std.bytes.Bytes,
+) {
+    if skel.parts.is_empty() {
+        out.push_bytes(b"null")
+        return
+    }
+    out.push_bytes(skel.parts[0].view_of())
+    for i in 0..skel.refs.len() {
+        let target_id = skel.refs[i]
+        match (ref_blobs.get_view(target_id)) {
+            .Some(blob) => out.push_bytes(blob.view_of()),
+            .None => out.push_bytes(b"null"),
+        }
+        if i + 1 < skel.parts.len() {
+            out.push_bytes(skel.parts[i + 1].view_of())
+        }
+    }
+}
+
+/// Resolves an entity and stitches all its direct `Val.Ref` slots via `JsonSkeleton`
+/// under one shared `ReadContext`, returning `(stitched_json_bytes, cache_tags, cacheable)`.
+pub fn render_entity_stitched(
+    root_id: str,
+    ctx: ReadContext,
+) -> (Vec<u8>, Vec<str>, bool) needs { Storage } fails { KernelError } {
+    let root = resolve_entity(root_id, ctx)?
+    if root.active_revs.is_empty() {
+        fail KernelError.NotFound { what: "entity '${root_id}'" }
+    }
+    let skel = materialize_skeleton(root)
+    let blobs: Map<str, Vec<u8>> = Map.new()
+    let tags: Vec<str> = ["entity:${root_id}"]
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(root_id.clone())
+
+    for i in 0..skel.refs.len() {
+        let rid = skel.refs[i]
+        if !seen.contains(rid) {
+            let _ = seen.insert(rid.clone())
+            let child = resolve_entity(rid, ctx)?
+            tags.push("entity:${rid}")
+            if !child.active_revs.is_empty() {
+                blobs.insert(rid.clone(), materialize_leaf_bytes(child))
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    stitch_skeleton(skel, blobs, mut out)
+    (std.bytes.Bytes.into_vec(move out), move tags, !ReadContext.is_preview(ctx))
+}

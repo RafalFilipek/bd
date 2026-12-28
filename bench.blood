@@ -123,3 +123,80 @@ pub fn bench_merge3_200_rows(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+priv fn seed_30_offer_page() -> Vec<str> needs { Storage } fails { KernelError } {
+    let inc_fields: Vec<str> = []
+    let page_p: Map<str, Val> = Map.new()
+    page_p.insert("title", Val.Text("Strona Promocji — 30 Ofert"))
+    page_p.insert("seo.title", Val.Text("Najlepsze oferty 2027"))
+    let batch: Vec<Revision> = []
+    for i in 0..30 {
+        let oid = "offer_item:${i}"
+        page_p.insert("slot:${i}", Val.Ref(oid.clone()))
+        inc_fields.push("slot:${i}")
+
+        let op: Map<str, Val> = Map.new()
+        op.insert("name", Val.Text("Pakiet Swiatlowod #${i}"))
+        op.insert("price", Val.Int(59 + i.to_i64() * 5))
+        op.insert("cta", Val.Text("Wybierz pakiet"))
+        op.insert("badge", Val.Text("HIT"))
+        batch.push(Revision {
+            id: 0,
+            entity_id: move oid,
+            scope_key: "PL",
+            parent: .None,
+            patch: move op,
+            author: "seed",
+            created_at: 1,
+            note: "offer",
+        })
+    }
+    let _ = ingest_live_batch(move batch)?
+    let rp = commit_rev("page:promos", "PL", .None, move page_p, "seed", 2, "page")?
+    publish_live("page:promos", "PL", rp, Role.Editor)?
+    inc_fields
+}
+
+/// Benchmark 5 (uber-cms P1 baseline): Naive populate + DTO build + JSON.encode for a 30-offer page.
+pub fn bench_page_30_offers_naive_populate(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    provide { Storage.Memory } {
+        if (try seed_30_offer_page()) is .Ok(inc_fields) {
+            let ctx = ReadContext.live(1500, ["PL"])
+            while b.step() {
+                if (try resolve_graph("page:promos", inc_fields.view_of(), ctx)) is .Ok(g) {
+                    let json = std.json.encode(GraphResponse.to_dto(g))
+                    acc = acc.wrapping_add(json.len())
+                }
+            }
+        }
+    }
+    acc
+}
+
+/// Benchmark 6 (uber-cms P1 v4 in Blood): Pre-materialized JSON byte skeleton + zero-parse byte stitching!
+pub fn bench_page_30_offers_skeleton_stitch(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    provide { Storage.Memory } {
+        if (try seed_30_offer_page()) is .Ok(_) {
+            let ctx = ReadContext.live(1500, ["PL"])
+            if (try resolve_entity("page:promos", ctx)) is .Ok(page_ent) {
+                let skel = materialize_skeleton(page_ent)
+                let blobs: Map<str, Vec<u8>> = Map.new()
+                for i in 0..skel.refs.len() {
+                    let rid = skel.refs[i]
+                    if (try resolve_entity(rid, ctx)) is .Ok(child) {
+                        blobs.insert(rid.clone(), materialize_leaf_bytes(child))
+                    }
+                }
+                let out = std.bytes.Bytes.with_capacity(8192)
+                while b.step() {
+                    out.clear()
+                    stitch_skeleton(skel, blobs, mut out)
+                    acc = acc.wrapping_add(out.len())
+                }
+            }
+        }
+    }
+    acc
+}

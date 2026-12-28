@@ -241,6 +241,11 @@ pub enum KernelError {
     CasConflict { key: str, expected: Option<u64>, actual: Option<u64> },
     SchemaViolation { collection: str, field: str, reason: str },
     ModeMismatch { collection: str, expected: str, actual: str },
+    StaleToken { reason: str },
+    ApprovalRejected { reason: str },
+    IdempotencyConflict { key: str },
+    RestoreNeedsApproval { reason: str },
+    ChainRejected { reason: str },
     StorageError { detail: str },
 }
 

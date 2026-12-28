@@ -1,0 +1,537 @@
+namespace cms_poc
+
+/// Port of uber-cms `spec/tla/ReleaseChain.tla` into Blood's `pkg/verify`:
+/// Models 2 fields (`f0`, `f1`), 2 ordered future releases (`P1` at t=1, `P2` at t=2),
+/// hotfixes on `base`, forward propagation (`merge3`), gate `K2-1`, approval-on-delta `K2-2`,
+/// and a delta overlay `O` on `f0` (`K2-3`).
+///
+/// Field value encoding (u8):
+///   0 = Orig, 1 = P1, 2 = P2, 3 = Hotfix, 4 = Overlay
+@derive(Eq, Ord, Hash, Copy)
+pub struct ChainTlaState {
+    pub clock: u8,
+    pub base_f0: u8,
+    pub base_f1: u8,
+    pub p1_has: bool,
+    pub p1_folded: bool,
+    pub p1_approved: bool,
+    pub p1_conflict: bool,
+    pub p1_base_f0: u8,
+    pub p1_base_f1: u8,
+    pub p1_cand_f0: u8,
+    pub p1_cand_f1: u8,
+    pub p2_has: bool,
+    pub p2_folded: bool,
+    pub p2_approved: bool,
+    pub p2_conflict: bool,
+    pub p2_base_f0: u8,
+    pub p2_base_f1: u8,
+    pub p2_cand_f0: u8,
+    pub p2_cand_f1: u8,
+    pub ov_active: bool,
+    pub hotfix_f1_applied: bool,
+    pub unapproved_sneaked_in: bool,
+    pub overlay_reverted_hotfix: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ChainTlaAct {
+    AddP1,
+    ApproveP1,
+    RevokeP1,
+    AddP2,
+    ApproveP2,
+    HotfixF1,
+    HotfixF0,
+    EnableOverlayF0,
+    TickClock,
+}
+
+/// Configurable model supporting both clean verification (`gate: true, overlay_delta: true`)
+/// and fail-first mutation gates reproducing `ReleaseChain_gate_FALSE.cfg` (`K2-1`) and
+/// `OVERLAY_DELTA = FALSE` (`K2-3`) directly inside `blood test`!
+@derive(Copy)
+pub struct ChainTlaModel {
+    pub gate: bool,
+    pub overlay_delta: bool,
+}
+
+priv fn chain_tla_action_name(a: ChainTlaAct) -> str {
+    match (a) {
+        ChainTlaAct.AddP1 => "add_p1",
+        ChainTlaAct.ApproveP1 => "approve_p1",
+        ChainTlaAct.RevokeP1 => "revoke_p1",
+        ChainTlaAct.AddP2 => "add_p2",
+        ChainTlaAct.ApproveP2 => "approve_p2",
+        ChainTlaAct.HotfixF1 => "hotfix_f1",
+        ChainTlaAct.HotfixF0 => "hotfix_f0",
+        ChainTlaAct.EnableOverlayF0 => "enable_overlay_f0",
+        ChainTlaAct.TickClock => "tick_clock",
+    }
+}
+
+impl verify.Named<ChainTlaAct> for ChainTlaModel {
+    fn action_name(_m: Self, a: ChainTlaAct) -> str { chain_tla_action_name(a) }
+}
+
+priv fn chain_tla_init_state() -> ChainTlaState {
+    ChainTlaState {
+        clock: 0,
+        base_f0: 0,
+        base_f1: 0,
+        p1_has: false,
+        p1_folded: false,
+        p1_approved: false,
+        p1_conflict: false,
+        p1_base_f0: 0,
+        p1_base_f1: 0,
+        p1_cand_f0: 0,
+        p1_cand_f1: 0,
+        p2_has: false,
+        p2_folded: false,
+        p2_approved: false,
+        p2_conflict: false,
+        p2_base_f0: 0,
+        p2_base_f1: 0,
+        p2_cand_f0: 0,
+        p2_cand_f1: 0,
+        ov_active: false,
+        hotfix_f1_applied: false,
+        unapproved_sneaked_in: false,
+        overlay_reverted_hotfix: false,
+    }
+}
+
+/// 3-way merge of a single scalar field; returns `.None` on conflict.
+priv fn merge_field(base: u8, pred: u8, cand: u8) -> Option<u8> {
+    let pred_changed = pred != base
+    let cand_changed = cand != base
+    if !pred_changed && !cand_changed {
+        .Some(base)
+    } else if pred_changed && !cand_changed {
+        .Some(pred)
+    } else if !pred_changed && cand_changed {
+        .Some(cand)
+    } else if pred == cand {
+        .Some(pred)
+    } else {
+        .None
+    }
+}
+
+priv fn propagate_to_p2(s: ChainTlaState, pred_f0: u8, pred_f1: u8) -> ChainTlaState {
+    let n = s
+    if !n.p2_has || n.p2_folded { return n }
+    match ((merge_field(n.p2_base_f0, pred_f0, n.p2_cand_f0), merge_field(n.p2_base_f1, pred_f1, n.p2_cand_f1))) {
+        (.Some(m0), .Some(m1)) => {
+            n.p2_base_f0 = pred_f0
+            n.p2_base_f1 = pred_f1
+            n.p2_cand_f0 = m0
+            n.p2_cand_f1 = m1
+            n.p2_conflict = false
+        },
+        _ => {
+            n.p2_conflict = true
+            n.p2_approved = false
+        },
+    }
+    n
+}
+
+priv fn propagate_from_base(s: ChainTlaState) -> ChainTlaState {
+    let n = s
+    let pred_f0 = n.base_f0
+    let pred_f1 = n.base_f1
+    if n.p1_has && !n.p1_folded {
+        match ((merge_field(n.p1_base_f0, pred_f0, n.p1_cand_f0), merge_field(n.p1_base_f1, pred_f1, n.p1_cand_f1))) {
+            (.Some(m0), .Some(m1)) => {
+                n.p1_base_f0 = pred_f0
+                n.p1_base_f1 = pred_f1
+                n.p1_cand_f0 = m0
+                n.p1_cand_f1 = m1
+                n.p1_conflict = false
+                pred_f0 = m0
+                pred_f1 = m1
+            },
+            _ => {
+                n.p1_conflict = true
+                n.p1_approved = false
+                pred_f0 = n.p1_cand_f0
+                pred_f1 = n.p1_cand_f1
+            },
+        }
+    }
+    propagate_to_p2(n, pred_f0, pred_f1)
+}
+
+/// Folds any due & armed items in chain order (also triggered on late approval!).
+priv fn fold_due(m: ChainTlaModel, s: ChainTlaState) -> ChainTlaState {
+    let n = s
+    let blocked = false
+    if n.clock >= 1 && n.p1_has && !n.p1_folded {
+        let base_ok = n.p1_base_f0 == n.base_f0 && n.p1_base_f1 == n.base_f1
+        if n.p1_approved && !n.p1_conflict && base_ok {
+            n.base_f0 = n.p1_cand_f0
+            n.base_f1 = n.p1_cand_f1
+            n.p1_folded = true
+        } else {
+            blocked = true
+        }
+    }
+    if n.clock >= 2 && n.p2_has && !n.p2_folded {
+        let base_ok = n.p2_base_f0 == n.base_f0 && n.p2_base_f1 == n.base_f1
+        let gate_ok = !m.gate || (!blocked && base_ok)
+        if n.p2_approved && !n.p2_conflict && gate_ok {
+            if n.p2_cand_f0 == 1 && (!n.p1_folded || !n.p1_approved) {
+                n.unapproved_sneaked_in = true
+            }
+            n.base_f0 = n.p2_cand_f0
+            n.base_f1 = n.p2_cand_f1
+            n.p2_folded = true
+        }
+    }
+    n
+}
+
+impl verify.Model<ChainTlaState, ChainTlaAct> for ChainTlaModel {
+    fn init(_m: Self, mut out: Vec<ChainTlaState>) {
+        out.push(chain_tla_init_state())
+    }
+
+    fn actions(_m: Self, s: ChainTlaState, mut out: Vec<ChainTlaAct>) {
+        if s.clock == 0 && !s.p1_has { out.push(ChainTlaAct.AddP1) }
+        if s.p1_has && !s.p1_folded && !s.p1_approved && !s.p1_conflict { out.push(ChainTlaAct.ApproveP1) }
+        if s.p1_has && !s.p1_folded && s.p1_approved { out.push(ChainTlaAct.RevokeP1) }
+        if s.clock < 2 && !s.p2_has { out.push(ChainTlaAct.AddP2) }
+        if s.p2_has && !s.p2_folded && !s.p2_approved && !s.p2_conflict { out.push(ChainTlaAct.ApproveP2) }
+        if !s.hotfix_f1_applied { out.push(ChainTlaAct.HotfixF1) }
+        if s.base_f0 != 3 { out.push(ChainTlaAct.HotfixF0) }
+        if !s.ov_active { out.push(ChainTlaAct.EnableOverlayF0) }
+        if s.clock < 2 { out.push(ChainTlaAct.TickClock) }
+    }
+
+    fn step(m: Self, s: ChainTlaState, a: ChainTlaAct) -> Option<ChainTlaState> {
+        let n = s
+        match (a) {
+            ChainTlaAct.AddP1 => {
+                if s.clock != 0 || s.p1_has { return .None }
+                n.p1_has = true
+                n.p1_base_f0 = s.base_f0
+                n.p1_base_f1 = s.base_f1
+                n.p1_cand_f0 = 1
+                n.p1_cand_f1 = s.base_f1
+                n = propagate_to_p2(n, n.p1_cand_f0, n.p1_cand_f1)
+                .Some(n)
+            },
+            ChainTlaAct.ApproveP1 => {
+                if !s.p1_has || s.p1_folded || s.p1_conflict || s.p1_approved { return .None }
+                n.p1_approved = true
+                .Some(fold_due(m, n))
+            },
+            ChainTlaAct.RevokeP1 => {
+                if !s.p1_has || s.p1_folded || !s.p1_approved { return .None }
+                n.p1_approved = false
+                .Some(n)
+            },
+            ChainTlaAct.AddP2 => {
+                if s.clock >= 2 || s.p2_has { return .None }
+                n.p2_has = true
+                let pred_f0 = if s.p1_has && !s.p1_folded { s.p1_cand_f0 } else { s.base_f0 }
+                let pred_f1 = if s.p1_has && !s.p1_folded { s.p1_cand_f1 } else { s.base_f1 }
+                n.p2_base_f0 = pred_f0
+                n.p2_base_f1 = pred_f1
+                n.p2_cand_f0 = pred_f0
+                n.p2_cand_f1 = 2
+                .Some(n)
+            },
+            ChainTlaAct.ApproveP2 => {
+                if !s.p2_has || s.p2_folded || s.p2_conflict || s.p2_approved { return .None }
+                n.p2_approved = true
+                .Some(fold_due(m, n))
+            },
+            ChainTlaAct.HotfixF1 => {
+                if s.hotfix_f1_applied { return .None }
+                n.base_f1 = 3
+                n.hotfix_f1_applied = true
+                if s.ov_active && !m.overlay_delta {
+                    n.overlay_reverted_hotfix = true
+                }
+                .Some(propagate_from_base(n))
+            },
+            ChainTlaAct.HotfixF0 => {
+                if s.base_f0 == 3 { return .None }
+                n.base_f0 = 3
+                .Some(propagate_from_base(n))
+            },
+            ChainTlaAct.EnableOverlayF0 => {
+                if s.ov_active { return .None }
+                n.ov_active = true
+                if s.hotfix_f1_applied && !m.overlay_delta {
+                    n.overlay_reverted_hotfix = true
+                }
+                .Some(n)
+            },
+            ChainTlaAct.TickClock => {
+                if s.clock >= 2 { return .None }
+                n.clock += 1
+                .Some(fold_due(m, n))
+            },
+        }
+    }
+
+    fn check(_m: Self, s: ChainTlaState, mut broken: Vec<verify.FailureId>) {
+        if s.unapproved_sneaked_in {
+            broken.push(verify.FailureId.invariant("gate", verify.FailureKind.Custom("K2-1-unapproved-sneaked-in")))
+        }
+        if s.overlay_reverted_hotfix {
+            broken.push(verify.FailureId.invariant("overlay", verify.FailureKind.Custom("K2-3-overlay-reverted-hotfix")))
+        }
+        if s.p1_folded && s.p1_conflict {
+            broken.push(verify.FailureId.invariant("conflict", verify.FailureKind.Custom("conflicted-item-folded")))
+        }
+        if s.p2_folded && s.p2_conflict {
+            broken.push(verify.FailureId.invariant("conflict", verify.FailureKind.Custom("conflicted-item-folded")))
+        }
+    }
+}
+
+test "verify(ReleaseChain.tla port): K2-1 gate + K2-2 propagation + K2-3 delta overlay proved exhaustively" {
+    let sp = verify.spec<ChainTlaModel, ChainTlaState, ChainTlaAct>(ChainTlaModel { gate: true, overlay_delta: true })
+    let report = sp.try_explore(.{ name: "release_chain_tla_clean" })
+    assert report.verdict is verify.Proof.Proved { stats: .Graph { states: n, .. } } && n > 50
+}
+
+test "verify(ReleaseChain.tla mutation gates): GATE=false catches K2-1 and OVERLAY_DELTA=false catches K2-3" {
+    let p_gate_bug = verify.spec<ChainTlaModel, ChainTlaState, ChainTlaAct>(ChainTlaModel { gate: false, overlay_delta: true })
+        .try_explore(.{ name: "mutant_gate_false" }).verdict
+    let p_ov_bug = verify.spec<ChainTlaModel, ChainTlaState, ChainTlaAct>(ChainTlaModel { gate: true, overlay_delta: false })
+        .try_explore(.{ name: "mutant_overlay_delta_false" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("K2-1_gate_false", p_gate_bug, op: .Some("gate"), kind: .Some(.Custom("K2-1-unapproved-sneaked-in"))),
+        verify.breaks("K2-3_overlay_full_doc", p_ov_bug, op: .Some("overlay"), kind: .Some(.Custom("K2-3-overlay-reverted-hotfix"))),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT: drives the REAL production `ReleaseChain` (`chain.blood`)
+// against `ChainTlaModel` across every reachable edge!
+// ---------------------------------------------------------------------------
+
+priv struct ChainRealSut {
+    pub history: Vec<ChainTlaAct>,
+    pub obs: ChainTlaState,
+}
+
+priv fn val_code(v: Option<Val>) -> u8 {
+    match (v) {
+        .Some(Val.Int(n)) => n.to_u8(),
+        _ => 0,
+    }
+}
+
+priv fn replay_real_chain(actions: [ChainTlaAct]) -> ChainTlaState fails { KernelError, verify.Refused } {
+    let rules: Vec<ApprovalRule> = [
+        ApprovalRule {
+            id: "r1",
+            version: 1,
+            actions: ["publish"],
+            selector: RuleSelector { types: ["doc"], elements: [], tags: [], paths: [] },
+            condition: .None,
+            role: "lead",
+        },
+    ]
+    let init_m: Map<str, Val> = Map.new()
+    init_m.insert("f0", Val.Int(0))
+    init_m.insert("f1", Val.Int(0))
+    let ch = ReleaseChain.create("el:1", "doc", [], move rules, [], "v1", 0, move init_m)?
+
+    let clock: u8 = 0
+    let hotfix_f1_applied = false
+    let ov_active = false
+
+    for i in 0..actions.len() {
+        let now: u64 = clock.to_u64() * 100
+        match (actions[i]) {
+            ChainTlaAct.AddP1 => {
+                let p: Map<str, Val> = Map.new()
+                p.insert("f0", Val.Int(1))
+                ch.add(now, "p1", 100, p) catch { _ => fail verify.Refused {} }
+            },
+            ChainTlaAct.ApproveP1 => {
+                let prev = ch.preview("p1") catch { _ => fail verify.Refused {} }
+                let _ = ch.approve(now, ApprovalRequest { release_id: "p1", actor: "u", role: "lead", token: prev.token }) catch { _ => fail verify.Refused {} }
+            },
+            ChainTlaAct.RevokeP1 => {
+                let _ = ch.revoke(now, "p1") catch { _ => fail verify.Refused {} }
+            },
+            ChainTlaAct.AddP2 => {
+                let p: Map<str, Val> = Map.new()
+                p.insert("f1", Val.Int(2))
+                ch.add(now, "p2", 200, p) catch { _ => fail verify.Refused {} }
+            },
+            ChainTlaAct.ApproveP2 => {
+                let prev = ch.preview("p2") catch { _ => fail verify.Refused {} }
+                let _ = ch.approve(now, ApprovalRequest { release_id: "p2", actor: "u", role: "lead", token: prev.token }) catch { _ => fail verify.Refused {} }
+            },
+            ChainTlaAct.HotfixF1 => {
+                let hd = ch.head(now)
+                let p: Map<str, Val> = Map.new()
+                p.insert("f1", Val.Int(3))
+                ch.hotfix(now, p, hd.seen_head) catch { _ => fail verify.Refused {} }
+                hotfix_f1_applied = true
+            },
+            ChainTlaAct.HotfixF0 => {
+                let hd = ch.head(now)
+                let p: Map<str, Val> = Map.new()
+                p.insert("f0", Val.Int(3))
+                ch.hotfix(now, p, hd.seen_head) catch { _ => fail verify.Refused {} }
+            },
+            ChainTlaAct.EnableOverlayF0 => {
+                let p: Map<str, Val> = Map.new()
+                p.insert("f0", Val.Int(4))
+                ch.add_overlay(TimeOverlay {
+                    overlay_id: "ov0",
+                    from_ts: 0,
+                    to_ts: 999,
+                    priority: 1,
+                    patch: move p,
+                    approved: true,
+                }) catch { _ => fail verify.Refused {} }
+                ov_active = true
+            },
+            ChainTlaAct.TickClock => {
+                clock += 1
+                ch.advance_clock(clock.to_u64() * 100)
+            },
+        }
+    }
+
+    let now_end: u64 = clock.to_u64() * 100
+    let hd_end = ch.head(now_end)
+    let base_map = hd_end.content ?? Map.new()
+
+    // Also verify K2-3 directly on `resolve_armed`!
+    let ov_reverted = false
+    if ov_active && hotfix_f1_applied {
+        if ch.resolve_armed(now_end).state is ArmedState.Visible(vis) {
+            if val_code(vis.lookup("f1")) == 0 {
+                ov_reverted = true
+            }
+        }
+    }
+
+    let p1_has = false
+    let p1_folded = false
+    let p1_approved = false
+    let p1_conflict = false
+    let p1_base_f0: u8 = 0
+    let p1_base_f1: u8 = 0
+    let p1_cand_f0: u8 = 0
+    let p1_cand_f1: u8 = 0
+    let p2_has = false
+    let p2_folded = false
+    let p2_approved = false
+    let p2_conflict = false
+    let p2_base_f0: u8 = 0
+    let p2_base_f1: u8 = 0
+    let p2_cand_f0: u8 = 0
+    let p2_cand_f1: u8 = 0
+
+    for i in 0..ch.items.len() {
+        if ch.items.get_view(i) is .Some(it) {
+            if it.release_id == "p1" {
+                p1_has = true
+                p1_folded = it.entered
+                p1_approved = it.armed_live.is_some()
+                p1_conflict = !it.conflicts.is_empty()
+                p1_base_f0 = val_code(it.based_on.lookup("f0"))
+                p1_base_f1 = val_code(it.based_on.lookup("f1"))
+                p1_cand_f0 = val_code(it.candidate.lookup("f0"))
+                p1_cand_f1 = val_code(it.candidate.lookup("f1"))
+            } else if it.release_id == "p2" {
+                p2_has = true
+                p2_folded = it.entered
+                p2_approved = it.armed_live.is_some()
+                p2_conflict = !it.conflicts.is_empty()
+                p2_base_f0 = val_code(it.based_on.lookup("f0"))
+                p2_base_f1 = val_code(it.based_on.lookup("f1"))
+                p2_cand_f0 = val_code(it.candidate.lookup("f0"))
+                p2_cand_f1 = val_code(it.candidate.lookup("f1"))
+            }
+        }
+    }
+
+    ChainTlaState {
+        clock,
+        base_f0: val_code(base_map.lookup("f0")),
+        base_f1: val_code(base_map.lookup("f1")),
+        p1_has,
+        p1_folded,
+        p1_approved,
+        p1_conflict,
+        p1_base_f0,
+        p1_base_f1,
+        p1_cand_f0,
+        p1_cand_f1,
+        p2_has,
+        p2_folded,
+        p2_approved,
+        p2_conflict,
+        p2_base_f0,
+        p2_base_f1,
+        p2_cand_f0,
+        p2_cand_f1,
+        ov_active,
+        hotfix_f1_applied,
+        unapproved_sneaked_in: false,
+        overlay_reverted_hotfix: ov_reverted,
+    }
+}
+
+impl verify.Sut<ChainTlaState, ChainTlaAct> for ChainRealSut {
+    fn reset(mut sut: Self) {
+        sut.history.clear()
+        sut.obs = chain_tla_init_state()
+    }
+
+    fn apply(mut sut: Self, a: ChainTlaAct) fails { verify.Refused } {
+        sut.history.push(a)
+        let res = replay_real_chain(sut.history.view_of()) catch {
+            verify.Refused {} => {
+                let _ = try sut.history.pop()
+                fail verify.Refused {}
+            },
+            KernelError.NotFound { .. }
+            | KernelError.Forbidden { .. }
+            | KernelError.InsufficientApprovals { .. }
+            | KernelError.ScopeMismatch { .. }
+            | KernelError.EntityMismatch { .. }
+            | KernelError.InvalidSchedule { .. }
+            | KernelError.CasConflict { .. }
+            | KernelError.SchemaViolation { .. }
+            | KernelError.ModeMismatch { .. }
+            | KernelError.StaleToken { .. }
+            | KernelError.ApprovalRejected { .. }
+            | KernelError.IdempotencyConflict { .. }
+            | KernelError.RestoreNeedsApproval { .. }
+            | KernelError.ChainRejected { .. }
+            | KernelError.StorageError { .. } => {
+                let _ = try sut.history.pop()
+                fail verify.Refused {}
+            },
+        }
+        sut.obs = res
+    }
+
+    fn observe(sut: Self) -> ChainTlaState {
+        sut.obs
+    }
+}
+
+test "verify.conform(ReleaseChain): real chain.blood conforms to ReleaseChain.tla spec on every reachable edge" {
+    let sp = verify.spec<ChainTlaModel, ChainTlaState, ChainTlaAct>(ChainTlaModel { gate: true, overlay_delta: true })
+    let space = sp.explore(.{ name: "release_chain_real_space" })
+    let sut = ChainRealSut { history: [], obs: chain_tla_init_state() }
+    sp.conform(space, mut sut, .{ name: "release_chain_real_conform" })
+}

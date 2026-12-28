@@ -138,8 +138,70 @@ Cała logika biznesowa deklaruje wyłącznie `needs { Storage }` ([`storage.bloo
 
 ### Cztery warstwy weryfikacji jakości w repo
 1. **Kompilator + Linter (`blood check`, `blood lint`)** — typy linearne (`Mutex<kv.KvDb>`), kontrola `view`, jawne `caps` i wyczerpujące dopasowanie błędów (`0 lint findings`).
-2. **Formalny model checking + Conformance (`verify_model_tests.blood`)** — `pkg/verify` sprawdza wyczerpująco każdą osiągalną krawędź specyfikacji przeciwko **prawdziwemu `engine.blood`** (`verify.spec.conform`) + 4 mutation gates (celowo wstrzyknięte bugi muszą zostać złapane).
-3. **Property-Based Testing (`quality_tests.blood`)** — 200 losowych prób `std.Tape` ze shrinkingiem na prawach algebraicznych `merge3`.
+2. **Formalny model checking + Conformance (`verify_model_tests.blood` + `chain_verify_tests.blood`)** — `pkg/verify` wyczerpująco sprawdza każdą osiągalną krawędź specyfikacji przeciwko **prawdziwemu `engine.blood`** oraz **prawdziwemu `chain.blood`** (port `ReleaseChain.tla`, `verify.spec.conform`) + 6 mutation gates (`WorkflowModel` + `K2-1` / `K2-3`).
+3. **Property-Based Testing (`quality_tests.blood`, `chain_tests.blood`)** — 200 prób `std.Tape` na prawach algebraicznych `merge3` + 150 losowych łańcuchów `ReleaseChain` weryfikujących niezmienniki `K2-1`, `K2-3`, `K2-4.2` i `K3-1`.
 4. **Deterministyczny chaos dyskowy (`SimDisk` + `SimFs`)** — wstrzykiwanie `EIO`/`ENOSPC` i nagłej utraty zasilania (`Disk.crash(seed)`) na `Storage.Kv` z weryfikacją odzyskania WAL.
 
 > Zobacz przykład: `blood run -- example 06` ([`example_06_storage_cas_and_batch`](../examples.blood)).
+
+---
+
+## 8. `ReleaseChain` — łańcuch wydań, propagacja w przód i twarde niezmienniki (`K2-1`..`K3-3`)
+
+Pliki: [`chain.blood`](../chain.blood), [`chain_tests.blood`](../chain_tests.blood), [`chain_verify_tests.blood`](../chain_verify_tests.blood)
+
+Dla elementów z harmonogramem wielu przyszłych zmian jednocześnie (np. *Poniedziałek → Black Weekend → Święta* + równoległe hotfixy) wprowadzamy agregat `ReleaseChain` (zaadaptowany i rozbudowany z architektury `uber-cms`):
+
+```mermaid
+flowchart LR
+    T0["Timeline (immutable past)\nInitial / Release / Hotfix / Rollback / Withdrawn"]
+    P1["ReleaseItem P1 (t=200)\nbased_on -> candidate\narmed_live (zamrożony po akceptacji)"]
+    P2["ReleaseItem P2 (t=400)\nbased_on -> candidate\narmed_live"]
+    OV["TimeOverlay (t=300..400)\nrzadka delta (K2-3)"]
+
+    T0 -- "merge3 propagacja\n(K2-2: zgody zachowane)" --> P1
+    P1 -- "K2-1 bramka:\nnieuzbrojony P1 blokuje P2" --> P2
+    T0 -. "resolve_armed(at) + next_transition (K3-1)" .-> OV
+```
+
+Najważniejsze niezmienniki wymuszane przez jądro i formalnie dowiedzione przez `pkg/verify`:
+
+| Niezmiennik | Mechanizm w [`chain.blood`](../chain.blood) |
+| :--- | :--- |
+| **`K2-1` (Bramka łańcucha)** | `advance_clock` i `resolve_armed` zatrzymują się na pierwszym przeterminowanym, ale nieuzbrojonym lub skonfliktowanym elemencie — niezaakceptowana treść nigdy nie prześlizgnie się bokiem przez późniejsze wydanie `P2`. |
+| **`K2-2` (Akceptacja na delcie)** | `RuleApproval` wiąże `delta_hash` (`based_on -> candidate`) i `config_hash`, a nie `base_hash`. Czysta propagacja hotfixa z innego pola zachowuje ważne akceptacje bez ponownego obiegu. |
+| **`K2-3` (Nakładki jako delty)** | `TimeOverlay` jest rzadką łatą (`patch`), nakładaną w kolejności `priority` w oknie `[from_ts, to_ts)`. Nigdy nie nadpisuje hotfixów spoza swojego zbioru pól. |
+| **`K2-4` / `K2-4.2` / `K3-3` (Revoke po wejściu i niemutowalna przeszłość)** | `revoke` przed wejściem rozbraja (`Disarmed`); `revoke` po wejściu dopisuje **chirurgiczny `Rollback`** cofający wyłącznie niezmienione później pola (zachowując późniejsze hotfixy). Odczyty dla `t < now` nigdy nie ulegają zmianie — nawet po spóźnionej akceptacji (`armed_at`). |
+| **`K2-5` (Wycofanie `Withdrawn`)** | Jeśli chirurgiczny rollback narusza `ContentValidator` (np. `promo_price > base_price`), agregat przechodzi w stan `Withdrawn` (wygrywa nad nakładkami; referencje renderują się jako `null`). Przywrócenie hotfixem wymaga braku reguł akceptacji, inaczej zwraca `RestoreNeedsApproval`. |
+| **`K3-1` (Przełączanie zegarem bez crona)** | `resolve_armed(at)` zwraca stan oraz dokładny znacznik `next_transition: Option<u64>` do wyznaczenia `Cache-Control: max-age`. |
+
+---
+
+## 9. Deklaratywne reguły akceptacji, `PreviewToken`, walidatory i idempotentność (`CommandRunner`)
+
+Pliki: [`rules.blood`](../rules.blood), [`command.blood`](../command.blood), [`chain.blood`](../chain.blood)
+
+- **Reguły akceptacji napędzane danymi (`ApprovalRule`):** zero reguł pasujących do delty = zero wymaganych zgód. Selektor wspiera `types`, `elements`, `tags` oraz wzorce ścieżek z wildcardem (`seo.*`, `row:*.price`). Warunki: `Changed`, `PctChange` (`Up`/`Down`/`Any` na dokładnym `decimal.Decimal`), `AfterEquals`, `All`, `Any`.
+- **Kanoniczny `PreviewToken` (`pt1:...`):** jedna funkcja `compute_preview_token` wiąże `item_id`, `delta_hash`, `base_hash`, `epoch` oraz `config_hash` wszystkich aktywnych reguł. Powrót treści `A -> B -> A` na tej samej bazie i epoce daje ten sam token; zmiana bazy, epoki lub reguł unieważnia nieaktualne okna UI (`ApprovalRejected` / `StaleToken`). Wywołanie `ReleaseChain.approve` używa typowanego `ApprovalRequest` (brak ryzyka zamiany argumentów `str`).
+- **Deklaratywne walidatory treści (`ContentValidator`):** `RequiredField`, `RequiredIf`, `TextMinLen`, `TextMaxLen`, `NonNegativeMoney`, `PriceAtMost` (cross-field), `IntRange`, `AllowedValues`. Walidacja uruchamia się na każdym zapisie **oraz atomowo na wszystkich downstreamowych wydaniach po propagacji** — odrzucona propagacja nie zostawia żadnego częściowego zapisu.
+- **Obowiązkowa idempotentność komend (`CommandRunner`):** wymaga `idempotency_key` i `request_hash`, powtarza ten sam wynik przy retry, zgłasza `IdempotencyConflict` dla innego payloadu pod tym samym kluczem, a przy błędzie nie zostawia żadnego śladu w cache ani audycie (właściwość `P1b`).
+
+> Zobacz przykład: `blood run -- example 07` ([`example_07_release_chain_and_rules`](../examples.blood)).
+
+---
+
+## 10. Bajtowe szkielety JSON (`JsonSkeleton`) i `GET /v1/rendered/{id}`
+
+Pliki: [`skeleton.blood`](../skeleton.blood), [`api_http.blood`](../api_http.blood), [`bench.blood`](../bench.blood)
+
+Dla stron składających się z wielu kart/ofert (np. strona z 30 ofertami) pełne `JSON.parse` + obiektowy populate + `JSON.stringify` na ścieżce odczytu nie jest potrzebne:
+
+1. Zapis lub pierwsza materializacja tnie JSON dokumentu nadrzędnego na niezmienne kawałki bajtowe `parts: Vec<Vec<u8>>` i listę slotów referencji `refs: Vec<str>`.
+2. Liście (`prod:*`, `offer:*`) trzymają gotowe bajty JSON (`materialize_leaf_bytes`).
+3. Na odczycie `stitch_skeleton` kopiuje naprzemiennie surowe bajty szkieletu i bajty liści do jednego bufora `std.bytes.Bytes` (**zero parsowania, zero serializacji JSON**; brakująca lub wycofana referencja wstrzykuje `null` zgodnie z `K2-5`).
+4. Endpoint **`GET /v1/rendered/{id}`** wystawia gotowy zszyty JSON z `Cache-Tag` dla wszystkich użytych encji oraz obsługą podglądu przyszłości `as_of` (RBAC + `Cache-Control: private, no-store`).
+
+W benchmarku `-O3` na stronie z **30 ofertami** bajtowe zszywanie szkieletu osiąga **`394 ns` mediany** (~**2,5 mln stron/s na 1 rdzeń**, **176× szybciej** niż naiwny populate przy `1.4 MiB` RSS).
+
+> Zobacz przykład: `blood run -- example 08` ([`example_08_json_skeleton_rendering`](../examples.blood)).
+

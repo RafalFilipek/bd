@@ -313,7 +313,7 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
             let report = run_kv_bench(db_dir)?
             std.sys.Stdio.write_out(report)?
         } else if args.len() > 0 && (args[0] == "example" || args[0] == "examples") {
-            let which = if args[0] == "example" && args.len() > 1 { args[1].clone() } else { "all" }
+            let which = if args.len() > 1 { args[1].clone() } else { "all" }
             let report = provide { std.sim.SimDisk(), std.sys.SimFs } {
                 run_example_by_name(which)?
             }

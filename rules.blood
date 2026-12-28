@@ -1,0 +1,415 @@
+namespace cms_poc
+
+/// Version constants for canonical hashing, delta encoding, and preview tokens
+/// (adapted from uber-cms `canonical.ts`, `delta.ts`, `token.ts`, `rules.ts`).
+pub const DELTA_VERSION: u64 = 1
+pub const PREVIEW_TOKEN_VERSION: u64 = 1
+
+// ---------------------------------------------------------------------------
+// Canonical Deterministic Hashing (FNV-1a 64-bit, zero external crypto deps)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fnv1a_update(h: u64, bytes: [u8]) -> u64 {
+    let acc = h
+    for i in 0..bytes.len() {
+        acc = (acc ^ bytes[i].to_u64()) * 1099511628211u64
+    }
+    acc
+}
+
+@overflow(wrap)
+pub fn canonical_str_hash(s: str) -> str {
+    let h = fnv1a_update(14695981039346656037u64, std.bytes.of_str(s).view_of())
+    "${h}"
+}
+
+priv fn sorted_keys(m: Map<str, Val>) -> Vec<str> {
+    let ks: Vec<str> = []
+    let raw = m.keys_view()
+    for i in 0..raw.len() {
+        ks.push(raw[i].clone())
+    }
+    ks.sort()
+    ks
+}
+
+priv fn val_canonical_repr(v: Val) -> str {
+    match (v) {
+        Val.Text(s) => "T:${s.len()}:${s}",
+        Val.Int(n) => "I:${n}",
+        Val.Money(d) => "M:${d.to_str()}",
+        Val.Bool(b) => if b { "B:1" } else { "B:0" },
+        Val.Ref(id) => "R:${id.len()}:${id}",
+        Val.Tombstone => "X",
+    }
+}
+
+/// Deterministic canonical hash of a field map (key-order independent).
+pub fn canonical_map_hash(m: Map<str, Val>) -> str {
+    let ks = sorted_keys(m)
+    let buf = "map:v1|"
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if m.lookup(k) is .Some(v) {
+            if v != Val.Tombstone {
+                buf.push("${k.len()}:${k}=${val_canonical_repr(v)};")
+            }
+        }
+    }
+    canonical_str_hash(buf)
+}
+
+// ---------------------------------------------------------------------------
+// Field Delta (`basedOn -> candidate`) & Delta Hash
+// ---------------------------------------------------------------------------
+
+/// One atomic field-level difference between `based_on` and `candidate`.
+@derive(Eq)
+pub struct FieldDiff {
+    pub path: str,
+    pub before: Option<Val>,
+    pub after: Option<Val>,
+}
+
+/// Computes the sorted, deterministic delta from `based_on` to `candidate`.
+pub fn compute_delta(based_on: Map<str, Val>, candidate: Map<str, Val>) -> Vec<FieldDiff> {
+    let key_set: Set<str> = Set.new()
+    let bk = based_on.keys_view()
+    for i in 0..bk.len() { let _ = key_set.insert(bk[i].clone()) }
+    let ck = candidate.keys_view()
+    for i in 0..ck.len() { let _ = key_set.insert(ck[i].clone()) }
+
+    let keys: Vec<str> = []
+    let raw = key_set.items_view()
+    for i in 0..raw.len() { keys.push(raw[i].clone()) }
+    keys.sort()
+
+    let out: Vec<FieldDiff> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let bv: Option<Val> = match (based_on.lookup(k)) {
+            .Some(Val.Tombstone) => .None,
+            other => other,
+        }
+        let av: Option<Val> = match (candidate.lookup(k)) {
+            .Some(Val.Tombstone) => .None,
+            other => other,
+        }
+        if bv != av {
+            out.push(FieldDiff { path: k.clone(), before: move bv, after: move av })
+        }
+    }
+    out
+}
+
+/// Versioned canonical hash of a delta.
+/// Stored on `RuleApproval` WITHOUT `base_hash`, so non-conflicting upstream propagation
+/// (`K2-2`) preserves existing approvals when the item's own delta is unchanged.
+pub fn delta_hash(delta: [FieldDiff]) -> str {
+    let buf = "d${DELTA_VERSION}|"
+    for i in 0..delta.len() {
+        let d = delta[i]
+        let b_s = match (d.before) { .Some(v) => val_canonical_repr(v), .None => "NONE" }
+        let a_s = match (d.after) { .Some(v) => val_canonical_repr(v), .None => "NONE" }
+        buf.push("${d.path.len()}:${d.path}:${b_s}->${a_s};")
+    }
+    "d${DELTA_VERSION}:${canonical_str_hash(buf)}"
+}
+
+// ---------------------------------------------------------------------------
+// Preview Token (`token.ts` — single authoritative implementation)
+// ---------------------------------------------------------------------------
+
+/// Context bound into a preview token: item ID, versioned delta hash, exact base hash,
+/// decision epoch (incremented on revoke/conflict-resolve), and deployment `config_hash`.
+/// Returning content A -> B -> A on the same base & epoch yields the identical token!
+pub struct PreviewTokenContext {
+    pub item_id: str,
+    pub delta_hash: str,
+    pub base_hash: str,
+    pub epoch: u64,
+    pub config_hash: str,
+}
+
+pub fn compute_preview_token(c: PreviewTokenContext) -> str {
+    let raw = "v=${PREVIEW_TOKEN_VERSION}|i=${c.item_id}|d=${c.delta_hash}|b=${c.base_hash}|e=${c.epoch}|c=${c.config_hash}"
+    "pt${PREVIEW_TOKEN_VERSION}:${canonical_str_hash(raw)}"
+}
+
+// ---------------------------------------------------------------------------
+// Data-Driven Approval Rules (`rules.ts` — optional, role-based, delta-aware)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum PctDirection {
+    Any,
+    Up,
+    Down,
+}
+
+/// Declarative condition evaluated purely against a `FieldDiff` delta (no user code).
+@derive(Eq)
+pub enum RuleCondition {
+    Changed { path: str },
+    PctChange { path: str, min_pct: u64, direction: PctDirection },
+    AfterEquals { path: str, value: Val },
+    All(Vec<RuleCondition>),
+    Any(Vec<RuleCondition>),
+}
+
+/// Selector targeting types, specific elements, tags, and/or path patterns (`seo.*`, `row:*.price`).
+pub struct RuleSelector {
+    pub types: Vec<str>,
+    pub elements: Vec<str>,
+    pub tags: Vec<str>,
+    pub paths: Vec<str>,
+}
+
+/// One declarative approval rule. Zero matching rules = zero required approvals!
+pub struct ApprovalRule {
+    pub id: str,
+    pub version: u64,
+    pub actions: Vec<str>,
+    pub selector: RuleSelector,
+    pub condition: Option<RuleCondition>,
+    pub role: str,
+}
+
+pub struct RuleSubject {
+    pub element_id: str,
+    pub type_name: str,
+    pub tags: Vec<str>,
+}
+
+@derive(Eq)
+pub struct ApprovalRequirement {
+    pub rule_id: str,
+    pub rule_version: u64,
+    pub role: str,
+    pub matched_paths: Vec<str>,
+}
+
+/// Recorded approval bound to `(rule_id, rule_version, role, delta_hash, delta_version, config_hash)`.
+/// Note: deliberately does NOT store `base_hash` so `K2-2` (approval survives clean upstream propagation) holds!
+@derive(Eq)
+pub struct RuleApproval {
+    pub rule_id: str,
+    pub rule_version: u64,
+    pub role: str,
+    pub delta_hash: str,
+    pub delta_version: u64,
+    pub config_hash: str,
+    pub by: str,
+    pub at: u64,
+}
+
+/// Checks if a field path matches a selector pattern:
+/// - `"*"` or `"$"` matches everything,
+/// - `"seo.*"` matches `"seo"` and any `"seo.<subpath>"`,
+/// - `"row:*.price"` matches any single-wildcard segment (`row:pro.price`),
+/// - exact path matches exact equality or ancestor/descendant boundary.
+pub fn path_matches_rule(pattern: str, path: str) -> bool {
+    if pattern == "*" || pattern == "$" || pattern == path {
+        return true
+    }
+    if pattern.ends_with(".*") {
+        let prefix = pattern[0..(pattern.len() - 1)]
+        return path.starts_with(prefix) || path == pattern[0..(pattern.len() - 2)]
+    }
+    let star_pos = pattern.find("*") catch { NotFound { .. } => return false }
+    let pfx = pattern[0..star_pos]
+    let sfx = pattern[(star_pos + 1)..pattern.len()]
+    if path.len() <= pfx.len() + sfx.len() {
+        return false
+    }
+    path.starts_with(pfx) && path.ends_with(sfx)
+}
+
+priv fn numeric_x100(v: Val) -> Option<i64> {
+    match (v) {
+        Val.Int(n) => .Some(n * 100),
+        Val.Money(d) => {
+            // Convert Decimal to cents (x100) via exact Decimal multiply + truncate.
+            let scaled = decimal.Decimal.checked_mul(d, decimal.Decimal.ONE_HUNDRED) catch {
+                std.Overflow { .. } => return .None,
+            }
+            let floored = decimal.Decimal.floor(scaled) catch {
+                std.Overflow { .. } => return .None,
+            }
+            let s = floored.to_str()
+            let dot_pos = s.find(".") catch { NotFound { .. } => s.len() }
+            let int_part = s[0..dot_pos]
+            let parsed = std.num.parse_i64(int_part) catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            .Some(parsed)
+        },
+        _ => .None,
+    }
+}
+
+priv fn check_condition(cond: RuleCondition, delta: [FieldDiff]) -> bool {
+    match (cond) {
+        RuleCondition.Changed { path } => {
+            for i in 0..delta.len() {
+                if path_matches_rule(path, delta[i].path) {
+                    return true
+                }
+            }
+            false
+        },
+        RuleCondition.AfterEquals { path, value } => {
+            for i in 0..delta.len() {
+                if path_matches_rule(path, delta[i].path) && delta[i].after == .Some(value.clone()) {
+                    return true
+                }
+            }
+            false
+        },
+        RuleCondition.PctChange { path, min_pct, direction } => {
+            for i in 0..delta.len() {
+                if path_matches_rule(path, delta[i].path) {
+                    let b_num: Option<i64> = match (delta[i].before) { .Some(v) => numeric_x100(v), .None => .None }
+                    let a_num: Option<i64> = match (delta[i].after) { .Some(v) => numeric_x100(v), .None => .None }
+                    match (b_num) {
+                        .None => {
+                            // Setting a numeric field from empty counts as a significant change.
+                            if a_num.is_some() { return true }
+                        },
+                        .Some(bv) => match (a_num) {
+                            .None => return true,
+                            .Some(av) => {
+                                if bv == 0 {
+                                    if av != 0 { return true }
+                                } else {
+                                    let abs_b = if bv < 0 { -bv } else { bv }
+                                    let diff = av - bv
+                                    let pct_up = if diff > 0 { ((diff * 100) / abs_b).to_u64() } else { 0 }
+                                    let pct_down = if diff < 0 { (((-diff) * 100) / abs_b).to_u64() } else { 0 }
+                                    let hit = match (direction) {
+                                        PctDirection.Up => pct_up >= min_pct,
+                                        PctDirection.Down => pct_down >= min_pct,
+                                        PctDirection.Any => pct_up >= min_pct || pct_down >= min_pct,
+                                    }
+                                    if hit { return true }
+                                }
+                            },
+                        },
+                    }
+                }
+            }
+            false
+        },
+        RuleCondition.All(subs) => {
+            for i in 0..subs.len() {
+                if !check_condition(subs[i], delta) { return false }
+            }
+            true
+        },
+        RuleCondition.Any(subs) => {
+            for i in 0..subs.len() {
+                if check_condition(subs[i], delta) { return true }
+            }
+            false
+        },
+    }
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+/// Pure rule engine: `(rules, subject, action, delta) -> Vec<ApprovalRequirement>`.
+/// Returns empty list when no rules match (optional approvals!).
+pub fn evaluate_required_approvals(
+    rules: [ApprovalRule],
+    subject: RuleSubject,
+    action: str,
+    delta: [FieldDiff],
+) -> Vec<ApprovalRequirement> {
+    let out: Vec<ApprovalRequirement> = []
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if !vec_contains_str(r.actions.view_of(), action) { continue }
+        if !r.selector.types.is_empty() && !vec_contains_str(r.selector.types.view_of(), subject.type_name) { continue }
+        if !r.selector.elements.is_empty() && !vec_contains_str(r.selector.elements.view_of(), subject.element_id) { continue }
+        if !r.selector.tags.is_empty() {
+            let tag_hit = false
+            for t_i in 0..r.selector.tags.len() {
+                if vec_contains_str(subject.tags.view_of(), r.selector.tags[t_i]) { tag_hit = true }
+            }
+            if !tag_hit { continue }
+        }
+        let matched_paths: Vec<str> = []
+        if !r.selector.paths.is_empty() {
+            for d_i in 0..delta.len() {
+                let dp = delta[d_i].path
+                let path_hit = false
+                for p_i in 0..r.selector.paths.len() {
+                    if path_matches_rule(r.selector.paths[p_i], dp) { path_hit = true }
+                }
+                if path_hit && !matched_paths.contains(dp) {
+                    matched_paths.push(dp.clone())
+                }
+            }
+            if matched_paths.is_empty() { continue }
+        }
+        if r.condition is .Some(cond) {
+            if !check_condition(cond, delta) { continue }
+        }
+        out.push(ApprovalRequirement {
+            rule_id: r.id.clone(),
+            rule_version: r.version,
+            role: r.role.clone(),
+            matched_paths: move matched_paths,
+        })
+    }
+    out
+}
+
+/// Computes the missing approval requirements for a delta under the active `config_hash`.
+pub fn missing_approvals(
+    reqs: [ApprovalRequirement],
+    approvals: [RuleApproval],
+    d_hash: str,
+    config_hash: str,
+) -> Vec<ApprovalRequirement> {
+    let missing: Vec<ApprovalRequirement> = []
+    for i in 0..reqs.len() {
+        let req = reqs[i]
+        let satisfied = false
+        for j in 0..approvals.len() {
+            let a = approvals[j]
+            if a.rule_id == req.rule_id
+                && a.rule_version == req.rule_version
+                && a.role == req.role
+                && a.delta_hash == d_hash
+                && a.delta_version == DELTA_VERSION
+                && a.config_hash == config_hash
+            {
+                satisfied = true
+            }
+        }
+        if !satisfied {
+            missing.push(req.clone())
+        }
+    }
+    missing
+}
+
+/// Computes the deployment `config_hash` covering all active approval rules and rule versions.
+pub fn compute_config_hash(rules: [ApprovalRule], schema_tag: str) -> str {
+    let parts: Vec<str> = []
+    for i in 0..rules.len() {
+        let r = rules[i]
+        parts.push("${r.id}@${r.version}:${r.role}")
+    }
+    parts.sort()
+    let joined = std.text.join(parts, "|")
+    "cfg:${canonical_str_hash("${schema_tag}|${joined}")}"
+}

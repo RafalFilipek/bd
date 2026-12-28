@@ -428,7 +428,182 @@ pub fn example_06_storage_cas_and_batch() -> str needs { std.sys.Fs, std.sim.Dis
     }
 }
 
-/// Runs a single example by number (`"01"`..`"06"`) or `"all"` for the complete guided tour.
+/// Example 07: ReleaseChain (`basedOn`/`candidate`/`armed_live`), data-driven `ApprovalRule`s
+/// (`PctChange`, `Changed`, `All`), canonical `PreviewToken`, `CommandRunner` idempotency,
+/// forward propagation (`K2-2`), conflict resolution (`seen_pred`), `K2-1` gate, `K2-3` overlay,
+/// `K2-4`/`K2-5` post-entry revoke rollback/Withdrawn, and `K3-1` `resolve_armed` + `next_transition`.
+pub fn example_07_release_chain_and_rules() -> str fails { KernelError } {
+    let rules: Vec<ApprovalRule> = [
+        ApprovalRule {
+            id: "big_price_drop",
+            version: 1,
+            actions: ["publish"],
+            selector: RuleSelector { types: ["offer"], elements: [], tags: ["b2c"], paths: ["price"] },
+            condition: .Some(RuleCondition.PctChange {
+                path: "price",
+                min_pct: 10,
+                direction: PctDirection.Down,
+            }),
+            role: "cfo",
+        },
+        ApprovalRule {
+            id: "headline_editor",
+            version: 1,
+            actions: ["publish"],
+            selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["headline"] },
+            condition: .Some(RuleCondition.Changed { path: "headline" }),
+            role: "editor_lead",
+        },
+    ]
+    let validators: Vec<ContentValidator> = [
+        ContentValidator.RequiredField { field: "headline" },
+        ContentValidator.TextMaxLen { field: "headline", max_len: 80 },
+        ContentValidator.NonNegativeMoney { field: "price" },
+        ContentValidator.PriceAtMost { promo_field: "promo_price", base_field: "price" },
+    ]
+
+    let init_m: Map<str, Val> = Map.new()
+    init_m.insert("headline", Val.Text("Fiber 1Gb"))
+    init_m.insert("price", ex_money("100.00")?)
+    init_m.insert("promo_price", ex_money("95.00")?)
+
+    let ch = ReleaseChain.create("offer:main", "offer", ["b2c"], move rules, move validators, "v1", 0, move init_m)?
+
+    // 1. Add May release (`r_may` at t=1000) dropping price by 20% -> triggers CFO rule!
+    let p_may: Map<str, Val> = Map.new()
+    p_may.insert("price", ex_money("80.00")?)
+    p_may.insert("promo_price", ex_money("75.00")?)
+    ch.add(10, "r_may", 1000, p_may)?
+
+    // 2. Add June release (`r_jun` at t=2000) and refine its headline via `edit` -> triggers editor_lead rule!
+    let p_jun: Map<str, Val> = Map.new()
+    p_jun.insert("headline", Val.Text("Summer Fiber"))
+    ch.add(20, "r_jun", 2000, p_jun)?
+    let p_jun_edit: Map<str, Val> = Map.new()
+    p_jun_edit.insert("headline", Val.Text("Summer Fiber 2027"))
+    ch.edit(25, "r_jun", p_jun_edit)?
+
+    // Approve both via PreviewToken + idempotent CommandRunner.
+    let runner = CommandRunner.new()
+    let prev_may = ch.preview("r_may")?
+    let _ = runner.run<KernelError>("cmd-approve-may", prev_may.token.clone(), "approve", { =>
+        let _ = ch.approve(30, ApprovalRequest {
+            release_id: "r_may",
+            actor: "anna_cfo",
+            role: "cfo",
+            token: prev_may.token.clone(),
+        })?
+        "armed"
+    })?
+    let prev_jun = ch.preview("r_jun")?
+    let _ = ch.approve(35, ApprovalRequest {
+        release_id: "r_jun",
+        actor: "jan_lead",
+        role: "editor_lead",
+        token: prev_jun.token,
+    })?
+
+    // 3. Hotfix on `promo_note` at t=100 propagates cleanly; K2-2 preserves BOTH approvals!
+    let hd = ch.head(100)
+    let p_hf: Map<str, Val> = Map.new()
+    p_hf.insert("promo_note", Val.Text("Bez ukrytych kosztow"))
+    ch.hotfix(100, p_hf, hd.seen_head)?
+
+    // 4. Add sparse time-bounded overlay (`K2-3`: overrides only `badge` for t=[500, 1500)).
+    let p_ov: Map<str, Val> = Map.new()
+    p_ov.insert("badge", Val.Text("WEEKEND"))
+    ch.add_overlay(TimeOverlay {
+        overlay_id: "ov:weekend",
+        from_ts: 500,
+        to_ts: 1500,
+        priority: 10,
+        patch: move p_ov,
+        approved: true,
+    })?
+
+    // 5. Inspect future armed state at t=1200 (after r_may + overlay, before r_jun) & next_transition!
+    let res_1200 = ch.resolve_armed(1200)
+    let next_tr = match (res_1200.next_transition) { .Some(t) => "${t}", .None => "none" }
+    let price_1200 = match (res_1200.state) {
+        ArmedState.Visible(m) => match (m.lookup("price")) { .Some(v) => Val.format(v), .None => "?" },
+        _ => "?",
+    }
+    let badge_1200 = match (res_1200.state) {
+        ArmedState.Visible(m) => match (m.lookup("badge")) { .Some(v) => Val.format(v), .None => "?" },
+        _ => "?",
+    }
+    let note_1200 = match (res_1200.state) {
+        ArmedState.Visible(m) => match (m.lookup("promo_note")) { .Some(v) => Val.format(v), .None => "?" },
+        _ => "?",
+    }
+
+    // 6. Trigger conflict via hotfix on `headline`, inspect `conflict_info`, and resolve with `seen_pred`.
+    let hd_c = ch.head(1100)
+    let p_conf: Map<str, Val> = Map.new()
+    p_conf.insert("headline", Val.Text("Emergency Fiber 1Gb"))
+    ch.hotfix(1100, p_conf, hd_c.seen_head)?
+    let cinfo = ch.conflict_info("r_jun")?
+    let p_res: Map<str, Val> = Map.new()
+    p_res.insert("headline", Val.Text("Emergency Summer Fiber 2027"))
+    ch.resolve_conflict(1150, "r_jun", p_res, cinfo.seen_pred)?
+    let prev_jun2 = ch.preview("r_jun")?
+    let _ = ch.approve(1160, ApprovalRequest {
+        release_id: "r_jun",
+        actor: "jan_lead",
+        role: "editor_lead",
+        token: prev_jun2.token,
+    })?
+
+    // 7. Post-entry revoke of `r_may` at t=1300 rolls back price to 100.00 while preserving hotfix `promo_note` (`K2-4`, `K3-3`)!
+    let rev_out = ch.revoke(1300, "r_may")?
+    let rolled_ok = rev_out is RevokeOutcome.RolledBack { .. }
+
+    let out = "=== Example 07: ReleaseChain, ApprovalRules, PreviewToken & K2-1..K3-3 ===\n"
+    out.push("PreviewToken (r_may): ${prev_may.token} (missing roles: cfo)\n")
+    out.push("resolve_armed(1200):  price=${price_1200}, badge=${badge_1200}, hotfix_note=${note_1200}, next_transition=${next_tr}\n")
+    out.push("Conflict on r_jun detected (${cinfo.conflicts.len()} field) & resolved with seen_pred + re-approved\n")
+    out.push("Post-entry revoke(r_may) surgical rollback: ${rolled_ok} (CommandRunner audit=${runner.audit_log.len()})\n")
+    out
+}
+
+/// Example 08: Byte-sliced JSON skeletons (`skeleton.blood`) & `GET /v1/rendered/{id}`
+/// zero-parse stitching for Live, future `as_of`, and withdrawn/missing references (`null`).
+pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malformed } {
+    provide { Storage.Memory, CmsApi } {
+        let _ = seed_offer_table_scenario()?
+
+        // Direct skeleton materialization & stitching demonstration.
+        let ctx_live = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
+        let tbl = resolve_entity("offer:table", ctx_live)?
+        let skel = materialize_skeleton(tbl)
+        let leaf_map: Map<str, Vec<u8>> = Map.new()
+        let prod = resolve_entity("prod:fiber", ctx_live)?
+        leaf_map.insert("prod:fiber", materialize_leaf_bytes(prod))
+        let stitched_buf = std.bytes.Bytes.with_capacity(256)
+        stitch_skeleton(skel, leaf_map, mut stitched_buf)
+        let stitched_bytes = std.bytes.Bytes.into_vec(move stitched_buf)
+        let stitched_direct = std.text.from_utf8_slice(stitched_bytes.view_of())?
+
+        // HTTP GET /v1/rendered/{id} (live + future as_of=2500).
+        let r_live = http.call(http.Method.Get, "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&now=1500")
+        let r_may = http.call(
+            http.Method.Get,
+            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&now=1500&as_of=2500",
+            "X-Role: Editor\r\n",
+            "",
+        )
+
+        let out = "=== Example 08: JSON Byte Skeletons & GET /v1/rendered/{id} ===\n"
+        out.push("Skeleton slots: ${skel.refs.len()} ref(s), stitched bytes=${stitched_direct.len()}\n")
+        out.push("GET /v1/rendered/offer:table (LIVE, status=${r_live.status}, Cache-Tag=${r_live.header("Cache-Tag") ?? ""})\n")
+        out.push("  ${ex_body_str(r_live)?}\n")
+        out.push("GET /v1/rendered/offer:table (as_of=2500, status=${r_may.status}, Cache-Control=${r_may.header("Cache-Control") ?? ""})\n")
+        out.push("  ${ex_body_str(r_may)?}\n")
+        out
+    }
+}
+
+/// Runs a single example by number (`"01"`..`"08"`) or `"all"` for the complete guided tour.
 pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } fails { KernelError, std.Malformed } {
     if name == "01" || name == "layers" {
         example_01_layered_offer_table()?
@@ -442,6 +617,10 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         example_05_schema_and_three_modes()?
     } else if name == "06" || name == "storage" {
         example_06_storage_cas_and_batch()?
+    } else if name == "07" || name == "chain" {
+        example_07_release_chain_and_rules()?
+    } else if name == "08" || name == "skeleton" {
+        example_08_json_skeleton_rendering()?
     } else {
         let out = ""
         out.push(example_01_layered_offer_table()?)
@@ -455,6 +634,10 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         out.push(example_05_schema_and_three_modes()?)
         out.push("\n")
         out.push(example_06_storage_cas_and_batch()?)
+        out.push("\n")
+        out.push(example_07_release_chain_and_rules()?)
+        out.push("\n")
+        out.push(example_08_json_skeleton_rendering()?)
         out
     }
 }

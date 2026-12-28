@@ -88,6 +88,47 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 
 ---
 
+## ADR-008: `ReleaseChain` (`based_on` / `candidate` / `armed_live`) i propagacja w przód z bramką `K2-1`
+
+- **Kontekst:** Gdy wiele kampanii (np. Poniedziałek, Black Weekend, Święta) i równoległych hotfixów dotyka tego samego elementu w różnych terminach, samo gałęziowe commitowanie (`engine.blood`) nie wystarcza do automatycznego przekładania hotfixów na przyszłe wydania i bezpiecznego cofania już opublikowanych zmian.
+- **Decyzja:** Zaadaptowaliśmy i rozbudowaliśmy agregat [`ReleaseChain`](../chain.blood) z projektu `uber-cms`, przechowujący dla każdego przyszłego wydania jawne `(based_on, candidate, armed_live, armed_at)` oraz niemutowalną oś czasu `timeline`. Propagacja hotfixów i edycji działa atomowo przez `merge3_maps` z walidacją każdego downstreamowego kandydata przed zatwierdzeniem. Spóźnione akceptacje wchodzą w `max(it.at, it.armed_at, last_timeline_at)`, gwarantując niemutowalność przeszłości (`K2-4.2`).
+- **Weryfikacja:** Pełny port specyfikacji `ReleaseChain.tla` w [`chain_verify_tests.blood`](../chain_verify_tests.blood) z `verify.spec.conform` na prawdziwym `chain.blood`, mutation gates dla `K2-1` i `K2-3`, oraz 150-próbowy PBT (`verify.property`).
+- **Konsekwencje:**
+  - `+` Hotfix z innego pola przechodzi bez konfliktu przez cały łańcuch przyszłych wydań bez unieważniania zgód (`K2-2`).
+  - `+` Chirurgiczny `revoke` po wejściu (`K2-4`, `K3-3`) zachowuje późniejsze hotfixy, a w razie naruszenia walidatorów przechodzi w kontrolowane `Withdrawn` (`K2-5`).
+  - `−` Zapis w łańcuchu ma koszt proporcjonalny do liczby przyszłych zaplanowanych wydań jednego elementu (liniowy, zazwyczaj kilka–kilkanaście pozycji).
+
+---
+
+## ADR-009: Deklaratywne reguły akceptacji (`ApprovalRule`), kanoniczny `PreviewToken` i `ContentValidator`
+
+- **Kontekst:** Stała liczba akceptacji (np. "zawsze 2 recenzentów") nie odpowiada realnym procesom biznesowym (zmiana ceny o >10% wymaga CFO, zmiana `seo.*` wymaga SEO, a literówka w opisie nie wymaga żadnej akceptacji). Równocześnie okno przeglądarki recenzenta mogło zostać otwarte przed zmianą bazy lub konfiguracji reguł.
+- **Decyzja:** W [`rules.blood`](../rules.blood) wprowadziliśmy reguły akceptacji ewaluowane wyłącznie na różnicy pól (`FieldDiff` — zero kodu użytkownika w regułach), `config_hash` konfiguracji oraz jedną funkcję `compute_preview_token` (`pt1:...`). W [`chain.blood`](../chain.blood) dodaliśmy 8 deklaratywnych walidatorów (`RequiredField`, `RequiredIf`, `TextMinLen`, `TextMaxLen`, `NonNegativeMoney`, `PriceAtMost`, `IntRange`, `AllowedValues`) sprawdzanych przy zapisie i propagacji.
+- **Konsekwencje:**
+  - `+` Zero pasujących reguł = zero narzutu i natychmiastowe uzbrojenie wydania.
+  - `+` Powrót `A -> B -> A` jest deterministyczny, a nieaktualny preview (`base_hash`, `epoch`, `config_hash`) jest twardo odrzucany.
+  - `+` `ApprovalRequest` jako typowana struktura eliminuje pomyłki kolejności parametrów `str` (wymuszone przez `blood lint`).
+
+---
+
+## ADR-010: Bajtowe szkielety JSON (`JsonSkeleton`) dla gorącej ścieżki odczytu wieloelementowych stron
+
+- **Kontekst:** Renderowanie strony z 30 ofertami przez klasyczny populate (odczyt 31 encji + mapy + serializacja JSON na każdy request) niepotrzebnie powtarza parsowanie i kodowanie JSON dla niezmiennych szablonów i liści.
+- **Decyzja:** W [`skeleton.blood`](../skeleton.blood) i endpointcie `GET /v1/rendered/{id}` ([`api_http.blood`](../api_http.blood)) tniemy dokument nadrzędny na gotowe fragmenty bajtowe (`parts: Vec<Vec<u8>>`) i sloty referencji (`refs: Vec<str>`), a na ścieżce odczytu zszywamy wyłącznie surowe bajty (`stitch_skeleton`, `null` dla brakujących/wycofanych encji zgodnie z `K2-5`).
+- **Konsekwencje:**
+  - `+` W benchmarku `-O3` dla strony 30-ofertowej: **`394 ns` mediany** vs `69.5 µs` dla naiwnego populate (**176× szybciej**, `1.4 MiB` RSS).
+  - `+` Spójność referencyjna z `ReadContext` (działa identycznie dla Live i podglądu przyszłości `as_of`).
+  - `−` Wymaga zachowania kanonicznej listy `Cache-Tag` dla unieważniania CDN/cache po zmianie dowolnego liścia.
+
+---
+
+## ADR-011: Obowiązkowa idempotentność komend (`CommandRunner`, właściwość `P1b`)
+
+- **Kontekst:** Ponawianie żądań sieciowych (retry po timeoutach, podwójne kliknięcia w UI) w systemach z akceptacjami i hotfixami bez idempotentności prowadzi do duplikatów zdarzeń i niespójnych błędów.
+- **Decyzja:** [`CommandRunner`](../command.blood) wymusza niepusty `idempotency_key` oraz `request_hash`. Powtórzone wywołanie z tym samym kluczem i hashem zwraca zapisany wynik bez ponownego wykonania; inny hash zwraca `IdempotencyConflict`; błąd wykonania nie zostawia żadnego śladu w cache ani logu audytowym (`P1b`).
+
+---
+
 ## Uwaga bezpieczeństwa (Blood pre-alpha)
 
-Zgodnie z dokumentacją Blood `0.0.25`, wbudowane `pkg/tls` oraz kryptografia są **nieaudytowane**. W środowiskach produkcyjnych terminacja TLS oraz uwierzytelnianie (OIDC/JWT) powinny stać przed silnikiem `bd` (np. Caddy / Envoy / ALB), a sam proces `bd` powinien słuchać na prywatnym interfejsie (`127.0.0.1` / sieć wewnętrzna).
+Zgodnie z dokumentacją Blood `0.0.25`, wbudowane `pkg/tls` oraz kryptografia są **nieaudytowane**. W `rules.blood` świadomie użyliśmy deterministycznego hashowania FNV-1a zamiast nieaudytowanego `std.crypto`. W środowiskach produkcyjnych terminacja TLS oraz uwierzytelnianie (OIDC/JWT) powinny stać przed silnikiem `bd` (np. Caddy / Envoy / ALB), a sam proces `bd` powinien słuchać na prywatnym interfejsie (`127.0.0.1` / sieć wewnętrzna).

@@ -615,6 +615,11 @@ impl verify.Sut<WorkflowState, WorkflowAct> for EngineSut {
             | KernelError.CasConflict { .. }
             | KernelError.SchemaViolation { .. }
             | KernelError.ModeMismatch { .. }
+            | KernelError.StaleToken { .. }
+            | KernelError.ApprovalRejected { .. }
+            | KernelError.IdempotencyConflict { .. }
+            | KernelError.RestoreNeedsApproval { .. }
+            | KernelError.ChainRejected { .. }
             | KernelError.StorageError { .. } => {
                 let _ = try sut.history.pop()
                 fail verify.Refused {}
