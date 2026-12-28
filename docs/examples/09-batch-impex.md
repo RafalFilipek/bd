@@ -18,7 +18,7 @@ Klasyczny Hybris ImpEx ma dwa dobrze znane problemy:
 
 ## Jak podpinasz własną domenę (zero hardcode'u w rdzeniu)
 
-Goły serwer `CmsApi` ma pusty `BatchRegistry` (zwraca `404`). Aplikacja konfiguruje swoje domeny przez Schema-as-Code i wstrzykuje je w `CmsApiWith(HttpApiConfig { ..., batch_registry })`:
+Domyślny `BdApi(ApiConfig.dev())` ma pusty `BatchRegistry` (zwraca `404`). Aplikacja konfiguruje swoje domeny przez Schema-as-Code i wstrzykuje je w `BdApi(cfg)` (`ApiConfig`):
 
 | Element profilu (`BatchProfile`) | Demo A: Oferty (`examples.blood`) | Demo B: Logistyka (`batch_tests.blood`) |
 | :--- | :--- | :--- |

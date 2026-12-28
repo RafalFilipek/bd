@@ -101,7 +101,7 @@ test "Storage.Kv survives simulated disk fault on SimFs without losing committed
 }
 
 test "HTTP API: GET /v1/entities with normalized refs, Cache-Tag, preview RBAC, and time-travel" {
-    provide { Storage.Memory, CmsApi } {
+    provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
         let seeded = seed_offer_table_scenario()?
 
         // 1. Health check.
@@ -183,7 +183,7 @@ test "HTTP API: POST /v1/mget DataLoader batch fetch over persistent Storage.Kv"
         defer std.r#test.TempDir.close(move tmp)?
         let db_dir = std.path.join(tmp.path(), "db")
 
-        provide { Storage.Kv(db_dir), CmsApi } {
+        provide { Storage.Kv(db_dir), BdApi(ApiConfig.dev()) } {
             let _ = seed_offer_table_scenario()?
 
             // Batch fetch with duplicate IDs and one missing ID at future timestamp as Editor.
@@ -224,7 +224,7 @@ test "HTTP API: POST /v1/mget DataLoader batch fetch over persistent Storage.Kv"
 }
 
 test "materialized live snapshot hits on repeat read and auto-invalidates when referenced entity changes" {
-    provide { Storage.Memory, CmsApi } {
+    provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
         let _ = seed_offer_table_scenario()?
 
         // First live GET -> MISS (builds materialized snapshot tagged with offer:table & prod:fiber).

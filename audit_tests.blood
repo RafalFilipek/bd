@@ -251,7 +251,7 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
 }
 
 test "audit: dual-identity GDPR/consent timeline — Day 1 customer self-service grant, Day 2 call-center consultant revocation on behalf of customer" {
-    provide { Storage.Memory, CmsApiStrict(1500) } {
+    provide { Storage.Memory, BdApi(ApiConfig.strict(1500)) } {
         // Legal team publishes immutable terms text v3 (cited by both consent events!).
         let legal_p: Map<str, Val> = Map.new()
         legal_p.insert("title", Val.Text("Zgoda marketingowa SMS v3 (2026)"))
@@ -339,13 +339,10 @@ test "audit: dual-identity GDPR/consent timeline — Day 1 customer self-service
     }
 }
 
-test "audit: CmsApiStrict rejects anonymous writes (401), archives raw Batch TSV, and serves GET /v1/audit/payload/{id}" {
-    let cfg = HttpApiConfig {
-        server_now: 1500,
-        identity_mode: IdentityMode.Strict,
-        batch_registry: demo_offer_batch_registry(),
-    }
-    provide { Storage.Memory, CmsApiWith(cfg) } {
+test "audit: BdApi strict mode rejects anonymous writes (401), archives raw Batch TSV, and serves GET /v1/audit/payload/{id}" {
+    let cfg = ApiConfig.strict(1500)
+    cfg.batch_registry = demo_offer_batch_registry()
+    provide { Storage.Memory, BdApi(cfg) } {
         let p0: Map<str, Val> = Map.new()
         p0.insert("name", Val.Text("Love 24"))
         p0.insert("price", audit_test_money("100.00")?)
@@ -355,7 +352,7 @@ test "audit: CmsApiStrict rejects anonymous writes (401), archives raw Batch TSV
 
         let tsv = "Zmiana\tZGL-9001 Korekta zimowa\nOferty\tzmień\nKod oferty\tCena\nlove-24\t= -10%\n"
 
-        // 1. Missing verified IdP headers in CmsApiStrict -> 401 Unauthorized!
+        // 1. Missing verified IdP headers in IdentityMode.Strict -> 401 Unauthorized!
         let r_anon = http.call(
             http.Method.Post,
             "/v1/batch/apply?format=tsv&scope=PL&collection=offers",

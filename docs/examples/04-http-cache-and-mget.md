@@ -23,7 +23,7 @@ W klasycznych headless CMS-ach (np. Payload z `depth=5`) głębokie zagnieżdża
 ```mermaid
 sequenceDiagram
     participant C as Klient HTTP
-    participant API as CmsApi + Storage
+    participant API as BdApi + Storage
     C->>API: 1. GET /v1/entities/offer:table?include=row:pro.product
     API-->>C: 200 OK | X-Materialized-Cache: MISS | Cache-Tag: entity:offer:table,entity:prod:fiber
     C->>API: 2. GET /v1/entities/offer:table?include=row:pro.product

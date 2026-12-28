@@ -2,7 +2,7 @@
 
 W tym tutorialu zbudujesz na `bd` **własny, niezależny system zarządzania strefami wysyłki kurierskiej** (`shipping_zones`) — bez dotykania ani jednej linii rdzenia `bd`. Zobaczysz:
 1. Jak opisać swoją domenę w kodzie (`SchemaRegistry` + `BatchDictionary` + `RangeSeriesSpec` + `ContentValidator` + `ApprovalRule`).
-2. Jak wstrzyknąć swój profil do warstwy HTTP przez `CmsApiWith(HttpApiConfig)` i zapisać stan na dysku w `Storage.Kv`.
+2. Jak wstrzyknąć swój profil do warstwy HTTP przez `BdApi(cfg)` (`ApiConfig`) i zapisać stan na dysku w `Storage.Kv`.
 3. Jak zasilić i aktualizować dane przez `curl` (tabela TSV z Excela, skrypt power-usera, `plan` → `apply` z `X-Idempotency-Key` i `X-Expected-Plan-Hash`).
 
 ---
@@ -89,7 +89,7 @@ pub fn my_shipping_zones_profile() -> BatchProfile {
 
 ## Krok 3: Podepnij profil do serwera HTTP nad `Storage.Kv`
 
-W punkcie startowym swojej usługi rejestrujesz jeden lub wiele profili w [`BatchRegistry`](../../batch_model.blood#L548-L578) i przekazujesz konfigurację do warstwy [`CmsApiWith`](../../api_http.blood#L1111):
+W punkcie startowym swojej usługi rejestrujesz jeden lub wiele profili w [`BatchRegistry`](../../batch_model.blood#L548-L578) i przekazujesz konfigurację `ApiConfig` do warstwy [`BdApi`](../../api_http.blood#L1081):
 
 ```blood
 pub fn serve_my_app(port: u16, db_dir: str) fails { KernelError, std.sys.IoError } {
@@ -99,20 +99,17 @@ pub fn serve_my_app(port: u16, db_dir: str) fails { KernelError, std.sys.IoError
     // registry.register(my_warehouses_profile())
     // registry.register(my_products_profile())
 
-    let cfg = HttpApiConfig {
-        server_now: 1735420800,           // w produkcji: czas z zegara serwera
-        identity_mode: IdentityMode.Strict, // Strict -> 401 bez nagłówków z bramki OIDC (w dev: IdentityMode.Dev)
-        batch_registry: move registry,
-    }
+    let cfg = ApiConfig.strict(1735420800) // w lokalnym dev: ApiConfig.dev()
+    cfg.batch_registry = move registry
 
-    provide { Storage.Kv(db_dir), CmsApiWith(cfg) } {
+    provide { Storage.Kv(db_dir), BdApi(cfg) } {
         http.serve(port)?
     }
 }
 ```
 
 **Dlaczego to ważne?**
-- Gołe `CmsApi` bez wstrzykniętego rejestru zwraca `404` dla `/v1/batch/*` — nic nie działa „przypadkiem” na cudzej domenie.
+- Domyślny `BdApi(ApiConfig.dev())` bez zarejestrowanego profilu zwraca `404` dla `/v1/batch/*` — nic nie działa „przypadkiem” na cudzej domenie.
 - Możesz uruchomić wiele zupełnie różnych domen w jednej instancji `bd`, wybierając je w URL parametrem `?collection=<nazwa>`.
 
 ---
@@ -207,7 +204,7 @@ curl -sS -X POST "http://127.0.0.1:8080/v1/mget" \
 
 | Kod HTTP | Przyczyna | Jak naprawić |
 | :---: | :--- | :--- |
-| `404` na `/v1/batch/*` | Uruchomiłeś gołe `CmsApi` bez `BatchRegistry` lub podałeś złą nazwę `?collection=` | Użyj `CmsApiWith(cfg)` i zarejestruj profil o nazwie z `?collection=` |
+| `404` na `/v1/batch/*` | Uruchomiłeś `BdApi` z pustym `BatchRegistry` lub podałeś złą nazwę `?collection=` | Zarejestruj profil w `cfg.batch_registry` przed przekazaniem `cfg` do `BdApi(cfg)` |
 | `400` na `/v1/batch/apply` | Brak nagłówka `X-Idempotency-Key` | Zawsze generuj deterministyczny klucz zmiany (np. numer ticketu / UUID z UI) |
 | `409` na `/v1/batch/apply` | Wymagana rola z `ApprovalRule`, wyścig CAS albo inny plik pod tym samym kluczem idempotentności | Zrób ponownie `plan`, użyj nowego klucza idempotentności lub wyślij jako `Reviewer` |
 | `422` na `/v1/batch/plan` | Błąd składni, typów, literówka kolumny lub nakładające się przedziały | Odczytaj tablicę `problems[]` w JSON — zawiera wiersz, kolumnę i podpowiedź PL |

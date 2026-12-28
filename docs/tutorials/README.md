@@ -12,7 +12,7 @@ Jeśli [`docs/examples/`](../examples/README.md) pokazuje *jak działają pojedy
 flowchart LR
     subgraph App["1. Tryb wbudowany (Twoja binarka Blood)"]
         DOM["Twoja domena\n(SchemaRegistry + BatchProfile\n+ ApprovalRules)"]
-        CORE["Silnik bd\n(Storage.Kv + CmsApiWith)"]
+        CORE["Silnik bd\n(Storage.Kv + BdApi)"]
         DOM --> CORE
     end
 
@@ -23,7 +23,7 @@ flowchart LR
     end
 ```
 
-1. **Definiujesz swoją domenę jako kod (Schema-as-Code):** w osobnym pliku/pakiecie deklarujesz kolekcje (`SchemaRegistry`), słownik kolumn i serii przedziałów (`BatchDictionary` + `RangeSeriesSpec`), walidatory (`ContentValidator`) i reguły akceptacji (`ApprovalRule`), a następnie wstrzykujesz je do `CmsApiWith(HttpApiConfig)` nad `Storage.Kv("./data")`. Rdzeń `bd` pozostaje w 100% nietknięty.
+1. **Definiujesz swoją domenę jako kod (Schema-as-Code):** w osobnym pliku/pakiecie deklarujesz kolekcje (`SchemaRegistry`), słownik kolumn i serii przedziałów (`BatchDictionary` + `RangeSeriesSpec`), walidatory (`ContentValidator`) i reguły akceptacji (`ApprovalRule`), a następnie wstrzykujesz je do `BdApi(cfg)` (`ApiConfig`) nad `Storage.Kv("./data")`. Rdzeń `bd` pozostaje w 100% nietknięty.
 2. **Rozmawiasz z `bd` po HTTP (lub bezpośrednio w procesie):** Twój frontend, BFF, panel redaktorski, CRM lub pipeline CI/CD korzysta z prostego API HTTP (`/v1/entities`, `/v1/rendered`, `/v1/mget`, `/v1/batch/plan`, `/v1/batch/apply`, `/v1/ledger`, `/v1/audit`), stojącego za firmową bramką OIDC/TLS.
 
 ---
@@ -32,9 +32,9 @@ flowchart LR
 
 | # | Tutorial | Czego się nauczysz | Czas |
 | :---: | :--- | :--- | :---: |
-| **01** | [Własny katalog PIM / Logistyka od zera](01-own-domain-pim-and-batch.md) | Zdefiniowanie własnej domeny (`SchemaRegistry`, `RangeSeriesSpec`, `BatchRegistry`), uruchomienie serwera `CmsApiWith`, plan/apply TSV i skryptu przez `curl` | ~15 min |
+| **01** | [Własny katalog PIM / Logistyka od zera](01-own-domain-pim-and-batch.md) | Zdefiniowanie własnej domeny (`SchemaRegistry`, `RangeSeriesSpec`, `BatchRegistry`), uruchomienie serwera `BdApi(ApiConfig)`, plan/apply TSV i skryptu przez `curl` | ~15 min |
 | **02** | [Podpięcie frontendu CMS, CDN i podglądu w przyszłości](02-cms-frontend-cache-and-preview.md) | Wybór między `/v1/entities`, `/v1/mget` i `/v1/rendered`, konfiguracja CDN `Cache-Tag`, budowa podglądu `as_of` + `pins` + `FieldOrigin` w panelu UI | ~15 min |
-| **03** | [System zgód RODO + BOK za bramką OIDC (`CmsApiStrict`)](03-consent-system-oidc-and-audit.md) | Integracja z firmowym IdP/CIAM, stripowanie nagłówków na bramce, `AppendOnly` ledger + `content_rev_ref`, delegacja `on_behalf_of` i zapytania DSAR `/v1/audit` | ~15 min |
+| **03** | [System zgód RODO + BOK za bramką OIDC (`ApiConfig.strict`)](03-consent-system-oidc-and-audit.md) | Integracja z firmowym IdP/CIAM, stripowanie nagłówków na bramce, `AppendOnly` ledger + `content_rev_ref`, delegacja `on_behalf_of` i zapytania DSAR `/v1/audit` | ~15 min |
 | **04** | [Migracje między środowiskami (`DEV → STAGE → PROD`), `ReleaseChain` i Ops](04-migrations-releases-and-ops.md) | GitOps na plikach TSV/skryptów (`plan` w CI, idempotentny `apply` na CD), harmonogramy wydań z `PreviewToken`, backup `Storage.Kv` i checklista bezpieczeństwa | ~15 min |
 
 ---

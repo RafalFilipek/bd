@@ -321,12 +321,9 @@ test "Batch Diagnostics: Levenshtein hints, overlapping tiers, dependency cycles
 }
 
 test "HTTP POST /v1/batch/plan and /v1/batch/apply: RBAC, UI JSON diff, idempotent retry, and immediate read" {
-    let cfg = HttpApiConfig {
-        server_now: 1500,
-        identity_mode: IdentityMode.Dev,
-        batch_registry: demo_offer_batch_registry(),
-    }
-    provide { Storage.Memory, CmsApiWith(cfg) } {
+    let cfg = ApiConfig.dev()
+    cfg.batch_registry = demo_offer_batch_registry()
+    provide { Storage.Memory, BdApi(cfg) } {
         seed_batch_offers()?
 
         let tsv = "Zmiana\tZGL-HTTP-1\nOferty\tzmień\nKod oferty\tCena\tWyróżnienie\nlove-24\t79,99\tSuper Cena\n"
@@ -531,12 +528,9 @@ test "Batch P0/P1 regressions: collection isolation, * if fixpoint, chained like
 }
 
 test "HTTP security & Skeleton RFC 8259: ?now=2500 blocked, private /v1/mget, governed batch apply, control bytes & depth guard" {
-    let cfg = HttpApiConfig {
-        server_now: 1500,
-        identity_mode: IdentityMode.Dev,
-        batch_registry: demo_offer_batch_registry(),
-    }
-    provide { Storage.Memory, CmsApiWith(cfg) } {
+    let cfg = ApiConfig.dev()
+    cfg.batch_registry = demo_offer_batch_registry()
+    provide { Storage.Memory, BdApi(cfg) } {
         let _ = seed_offer_table_scenario()?
         seed_batch_offers()?
 
@@ -655,8 +649,8 @@ priv fn logistics_shipping_zones_profile() -> BatchProfile {
 }
 
 test "Batch domain-agnostic proof: Logistics Shipping Zones (RangeSeries Int, ?collection=shipping_zones, 404 on unknown/empty)" {
-    // 1. Bare `CmsApi` has ZERO hardcoded collections -> returns 404 on `/v1/batch/plan`!
-    provide { Storage.Memory, CmsApi } {
+    // 1. Default `BdApi(ApiConfig.dev())` has ZERO hardcoded collections -> returns 404 on `/v1/batch/plan`!
+    provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
         let r_empty = http.call(
             http.Method.Post,
             "/v1/batch/plan?format=tsv&scope=PL",
@@ -669,12 +663,9 @@ test "Batch domain-agnostic proof: Logistics Shipping Zones (RangeSeries Int, ?c
     // 2. Registering a completely non-telecom Logistics profile works end-to-end with ZERO core changes!
     let reg = BatchRegistry.new()
     reg.register(logistics_shipping_zones_profile())
-    let cfg = HttpApiConfig {
-        server_now: 1500,
-        identity_mode: IdentityMode.Dev,
-        batch_registry: move reg,
-    }
-    provide { Storage.Memory, CmsApiWith(cfg) } {
+    let cfg = ApiConfig.dev()
+    cfg.batch_registry = move reg
+    provide { Storage.Memory, BdApi(cfg) } {
         // Unknown ?collection=offers -> 404 (not hardcoded anywhere in api_http.blood!).
         let r_unk = http.call(
             http.Method.Post,

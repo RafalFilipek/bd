@@ -300,7 +300,7 @@ test "Rules PctChange >= 20% down, PreviewToken A->B->A stability, and CommandRu
 }
 
 test "HTTP GET /v1/rendered/{id} stitches JSON byte skeletons for live, future, and missing refs (null)" {
-    provide { Storage.Memory, CmsApi } {
+    provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
         let _ = seed_offer_table_scenario()?
 
         // Live byte-stitched render of offer:table -> inlines prod:fiber with quoted decimal price "99.99"!
@@ -660,7 +660,7 @@ test "ReleaseChain P0/P1 regressions: Withdrawn blocks future & 2nd revoke, edit
 
     // 4. Persistence round-trip on Storage.Kv + HTTP GET /v1/chains/{id}/armed!
     provide { std.sim.SimDisk(), std.sys.SimFs } {
-        provide { Storage.Kv("/chain_persist_db"), CmsApi } {
+        provide { Storage.Kv("/chain_persist_db"), BdApi(ApiConfig.dev()) } {
             save_chain(ch2, "PL")?
             let loaded_opt = load_chain("page:draft", "PL")?
             assert loaded_opt is .Some(loaded)

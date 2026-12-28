@@ -304,17 +304,15 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
             let seed_demo = for i in 1..args.len() {
                 if args[i] == "--seed-demo" { break true }
             } else { false }
-            let reg = if seed_demo { demo_offer_batch_registry() } else { BatchRegistry.new() }
-            let api_cfg = HttpApiConfig {
-                server_now: 1500,
-                identity_mode: IdentityMode.Dev,
-                batch_registry: move reg,
+            let api_cfg = ApiConfig.dev()
+            if seed_demo {
+                api_cfg.batch_registry = demo_offer_batch_registry()
             }
-            provide { Storage.Kv(db_dir), CmsApiWith(api_cfg) } {
+            provide { Storage.Kv(db_dir), BdApi(api_cfg) } {
                 if seed_demo && get_ref("live", "offer:table", "global")?.is_none() {
                     let _ = seed_offer_table_scenario()?
                 }
-                std.sys.Stdio.eprintln("Serving Blood CMS PoC on http://127.0.0.1:${port} (kv=${db_dir}, seed_demo=${seed_demo})")
+                std.sys.Stdio.eprintln("Serving bd on http://127.0.0.1:${port} (kv=${db_dir}, seed_demo=${seed_demo})")
                 http.serve(port)?
             }
         } else if args.len() > 0 && args[0] == "bench-kv" {
@@ -328,7 +326,7 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
             }
             std.sys.Stdio.write_out(report)?
         } else {
-            provide { Storage.Memory, CmsApi } {
+            provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
                 let report = run_demo()?
                 std.sys.Stdio.write_out(report)?
             }

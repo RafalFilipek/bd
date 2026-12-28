@@ -20,14 +20,14 @@ Dział bezpieczeństwa (CMS) oraz dział compliance / RODO (system zgód) zadaj�
 
 ## Co dzieje się krok po kroku
 
-Scenariusz startuje w trybie produkcyjnym **`CmsApiStrict(1500)`**, który bez zweryfikowanych nagłówków tożsamości z bramki OIDC/API Gateway (`X-Actor-Idp` + `X-Actor-Sub`) odrzuca każdy zapis kodem **`401 Unauthorized`**.
+Scenariusz startuje w trybie produkcyjnym **`BdApi(ApiConfig.strict(1500))`**, który bez zweryfikowanych nagłówków tożsamości z bramki OIDC/API Gateway (`X-Actor-Idp` + `X-Actor-Sub`) odrzuca każdy zapis kodem **`401 Unauthorized`**.
 
 ```mermaid
 sequenceDiagram
     participant Legal as Dzial Prawny (corp-oidc:emp-legal-3)
     participant Cust as Klient WWW (ciam:cust-7781)
     participant BOK as Konsultant BOK (corp-oidc:emp-402)
-    participant BD as bd (CmsApiStrict + AuditLog)
+    participant BD as bd (BdApi strict + AuditLog)
 
     Legal->>BD: 1. commit_rev_audited("legal:marketing-sms") -> rev #1 (ticket LEG-2026-03)
     Cust->>BD: 2. Dzien 1: POST /v1/ledger/consent:cust-7781\nactor=ciam:cust-7781 | content_rev_ref=#1 | marketing_sms=true
@@ -75,7 +75,7 @@ GET /v1/audit?principal_sub=cust-7781&verify=true: status=200, chain_valid=true,
 
 1. **Spójność z firmowym IdP/CIAM bez kopiowania użytkowników:** niemutowalne `(idp, subject)` nigdy nie rozjeżdża się po zmianie nazwiska ani dezaktywacji konta, a snapshot `display` zostaje czytelny po latach.
 2. **Pełna atomowość i odporność na manipulację:** w [`audit_tests.blood`](../../audit_tests.blood) osobny test na prawdziwym `Storage.Kv` + `SimFs` symuluje awarię zasilania, a następnie **podmienia 1 bajt w pliku na dysku** i udowadnia, że `verify_audit_chain()` natychmiast wykrywa naruszenie integralności.
-3. **Fail-closed na bramce HTTP:** `CmsApiStrict` blokuje anonimowe zapisy (`401`), odrzuca niespójną delegację bez `X-On-Behalf-Idp` (`400`) i zapisuje każdą odmowę w dzienniku audytowym.
+3. **Fail-closed na bramce HTTP:** `BdApi(ApiConfig.strict(...))` blokuje anonimowe zapisy (`401`), odrzuca niespójną delegację bez `X-On-Behalf-Idp` (`400`) i zapisuje każdą odmowę w dzienniku audytowym.
 
 ---
 
@@ -84,7 +84,7 @@ GET /v1/audit?principal_sub=cust-7781&verify=true: status=200, chain_valid=true,
 - Scenariusz: [`example_10_enterprise_audit_and_delegated_identity`](../../examples.blood#L785-L836)
 - `PrincipalRef`, `AuditContext`, `AuditEvent`, `verify_audit_chain`, `query_audit`: [`audit.blood`](../../audit.blood)
 - Atomowe zapisy `commit_batch` i `append_ledger_audited`: [`storage.blood`](../../storage.blood)
-- `CmsApiStrict`, `POST /v1/ledger/{id}`, `GET /v1/audit`, `GET /v1/audit/payload/{id}`: [`api_http.blood`](../../api_http.blood)
+- `BdApi`, `ApiConfig.strict`, `POST /v1/ledger/{id}`, `GET /v1/audit`, `GET /v1/audit/payload/{id}`: [`api_http.blood`](../../api_http.blood)
 - Testy `401`, archiwizacji TSV i wykrywania manipulacji 1 bajtem na dysku: [`audit_tests.blood`](../../audit_tests.blood)
 - Decyzja architektoniczna: [`ADR-014`](../DECISIONS.md)
 

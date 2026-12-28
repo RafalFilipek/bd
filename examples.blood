@@ -196,7 +196,7 @@ pub fn example_03_time_travel_and_pins() -> str fails { KernelError } {
 /// Example 04: HTTP API normalized `refs` (no `depth`), `Cache-Tag`, CQRS-lite Materialized
 /// Live Read (`MISS` -> `HIT` -> automatic reverse-dependency invalidation), and `POST /v1/mget`.
 pub fn example_04_http_refs_mget_and_cache() -> str fails { KernelError, std.Malformed } {
-    provide { Storage.Memory, CmsApi } {
+    provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
         let _ = seed_offer_table_scenario()?
 
         // 1st GET -> MISS (materializes JSON snapshot tagged with offer:table + prod:fiber).
@@ -573,7 +573,7 @@ pub fn example_07_release_chain_and_rules() -> str fails { KernelError } {
 /// Example 08: Byte-sliced JSON skeletons (`skeleton.blood`) & `GET /v1/rendered/{id}`
 /// zero-parse stitching for Live, future `as_of`, and withdrawn/missing references (`null`).
 pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malformed } {
-    provide { Storage.Memory, CmsApi } {
+    provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
         let _ = seed_offer_table_scenario()?
 
         // Direct skeleton materialization & stitching demonstration.
@@ -691,7 +691,7 @@ pub fn demo_offer_batch_profile() -> BatchProfile {
     }
 }
 
-/// Demo `BatchRegistry` containing the example `"offers"` profile (injected via `CmsApiWith`).
+/// Demo `BatchRegistry` containing the example `"offers"` profile (injected via `BdApi(cfg)`).
 pub fn demo_offer_batch_registry() -> BatchRegistry {
     let r = BatchRegistry.new()
     r.register(demo_offer_batch_profile())
@@ -702,12 +702,9 @@ pub fn demo_offer_batch_registry() -> BatchRegistry {
 /// — TSV Excel paste with default row `*`, cell formulas, inline `RangeSeries`, `Pozycja`, power-user script,
 /// Polish Levenshtein diagnostics, and HTTP `POST /v1/batch/plan` + idempotent `POST /v1/batch/apply`.
 pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malformed } {
-    let cfg = HttpApiConfig {
-        server_now: 1500,
-        identity_mode: IdentityMode.Dev,
-        batch_registry: demo_offer_batch_registry(),
-    }
-    provide { Storage.Memory, CmsApiWith(cfg) } {
+    let cfg = ApiConfig.dev()
+    cfg.batch_registry = demo_offer_batch_registry()
+    provide { Storage.Memory, BdApi(cfg) } {
         let p1: Map<str, Val> = Map.new()
         p1.insert("name", Val.Text("Love 24m"))
         p1.insert("price", ex_money("100.00")?)
@@ -780,10 +777,10 @@ pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malform
 }
 
 /// Example 10: Enterprise Audit Trail, Dual Identity (`actor` + `on_behalf_of`),
-/// `CmsApiStrict` (401 without verified IdP headers), delegated call-center consent revocation,
+/// `BdApi(ApiConfig.strict(...))` (401 without verified IdP headers), delegated call-center consent revocation,
 /// and tamper-evident hash-chain verification (`GET /v1/audit?principal_sub=...&verify=true`).
 pub fn example_10_enterprise_audit_and_delegated_identity() -> str fails { KernelError } {
-    provide { Storage.Memory, CmsApiStrict(1500) } {
+    provide { Storage.Memory, BdApi(ApiConfig.strict(1500)) } {
         // 0. Per-collection MutableFast audit opt-in (live prices audited, high-frequency stock silent).
         let fast_reg = SchemaRegistry.new()
         fast_reg.register(CollectionSchema {

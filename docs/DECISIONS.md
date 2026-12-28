@@ -147,7 +147,7 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
   1. **Jedna atomowa prymitywa transakcyjna (`Storage.commit_batch`):** wszystkie wieloencyjne zapisy (`ingest_live_batch`, `apply_batch_plan`) przechodzą przez pojedynczą atomową transakcję obejmującą idempotentność, CAS, rewizje, refy/usunięcia i inwalidację snapshotów.
   2. **Spójne governance w HTTP i Batch:** `POST /v1/batch/plan` i `/v1/batch/apply` zawsze egzekwują `SchemaRegistry`, `ContentValidator`, `ApprovalRule` (np. obniżka ceny `>= 30%` wymaga roli `pricing`) oraz `ApprovalPolicy` z `Storage`, a nie tylko RBAC na bramce HTTP.
   3. **Natywny LCA `merge3` w `publish_live_cas`:** wykrywanie konfliktów z równoległym hotfixem jest wymuszane w samym `engine.blood`, a nie w testach czy kliencie.
-  4. **Autorytatywny zegar serwera w HTTP:** klient nie może podszywać się pod przyszłość przez `?now=` ani `payload.now`; jedynym źródłem bieżącego czasu jest konfiguracja serwera (`CmsApi` / `CmsApiAt`).
+  4. **Autorytatywny zegar serwera w HTTP:** klient nie może podszywać się pod przyszłość przez `?now=` ani `payload.now`; jedynym źródłem bieżącego czasu jest konfiguracja serwera (`ApiConfig.server_now` w `BdApi`).
   5. **Trwałość `ReleaseChain`:** `save_chain` / `load_chain` i `GET /v1/chains/{id}/armed` łączą agregat harmonogramów bezpośrednio z `service Storage` i warstwą HTTP.
 - **Konsekwencje:**
   - `+` Brak „bocznych drzwi” (bypassów governance, niestabilnego idempotency w RAM czy częściowych zapisów po awarii dysku).
@@ -155,13 +155,13 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 
 ---
 
-## ADR-014: Zewnętrzne wiązanie tożsamości (`PrincipalRef` + `on_behalf_of`), atomowy `AuditEvent` hash-chain i `CmsApiStrict`
+## ADR-014: Zewnętrzne wiązanie tożsamości (`PrincipalRef` + `on_behalf_of`), atomowy `AuditEvent` hash-chain i `IdentityMode.Strict`
 
 - **Kontekst:** Działy bezpieczeństwa i compliance (CMS + systemy zgód RODO / BOK) wymagają pełnej odpowiedzi na pytania *kto, co, kiedy, z jakiego kanału, na czyją rzecz, z jakim dowodem i na jakiej wersji treści* — w szczególności przy działaniach delegowanych (np. konsultant BOK wycofujący zgodę klienta po rozmowie telefonicznej), przy jednoczesnym zachowaniu spójności z firmowym systemem Identity (IdP/CIAM) i braku domenowych tabel użytkowników w rdzeniu `bd`.
 - **Decyzja:** W [`audit.blood`](../audit.blood), [`storage.blood`](../storage.blood) (30 operacji) i [`api_http.blood`](../api_http.blood) wprowadziliśmy generyczny, tamper-evident dziennik audytowy:
   1. **`PrincipalRef { idp, subject, display, kind }` + `AuditContext { actor, on_behalf_of, auth_context, channel, correlation_id, ticket_ref, reason, at }`:** `bd` nie zarządza kontami; wiąże każde zdarzenie z niemutowalnym `(idp, subject)` z firmowego IdP/CIAM oraz opcjonalnym podmiotem delegacji `on_behalf_of` (np. konsultant `corp-oidc:emp-402` działający w imieniu `ciam:cust-7781` z `ticket_ref: "call-rec:..."`).
   2. **Atomowość w `Storage` + łańcuch hashy (`prev_hash -> event_hash`):** `Storage.commit_batch` (Batch/CMS + archiwizacja surowego pliku TSV/skryptu) oraz `Storage.append_ledger_audited` (`AppendOnly`) zapisują mutację i zapieczętowany `AuditEvent` w **jednym `kv.WriteBatch`**. `verify_audit_chain()` wykrywa usunięcie, przestawienie lub zmianę choćby jednego bajtu na dysku.
-  3. **Ścisła bramka HTTP (`CmsApiStrict`) i fail-closed odmowy:** tryb produkcyjny odrzuca żądania bez zweryfikowanych nagłówków bramki (`X-Actor-Idp` + `X-Actor-Sub`) kodem `401 Unauthorized`, loguje odmowy (`outcome: "denied"`), a odczyt audytu (`GET /v1/audit`, `GET /v1/audit/payload/{id}`) jest dostępny wyłącznie dla `Reviewer`/`Admin` (`private, no-store`).
+  3. **Ścisła bramka HTTP (`BdApi(ApiConfig.strict(...))`) i fail-closed odmowy:** tryb produkcyjny odrzuca żądania bez zweryfikowanych nagłówków bramki (`X-Actor-Idp` + `X-Actor-Sub`) kodem `401 Unauthorized`, loguje odmowy (`outcome: "denied"`), a odczyt audytu (`GET /v1/audit`, `GET /v1/audit/payload/{id}`) jest dostępny wyłącznie dla `Reviewer`/`Admin` (`private, no-store`).
   4. **Świadomy opt-in dla `MutableFast`:** `SchemaRegistry.enable_fast_audit(col)` pozwala włączyć audyt dla krytycznych kolekcji `MutableFast` (np. ceny live) bez obciążania liczników wysokoczęstotliwościowych.
 - **Konsekwencje:**
   - `+` Pełna spójność z korporacyjnym IdP/CIAM i jedno zapytanie DSAR (`?principal_sub=...&verify=true`) łączące akcje własne klienta i działania delegowane przez BOK.
@@ -170,14 +170,14 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 
 ---
 
-## ADR-015: Pełne odcięcie rdzenia Batch i HTTP od zahardkodowanych domen (`RangeSeriesSpec` + `BatchRegistry`)
+## ADR-015: Pełne odcięcie rdzenia Batch i HTTP od zahardkodowanych domen (`RangeSeriesSpec` + `BatchRegistry` + jedno `BdApi`)
 
-- **Kontekst:** Po porcie silnika wsadowego z `bloodpex` w kodzie rdzenia (`batch_*.blood`, `api_http.blood`) pozostały zahardkodowane pojęcia z domeny telekomowej/ofertowej (`Oferty`, `Oferty › Ceny`, `price:`, `Od miesiąca`, `Do miesiąca`, `Kwota`, `Jednostka`, `PriceTiers`, `default_offer_batch_dictionary`, `default_http_offer_*`), co kłóciło się z założeniem generycznego silnika danych (CMS / PIM / CRM / logistyka / zgody).
-- **Decyzja:** Całkowicie usunęliśmy domeny biznesowe z rdzenia i zastąpiliśmy je deklaratywnymi mechanizmami Schema-as-Code:
+- **Kontekst:** Po porcie silnika wsadowego z `bloodpex` w kodzie rdzenia (`batch_*.blood`, `api_http.blood`) pozostały zahardkodowane pojęcia z domeny telekomowej/ofertowej (`Oferty`, `Oferty › Ceny`, `price:`, `Od miesiąca`, `Do miesiąca`, `Kwota`, `Jednostka`, `PriceTiers`, `default_offer_batch_dictionary`, `default_http_offer_*`) oraz 4 historyczne warstwy `CmsApi*`, co kłóciło się z założeniem generycznego silnika danych (CMS / PIM / CRM / logistyka / zgody).
+- **Decyzja:** Całkowicie usunęliśmy domeny biznesowe z rdzenia i zunifikowaliśmy warstwę HTTP:
   1. **`RangeSeriesSpec` + `BatchColumnKind.RangeSeries` + `RangeItem { from_val, to_val: Option<u64>, value }`:** zamiast specjalnego typu `PriceTiers` i limitu `from >= 1`, aplikacja deklaruje dowolną liczbę serii przedziałów liczbowych (0-based lub 1-based, typ wartości `Money`/`Int`/`Bool`/`Text`, dowolne etykiety kolumn i podtabeli, dowolny prefiks klucza `key_prefix` oraz opcjonalne pole metadanych `meta_sub_field` z `default_meta`).
-  2. **`BatchProfile` + `BatchRegistry` + `CmsApiWith(HttpApiConfig)`:** HTTP API rozwiązuje kolekcję dynamicznie z wstrzykniętego rejestru (`?collection=<name>`), a domyślne warstwy (`CmsApi`, `CmsApiAt`, `CmsApiStrict`) startują z pustym rejestrem (`404` bez rejestracji profilu).
+  2. **`BatchProfile` + `BatchRegistry` + jedna warstwa `BdApi(cfg: ApiConfig)`:** zastąpiliśmy 4 historyczne warstwy `CmsApi*` jednym domenowo-agnostycznym `BdApi(cfg)` z konstruktorami `ApiConfig.dev()` i `ApiConfig.strict(server_now)`. HTTP API rozwiązuje kolekcję dynamicznie z wstrzykniętego rejestru (`?collection=<name>`), a domyślny pusty rejestr zwraca `404`.
   3. **Izolacja konfiguracji przykładowej:** `demo_offer_batch_dictionary()`, `demo_offer_batch_profile()` i `demo_offer_batch_registry()` zostały przeniesione wyłącznie do [`examples.blood`](../examples.blood) (używane przez przykłady, benchmarki i `--seed-demo`).
-- **Weryfikacja:** Audit `rg` na wszystkich 13 plikach rdzenia (`0` wystąpień logiki domenowej) oraz nowy test domeny nietelekomowej — **Logistics Shipping Zones** (`Strefy` / `Strefy › Stawki`, `zone:`, `rate:0-50.cost`, `Int`, `default_meta: "PLN"`, `?collection=shipping_zones` + `404` na niezarejestrowanym `CmsApi`) w [`batch_tests.blood`](../batch_tests.blood).
+- **Weryfikacja:** Audit `rg` na wszystkich 13 plikach rdzenia (`0` wystąpień logiki domenowej) oraz nowy test domeny nietelekomowej — **Logistics Shipping Zones** (`Strefy` / `Strefy › Stawki`, `zone:`, `rate:0-50.cost`, `Int`, `default_meta: "PLN"`, `?collection=shipping_zones` + `404` na niezarejestrowanym `BdApi(ApiConfig.dev())`) w [`batch_tests.blood`](../batch_tests.blood).
 
 ---
 

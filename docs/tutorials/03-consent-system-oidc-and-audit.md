@@ -1,4 +1,4 @@
-# Tutorial 03: System zgód RODO + BOK za bramką OIDC (`CmsApiStrict`, `AppendOnly`, `on_behalf_of`)
+# Tutorial 03: System zgód RODO + BOK za bramką OIDC (`ApiConfig.strict`, `AppendOnly`, `on_behalf_of`)
 
 W tym tutorialu zbudujesz **audytowalny system zarządzania zgodami** zintegrowany z firmowym Identity (IdP pracowników + CIAM klientów), obsługujący zarówno samoobsługę klienta na WWW, jak i odznaczenie zgody przez konsultanta BOK po telefonie — **bez dodawania ani jednej linii logiki domenowej zgód do rdzenia `bd`**.
 
@@ -20,7 +20,7 @@ flowchart LR
     GW --> BD
 ```
 
-> **Złota zasada bezpieczeństwa:** Bramka **MUSI usunąć** wszystkie przychodzące z zewnątrz nagłówki `X-Role`, `X-Actor-*`, `X-On-Behalf-*`, `X-Auth-Context` przed dopisaniem ich ze zweryfikowanego tokena JWT. Sam `bd` uruchamiasz wyłącznie w trybie **`IdentityMode.Strict`** (`CmsApiStrict` lub `CmsApiWith` z `identity_mode: IdentityMode.Strict`).
+> **Złota zasada bezpieczeństwa:** Bramka **MUSI usunąć** wszystkie przychodzące z zewnątrz nagłówki `X-Role`, `X-Actor-*`, `X-On-Behalf-*`, `X-Auth-Context` przed dopisaniem ich ze zweryfikowanego tokena JWT. Sam `bd` uruchamiasz wyłącznie w trybie **`IdentityMode.Strict`** (`BdApi(ApiConfig.strict(server_now))`).
 
 ### Jakie nagłówki wstrzykuje bramka?
 
@@ -46,12 +46,10 @@ flowchart LR
 ## Krok 2: Uruchom `bd` w trybie `IdentityMode.Strict`
 
 ```blood
-let cfg = HttpApiConfig {
-    server_now: current_unix_ts(),
-    identity_mode: IdentityMode.Strict, // brak X-Actor-Idp/Sub -> 401 + wpis outcome="denied" w audycie!
-    batch_registry: my_registry,
-}
-provide { Storage.Kv("./consent_data"), CmsApiWith(cfg) } {
+let cfg = ApiConfig.strict(current_unix_ts()) // brak X-Actor-Idp/Sub -> 401 + wpis outcome="denied" w audycie!
+cfg.batch_registry = my_registry
+
+provide { Storage.Kv("./consent_data"), BdApi(cfg) } {
     http.serve(8080)?
 }
 ```

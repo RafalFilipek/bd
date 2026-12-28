@@ -19,7 +19,7 @@ priv const MAX_OVERLAYS: u64 = 16
 priv const MAX_PINS: u64 = 64
 priv const MAX_BATCH_BYTES: u64 = 524_288
 
-/// Default authoritative server clock used by deterministic tests (`CmsApi`).
+/// Default authoritative server clock used by deterministic tests (`ApiConfig.dev()`).
 /// Clients can NEVER override `now` via query params or JSON body (prevents RBAC bypass & cache poisoning).
 priv const DEFAULT_SERVER_NOW: u64 = 1500
 
@@ -474,11 +474,29 @@ pub enum IdentityMode {
     Strict,
 }
 
-/// Complete domain-agnostic HTTP configuration injected via `CmsApiWith(cfg)`.
-pub struct HttpApiConfig {
+/// Complete domain-agnostic HTTP configuration injected via `BdApi(cfg)`.
+pub struct ApiConfig {
     pub server_now: u64,
     pub identity_mode: IdentityMode,
     pub batch_registry: BatchRegistry,
+}
+
+/// Local development / deterministic test config (`DEFAULT_SERVER_NOW = 1500`, `IdentityMode.Dev`, empty registry).
+pub fn ApiConfig.dev() -> ApiConfig {
+    ApiConfig {
+        server_now: DEFAULT_SERVER_NOW,
+        identity_mode: IdentityMode.Dev,
+        batch_registry: BatchRegistry.new(),
+    }
+}
+
+/// Production-hardened config enforcing verified gateway OIDC/identity headers (`401` if missing) with empty registry.
+pub fn ApiConfig.strict(server_now: u64) -> ApiConfig {
+    ApiConfig {
+        server_now,
+        identity_mode: IdentityMode.Strict,
+        batch_registry: BatchRegistry.new(),
+    }
 }
 
 priv struct HttpAuditDefaults {
@@ -493,7 +511,7 @@ priv struct HttpAuditDefaults {
 priv fn extract_http_audit_context(
     req: http.Request,
     role: Role,
-    cfg: HttpApiConfig,
+    cfg: ApiConfig,
     defaults: HttpAuditDefaults,
 ) -> Result<AuditContext, http.Response> {
     let raw_idp = match (req.header("X-Actor-Idp")) {
@@ -664,7 +682,7 @@ priv fn record_http_security_denial(
 
 priv fn parse_batch_http_inputs(
     req: http.Request,
-    cfg: HttpApiConfig,
+    cfg: ApiConfig,
 ) -> Result<ParsedBatchHttp, http.Response> needs { Storage } {
     let role = match (req.header("X-Role")) {
         .Some(r) => Role.parse(r),
@@ -714,7 +732,7 @@ priv fn parse_batch_http_inputs(
             .Some(p) => p,
             .None => return .Err(http.Response.json(404, ApiErrorDto {
                 error: "no_batch_profile",
-                message: "no batch profiles registered in HttpApiConfig.batch_registry",
+                message: "no batch profiles registered in ApiConfig.batch_registry",
             })),
         },
     }
@@ -737,7 +755,7 @@ priv fn parse_batch_http_inputs(
     })
 }
 
-priv fn handle_post_batch_plan(req: http.Request, cfg: HttpApiConfig) -> http.Response needs { Storage } {
+priv fn handle_post_batch_plan(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
     let parsed = match (parse_batch_http_inputs(req, cfg)) {
         .Ok(p) => p,
         .Err(resp) => return resp,
@@ -749,7 +767,7 @@ priv fn handle_post_batch_plan(req: http.Request, cfg: HttpApiConfig) -> http.Re
     http.Response.json(status, plan.dto)
 }
 
-priv fn handle_post_batch_apply(req: http.Request, cfg: HttpApiConfig) -> http.Response needs { Storage } {
+priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
     let parsed = match (parse_batch_http_inputs(req, cfg)) {
         .Ok(p) => p,
         .Err(resp) => return resp,
@@ -840,7 +858,7 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: HttpApiConfig) -> http.R
 
 /// Generic `POST /v1/ledger/{id}` endpoint for `AppendOnly` collections (e.g. consents, CRM events)
 /// supporting full external identity binding + delegated call-center actions (`X-On-Behalf-*`, `X-Ticket-Ref`).
-priv fn handle_post_ledger(req: http.Request, cfg: HttpApiConfig) -> http.Response needs { Storage } {
+priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -937,7 +955,7 @@ priv fn handle_post_ledger(req: http.Request, cfg: HttpApiConfig) -> http.Respon
 /// Security & Compliance Audit Query endpoint (`GET /v1/audit`, Reviewer/Admin only).
 /// Supports filtering by `target_id`, `actor_sub`, `on_behalf_sub`, `principal_sub`,
 /// `correlation_id`, `action`, `outcome`, `from_ts`, `to_ts`, `limit`, and `?verify=true`.
-priv fn handle_get_audit(req: http.Request, cfg: HttpApiConfig) -> http.Response needs { Storage } {
+priv fn handle_get_audit(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
     let role = match (req.header("X-Role")) {
         .Some(r) => Role.parse(r),
         .None => Role.Viewer,
@@ -1001,7 +1019,7 @@ priv fn handle_get_audit(req: http.Request, cfg: HttpApiConfig) -> http.Response
 }
 
 /// Retrieves an archived immutable Batch TSV/script source payload (`GET /v1/audit/payload/{id}`, Reviewer/Admin only).
-priv fn handle_get_audit_payload(req: http.Request, cfg: HttpApiConfig) -> http.Response needs { Storage } {
+priv fn handle_get_audit_payload(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
     let pid = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing payload id" }),
@@ -1030,7 +1048,7 @@ priv fn handle_get_audit_payload(req: http.Request, cfg: HttpApiConfig) -> http.
     }
 }
 
-priv fn dispatch_cms_request(req: http.Request, cfg: HttpApiConfig) -> http.Response needs { Storage } {
+priv fn dispatch_bd_request(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
     match (req.route_id()) {
         ROUTE_HEALTH => http.Response.json(200, HealthDto { status: "ok" }),
         ROUTE_GET_ENTITY => handle_get_entity(req, cfg.server_now),
@@ -1046,7 +1064,7 @@ priv fn dispatch_cms_request(req: http.Request, cfg: HttpApiConfig) -> http.Resp
     }
 }
 
-priv fn register_cms_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
     b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
     b.add(http.Method.Get, "/v1/rendered/{id}", ROUTE_GET_RENDERED)?
@@ -1059,61 +1077,15 @@ priv fn register_cms_routes(mut b: http.RouterBuilder) fails { http.RouteConflic
     b.add(http.Method.Post, "/v1/ledger/{id}", ROUTE_POST_LEDGER)?
 }
 
-/// Composable domain-agnostic `http.App` layer using authoritative server clock (`DEFAULT_SERVER_NOW = 1500`).
-/// Pass `CmsApiWith(cfg)` to register collection-specific `BatchProfile`s (zero domains hardcoded in core).
-pub layer CmsApi: http.App needs { Storage } {
+/// Domain-agnostic `http.App` layer for `bd` (CMS, PIM, logistics, CRM, consents, etc.).
+/// Configure authoritative `server_now`, `IdentityMode`, and `BatchRegistry` via `ApiConfig`
+/// (e.g. `ApiConfig.dev()` or `ApiConfig.strict(server_now)`).
+pub layer BdApi(cfg: ApiConfig): http.App needs { Storage } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        register_cms_routes(mut b)?
+        register_bd_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        dispatch_cms_request(req, HttpApiConfig {
-            server_now: DEFAULT_SERVER_NOW,
-            identity_mode: IdentityMode.Dev,
-            batch_registry: BatchRegistry.new(),
-        })
-    }
-}
-
-/// Parameterized `http.App` layer with explicit authoritative `server_now` clock.
-pub layer CmsApiAt(server_now: u64): http.App needs { Storage } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        register_cms_routes(mut b)?
-    }
-
-    fn handle(mut req: http.Request) -> http.Response {
-        dispatch_cms_request(req, HttpApiConfig {
-            server_now,
-            identity_mode: IdentityMode.Dev,
-            batch_registry: BatchRegistry.new(),
-        })
-    }
-}
-
-/// Production-hardened `http.App` layer enforcing verified external identity headers (`X-Actor-Idp` + `X-Actor-Sub`,
-/// returning `401 Unauthorized` when missing — zero anonymous fallback).
-pub layer CmsApiStrict(server_now: u64): http.App needs { Storage } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        register_cms_routes(mut b)?
-    }
-
-    fn handle(mut req: http.Request) -> http.Response {
-        dispatch_cms_request(req, HttpApiConfig {
-            server_now,
-            identity_mode: IdentityMode.Strict,
-            batch_registry: BatchRegistry.new(),
-        })
-    }
-}
-
-/// Fully configurable domain-agnostic `http.App` layer injecting explicit `server_now`, `IdentityMode`,
-/// and application-defined `BatchRegistry` (`?collection=<name>`).
-pub layer CmsApiWith(cfg: HttpApiConfig): http.App needs { Storage } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        register_cms_routes(mut b)?
-    }
-
-    fn handle(mut req: http.Request) -> http.Response {
-        dispatch_cms_request(req, cfg)
+        dispatch_bd_request(req, cfg)
     }
 }
