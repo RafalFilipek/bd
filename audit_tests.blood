@@ -495,6 +495,7 @@ test "audit: Storage.Kv + SimFs power-loss crash preserves per-stream SHA-256 ch
                 expected_plan_hash: .Some(plan.dto.plan_hash.clone()),
                 caller: CallerIdentity { actor: emp2.clone(), on_behalf_of: .None, roles: ["editor"], claims: Map.new() },
                 now: 1010,
+                target_campaign_id: .None,
             }
             let actx = AuditContext {
                 actor: emp2,

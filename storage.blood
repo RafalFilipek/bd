@@ -50,6 +50,7 @@ pub struct StorageCommit {
     pub overlay_puts: Vec<TimeOverlayRecord>,
     pub draft_puts: Vec<DraftPut>,
     pub draft_deletes: Vec<DraftKey>,
+    pub campaign_puts: Vec<CampaignRecord>,
     pub index_updates: Vec<EntityIndexUpdate>,
     pub audit_events: Vec<AuditEvent>,
     pub audit_payloads: Vec<AuditPayloadPut>,
@@ -69,6 +70,7 @@ pub fn StorageCommit.empty() -> StorageCommit {
         overlay_puts: [],
         draft_puts: [],
         draft_deletes: [],
+        campaign_puts: [],
         index_updates: [],
         audit_events: [],
         audit_payloads: [],
@@ -109,6 +111,12 @@ pub service Storage {
     fn query_collection(q: IndexQuery) -> IndexPage fails { KernelError }
     fn list_due_transitions(now: u64, limit: u64) -> Vec<ScopeEntityKey> fails { KernelError }
 
+    // --- Multi-Entity Campaigns, Reverse-Refs (`used-by`), & Pending Approvals Inbox (R3) ---
+    fn get_campaign(campaign_id: str) -> Option<CampaignRecord> fails { KernelError }
+    fn list_campaigns(limit: u64) -> Vec<CampaignRecord> fails { KernelError }
+    fn list_reverse_refs(target_entity_id: str, limit: u64) -> Vec<ScopeEntityKey> fails { KernelError }
+    fn list_pending_approvals(limit: u64) -> Vec<PendingApprovalRef> fails { KernelError }
+
     // --- Cursor-Paginated Append-Only Ledger ---
     fn append_ledger(move tx: LedgerCommit) -> u64 fails { KernelError }
     fn query_ledger(entity_id: str, cursor_seq: Option<u64>, desc: bool, limit: u64) -> LedgerPage fails { KernelError }
@@ -137,6 +145,8 @@ priv struct UniqueClaim {
 priv struct StoredEntIdx {
     pub idx_keys: Vec<str>,
     pub uniq_keys: Vec<str>,
+    @std.Json(omit_empty: true)
+    pub revref_keys: Option<Vec<str>>,
 }
 
 priv struct SortPair {
@@ -189,6 +199,18 @@ priv fn make_idx_eq_prefix(q: IndexQuery, f: IndexFilter) -> str {
 
 priv fn make_idx_field_prefix(col: str, scope: str, field: str) -> str {
     "${col}|${scope}|${field}|"
+}
+
+priv fn make_revref_key(target_id: str, source_entity_id: str, source_scope_key: str) -> str {
+    "${target_id}|${source_entity_id}|${source_scope_key}"
+}
+
+priv fn make_pend_rel_key(entity_id: str, scope_key: str, release_id: str) -> str {
+    "rel|${entity_id}|${scope_key}|${release_id}"
+}
+
+priv fn make_pend_ov_key(entity_id: str, scope_key: str, overlay_id: str) -> str {
+    "ov|${entity_id}|${scope_key}|${overlay_id}"
 }
 
 /// Deduplicates `index_updates` by `(collection, scope_key, entity_id)` keeping the last entry
@@ -368,6 +390,9 @@ pub struct MemStore {
     pub idx_entries: Map<str, str>,
     pub uniq_claims: Map<str, UniqueClaim>,
     pub ent_idx_state: Map<str, StoredEntIdx>,
+    pub campaigns: Map<str, CampaignRecord>,
+    pub revrefs: Map<str, ScopeEntityKey>,
+    pub pending_approvals: Map<str, PendingApprovalRef>,
 }
 
 pub fn MemStore.new() -> MemStore {
@@ -393,6 +418,9 @@ pub fn MemStore.new() -> MemStore {
         idx_entries: Map.new(),
         uniq_claims: Map.new(),
         ent_idx_state: Map.new(),
+        campaigns: Map.new(),
+        revrefs: Map.new(),
+        pending_approvals: Map.new(),
     }
 }
 
@@ -483,18 +511,23 @@ priv fn mem_verify_unique_updates(s: MemStore, updates: [EntityIndexUpdate]) fai
     }
 }
 
-/// Phase 2 (atomic index mutation): removes stale scope claims first, then writes new claims & index keys.
+/// Phase 2 (atomic index mutation): removes stale scope claims first, then writes new claims, index keys, & reverse-refs.
 priv fn mem_apply_index_updates_unchecked(mut s: MemStore, updates: [EntityIndexUpdate]) {
     if updates.is_empty() {
         return
     }
-    // Pass 1: remove stale index keys and release ONLY this `(entity_id, scope_key)` from `uniq_claims`.
+    // Pass 1: remove stale index keys, revref keys, and release ONLY this `(entity_id, scope_key)` from `uniq_claims`.
     for i in 0..updates.len() {
         let u = updates[i]
         let ek = make_entidx_key(u.collection, u.scope_key, u.entity_id)
         if s.ent_idx_state.remove(ek) is .Some(prev) {
             for j in 0..prev.idx_keys.len() {
                 let _ = s.idx_entries.remove(prev.idx_keys[j])
+            }
+            if prev.revref_keys is .Some(rks) {
+                for j in 0..rks.len() {
+                    let _ = s.revrefs.remove(rks[j])
+                }
             }
             for j in 0..prev.uniq_keys.len() {
                 let old_uk = prev.uniq_keys[j]
@@ -522,7 +555,7 @@ priv fn mem_apply_index_updates_unchecked(mut s: MemStore, updates: [EntityIndex
             let _ = s.col_entities.remove(ek)
         }
     }
-    // Pass 2: insert new keys & scope-tagged unique claims for non-deleted entities.
+    // Pass 2: insert new keys, reverse-refs, & scope-tagged unique claims for non-deleted entities.
     for i in 0..updates.len() {
         let u = updates[i]
         if u.deleted { continue }
@@ -530,6 +563,7 @@ priv fn mem_apply_index_updates_unchecked(mut s: MemStore, updates: [EntityIndex
         s.col_entities.insert(ek.clone(), true)
         let new_idx: Vec<str> = []
         let new_uniq: Vec<str> = []
+        let new_revrefs: Vec<str> = []
         for j in 0..u.entries.len() {
             if u.entries.get_view(j) is .Some(e) {
                 if e.indexed || e.unique {
@@ -561,9 +595,19 @@ priv fn mem_apply_index_updates_unchecked(mut s: MemStore, updates: [EntityIndex
                 }
             }
         }
+        for j in 0..u.outbound_refs.len() {
+            let target_id = u.outbound_refs[j]
+            let rk = make_revref_key(target_id, u.entity_id, u.scope_key)
+            s.revrefs.insert(rk.clone(), ScopeEntityKey {
+                entity_id: u.entity_id.clone(),
+                scope_key: u.scope_key.clone(),
+            })
+            new_revrefs.push(move rk)
+        }
         s.ent_idx_state.insert(move ek, StoredEntIdx {
             idx_keys: move new_idx,
             uniq_keys: move new_uniq,
+            revref_keys: .Some(move new_revrefs),
         })
     }
 }
@@ -721,6 +765,17 @@ priv fn mem_commit(mut s: MemStore, move tx: StorageCommit) -> CommitResult fail
     for i in 0..tx.release_puts.len() {
         if tx.release_puts.get_view(i) is .Some(rr_v) {
             let rr = rr_v.to_owned()
+            let pk = make_pend_rel_key(rr.entity_id, rr.scope_key, rr.release_id)
+            if rr.status == ReleaseStatus.Pending {
+                s.pending_approvals.insert(move pk, PendingApprovalRef {
+                    kind: "release",
+                    entity_id: rr.entity_id.clone(),
+                    scope_key: rr.scope_key.clone(),
+                    item_id: rr.release_id.clone(),
+                })
+            } else {
+                let _ = s.pending_approvals.remove(pk)
+            }
             let hk = head_key(rr.entity_id, rr.scope_key)
             let m = s.releases.lookup(hk) ?? Map.new()
             m.insert(rr.release_id.clone(), move rr)
@@ -730,6 +785,17 @@ priv fn mem_commit(mut s: MemStore, move tx: StorageCommit) -> CommitResult fail
     for i in 0..tx.overlay_puts.len() {
         if tx.overlay_puts.get_view(i) is .Some(ov_v) {
             let ov = ov_v.to_owned()
+            let pk = make_pend_ov_key(ov.entity_id, ov.scope_key, ov.overlay_id)
+            if !ov.approved {
+                s.pending_approvals.insert(move pk, PendingApprovalRef {
+                    kind: "overlay",
+                    entity_id: ov.entity_id.clone(),
+                    scope_key: ov.scope_key.clone(),
+                    item_id: ov.overlay_id.clone(),
+                })
+            } else {
+                let _ = s.pending_approvals.remove(pk)
+            }
             let hk = head_key(ov.entity_id, ov.scope_key)
             let m = s.overlays.lookup(hk) ?? Map.new()
             m.insert(ov.overlay_id.clone(), move ov)
@@ -764,8 +830,14 @@ priv fn mem_commit(mut s: MemStore, move tx: StorageCommit) -> CommitResult fail
             s.drafts.insert(move hk, move m)
         }
     }
+    for i in 0..tx.campaign_puts.len() {
+        if tx.campaign_puts.get_view(i) is .Some(cv) {
+            let c = cv.to_owned()
+            s.campaigns.insert(c.campaign_id.clone(), move c)
+        }
+    }
 
-    // 7. Apply secondary & scope-safe unique index updates.
+    // 7. Apply secondary, reverse-ref, & scope-safe unique index updates.
     mem_apply_index_updates_unchecked(mut s, dedup_idx.view_of())
 
     // 8. Persist idempotency record, audit payloads, per-stream SHA-256 audit events, and outbox events.
@@ -1051,6 +1123,69 @@ pub layer Storage.Memory: Storage {
         })
     }
 
+    fn get_campaign(campaign_id: str) -> Option<CampaignRecord> fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s => s.campaigns.lookup(campaign_id) })
+    }
+
+    fn list_campaigns(limit: u64) -> Vec<CampaignRecord> fails { KernelError } {
+        let cap = if limit == 0 { 100 } else { limit }
+        std.sync.Mutex.with(m, { mut s =>
+            let ks = s.campaigns.keys_view()
+            let sorted: Vec<str> = []
+            for i in 0..ks.len() { sorted.push(ks[i].clone()) }
+            sorted.sort()
+            let out: Vec<CampaignRecord> = []
+            for i in 0..sorted.len() {
+                if out.len() >= cap { break }
+                if s.campaigns.lookup(sorted[i]) is .Some(c) {
+                    out.push(move c)
+                }
+            }
+            out
+        })
+    }
+
+    fn list_reverse_refs(target_entity_id: str, limit: u64) -> Vec<ScopeEntityKey> fails { KernelError } {
+        let cap = if limit == 0 { 200 } else { limit }
+        let pfx = "${target_entity_id}|"
+        std.sync.Mutex.with(m, { mut s =>
+            let ks = s.revrefs.keys_view()
+            let matching: Vec<str> = []
+            for i in 0..ks.len() {
+                if ks[i].starts_with(pfx) {
+                    matching.push(ks[i].clone())
+                }
+            }
+            matching.sort()
+            let out: Vec<ScopeEntityKey> = []
+            for i in 0..matching.len() {
+                if out.len() >= cap { break }
+                if s.revrefs.lookup(matching[i]) is .Some(sk) {
+                    out.push(move sk)
+                }
+            }
+            out
+        })
+    }
+
+    fn list_pending_approvals(limit: u64) -> Vec<PendingApprovalRef> fails { KernelError } {
+        let cap = if limit == 0 { 200 } else { limit }
+        std.sync.Mutex.with(m, { mut s =>
+            let ks = s.pending_approvals.keys_view()
+            let sorted: Vec<str> = []
+            for i in 0..ks.len() { sorted.push(ks[i].clone()) }
+            sorted.sort()
+            let out: Vec<PendingApprovalRef> = []
+            for i in 0..sorted.len() {
+                if out.len() >= cap { break }
+                if s.pending_approvals.lookup(sorted[i]) is .Some(p) {
+                    out.push(move p)
+                }
+            }
+            out
+        })
+    }
+
     fn append_ledger(move tx: LedgerCommit) -> u64 fails { KernelError } {
         std.sync.Mutex.with(m, { mut s =>
             let seq = s.next_ledger_seq
@@ -1327,11 +1462,16 @@ priv fn kv_stage_index_updates(
     // 1. Atomic unique pre-check BEFORE staging any writes!
     let claimed_in_batch: Map<str, str> = Map.new()
     let new_idx_set: Set<str> = Set.new()
+    let new_revref_set: Set<str> = Set.new()
     let working_claims: Map<str, Option<UniqueClaim>> = Map.new()
 
     for i in 0..updates.len() {
         let u = updates[i]
         if u.deleted { continue }
+        for j in 0..u.outbound_refs.len() {
+            let rk = make_revref_key(u.outbound_refs[j], u.entity_id, u.scope_key)
+            let _ = new_revref_set.insert(move rk)
+        }
         for j in 0..u.entries.len() {
             if u.entries.get_view(j) is .Some(e) {
                 if e.indexed || e.unique {
@@ -1383,7 +1523,7 @@ priv fn kv_stage_index_updates(
         }
     }
 
-    // 2. Apply scope-safe releases in `working_claims` and stage stale `idx:` / `colent:` / `entidx:` deletions.
+    // 2. Apply scope-safe releases in `working_claims` and stage stale `idx:` / `revref:` / `colent:` / `entidx:` deletions.
     let touched_uk: Set<str> = Set.new()
     for i in 0..updates.len() {
         let u = updates[i]
@@ -1394,6 +1534,15 @@ priv fn kv_stage_index_updates(
                 if !new_idx_set.contains(old_ik) {
                     let kb = std.bytes.of_str("idx:${old_ik}")
                     batch.delete(kb.view_of())
+                }
+            }
+            if prev.revref_keys is .Some(rks) {
+                for j in 0..rks.len() {
+                    let old_rk = rks[j]
+                    if !new_revref_set.contains(old_rk) {
+                        let rkb = std.bytes.of_str("revref:${old_rk}")
+                        batch.delete(rkb.view_of())
+                    }
                 }
             }
             for j in 0..prev.uniq_keys.len() {
@@ -1431,7 +1580,7 @@ priv fn kv_stage_index_updates(
         }
     }
 
-    // 3. Stage new `colent:`, `idx:`, `entidx:`, and record new claims in `working_claims`.
+    // 3. Stage new `colent:`, `idx:`, `revref:`, `entidx:`, and record new claims in `working_claims`.
     let empty_v = std.bytes.of_str("")
     for i in 0..updates.len() {
         let u = updates[i]
@@ -1443,6 +1592,7 @@ priv fn kv_stage_index_updates(
         let eid_vb = std.bytes.of_str(u.entity_id)
         let new_idx: Vec<str> = []
         let new_uniq: Vec<str> = []
+        let new_revrefs: Vec<str> = []
         for j in 0..u.entries.len() {
             if u.entries.get_view(j) is .Some(e) {
                 if e.indexed || e.unique {
@@ -1477,9 +1627,16 @@ priv fn kv_stage_index_updates(
                 }
             }
         }
+        for j in 0..u.outbound_refs.len() {
+            let rk = make_revref_key(u.outbound_refs[j], u.entity_id, u.scope_key)
+            let rkb = std.bytes.of_str("revref:${rk}")
+            batch.put(rkb.view_of(), empty_v.view_of())
+            new_revrefs.push(move rk)
+        }
         let ent_json = std.json.encode(StoredEntIdx {
             idx_keys: move new_idx,
             uniq_keys: move new_uniq,
+            revref_keys: .Some(move new_revrefs),
         })
         let etk = std.bytes.of_str("entidx:${ek}")
         let etv = std.bytes.of_str(ent_json)
@@ -2033,6 +2190,18 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             for i in 0..tx.release_puts.len() {
                 if tx.release_puts.get_view(i) is .Some(rr_v) {
                     let rr = rr_v.to_owned()
+                    let pk = std.bytes.of_str("pend:${make_pend_rel_key(rr.entity_id, rr.scope_key, rr.release_id)}")
+                    if rr.status == ReleaseStatus.Pending {
+                        let pv = std.bytes.of_str(std.json.encode(PendingApprovalRef {
+                            kind: "release",
+                            entity_id: rr.entity_id.clone(),
+                            scope_key: rr.scope_key.clone(),
+                            item_id: rr.release_id.clone(),
+                        }))
+                        batch.put(pk.view_of(), pv.view_of())
+                    } else {
+                        batch.delete(pk.view_of())
+                    }
                     let rk = std.bytes.of_str("rel:${head_key(rr.entity_id, rr.scope_key)}|${rr.release_id}")
                     let rv = std.bytes.of_str(std.json.encode(ReleaseRecord.to_dto(rr)))
                     batch.put(rk.view_of(), rv.view_of())
@@ -2041,6 +2210,18 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             for i in 0..tx.overlay_puts.len() {
                 if tx.overlay_puts.get_view(i) is .Some(ov_v) {
                     let ov = ov_v.to_owned()
+                    let pk = std.bytes.of_str("pend:${make_pend_ov_key(ov.entity_id, ov.scope_key, ov.overlay_id)}")
+                    if !ov.approved {
+                        let pv = std.bytes.of_str(std.json.encode(PendingApprovalRef {
+                            kind: "overlay",
+                            entity_id: ov.entity_id.clone(),
+                            scope_key: ov.scope_key.clone(),
+                            item_id: ov.overlay_id.clone(),
+                        }))
+                        batch.put(pk.view_of(), pv.view_of())
+                    } else {
+                        batch.delete(pk.view_of())
+                    }
                     let ok = std.bytes.of_str("ov:${head_key(ov.entity_id, ov.scope_key)}|${ov.overlay_id}")
                     let ovb = std.bytes.of_str(std.json.encode(TimeOverlayRecord.to_dto(ov)))
                     batch.put(ok.view_of(), ovb.view_of())
@@ -2070,6 +2251,14 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                 let d = tx.draft_deletes[i]
                 let dk = std.bytes.of_str("draft:${head_key(d.entity_id, d.scope_key)}|${d.draft_name}")
                 batch.delete(dk.view_of())
+            }
+            for i in 0..tx.campaign_puts.len() {
+                if tx.campaign_puts.get_view(i) is .Some(cv) {
+                    let c = cv.to_owned()
+                    let ck = std.bytes.of_str("camp:${c.campaign_id}")
+                    let cvb = std.bytes.of_str(std.json.encode(c))
+                    batch.put(ck.view_of(), cvb.view_of())
+                }
             }
 
             // 6. Stage idempotency record, audit payloads, per-stream SHA-256 audit events, and outbox events.
@@ -2198,6 +2387,124 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                 out.len() < cap
             }) catch { e => fail kv_err("list_due_transitions", e) }
         })
+        out
+    }
+
+    fn get_campaign(campaign_id: str) -> Option<CampaignRecord> fails { KernelError } {
+        let kb = std.bytes.of_str("camp:${campaign_id}")
+        let raw = std.sync.Mutex.with(m, { mut db =>
+            db.get(kb.view_of()) catch { e => fail kv_err("get_campaign", e) }
+        })
+        match (raw) {
+            .None => .None,
+            .Some(bs) => {
+                let s = std.text.from_utf8_slice(bs.view_of()) catch {
+                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 campaign" },
+                }
+                let rec = std.json.decode<CampaignRecord>(s) catch {
+                    std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json campaign" },
+                }
+                .Some(move rec)
+            },
+        }
+    }
+
+    fn list_campaigns(limit: u64) -> Vec<CampaignRecord> fails { KernelError } {
+        let cap = if limit == 0 { 100 } else { limit }
+        let from_b = std.bytes.of_str("camp:")
+        let to_buf: Vec<u8> = match (prefix_upper_bound("camp:")) {
+            .Some(tb) => tb,
+            .None => [],
+        }
+        let raw_list: Vec<Vec<u8>> = []
+        std.sync.Mutex.with(m, { mut db =>
+            let to_slice: Option<[u8]> = if to_buf.is_empty() { .None } else { .Some(to_buf.view_of()) }
+            let _ = db.scan_each_while(.Some(from_b.view_of()), to_slice, { _k, v_bs =>
+                let v: Vec<u8> = Vec.with_capacity(v_bs.len())
+                for j in 0..v_bs.len() { v.push(v_bs[j]) }
+                raw_list.push(move v)
+                raw_list.len() < cap
+            }) catch { e => fail kv_err("list_campaigns", e) }
+        })
+        let out: Vec<CampaignRecord> = Vec.with_capacity(raw_list.len())
+        for i in 0..raw_list.len() {
+            if raw_list.get_view(i) is .Some(bs) {
+                let s = std.text.from_utf8_slice(bs.view_of()) catch {
+                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 campaign" },
+                }
+                let rec = std.json.decode<CampaignRecord>(s) catch {
+                    std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json campaign" },
+                }
+                out.push(move rec)
+            }
+        }
+        out
+    }
+
+    fn list_reverse_refs(target_entity_id: str, limit: u64) -> Vec<ScopeEntityKey> fails { KernelError } {
+        let cap = if limit == 0 { 200 } else { limit }
+        let pfx = "revref:${target_entity_id}|"
+        let pfx_len = pfx.len()
+        let from_b = std.bytes.of_str(pfx)
+        let to_buf: Vec<u8> = match (prefix_upper_bound(pfx)) {
+            .Some(tb) => tb,
+            .None => [],
+        }
+        let out: Vec<ScopeEntityKey> = []
+        std.sync.Mutex.with(m, { mut db =>
+            let to_slice: Option<[u8]> = if to_buf.is_empty() { .None } else { .Some(to_buf.view_of()) }
+            let _ = db.scan_each_while(.Some(from_b.view_of()), to_slice, { k_bs, _v_bs =>
+                if out.len() >= cap {
+                    return false
+                }
+                let ks = std.text.from_utf8_slice(k_bs) catch {
+                    std.Malformed { .. } => return true,
+                }
+                if ks.len() > pfx_len {
+                    let rest = ks[pfx_len..ks.len()]
+                    let sep = rest.find("|") catch { NotFound { .. } => return true }
+                    if sep > 0 && sep + 1 < rest.len() {
+                        out.push(ScopeEntityKey {
+                            entity_id: rest[0..sep].clone(),
+                            scope_key: rest[(sep + 1)..rest.len()].clone(),
+                        })
+                    }
+                }
+                out.len() < cap
+            }) catch { e => fail kv_err("list_reverse_refs", e) }
+        })
+        out
+    }
+
+    fn list_pending_approvals(limit: u64) -> Vec<PendingApprovalRef> fails { KernelError } {
+        let cap = if limit == 0 { 200 } else { limit }
+        let from_b = std.bytes.of_str("pend:")
+        let to_buf: Vec<u8> = match (prefix_upper_bound("pend:")) {
+            .Some(tb) => tb,
+            .None => [],
+        }
+        let raw_list: Vec<Vec<u8>> = []
+        std.sync.Mutex.with(m, { mut db =>
+            let to_slice: Option<[u8]> = if to_buf.is_empty() { .None } else { .Some(to_buf.view_of()) }
+            let _ = db.scan_each_while(.Some(from_b.view_of()), to_slice, { _k, v_bs =>
+                let v: Vec<u8> = Vec.with_capacity(v_bs.len())
+                for j in 0..v_bs.len() { v.push(v_bs[j]) }
+                raw_list.push(move v)
+                raw_list.len() < cap
+            }) catch { e => fail kv_err("list_pending_approvals", e) }
+        })
+        let out: Vec<PendingApprovalRef> = Vec.with_capacity(raw_list.len())
+        for i in 0..raw_list.len() {
+            if raw_list.get_view(i) is .Some(bs) {
+                let s = std.text.from_utf8_slice(bs.view_of()) catch {
+                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 pend" },
+                }
+                let rec = std.json.decode<PendingApprovalRef>(s) catch {
+                    std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json pend" },
+                }
+                out.push(move rec)
+            }
+        }
         out
     }
 

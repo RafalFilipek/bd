@@ -410,7 +410,7 @@ pub fn BatchDictionary.add_column(mut d: BatchDictionary, label: str, field: str
 
 priv fn field_type_to_batch_kind(ft: FieldType) -> BatchColumnKind {
     match (ft) {
-        FieldType.Text { .. } | FieldType.Enum { .. } | FieldType.StringList { .. } => BatchColumnKind.Text,
+        FieldType.Text { .. } | FieldType.Enum { .. } | FieldType.StringList { .. } | FieldType.DateTime | FieldType.RefList { .. } | FieldType.RichText { .. } => BatchColumnKind.Text,
         FieldType.Int { .. } => BatchColumnKind.Int,
         FieldType.Money { .. } => BatchColumnKind.Money,
         FieldType.Bool => BatchColumnKind.Bool,

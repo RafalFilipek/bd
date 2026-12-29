@@ -3,7 +3,8 @@ namespace cms_poc
 // ---------------------------------------------------------------------------
 // Schema Introspection DTO (JSON), TypeScript (`bd-types.ts`), and Zod (`bd-schemas.ts`)
 // Single Source of Truth from `SchemaRegistry` — 100% domain-agnostic (CMS, CRM, PIM, Consents).
-// Designed to also feed OpenAPI 3.1 generation losslessly from the exact same DTO tree.
+// Supports R3: `DateTime`, `RefList`, `RichText` AST, hierarchical `BlockSchema.sublists`,
+// and optional `UiFieldMeta` (`label`, `description`, JSDoc, Zod `.describe(...)`).
 // ---------------------------------------------------------------------------
 
 @derive(std.Json)
@@ -19,6 +20,10 @@ pub struct FieldTypeDto {
     pub delimiter: Option<str>,
     pub min_items: Option<u64>,
     pub max_items: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub max_nodes: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub allowed_ref_collections: Option<Vec<str>>,
 }
 
 @derive(std.Json)
@@ -30,6 +35,10 @@ pub struct FieldSpecDto {
     pub indexed: bool,
     pub unique: bool,
     pub unique_per_scope: bool,
+    @std.Json(omit_empty: true)
+    pub label: Option<str>,
+    @std.Json(omit_empty: true)
+    pub description: Option<str>,
 }
 
 @derive(std.Json)
@@ -53,6 +62,7 @@ pub struct BlockSchemaDto {
     pub block_type: str,
     pub strict_fields: bool,
     pub fields: Vec<FieldSpecDto>,
+    pub sublists: Vec<KeyedMapSchemaDto>,
 }
 
 @derive(std.Json)
@@ -70,6 +80,10 @@ pub struct CollectionSchemaDto {
     pub mode: str,
     pub strict_fields: bool,
     pub audit_policy: str,
+    @std.Json(omit_empty: true)
+    pub label: Option<str>,
+    @std.Json(omit_empty: true)
+    pub description: Option<str>,
     pub fields: Vec<FieldSpecDto>,
     pub groups: Vec<GroupSchemaDto>,
     pub keyed_maps: Vec<KeyedMapSchemaDto>,
@@ -96,6 +110,8 @@ priv fn field_type_to_dto(ft: FieldType) -> FieldTypeDto {
             delimiter: .None,
             min_items: .None,
             max_items: .None,
+            max_nodes: .None,
+            allowed_ref_collections: .None,
         },
         FieldType.Int { min, max } => FieldTypeDto {
             kind: "int",
@@ -109,6 +125,8 @@ priv fn field_type_to_dto(ft: FieldType) -> FieldTypeDto {
             delimiter: .None,
             min_items: .None,
             max_items: .None,
+            max_nodes: .None,
+            allowed_ref_collections: .None,
         },
         FieldType.Money { allow_negative } => FieldTypeDto {
             kind: "money",
@@ -122,6 +140,8 @@ priv fn field_type_to_dto(ft: FieldType) -> FieldTypeDto {
             delimiter: .None,
             min_items: .None,
             max_items: .None,
+            max_nodes: .None,
+            allowed_ref_collections: .None,
         },
         FieldType.Bool => FieldTypeDto {
             kind: "bool",
@@ -135,6 +155,23 @@ priv fn field_type_to_dto(ft: FieldType) -> FieldTypeDto {
             delimiter: .None,
             min_items: .None,
             max_items: .None,
+            max_nodes: .None,
+            allowed_ref_collections: .None,
+        },
+        FieldType.DateTime => FieldTypeDto {
+            kind: "datetime",
+            min_len: .None,
+            max_len: .None,
+            min: .None,
+            max: .None,
+            allow_negative: .None,
+            target_collection: .None,
+            values: .None,
+            delimiter: .None,
+            min_items: .None,
+            max_items: .None,
+            max_nodes: .None,
+            allowed_ref_collections: .None,
         },
         FieldType.Ref { target_collection } => FieldTypeDto {
             kind: "ref",
@@ -148,6 +185,44 @@ priv fn field_type_to_dto(ft: FieldType) -> FieldTypeDto {
             delimiter: .None,
             min_items: .None,
             max_items: .None,
+            max_nodes: .None,
+            allowed_ref_collections: .None,
+        },
+        FieldType.RefList { target_collection, min_items, max_items } => FieldTypeDto {
+            kind: "ref_list",
+            min_len: .None,
+            max_len: .None,
+            min: .None,
+            max: .None,
+            allow_negative: .None,
+            target_collection: .Some(target_collection.clone()),
+            values: .None,
+            delimiter: .None,
+            min_items: .Some(min_items),
+            max_items: .Some(max_items),
+            max_nodes: .None,
+            allowed_ref_collections: .None,
+        },
+        FieldType.RichText { max_nodes, allowed_ref_collections } => {
+            let cols: Vec<str> = []
+            for i in 0..allowed_ref_collections.len() {
+                cols.push(allowed_ref_collections[i].clone())
+            }
+            FieldTypeDto {
+                kind: "richtext",
+                min_len: .None,
+                max_len: .None,
+                min: .None,
+                max: .None,
+                allow_negative: .None,
+                target_collection: .None,
+                values: .None,
+                delimiter: .None,
+                min_items: .None,
+                max_items: .None,
+                max_nodes: .Some(max_nodes),
+                allowed_ref_collections: .Some(move cols),
+            }
         },
         FieldType.Enum { values } => {
             let vals: Vec<str> = []
@@ -164,6 +239,8 @@ priv fn field_type_to_dto(ft: FieldType) -> FieldTypeDto {
                 delimiter: .None,
                 min_items: .None,
                 max_items: .None,
+                max_nodes: .None,
+                allowed_ref_collections: .None,
             }
         },
         FieldType.StringList { delimiter, min_items, max_items } => FieldTypeDto {
@@ -178,13 +255,42 @@ priv fn field_type_to_dto(ft: FieldType) -> FieldTypeDto {
             delimiter: .Some(delimiter.clone()),
             min_items: .Some(min_items),
             max_items: .Some(max_items),
+            max_nodes: .None,
+            allowed_ref_collections: .None,
         },
     }
 }
 
-priv fn field_specs_to_dto(fields: [FieldSpec]) -> Vec<FieldSpecDto> {
+priv fn lookup_ui_meta(reg: SchemaRegistry, col_name: str, field_path: str) -> Option<UiFieldMeta> {
+    if field_path.is_empty() {
+        reg.get_ui_meta(col_name)
+    } else {
+        reg.get_ui_meta("${col_name}.${field_path}")
+    }
+}
+
+priv fn field_specs_to_dto_with_ui(
+    reg: SchemaRegistry,
+    col_name: str,
+    path_prefix: str,
+    fields: [FieldSpec],
+) -> Vec<FieldSpecDto> {
     let out: Vec<FieldSpecDto> = []
     for i in 0..fields.len() {
+        let full_path = if path_prefix.is_empty() {
+            fields[i].pattern.clone()
+        } else {
+            "${path_prefix}.${fields[i].pattern}"
+        }
+        let ui_opt = lookup_ui_meta(reg, col_name, full_path)
+        let lbl: Option<str> = match (ui_opt) {
+            .Some(u) => if u.label.is_empty() { .None } else { .Some(u.label.clone()) },
+            .None => .None,
+        }
+        let desc: Option<str> = match (ui_opt) {
+            .Some(u) => if u.description.is_empty() { .None } else { .Some(u.description.clone()) },
+            .None => .None,
+        }
         out.push(FieldSpecDto {
             pattern: fields[i].pattern.clone(),
             field_type: field_type_to_dto(fields[i].field_type),
@@ -193,6 +299,8 @@ priv fn field_specs_to_dto(fields: [FieldSpec]) -> Vec<FieldSpecDto> {
             indexed: fields[i].indexed,
             unique: fields[i].unique,
             unique_per_scope: fields[i].unique_per_scope,
+            label: move lbl,
+            description: move desc,
         })
     }
     out
@@ -222,7 +330,7 @@ pub fn schema_to_dto(reg: SchemaRegistry) -> SchemaIntrospectionDto {
                     name: g.name.clone(),
                     required: g.required,
                     strict_fields: g.strict_fields,
-                    fields: field_specs_to_dto(g.fields.view_of()),
+                    fields: field_specs_to_dto_with_ui(reg, c.name, g.name, g.fields.view_of()),
                 })
             }
         }
@@ -233,7 +341,7 @@ pub fn schema_to_dto(reg: SchemaRegistry) -> SchemaIntrospectionDto {
                     name: km.name.clone(),
                     key_prefix: km.key_prefix.clone(),
                     strict_fields: km.strict_fields,
-                    fields: field_specs_to_dto(km.fields.view_of()),
+                    fields: field_specs_to_dto_with_ui(reg, c.name, km.name, km.fields.view_of()),
                 })
             }
         }
@@ -243,10 +351,23 @@ pub fn schema_to_dto(reg: SchemaRegistry) -> SchemaIntrospectionDto {
                 let bdtos: Vec<BlockSchemaDto> = []
                 for ai in 0..bg.allowed_blocks.len() {
                     if bg.allowed_blocks.get_view(ai) is .Some(bs) {
+                        let bpath = "${bg.name}.${bs.block_type}"
+                        let sldtos: Vec<KeyedMapSchemaDto> = []
+                        for si in 0..bs.sublists.len() {
+                            if bs.sublists.get_view(si) is .Some(sl) {
+                                sldtos.push(KeyedMapSchemaDto {
+                                    name: sl.name.clone(),
+                                    key_prefix: sl.key_prefix.clone(),
+                                    strict_fields: sl.strict_fields,
+                                    fields: field_specs_to_dto_with_ui(reg, c.name, "${bpath}.${sl.name}", sl.fields.view_of()),
+                                })
+                            }
+                        }
                         bdtos.push(BlockSchemaDto {
                             block_type: bs.block_type.clone(),
                             strict_fields: bs.strict_fields,
-                            fields: field_specs_to_dto(bs.fields.view_of()),
+                            fields: field_specs_to_dto_with_ui(reg, c.name, bpath, bs.fields.view_of()),
+                            sublists: move sldtos,
                         })
                     }
                 }
@@ -258,13 +379,24 @@ pub fn schema_to_dto(reg: SchemaRegistry) -> SchemaIntrospectionDto {
                 })
             }
         }
+        let col_ui = lookup_ui_meta(reg, c.name, "")
+        let col_lbl: Option<str> = match (col_ui) {
+            .Some(u) => if u.label.is_empty() { .None } else { .Some(u.label.clone()) },
+            .None => .None,
+        }
+        let col_desc: Option<str> = match (col_ui) {
+            .Some(u) => if u.description.is_empty() { .None } else { .Some(u.description.clone()) },
+            .None => .None,
+        }
         cols.push(CollectionSchemaDto {
             name: c.name.clone(),
             id_prefix: c.id_prefix.clone(),
             mode: CollectionMode.label(c.mode),
             strict_fields: c.strict_fields,
             audit_policy: audit_policy_label(c.audit),
-            fields: field_specs_to_dto(c.fields.view_of()),
+            label: move col_lbl,
+            description: move col_desc,
+            fields: field_specs_to_dto_with_ui(reg, c.name, "", c.fields.view_of()),
             groups: move gdtos,
             keyed_maps: move kdtos,
             block_groups: move bgdtos,
@@ -281,7 +413,7 @@ pub fn schema_to_json(reg: SchemaRegistry) -> str {
 }
 
 // ---------------------------------------------------------------------------
-// Identifier helpers for TypeScript & Zod emitters
+// Identifier & UI metadata helpers for TypeScript & Zod emitters
 // ---------------------------------------------------------------------------
 
 priv fn pascal_case(raw: str) -> str {
@@ -326,13 +458,46 @@ priv fn ts_prop_key(name: str) -> str {
     if simple { name.clone() } else { escape_ts_str(name) }
 }
 
+priv fn format_ui_doc_text(u: UiFieldMeta) -> str {
+    if !u.label.is_empty() && !u.description.is_empty() {
+        "${u.label} — ${u.description}"
+    } else if !u.label.is_empty() {
+        u.label.clone()
+    } else {
+        u.description.clone()
+    }
+}
+
+priv fn emit_ts_jsdoc_line(reg: SchemaRegistry, col_name: str, field_path: str, indent: str) -> str {
+    if lookup_ui_meta(reg, col_name, field_path) is .Some(u) {
+        let txt = format_ui_doc_text(u).replace("*/", "* /")
+        if !txt.is_empty() {
+            return "${indent}/** ${txt} */\n"
+        }
+    }
+    ""
+}
+
+priv fn zod_describe_suffix(reg: SchemaRegistry, col_name: str, field_path: str) -> str {
+    if lookup_ui_meta(reg, col_name, field_path) is .Some(u) {
+        let txt = format_ui_doc_text(u)
+        if !txt.is_empty() {
+            return ".describe(${escape_ts_str(txt)})"
+        }
+    }
+    ""
+}
+
 priv fn ts_type_for_field(ft: FieldType) -> str {
     match (ft) {
         FieldType.Text { .. } => "string",
         FieldType.Int { .. } => "number",
         FieldType.Money { .. } => "MoneyString",
         FieldType.Bool => "boolean",
+        FieldType.DateTime => "IsoDateTime",
         FieldType.Ref { target_collection } => "EntityRef<${escape_ts_str(target_collection)}>",
+        FieldType.RefList { target_collection, .. } => "EntityRef<${escape_ts_str(target_collection)}>[]",
+        FieldType.RichText { .. } => "RichTextDocument",
         FieldType.Enum { values } => {
             if values.is_empty() {
                 "never"
@@ -349,17 +514,29 @@ priv fn ts_type_for_field(ft: FieldType) -> str {
 }
 
 /// Generates a complete, strict TypeScript type definitions file (`bd-types.ts`)
-/// from a `SchemaRegistry` — including `Enum` literal unions, `StringList` arrays,
-/// `GroupSchema` interfaces, `KeyedMapSchema` records, and Payload-style discriminated
-/// unions for `BlockGroupSchema`.
+/// from a `SchemaRegistry` — including `DateTime`, `RefList`, `RichTextDocument` AST,
+/// `Enum` literal unions, `StringList` arrays, `GroupSchema`, `KeyedMapSchema`,
+/// discriminated `BlockGroupSchema` unions with hierarchical `sublists`, and JSDoc metadata.
 pub fn generate_typescript(reg: SchemaRegistry) -> str {
     let out = "// Auto-generated by bd SchemaRegistry — DO NOT EDIT MANUALLY\n\n"
     out.push("export type MoneyString = string;\n")
+    out.push("export type IsoDateTime = string;\n")
     out.push("export interface EntityRef<T extends string = string> {\n")
     out.push("  readonly kind: \"ref\";\n")
     out.push("  readonly ref_id: string;\n")
     out.push("  readonly __target?: T;\n")
-    out.push("}\n\n")
+    out.push("}\n")
+    out.push("export type RichTextInlineNode =\n")
+    out.push("  | { type: \"text\"; text: string; marks?: (\"bold\" | \"italic\" | \"underline\" | \"strike\" | \"code\")[] }\n")
+    out.push("  | { type: \"link\"; text: string; href: string }\n")
+    out.push("  | { type: \"ref_link\"; text?: string; ref_id: string };\n")
+    out.push("export type RichTextNode =\n")
+    out.push("  | { type: \"paragraph\"; children: RichTextInlineNode[] }\n")
+    out.push("  | { type: \"heading\"; level: 1 | 2 | 3 | 4 | 5 | 6; children: RichTextInlineNode[] }\n")
+    out.push("  | { type: \"quote\"; children: RichTextInlineNode[] }\n")
+    out.push("  | { type: \"list\"; ordered?: boolean; children: { type: \"list_item\"; children: RichTextInlineNode[] }[] }\n")
+    out.push("  | { type: \"code\"; text: string; language?: string };\n")
+    out.push("export type RichTextDocument = RichTextNode[];\n\n")
 
     for i in 0..reg.collections.len() {
         let .Some(c) = reg.collections.get_view(i) else { continue }
@@ -373,6 +550,7 @@ pub fn generate_typescript(reg: SchemaRegistry) -> str {
                 for fi in 0..g.fields.len() {
                     if g.fields.get_view(fi) is .Some(fs) {
                         if fs.pattern.contains("*") { continue }
+                        out.push(emit_ts_jsdoc_line(reg, c.name, "${g.name}.${fs.pattern}", "  "))
                         let opt = if fs.required { "" } else { "?" }
                         out.push("  ${ts_prop_key(fs.pattern)}${opt}: ${ts_type_for_field(fs.field_type)};\n")
                     }
@@ -389,6 +567,7 @@ pub fn generate_typescript(reg: SchemaRegistry) -> str {
                 for fi in 0..km.fields.len() {
                     if km.fields.get_view(fi) is .Some(fs) {
                         if fs.pattern.contains("*") { continue }
+                        out.push(emit_ts_jsdoc_line(reg, c.name, "${km.name}.${fs.pattern}", "  "))
                         let opt = if fs.required { "" } else { "?" }
                         out.push("  ${ts_prop_key(fs.pattern)}${opt}: ${ts_type_for_field(fs.field_type)};\n")
                     }
@@ -397,7 +576,7 @@ pub fn generate_typescript(reg: SchemaRegistry) -> str {
             }
         }
 
-        // 3. Discriminated Block Unions
+        // 3. Discriminated Block Unions (with optional hierarchical keyed sublists)
         for bi in 0..c.block_groups.len() {
             if c.block_groups.get_view(bi) is .Some(bg) {
                 let bg_prefix = "${cname}${pascal_case(bg.name)}"
@@ -406,14 +585,38 @@ pub fn generate_typescript(reg: SchemaRegistry) -> str {
                     if bg.allowed_blocks.get_view(ai) is .Some(bs) {
                         let vname = "${bg_prefix}${pascal_case(bs.block_type)}Block"
                         variant_names.push(vname.clone())
+                        // Emit sublist item interfaces first
+                        for si in 0..bs.sublists.len() {
+                            if bs.sublists.get_view(si) is .Some(sl) {
+                                let sl_type = "${vname}${pascal_case(sl.name)}Item"
+                                out.push("export interface ${sl_type} {\n")
+                                out.push("  id: string;\n")
+                                for fi in 0..sl.fields.len() {
+                                    if sl.fields.get_view(fi) is .Some(fs) {
+                                        if fs.pattern.contains("*") { continue }
+                                        out.push(emit_ts_jsdoc_line(reg, c.name, "${bg.name}.${bs.block_type}.${sl.name}.${fs.pattern}", "  "))
+                                        let opt = if fs.required { "" } else { "?" }
+                                        out.push("  ${ts_prop_key(fs.pattern)}${opt}: ${ts_type_for_field(fs.field_type)};\n")
+                                    }
+                                }
+                                out.push("}\n\n")
+                            }
+                        }
                         out.push("export interface ${vname} {\n")
                         out.push("  id: string;\n")
                         out.push("  type: ${escape_ts_str(bs.block_type)};\n")
                         for fi in 0..bs.fields.len() {
                             if bs.fields.get_view(fi) is .Some(fs) {
                                 if fs.pattern.contains("*") { continue }
+                                out.push(emit_ts_jsdoc_line(reg, c.name, "${bg.name}.${bs.block_type}.${fs.pattern}", "  "))
                                 let opt = if fs.required { "" } else { "?" }
                                 out.push("  ${ts_prop_key(fs.pattern)}${opt}: ${ts_type_for_field(fs.field_type)};\n")
+                            }
+                        }
+                        for si in 0..bs.sublists.len() {
+                            if bs.sublists.get_view(si) is .Some(sl) {
+                                let sl_type = "${vname}${pascal_case(sl.name)}Item"
+                                out.push("  ${ts_prop_key(sl.name)}?: ${sl_type}[];\n")
                             }
                         }
                         out.push("}\n\n")
@@ -427,11 +630,19 @@ pub fn generate_typescript(reg: SchemaRegistry) -> str {
         }
 
         // 4. Main Collection Interface
-        out.push("/** Collection `${c.name}` (prefix: `${c.id_prefix}`, mode: `${CollectionMode.label(c.mode)}`) */\n")
+        let col_ui_extra = match (lookup_ui_meta(reg, c.name, "")) {
+            .Some(u) => {
+                let t = format_ui_doc_text(u).replace("*/", "* /")
+                if t.is_empty() { "" } else { " — ${t}" }
+            },
+            .None => "",
+        }
+        out.push("/** Collection `${c.name}` (prefix: `${c.id_prefix}`, mode: `${CollectionMode.label(c.mode)}`)${col_ui_extra} */\n")
         out.push("export interface ${cname} {\n")
         for fi in 0..c.fields.len() {
             if c.fields.get_view(fi) is .Some(fs) {
                 if fs.pattern.contains("*") || is_block_order_field(c.block_groups.view_of(), fs.pattern) { continue }
+                out.push(emit_ts_jsdoc_line(reg, c.name, fs.pattern, "  "))
                 let opt = if fs.required { "" } else { "?" }
                 out.push("  ${ts_prop_key(fs.pattern)}${opt}: ${ts_type_for_field(fs.field_type)};\n")
             }
@@ -482,6 +693,7 @@ priv fn zod_expr_for_field(ft: FieldType, reg: SchemaRegistry) -> str {
         FieldType.Int { min, max } => "z.number().int().min(${min}).max(${max})",
         FieldType.Money { allow_negative } => if allow_negative { "MoneyStringSchema" } else { "NonNegativeMoneyStringSchema" },
         FieldType.Bool => "z.boolean()",
+        FieldType.DateTime => "IsoDateTimeSchema",
         FieldType.Ref { target_collection } => {
             let pref = match (reg.find_by_name(target_collection)) {
                 .Some(tc) => tc.id_prefix,
@@ -489,6 +701,14 @@ priv fn zod_expr_for_field(ft: FieldType, reg: SchemaRegistry) -> str {
             }
             "entityRefSchema(${escape_ts_str(pref)})"
         },
+        FieldType.RefList { target_collection, min_items, max_items } => {
+            let pref = match (reg.find_by_name(target_collection)) {
+                .Some(tc) => tc.id_prefix,
+                .None => "",
+            }
+            "z.array(entityRefSchema(${escape_ts_str(pref)})).min(${min_items}).max(${max_items})"
+        },
+        FieldType.RichText { max_nodes, .. } => "richTextDocumentSchema(${max_nodes})",
         FieldType.Enum { values } => {
             let parts: Vec<str> = []
             for i in 0..values.len() {
@@ -510,41 +730,72 @@ priv fn is_block_order_field(bgs: [BlockGroupSchema], pattern: str) -> bool {
     false
 }
 
-priv fn emit_zod_fields_body(fields: [FieldSpec], reg: SchemaRegistry) -> str {
+priv fn emit_zod_fields_body(
+    fields: [FieldSpec],
+    reg: SchemaRegistry,
+    col_name: str,
+    path_prefix: str,
+) -> str {
     let out = ""
     for i in 0..fields.len() {
         let fs = fields[i]
         if fs.pattern.contains("*") { continue }
+        let full_path = if path_prefix.is_empty() {
+            fs.pattern.clone()
+        } else {
+            "${path_prefix}.${fs.pattern}"
+        }
         let zexpr = zod_expr_for_field(fs.field_type, reg)
         let suffix = if fs.required { "" } else { ".optional()" }
-        out.push("  ${ts_prop_key(fs.pattern)}: ${zexpr}${suffix},\n")
+        let desc = zod_describe_suffix(reg, col_name, full_path)
+        out.push("  ${ts_prop_key(fs.pattern)}: ${zexpr}${suffix}${desc},\n")
     }
     out
 }
 
-priv fn emit_zod_collection_fields_body(fields: [FieldSpec], bgs: [BlockGroupSchema], reg: SchemaRegistry) -> str {
+priv fn emit_zod_collection_fields_body(
+    fields: [FieldSpec],
+    bgs: [BlockGroupSchema],
+    reg: SchemaRegistry,
+    col_name: str,
+) -> str {
     let out = ""
     for i in 0..fields.len() {
         let fs = fields[i]
         if fs.pattern.contains("*") || is_block_order_field(bgs, fs.pattern) { continue }
         let zexpr = zod_expr_for_field(fs.field_type, reg)
         let suffix = if fs.required { "" } else { ".optional()" }
-        out.push("  ${ts_prop_key(fs.pattern)}: ${zexpr}${suffix},\n")
+        let desc = zod_describe_suffix(reg, col_name, fs.pattern)
+        out.push("  ${ts_prop_key(fs.pattern)}: ${zexpr}${suffix}${desc},\n")
     }
     out
 }
 
 /// Generates ready-to-use Zod runtime validators (`bd-schemas.ts`) mirroring every constraint
-/// of `SchemaRegistry` (`min`/`max`, `z.enum`, `z.discriminatedUnion("type", ...)`, `.strict()`).
+/// of `SchemaRegistry` (`DateTime`, `RefList`, `RichTextDocument`, block `sublists`, `.describe(...)`).
 pub fn generate_zod(reg: SchemaRegistry) -> str {
     let out = "// Auto-generated by bd SchemaRegistry — DO NOT EDIT MANUALLY\n"
     out.push("import { z } from \"zod\";\n\n")
     out.push("export const MoneyStringSchema = z.string().regex(/^-?\\d+(\\.\\d+)?$/, \"Invalid decimal money\");\n")
     out.push("export const NonNegativeMoneyStringSchema = z.string().regex(/^\\d+(\\.\\d+)?$/, \"Negative money not allowed\");\n")
+    out.push("export const IsoDateTimeSchema = z.string().datetime({ offset: true });\n")
     out.push("export const entityRefSchema = (prefix: string) => z.object({\n")
     out.push("  kind: z.literal(\"ref\"),\n")
     out.push("  ref_id: prefix ? z.string().startsWith(prefix) : z.string().min(1),\n")
-    out.push("});\n\n")
+    out.push("});\n")
+    out.push("export const RichTextInlineNodeSchema = z.discriminatedUnion(\"type\", [\n")
+    out.push("  z.object({ type: z.literal(\"text\"), text: z.string(), marks: z.array(z.enum([\"bold\", \"italic\", \"underline\", \"strike\", \"code\"])).optional() }),\n")
+    out.push("  z.object({ type: z.literal(\"link\"), text: z.string(), href: z.string().min(1) }),\n")
+    out.push("  z.object({ type: z.literal(\"ref_link\"), text: z.string().optional(), ref_id: z.string().min(1) }),\n")
+    out.push("]);\n")
+    out.push("export const RichTextNodeSchema = z.discriminatedUnion(\"type\", [\n")
+    out.push("  z.object({ type: z.literal(\"paragraph\"), children: z.array(RichTextInlineNodeSchema) }),\n")
+    out.push("  z.object({ type: z.literal(\"heading\"), level: z.number().int().min(1).max(6), children: z.array(RichTextInlineNodeSchema) }),\n")
+    out.push("  z.object({ type: z.literal(\"quote\"), children: z.array(RichTextInlineNodeSchema) }),\n")
+    out.push("  z.object({ type: z.literal(\"list\"), ordered: z.boolean().optional(), children: z.array(z.object({ type: z.literal(\"list_item\"), children: z.array(RichTextInlineNodeSchema) })) }),\n")
+    out.push("  z.object({ type: z.literal(\"code\"), text: z.string(), language: z.string().optional() }),\n")
+    out.push("]);\n")
+    out.push("export const richTextDocumentSchema = (maxNodes: number) => maxNodes > 0 ? z.array(RichTextNodeSchema).max(maxNodes) : z.array(RichTextNodeSchema);\n\n")
 
     for i in 0..reg.collections.len() {
         let .Some(c) = reg.collections.get_view(i) else { continue }
@@ -555,7 +806,7 @@ pub fn generate_zod(reg: SchemaRegistry) -> str {
                 let gname = "${cname}${pascal_case(g.name)}GroupSchema"
                 let strict_s = if g.strict_fields { ".strict()" } else { "" }
                 out.push("export const ${gname} = z.object({\n")
-                out.push(emit_zod_fields_body(g.fields.view_of(), reg))
+                out.push(emit_zod_fields_body(g.fields.view_of(), reg, c.name, g.name))
                 out.push("})${strict_s};\n\n")
             }
         }
@@ -565,7 +816,7 @@ pub fn generate_zod(reg: SchemaRegistry) -> str {
                 let kname = "${cname}${pascal_case(km.name)}EntrySchema"
                 let strict_s = if km.strict_fields { ".strict()" } else { "" }
                 out.push("export const ${kname} = z.object({\n")
-                out.push(emit_zod_fields_body(km.fields.view_of(), reg))
+                out.push(emit_zod_fields_body(km.fields.view_of(), reg, c.name, km.name))
                 out.push("})${strict_s};\n\n")
             }
         }
@@ -578,11 +829,28 @@ pub fn generate_zod(reg: SchemaRegistry) -> str {
                     if bg.allowed_blocks.get_view(ai) is .Some(bs) {
                         let vname = "${bg_prefix}${pascal_case(bs.block_type)}BlockSchema"
                         vnames.push(vname.clone())
+                        let bpath = "${bg.name}.${bs.block_type}"
+                        for si in 0..bs.sublists.len() {
+                            if bs.sublists.get_view(si) is .Some(sl) {
+                                let sl_schema = "${vname}${pascal_case(sl.name)}ItemSchema"
+                                let sl_strict = if sl.strict_fields { ".strict()" } else { "" }
+                                out.push("export const ${sl_schema} = z.object({\n")
+                                out.push("  id: z.string().min(1),\n")
+                                out.push(emit_zod_fields_body(sl.fields.view_of(), reg, c.name, "${bpath}.${sl.name}"))
+                                out.push("})${sl_strict};\n\n")
+                            }
+                        }
                         let strict_s = if bs.strict_fields { ".strict()" } else { "" }
                         out.push("export const ${vname} = z.object({\n")
                         out.push("  id: z.string().min(1),\n")
                         out.push("  type: z.literal(${escape_ts_str(bs.block_type)}),\n")
-                        out.push(emit_zod_fields_body(bs.fields.view_of(), reg))
+                        out.push(emit_zod_fields_body(bs.fields.view_of(), reg, c.name, bpath))
+                        for si in 0..bs.sublists.len() {
+                            if bs.sublists.get_view(si) is .Some(sl) {
+                                let sl_schema = "${vname}${pascal_case(sl.name)}ItemSchema"
+                                out.push("  ${ts_prop_key(sl.name)}: z.array(${sl_schema}).optional(),\n")
+                            }
+                        }
                         out.push("})${strict_s};\n\n")
                     }
                 }
@@ -594,8 +862,9 @@ pub fn generate_zod(reg: SchemaRegistry) -> str {
         }
 
         let c_strict = if c.strict_fields { ".strict()" } else { "" }
+        let c_desc = zod_describe_suffix(reg, c.name, "")
         out.push("export const ${cname}Schema = z.object({\n")
-        out.push(emit_zod_collection_fields_body(c.fields.view_of(), c.block_groups.view_of(), reg))
+        out.push(emit_zod_collection_fields_body(c.fields.view_of(), c.block_groups.view_of(), reg, c.name))
         for gi in 0..c.groups.len() {
             if c.groups.get_view(gi) is .Some(g) {
                 let gname = "${cname}${pascal_case(g.name)}GroupSchema"
@@ -617,7 +886,7 @@ pub fn generate_zod(reg: SchemaRegistry) -> str {
                 }
             }
         }
-        out.push("})${c_strict};\n")
+        out.push("})${c_strict}${c_desc};\n")
         out.push("export type ${cname}Input = z.infer<typeof ${cname}Schema>;\n\n")
     }
 

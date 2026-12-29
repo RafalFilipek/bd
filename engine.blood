@@ -842,6 +842,30 @@ priv fn resolve_graph_cached(
     }
 
     let graph = resolve_graph(entity_id, includes, ctx)?
+    let include_all = for ii in 0..includes.len() {
+        if includes[ii] == "*" {
+            break true
+        }
+    } else {
+        false
+    }
+    if include_all {
+        if schema_opt is .Some(reg) {
+            if (try reg.resolve_collection(entity_id)) is .Ok(col) {
+                let extra_refs = extract_outbound_refs(col, graph.data.fields)
+                for ri in 0..extra_refs.len() {
+                    let rid = extra_refs[ri]
+                    if rid != entity_id && !graph.refs.contains(rid) {
+                        let r_res = try resolve_entity(rid, ctx)
+                        if r_res is .Ok(ent) {
+                            graph.cache_tags.push("entity:${rid}")
+                            graph.refs.insert(rid.clone(), ent.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
     let ver = graph.data.version
     let dep_ids: Vec<str> = [entity_id.clone()]
     let rks = graph.refs.keys_view()

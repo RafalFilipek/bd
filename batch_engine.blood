@@ -1682,6 +1682,7 @@ pub fn plan_batch_program(
                     scope_key: ctx.scope_key.clone(),
                     deleted: true,
                     entries: [],
+                    outbound_refs: [],
                 })
             }
         }
@@ -1923,6 +1924,9 @@ pub struct BatchApplyRequest {
     pub expected_plan_hash: Option<str>,
     pub caller: CallerIdentity,
     pub now: u64,
+    /// Optional R3 multi-entity campaign ID: stages all touched batch entities as scheduled `ReleaseRecord`s
+    /// attached to this campaign in ONE atomic `Storage.commit` (instead of mutating live immediately).
+    pub target_campaign_id: Option<str>,
 }
 
 priv fn batch_record_denial(
@@ -1950,7 +1954,8 @@ priv fn batch_record_denial(
 /// - Refuses plans with any problems (`all-or-nothing`)
 /// - Refuses empty/whitespace `idempotency_key`
 /// - Refuses if `expected_plan_hash` mismatches
-/// - Enforces exact `CallerIdentity.can_satisfy_rule_role(role)` for EVERY required approval role!
+/// - Enforces exact `CallerIdentity.can_satisfy_rule_role(role)` for EVERY required approval role (when applying directly to live)
+/// - When `target_campaign_id` is `.Some(cid)`: stages all touched entities as `ReleaseRecord`s attached to `cid` atomically!
 /// - Enforces persistent crash-safe idempotency via `Storage.get_idempotency` + atomic `Storage.commit`
 /// - Enforces atomic `EntityHead` version CAS on ALL mutated, created, deleted, AND read-only (`@other`/`like`) entities!
 /// - Propagates deltas (`K2-2`) forward across pending/armed `ReleaseRecord`s and writes 32-delta checkpoints!
@@ -2006,26 +2011,6 @@ pub fn apply_batch_plan_audited(
         }
     }
 
-    // Enforce exact multi-role `ApprovalRule` check for EVERY planned entity (generic `reviewer` cannot forge `admin`/`cfo`!).
-    for i in 0..plan.dto.entities.len() {
-        if plan.dto.entities.get_view(i) is .Some(ep) {
-            for ri in 0..ep.required_roles.len() {
-                let req_role = ep.required_roles[ri]
-                if !req.caller.can_satisfy_rule_role(req_role) {
-                    batch_record_denial(
-                        audit_ctx,
-                        ep.entity_id,
-                        plan.dto.scope_key,
-                        "requires approval role '${req_role}'",
-                    )?
-                    fail KernelError.ApprovalRejected {
-                        reason: "entity '${ep.entity_id}' requires approval role '${req_role}' before applying",
-                    }
-                }
-            }
-        }
-    }
-
     // 1. Check durable Storage idempotency record FIRST (survives restarts & concurrent retries!).
     if Storage.get_idempotency(req.idempotency_key)? is .Some(existing) {
         if existing.request_hash != idem_request_hash || existing.audit_label != "batch.apply" {
@@ -2047,6 +2032,205 @@ pub fn apply_batch_plan_audited(
             applied_count: decoded.applied_count,
             replayed: true,
             rev_ids: decoded.rev_ids,
+        }
+    }
+
+    // 1b. R3 Campaign Staging Mode: stage all touched batch entities as scheduled `ReleaseRecord`s
+    // attached to `target_campaign_id` in ONE atomic `Storage.commit`!
+    if req.target_campaign_id is .Some(cid) {
+        validate_ident("campaign_id", cid)?
+        validate_ident("idempotency_key", req.idempotency_key)?
+        let .Some(camp) = Storage.get_campaign(cid)? else {
+            fail KernelError.NotFound { what: "campaign '${cid}'" }
+        }
+        if camp.status == CampaignStatus.Revoked || camp.status == CampaignStatus.Promoted {
+            fail KernelError.InvalidSchedule {
+                reason: "campaign '${cid}' is ${campaign_status_to_str(camp.status)} and cannot accept batch releases",
+            }
+        }
+        if !plan.deleted_ids.is_empty() {
+            fail KernelError.InvalidSchedule {
+                reason: "campaign batch staging does not support entity deletes; stage updates only",
+            }
+        }
+
+        let tx = StorageCommit.empty()
+        let exp_keys: Vec<str> = []
+        let raw_ek = plan.expected_versions.keys_view()
+        for i in 0..raw_ek.len() { exp_keys.push(raw_ek[i].clone()) }
+        exp_keys.sort()
+        for i in 0..exp_keys.len() {
+            let eid = exp_keys[i]
+            let exp_ver = plan.expected_versions.lookup(eid) ?? .None
+            tx.head_cas.push(HeadCasCheck {
+                entity_id: eid.clone(),
+                scope_key: plan.dto.scope_key.clone(),
+                expected_version: exp_ver,
+            })
+        }
+
+        let payload_ref: Option<str> = match (raw_source) {
+            .Some(src) => {
+                let pid = "batch:${req.idempotency_key}"
+                tx.audit_payloads.push(AuditPayloadPut {
+                    payload_id: pid.clone(),
+                    body: src.clone(),
+                })
+                .Some(move pid)
+            },
+            .None => .None,
+        }
+
+        let pkeys: Vec<str> = []
+        let raw_pk = plan.entity_patches.keys_view()
+        for i in 0..raw_pk.len() { pkeys.push(raw_pk[i].clone()) }
+        pkeys.sort()
+
+        let new_members = camp.members.clone()
+        for i in 0..pkeys.len() {
+            let eid = pkeys[i]
+            validate_ident("entity_id", eid)?
+            if plan.entity_patches.lookup(eid) is .Some(patch) {
+                let .Some(head) = plan.existing_heads.get_view(eid) else {
+                    fail KernelError.NotFound {
+                        what: "entity '${eid}' in scope '${plan.dto.scope_key}' (campaign staging requires existing entity)",
+                    }
+                }
+                let rel_id = "batch:${req.idempotency_key}:${i + 1}"
+                let ent_col: str = if !head.collection.is_empty() { head.collection } else { plan.collection_name }
+                let rec = ReleaseRecord {
+                    entity_id: eid.clone(),
+                    scope_key: plan.dto.scope_key.clone(),
+                    release_id: rel_id.clone(),
+                    effective_at: camp.effective_at,
+                    based_on_rev_id: head.live_rev_id,
+                    candidate_patch: move patch,
+                    armed_patch: .None,
+                    armed_at: 0,
+                    conflicts: [],
+                    approvals: [],
+                    epoch: 1,
+                    status: ReleaseStatus.Pending,
+                    author_sub: audit_ctx.actor.subject.clone(),
+                    entered_base_rev_id: .None,
+                    entered_rev_id: .None,
+                    campaign_id: .Some(cid.clone()),
+                }
+                let (missing, _, _, _) = compute_release_missing(
+                    ent_col,
+                    eid,
+                    head.fields,
+                    rec,
+                    plan.rules.view_of(),
+                    plan.validators.view_of(),
+                )
+                if missing.is_empty() {
+                    rec.armed_patch = .Some(rec.candidate_patch.clone())
+                    rec.armed_at = req.now
+                    rec.status = ReleaseStatus.Armed
+                }
+                let rels = Storage.list_releases(eid, plan.dto.scope_key)?
+                let ovs = Storage.list_overlays(eid, plan.dto.scope_key)?
+                let all_rels = rels.clone()
+                all_rels.push(rec.clone())
+                let next_t = compute_next_transition(req.now, all_rels.view_of(), ovs.view_of())
+
+                tx.head_puts.push(HeadPut {
+                    head: EntityHead {
+                        entity_id: head.entity_id.clone(),
+                        scope_key: head.scope_key.clone(),
+                        collection: head.collection.clone(),
+                        mode: head.mode,
+                        version: head.version + 1,
+                        state: head.state,
+                        withdrawal: head.withdrawal.clone(),
+                        live_rev_id: head.live_rev_id,
+                        last_checkpoint_rev_id: head.last_checkpoint_rev_id,
+                        delta_depth: head.delta_depth,
+                        fields: head.fields.clone(),
+                        next_transition_at: next_t,
+                        updated_at: req.now,
+                        source_release_id: head.source_release_id.clone(),
+                    },
+                    live_rev_index: .None,
+                    checkpoint_rev_index: .None,
+                })
+                tx.release_puts.push(move rec)
+                let mref = CampaignMember {
+                    entity_id: eid.clone(),
+                    scope_key: plan.dto.scope_key.clone(),
+                    release_id: rel_id,
+                }
+                if !new_members.contains(mref) {
+                    new_members.push(move mref)
+                }
+            }
+        }
+
+        tx.campaign_puts.push(CampaignRecord {
+            campaign_id: camp.campaign_id.clone(),
+            name: camp.name.clone(),
+            effective_at: camp.effective_at,
+            policy: camp.policy,
+            status: camp.status,
+            members: move new_members,
+            author_sub: camp.author_sub.clone(),
+            created_at: camp.created_at,
+            updated_at: req.now,
+        })
+
+        let staged_count = pkeys.len()
+        let result_dto = BatchApplyResultDto {
+            change_name: plan.dto.change_name.clone(),
+            idempotency_key: req.idempotency_key.clone(),
+            plan_hash: plan.dto.plan_hash.clone(),
+            applied_count: staged_count,
+            replayed: false,
+            rev_ids: [],
+        }
+        tx.idempotency_key = .Some(req.idempotency_key.clone())
+        tx.idempotency_record = .Some(IdempotencyRecord {
+            request_hash: idem_request_hash.clone(),
+            audit_label: "batch.apply",
+            result_json: std.json.encode(result_dto),
+        })
+        tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+            action: "batch.stage_campaign",
+            outcome: "ok",
+            target_id: "campaign:${cid}",
+            scope_key: plan.dto.scope_key.clone(),
+            before_ref: .Some(plan.dto.plan_hash.clone()),
+            after_ref: .Some("staged:${staged_count}"),
+            content_rev_ref: .None,
+            payload_ref: move payload_ref,
+            detail: "change='${plan.dto.change_name}' staged_releases=${staged_count}",
+        }))
+        let _ = Storage.commit(move tx) catch {
+            KernelError.CasConflict { key, .. } => fail KernelError.StaleToken {
+                reason: "concurrent modification detected on '${key}' since plan was generated",
+            },
+            other => fail other,
+        }
+        return result_dto
+    }
+
+    // Enforce exact multi-role `ApprovalRule` check for EVERY planned entity (generic `reviewer` cannot forge `admin`/`cfo`!).
+    for i in 0..plan.dto.entities.len() {
+        if plan.dto.entities.get_view(i) is .Some(ep) {
+            for ri in 0..ep.required_roles.len() {
+                let req_role = ep.required_roles[ri]
+                if !req.caller.can_satisfy_rule_role(req_role) {
+                    batch_record_denial(
+                        audit_ctx,
+                        ep.entity_id,
+                        plan.dto.scope_key,
+                        "requires approval role '${req_role}'",
+                    )?
+                    fail KernelError.ApprovalRejected {
+                        reason: "entity '${ep.entity_id}' requires approval role '${req_role}' before applying",
+                    }
+                }
+            }
         }
     }
 

@@ -31,6 +31,22 @@ pub enum FieldType {
     Enum { values: Vec<str> },
     /// Delimited list of non-empty string items stored as `Val.Text` (emitted as TS `string[]` & Zod `z.array(...)`).
     StringList { delimiter: str, min_items: u64, max_items: u64 },
+    /// Strict canonical UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ` or `.sssZ`), sortable in secondary indexes.
+    DateTime,
+    /// Ordered list of typed entity references (`EntityRef[]`), stored as comma-delimited IDs in `Val.Text`,
+    /// resolved in `GET /v1/rendered/{id}` and indexed for O(log N + K) `GET /v1/entities/{id}/used-by`.
+    RefList { target_collection: str, min_items: u64, max_items: u64 },
+    /// Typed portable RichText AST (`paragraph`, `heading`, `quote`, `list`, `code` with inline `text`/`link`/`ref_link`).
+    /// Embedded `ref_link` targets are validated against `allowed_ref_collections`, included in `used-by`, and resolved in `/rendered`.
+    RichText { max_nodes: u64, allowed_ref_collections: Vec<str> },
+}
+
+/// Optional UI display metadata (`label`, `description`) attached to collections or fields in `SchemaRegistry`,
+/// exported in `GET /v1/schema?format=json`, TypeScript JSDoc, and Zod `.describe(...)`.
+@derive(Eq, std.Json)
+pub struct UiFieldMeta {
+    pub label: str,
+    pub description: str,
 }
 
 /// Declarative field specification.
@@ -66,11 +82,13 @@ pub struct KeyedMapSchema {
 }
 
 /// One variant of a discriminated block union (PayloadCMS-style `blocks`),
-/// stored under `<key_prefix><block_id>.type = "<block_type>"` + `<key_prefix><block_id>.<field>`.
+/// stored under `<key_prefix><block_id>.type = "<block_type>"` + `<key_prefix><block_id>.<field>`,
+/// with optional hierarchical keyed sublists (`sublists`, e.g. carousel `slides:slide_1.title`).
 pub struct BlockSchema {
     pub block_type: str,
     pub strict_fields: bool,
     pub fields: Vec<FieldSpec>,
+    pub sublists: Vec<KeyedMapSchema>,
 }
 
 /// Strongly-typed discriminated union of ordered blocks (e.g. CMS `layout` under `comp:`, CRM `timeline` under `act:`).
@@ -124,19 +142,35 @@ pub fn CollectionSchema.new(name: str, id_prefix: str, mode: CollectionMode) -> 
     }
 }
 
-/// Registry holding all declared collections.
+/// Registry holding all declared collections and optional UI labels/descriptions (`ui_meta`).
 pub struct SchemaRegistry {
     pub collections: Vec<CollectionSchema>,
+    pub ui_meta: Map<str, UiFieldMeta>,
 }
 
 pub fn SchemaRegistry.new() -> SchemaRegistry {
     SchemaRegistry {
         collections: [],
+        ui_meta: Map.new(),
     }
 }
 
 pub fn SchemaRegistry.register(mut reg: SchemaRegistry, move col: CollectionSchema) {
     reg.collections.push(move col)
+}
+
+/// Attaches optional UI display `label` and `description` to a collection (`GET /v1/schema`, TS JSDoc, Zod `.describe`).
+pub fn SchemaRegistry.set_collection_ui(mut reg: SchemaRegistry, col_name: str, move meta: UiFieldMeta) {
+    reg.ui_meta.insert(col_name.clone(), move meta)
+}
+
+/// Attaches optional UI display `label` and `description` to any field path (`"title"`, `"seo.title"`, `"layout.banner.cta"`).
+pub fn SchemaRegistry.set_field_ui(mut reg: SchemaRegistry, col_name: str, field_path: str, move meta: UiFieldMeta) {
+    reg.ui_meta.insert("${col_name}.${field_path}", move meta)
+}
+
+pub fn SchemaRegistry.get_ui_meta(reg: SchemaRegistry, key: str) -> Option<UiFieldMeta> {
+    reg.ui_meta.lookup(key)
 }
 
 pub fn SchemaRegistry.find_by_name(reg: SchemaRegistry, name: str) -> Option<CollectionSchema> {
@@ -384,6 +418,507 @@ priv fn validate_val(
                 reason: "expected StringList (Text) value",
             },
         },
+        FieldType.DateTime => match (val) {
+            Val.Text(s) => {
+                if !is_valid_iso_datetime(s) {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "invalid ISO-8601 UTC DateTime '${s}' (expected YYYY-MM-DDTHH:MM:SSZ)",
+                    }
+                }
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "expected DateTime (ISO-8601 UTC string) value",
+            },
+        },
+        FieldType.RefList { target_collection, min_items, max_items } => match (val) {
+            Val.Text(s) => {
+                let target_col = match (reg.find_by_name(target_collection)) {
+                    .Some(tc) => tc,
+                    .None => fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "unknown target collection '${target_collection}'",
+                    },
+                }
+                let trimmed = s.trim()
+                let ids: Vec<str> = []
+                if !trimmed.is_empty() {
+                    let parts = trimmed.split(",")
+                    for pi in 0..parts.len() {
+                        let rid = parts[pi].trim()
+                        if rid.is_empty() {
+                            fail KernelError.SchemaViolation {
+                                collection: col_name.clone(),
+                                field: field.clone(),
+                                reason: "empty entity ref inside RefList",
+                            }
+                        }
+                        if !rid.starts_with(target_col.id_prefix) {
+                            fail KernelError.SchemaViolation {
+                                collection: col_name.clone(),
+                                field: field.clone(),
+                                reason: "ref '${rid}' in RefList must target collection '${target_collection}' (prefix '${target_col.id_prefix}')",
+                            }
+                        }
+                        if verify_refs_exist {
+                            let exists = match (target_col.mode) {
+                                CollectionMode.Versioned => match (Storage.get_head(rid, ref_scope)?) {
+                                    .Some(h) => h.state == HeadState.Visible,
+                                    .None => false,
+                                },
+                                CollectionMode.MutableFast => Storage.get_head(rid, ref_scope)?.is_some(),
+                                CollectionMode.AppendOnly => !Storage.query_ledger(rid, .None, true, 1)?.entries.is_empty(),
+                            }
+                            if !exists {
+                                fail KernelError.SchemaViolation {
+                                    collection: col_name.clone(),
+                                    field: field.clone(),
+                                    reason: "dangling ref '${rid}' in RefList not found in scope '${ref_scope}'",
+                                }
+                            }
+                        }
+                        ids.push(move rid)
+                    }
+                }
+                if ids.len() < min_items || ids.len() > max_items {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "RefList item count ${ids.len()} outside [${min_items}, ${max_items}]",
+                    }
+                }
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "expected RefList value targeting '${target_collection}'",
+            },
+        },
+        FieldType.RichText { max_nodes, allowed_ref_collections } => match (val) {
+            Val.Text(raw_json) => {
+                validate_richtext_ast(
+                    reg,
+                    col_name,
+                    field,
+                    raw_json,
+                    max_nodes,
+                    allowed_ref_collections.view_of(),
+                    verify_refs_exist,
+                    ref_scope,
+                )?
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "expected RichText AST JSON value",
+            },
+        },
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn parse_2d(s: str, off: u64) -> Option<u64> {
+    if off + 2 > s.len() { return .None }
+    let a = s.byte(off)
+    let b = s.byte(off + 1)
+    if !is_ascii_digit(a) || !is_ascii_digit(b) { return .None }
+    .Some(((a - '0').to_u64() * 10) + (b - '0').to_u64())
+}
+
+/// Validates canonical UTC ISO-8601 DateTime (`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS.<1..9>Z`).
+pub fn is_valid_iso_datetime(s: str) -> bool {
+    if s.len() < 20 || s.len() > 30 || !s.ends_with("Z") {
+        return false
+    }
+    for i in 0..4 {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    if s.byte(4) != '-' || s.byte(7) != '-' || s.byte(10) != 'T' || s.byte(13) != ':' || s.byte(16) != ':' {
+        return false
+    }
+    let .Some(mo) = parse_2d(s, 5) else { return false }
+    let .Some(dy) = parse_2d(s, 8) else { return false }
+    let .Some(hr) = parse_2d(s, 11) else { return false }
+    let .Some(mn) = parse_2d(s, 14) else { return false }
+    let .Some(sc) = parse_2d(s, 17) else { return false }
+    if mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mn > 59 || sc > 59 {
+        return false
+    }
+    if s.len() == 20 {
+        return s.byte(19) == 'Z'
+    }
+    if s.byte(19) != '.' {
+        return false
+    }
+    let frac_end = s.len() - 1
+    if frac_end <= 20 || frac_end - 20 > 9 {
+        return false
+    }
+    for i in 20..frac_end {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn rt_jget(jv: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(jv.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn rt_collect_refs_from_val(jv: std.json.Value, mut out: Vec<str>) {
+    match (jv) {
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                rt_collect_refs_from_val(items.get(i), mut out)
+            }
+        },
+        std.json.Value.Object { .. } => {
+            if rt_jget(jv, "type") is .Some(tv) {
+                if tv.as_str() == .Some("ref_link") {
+                    if rt_jget(jv, "ref_id") is .Some(rv) {
+                        if rv.as_str() is .Some(rid) {
+                            if !rid.is_empty() && !out.contains(rid) {
+                                out.push(move rid)
+                            }
+                        }
+                    }
+                }
+            }
+            if rt_jget(jv, "children") is .Some(ch) {
+                rt_collect_refs_from_val(ch, mut out)
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Extracts all unique `ref_link.ref_id` entity targets embedded in a canonical `RichText` AST JSON string.
+pub fn extract_richtext_ref_ids(raw_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let jv = std.json.decode<std.json.Value>(raw_json) catch {
+        std.json.Bad { .. } => return out,
+    }
+    rt_collect_refs_from_val(jv, mut out)
+    out
+}
+
+priv fn validate_richtext_inline_list(
+    reg: SchemaRegistry,
+    col_name: str,
+    field: str,
+    ch_val: std.json.Value,
+    mut node_count: u64,
+    max_nodes: u64,
+    allowed_ref_collections: [str],
+    verify_refs_exist: bool,
+    ref_scope: str,
+) needs { Storage } fails { KernelError } {
+    let std.json.Value.List { items } = ch_val else {
+        fail KernelError.SchemaViolation {
+            collection: col_name.clone(),
+            field: field.clone(),
+            reason: "RichText node 'children' must be a JSON array",
+        }
+    }
+    for i in 0..items.len() {
+        node_count += 1
+        if max_nodes > 0 && node_count > max_nodes {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "RichText node count exceeds max_nodes (${max_nodes})",
+            }
+        }
+        let item = items.get(i)
+        let .Some(tv) = rt_jget(item, "type") else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "RichText inline node missing 'type'",
+            }
+        }
+        let .Some(ntype) = tv.as_str() else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "RichText inline node 'type' must be string",
+            }
+        }
+        if ntype == "text" {
+            let .Some(tx) = rt_jget(item, "text") else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'text' node missing 'text' string",
+                }
+            }
+            if tx.as_str().is_none() {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'text' node 'text' must be string",
+                }
+            }
+        } else if ntype == "link" {
+            let .Some(hr) = rt_jget(item, "href") else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'link' node missing 'href'",
+                }
+            }
+            let .Some(tx) = rt_jget(item, "text") else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'link' node missing 'text'",
+                }
+            }
+            if hr.as_str().is_none() || tx.as_str().is_none() {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'link' requires string 'href' and 'text'",
+                }
+            }
+        } else if ntype == "ref_link" {
+            let .Some(rv) = rt_jget(item, "ref_id") else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'ref_link' node missing 'ref_id'",
+                }
+            }
+            let .Some(rid) = rv.as_str() else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'ref_link' 'ref_id' must be string",
+                }
+            }
+            if rid.is_empty() {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'ref_link' 'ref_id' cannot be empty",
+                }
+            }
+            let target_col = reg.resolve_collection(rid) catch {
+                _ => fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'ref_link' targets unknown collection for '${rid}'",
+                },
+            }
+            if !allowed_ref_collections.is_empty() {
+                let ok_col = for ci in 0..allowed_ref_collections.len() {
+                    if allowed_ref_collections[ci] == target_col.name {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !ok_col {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "RichText 'ref_link' target '${rid}' (collection '${target_col.name}') not in allowed_ref_collections",
+                    }
+                }
+            }
+            if verify_refs_exist {
+                let exists = match (target_col.mode) {
+                    CollectionMode.Versioned => match (Storage.get_head(rid, ref_scope)?) {
+                        .Some(h) => h.state == HeadState.Visible,
+                        .None => false,
+                    },
+                    CollectionMode.MutableFast => Storage.get_head(rid, ref_scope)?.is_some(),
+                    CollectionMode.AppendOnly => !Storage.query_ledger(rid, .None, true, 1)?.entries.is_empty(),
+                }
+                if !exists {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "dangling RichText ref_link '${rid}' not found in scope '${ref_scope}'",
+                    }
+                }
+            }
+        } else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "unknown RichText inline node type '${ntype}' (allowed: text, link, ref_link)",
+            }
+        }
+    }
+}
+
+priv fn validate_richtext_ast(
+    reg: SchemaRegistry,
+    col_name: str,
+    field: str,
+    raw_json: str,
+    max_nodes: u64,
+    allowed_ref_collections: [str],
+    verify_refs_exist: bool,
+    ref_scope: str,
+) needs { Storage } fails { KernelError } {
+    let jv = std.json.decode<std.json.Value>(raw_json) catch {
+        std.json.Bad { .. } => fail KernelError.SchemaViolation {
+            collection: col_name.clone(),
+            field: field.clone(),
+            reason: "RichText field contains invalid JSON AST",
+        },
+    }
+    let std.json.Value.List { items } = jv else {
+        fail KernelError.SchemaViolation {
+            collection: col_name.clone(),
+            field: field.clone(),
+            reason: "RichText document must be a JSON array of block nodes",
+        }
+    }
+    let node_count: u64 = 0
+    for i in 0..items.len() {
+        node_count += 1
+        if max_nodes > 0 && node_count > max_nodes {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "RichText node count exceeds max_nodes (${max_nodes})",
+            }
+        }
+        let node = items.get(i)
+        let .Some(tv) = rt_jget(node, "type") else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "RichText block node at index ${i} missing 'type'",
+            }
+        }
+        let .Some(btype) = tv.as_str() else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "RichText block node 'type' must be string",
+            }
+        }
+        if btype == "paragraph" || btype == "quote" {
+            let .Some(ch) = rt_jget(node, "children") else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText '${btype}' node missing 'children'",
+                }
+            }
+            validate_richtext_inline_list(reg, col_name, field, ch, mut node_count, max_nodes, allowed_ref_collections, verify_refs_exist, ref_scope)?
+        } else if btype == "heading" {
+            let .Some(lv) = rt_jget(node, "level") else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'heading' node missing 'level' (1..6)",
+                }
+            }
+            let ok_lvl = match (lv) {
+                std.json.Value.Number { value } => {
+                    let n = std.num.parse_u64(value.text) catch {
+                        std.Malformed { .. } | std.Overflow { .. } => 0,
+                    }
+                    n >= 1 && n <= 6
+                },
+                _ => false,
+            }
+            if !ok_lvl {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'heading' 'level' must be integer 1..6",
+                }
+            }
+            let .Some(ch) = rt_jget(node, "children") else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'heading' node missing 'children'",
+                }
+            }
+            validate_richtext_inline_list(reg, col_name, field, ch, mut node_count, max_nodes, allowed_ref_collections, verify_refs_exist, ref_scope)?
+        } else if btype == "list" {
+            let .Some(ch) = rt_jget(node, "children") else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'list' node missing 'children' array of list_item nodes",
+                }
+            }
+            let std.json.Value.List { items: litems } = ch else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'list' 'children' must be a JSON array",
+                }
+            }
+            for li in 0..litems.len() {
+                node_count += 1
+                if max_nodes > 0 && node_count > max_nodes {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "RichText node count exceeds max_nodes (${max_nodes})",
+                    }
+                }
+                let lnode = litems.get(li)
+                let .Some(ltv) = rt_jget(lnode, "type") else {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "RichText list child missing 'type':'list_item'",
+                    }
+                }
+                if ltv.as_str() != .Some("list_item") {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "RichText 'list' child must have type 'list_item'",
+                    }
+                }
+                let .Some(lch) = rt_jget(lnode, "children") else {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "RichText 'list_item' missing 'children'",
+                    }
+                }
+                validate_richtext_inline_list(reg, col_name, field, lch, mut node_count, max_nodes, allowed_ref_collections, verify_refs_exist, ref_scope)?
+            }
+        } else if btype == "code" {
+            let .Some(tx) = rt_jget(node, "text") else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'code' node missing 'text'",
+                }
+            }
+            if tx.as_str().is_none() {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "RichText 'code' 'text' must be string",
+                }
+            }
+        } else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "unknown RichText block node type '${btype}' (allowed: paragraph, heading, quote, list, code)",
+            }
+        }
     }
 }
 
@@ -734,12 +1269,65 @@ priv fn validate_fields_collect(
                         })
                         continue
                     }
+                    let sl_items: Map<str, Vec<str>> = Map.new()
+                    let sl_orders: Map<str, Vec<str>> = Map.new()
                     for si in 0..subs.len() {
                         let sub = subs[si]
                         if sub == "type" { continue }
                         let full_k = "${bg.key_prefix}${bid}.${sub}"
-                        if !should_check_val(only_touched, full_k) { continue }
                         let .Some(sv) = patch.lookup(full_k) else { continue }
+
+                        // Check if `sub` belongs to a declared hierarchical keyed sublist on `bschema`.
+                        let matched_sl = false
+                        for sli in 0..bschema.sublists.len() {
+                            if bschema.sublists.get_view(sli) is .Some(sl) {
+                                let ord_key = "${sl.name}_order"
+                                if sub == ord_key {
+                                    matched_sl = true
+                                    let r_ord = try validate_order_field_val(col.name, full_k, sv, check_required)
+                                    match (r_ord) {
+                                        .Ok(oids) => sl_orders.insert(sl.name.clone(), move oids),
+                                        .Err(e) => push_kernel_validation_err(mut errors, e.clone())?,
+                                    }
+                                    break
+                                }
+                                if split_prefixed_entry(sub, sl.key_prefix) is .Some((item_id, item_field)) {
+                                    matched_sl = true
+                                    let cur_ids = sl_items.lookup(sl.name) ?? []
+                                    if !cur_ids.contains(item_id) {
+                                        cur_ids.push(item_id.clone())
+                                        sl_items.insert(sl.name.clone(), move cur_ids)
+                                    }
+                                    if should_check_val(only_touched, full_k) {
+                                        match (find_field_spec_in(sl.fields.view_of(), item_field)) {
+                                            .Some(spec) => {
+                                                let r_v = try validate_val(reg, col.name, full_k, spec, sv, verify_refs_exist, ref_scope)
+                                                if r_v is .Err(e) {
+                                                    push_kernel_validation_err(mut errors, e.clone())?
+                                                }
+                                            },
+                                            .None => {
+                                                if sl.strict_fields {
+                                                    errors.push(FieldErrorDto {
+                                                        path: full_k.clone(),
+                                                        code: "unknown_field",
+                                                        message: "unknown field '${item_field}' in sublist '${sl.name}' of block '${btype}'",
+                                                        params: [
+                                                            ErrorParamDto { key: "block_type", value: btype.clone() },
+                                                            ErrorParamDto { key: "sublist", value: sl.name.clone() },
+                                                        ],
+                                                    })
+                                                }
+                                            },
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        if matched_sl { continue }
+
+                        if !should_check_val(only_touched, full_k) { continue }
                         match (find_field_spec_in(bschema.fields.view_of(), sub)) {
                             .Some(spec) => {
                                 let r_v = try validate_val(reg, col.name, full_k, spec, sv, verify_refs_exist, ref_scope)
@@ -769,6 +1357,41 @@ priv fn validate_fields_collect(
                                             field: req_k,
                                             reason: "required field '${fs.pattern}' missing on block '${bid}' (type '${btype}')",
                                         })
+                                    }
+                                }
+                            }
+                        }
+                        for sli in 0..bschema.sublists.len() {
+                            if bschema.sublists.get_view(sli) is .Some(sl) {
+                                let item_ids = sl_items.lookup(sl.name) ?? []
+                                item_ids.sort()
+                                for ii in 0..item_ids.len() {
+                                    let iid = item_ids[ii]
+                                    for fi in 0..sl.fields.len() {
+                                        if sl.fields.get_view(fi) is .Some(fs) {
+                                            if fs.required && !fs.pattern.contains("*") {
+                                                let req_k = "${bg.key_prefix}${bid}.${sl.key_prefix}${iid}.${fs.pattern}"
+                                                if !field_is_present(patch, req_k) {
+                                                    blockers.push(ValidationBlocker {
+                                                        field: req_k,
+                                                        reason: "required field '${fs.pattern}' missing on '${sl.name}' item '${iid}' in block '${bid}'",
+                                                    })
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if sl_orders.lookup(sl.name) is .Some(oids) {
+                                    for oi in 0..oids.len() {
+                                        let oid = oids[oi]
+                                        if !item_ids.contains(oid) {
+                                            errors.push(FieldErrorDto {
+                                                path: "${bg.key_prefix}${bid}.${sl.name}_order",
+                                                code: "invalid_block_order",
+                                                message: "sublist order references unknown item '${oid}' in '${sl.name}' of block '${bid}'",
+                                                params: [ErrorParamDto { key: "item_id", value: oid.clone() }],
+                                            })
+                                        }
                                     }
                                 }
                             }

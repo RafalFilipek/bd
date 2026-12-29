@@ -48,7 +48,10 @@ pub struct EffectiveScopeState {
     pub next_transition_at: Option<u64>,
 }
 
-/// Computes the earliest transition strictly `> at` across all `Armed` releases and `approved` overlays.
+/// Computes the earliest pending transition for `EntityHead.next_transition_at`:
+/// includes EVERY un-entered `Armed` release (even if approved late with `effective_at <= at` so
+/// Wzorzec C `list_due_transitions`, `promote_due_entity`, and Read-Catch-Up catch it immediately!),
+/// plus any future approved `TimeOverlayRecord` boundaries strictly `> at`.
 pub fn compute_next_transition(
     at: u64,
     releases: [ReleaseRecord],
@@ -57,7 +60,7 @@ pub fn compute_next_transition(
     let best: Option<u64> = .None
     for i in 0..releases.len() {
         let r = releases[i]
-        if r.status == ReleaseStatus.Armed && r.effective_at > at {
+        if r.status == ReleaseStatus.Armed {
             best = match (best) {
                 .None => .Some(r.effective_at),
                 .Some(b) => if r.effective_at < b { .Some(r.effective_at) } else { .Some(b) },
@@ -74,6 +77,43 @@ pub fn compute_next_transition(
                 }
             }
             if ov.to_ts > at {
+                best = match (best) {
+                    .None => .Some(ov.to_ts),
+                    .Some(b) => if ov.to_ts < b { .Some(ov.to_ts) } else { .Some(b) },
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Computes the earliest transition strictly `> as_of` for CDN `valid_until` / `Cache-Control` after
+/// Read-Catch-Up has already projected all `effective_at <= as_of` armed releases.
+priv fn compute_future_transition(
+    as_of: u64,
+    releases: [ReleaseRecord],
+    overlays: [TimeOverlayRecord],
+) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..releases.len() {
+        let r = releases[i]
+        if r.status == ReleaseStatus.Armed && r.effective_at > as_of {
+            best = match (best) {
+                .None => .Some(r.effective_at),
+                .Some(b) => if r.effective_at < b { .Some(r.effective_at) } else { .Some(b) },
+            }
+        }
+    }
+    for i in 0..overlays.len() {
+        let ov = overlays[i]
+        if ov.approved {
+            if ov.from_ts > as_of {
+                best = match (best) {
+                    .None => .Some(ov.from_ts),
+                    .Some(b) => if ov.from_ts < b { .Some(ov.from_ts) } else { .Some(b) },
+                }
+            }
+            if ov.to_ts > as_of {
                 best = match (best) {
                     .None => .Some(ov.to_ts),
                     .Some(b) => if ov.to_ts < b { .Some(ov.to_ts) } else { .Some(b) },
@@ -223,11 +263,18 @@ pub fn compute_effective_scope(
     for i in 0..releases.len() {
         if releases.get_view(i) is .Some(r) {
             if r.status == ReleaseStatus.Armed && r.effective_at <= as_of {
-                if r.armed_patch is .Some(ap) {
-                    cur_fields = apply_scope_patch(cur_fields, ap)
-                    cur_state = HeadState.Visible
-                    cur_withdrawal = .None
-                    cur_src = "release:${r.release_id}"
+                let cid_opt = r.campaign_id.clone()
+                let camp_ready = match (cid_opt) {
+                    .Some(cid) => is_campaign_ready_for_entry(cid, as_of)?,
+                    .None => true,
+                }
+                if camp_ready {
+                    if r.armed_patch is .Some(ap) {
+                        cur_fields = apply_scope_patch(cur_fields, ap)
+                        cur_state = HeadState.Visible
+                        cur_withdrawal = .None
+                        cur_src = "release:${r.release_id}"
+                    }
                 }
             }
         }
@@ -239,7 +286,7 @@ pub fn compute_effective_scope(
             cur_src = "overlay:${oid}"
         }
     }
-    let next_t = compute_next_transition(as_of, releases.view_of(), overlays.view_of())
+    let next_t = compute_future_transition(as_of, releases.view_of(), overlays.view_of())
     .Some(EffectiveScopeState {
         entity_id: head.entity_id,
         scope_key: head.scope_key,
@@ -251,6 +298,48 @@ pub fn compute_effective_scope(
         source_label: move cur_src,
         next_transition_at: next_t,
     })
+}
+
+/// Evaluates whether a multi-entity campaign allows member releases to enter live at `as_of`:
+/// - `Partial` (or unknown campaign): always `true` (each armed member enters independently).
+/// - `Revoked`: always `false`.
+/// - `Atomic`: `true` ONLY when EVERY member release is `Entered`, OR (`Armed` + 0 conflicts + `effective_at <= as_of`).
+pub fn is_campaign_ready_for_entry(campaign_id: str, as_of: u64) -> bool needs { Storage } fails { KernelError } {
+    let .Some(camp) = Storage.get_campaign(campaign_id)? else {
+        return true
+    }
+    if camp.status == CampaignStatus.Revoked {
+        return false
+    }
+    if camp.policy == CampaignPolicy.Partial {
+        return true
+    }
+    if camp.members.is_empty() {
+        return false
+    }
+    for i in 0..camp.members.len() {
+        let m = camp.members[i]
+        let rels = Storage.list_releases(m.entity_id, m.scope_key)?
+        let member_ok = for j in 0..rels.len() {
+            if rels.get_view(j) is .Some(r) {
+                if r.release_id == m.release_id {
+                    if r.status == ReleaseStatus.Entered {
+                        break true
+                    }
+                    if r.status == ReleaseStatus.Armed && r.conflicts.is_empty() && r.effective_at <= as_of {
+                        break true
+                    }
+                    break false
+                }
+            }
+        } else {
+            false
+        }
+        if !member_ok {
+            return false
+        }
+    }
+    true
 }
 
 /// Evaluates whether `caller` can satisfy ALL required `ApprovalRequirement`s directly
@@ -416,10 +505,10 @@ pub fn propagate_delta_to_releases(
 }
 
 /// Wzorzec C atomic promoter for a single `(entity_id, scope_key)`:
-/// Advances any `Armed` `ReleaseRecord` with `effective_at <= now` into `EntityHead`,
-/// updates secondary/unique indexes, recalculates `next_transition_at`, writes `TimelineEventRecord`,
-/// `AuditEvent`, and `OutboxEvent("entity.promoted")` in ONE atomic `Storage.commit(tx)`.
-/// Returns `true` if a promotion was committed, `false` if nothing was due or another worker won CAS.
+/// Advances any `Armed` `ReleaseRecord` with `effective_at <= now` (whose campaign, if any, is ready)
+/// into `EntityHead`, updates secondary/unique/revref indexes, recalculates `next_transition_at`,
+/// writes `TimelineEventRecord`, `AuditEvent`, and `OutboxEvent("entity.promoted")` in ONE atomic `Storage.commit(tx)`.
+/// Returns `true` if a promotion was committed, `false` if nothing was due, held by an atomic campaign, or another worker won CAS.
 pub fn promote_due_entity(
     entity_id: str,
     scope_key: str,
@@ -458,6 +547,7 @@ pub fn promote_due_entity(
     })
 
     let promoted_any = false
+    let held_by_campaign = false
     let final_releases: Vec<ReleaseRecord> = []
     let latest_rev_idx: Option<u64> = .None
     let latest_ckpt_idx: Option<u64> = .None
@@ -466,6 +556,15 @@ pub fn promote_due_entity(
         if releases.get_view(i) is .Some(rv) {
             let r = rv.to_owned()
             if r.status == ReleaseStatus.Armed && r.effective_at <= now {
+                let camp_ready = match (r.campaign_id) {
+                    .Some(cid) => is_campaign_ready_for_entry(cid, now)?,
+                    .None => true,
+                }
+                if !camp_ready {
+                    held_by_campaign = true
+                    final_releases.push(move r)
+                    continue
+                }
                 let ap_opt = r.armed_patch.clone()
                 if ap_opt is .Some(ap) {
                     let next_fields = apply_scope_patch(cur_fields, ap)
@@ -538,6 +637,20 @@ pub fn promote_due_entity(
         }
     }
 
+    if !promoted_any && held_by_campaign {
+        let ov_due = for i in 0..overlays.len() {
+            let ov = overlays[i]
+            if ov.approved && ((ov.from_ts <= now && ov.from_ts >= head.updated_at) || (ov.to_ts <= now && ov.to_ts >= head.updated_at)) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ov_due {
+            return false
+        }
+    }
+
     let next_t = compute_next_transition(now, final_releases.view_of(), overlays.view_of())
     // Even if only a TimeOverlay boundary passed (no release entered), advance `next_transition_at` + re-index + emit outbox!
     let (indexed_fields, _): (Map<str, Val>, Option<str>) = if cur_state == HeadState.Visible {
@@ -555,6 +668,7 @@ pub fn promote_due_entity(
                 scope_key: scope_key.clone(),
                 deleted: true,
                 entries: [],
+                outbound_refs: [],
             })
         } else {
             tx.index_updates.push(extract_entity_index_update(col, entity_id, scope_key, indexed_fields))
@@ -610,6 +724,106 @@ pub fn promote_due_entity(
         .Err(KernelError.CasConflict { .. }) => false,
         .Err(e) => fail e,
     }
+}
+
+/// Promotes a multi-entity `CampaignRecord` at timestamp `now`, enforcing `CampaignPolicy.Atomic` vs `Partial`.
+/// Returns `(new_status, promoted_member_keys, held_member_keys)`.
+pub fn promote_due_campaign(
+    campaign_id: str,
+    schema_opt: Option<SchemaRegistry>,
+    now: u64,
+) -> (CampaignStatus, Vec<str>, Vec<str>) needs { Storage } fails { KernelError } {
+    let .Some(camp) = Storage.get_campaign(campaign_id)? else {
+        fail KernelError.NotFound { what: "campaign '${campaign_id}'" }
+    }
+    if camp.status == CampaignStatus.Revoked {
+        fail KernelError.InvalidSchedule { reason: "campaign '${campaign_id}' is revoked" }
+    }
+    let promoted: Vec<str> = []
+    let held: Vec<str> = []
+
+    if camp.policy == CampaignPolicy.Atomic {
+        let ready = is_campaign_ready_for_entry(campaign_id, now)?
+        if !ready {
+            for i in 0..camp.members.len() {
+                let m = camp.members[i]
+                held.push("${m.entity_id}@${m.scope_key}:${m.release_id}")
+            }
+            return (camp.status, move promoted, move held)
+        }
+    }
+
+    for i in 0..camp.members.len() {
+        let m = camp.members[i]
+        let label = "${m.entity_id}@${m.scope_key}:${m.release_id}"
+        let rels = Storage.list_releases(m.entity_id, m.scope_key)?
+        let st_opt: Option<ReleaseStatus> = .None
+        let due_ready = false
+        for j in 0..rels.len() {
+            if rels.get_view(j) is .Some(r) {
+                if r.release_id == m.release_id {
+                    st_opt = .Some(r.status)
+                    if r.status == ReleaseStatus.Armed && r.conflicts.is_empty() && r.effective_at <= now {
+                        due_ready = true
+                    }
+                    break
+                }
+            }
+        }
+        if st_opt == .Some(ReleaseStatus.Entered) {
+            promoted.push(move label)
+        } else if due_ready {
+            let col_opt: Option<CollectionSchema> = match (schema_opt) {
+                .Some(reg) => match (try reg.resolve_collection(m.entity_id)) {
+                    .Ok(c) => .Some(move c),
+                    .Err(_) => .None,
+                },
+                .None => .None,
+            }
+            let _ = promote_due_entity(m.entity_id, m.scope_key, now, col_opt)?
+            promoted.push(move label)
+        } else {
+            held.push(move label)
+        }
+    }
+
+    let new_status = if held.is_empty() && !promoted.is_empty() {
+        CampaignStatus.Promoted
+    } else if !promoted.is_empty() && !held.is_empty() {
+        CampaignStatus.PartiallyPromoted
+    } else {
+        camp.status
+    }
+
+    if new_status != camp.status {
+        let tx = StorageCommit.empty()
+        tx.campaign_puts.push(CampaignRecord {
+            campaign_id: camp.campaign_id.clone(),
+            name: camp.name.clone(),
+            effective_at: camp.effective_at,
+            policy: camp.policy,
+            status: new_status,
+            members: camp.members.clone(),
+            author_sub: camp.author_sub.clone(),
+            created_at: camp.created_at,
+            updated_at: now,
+        })
+        let ctx = AuditContext.internal("scheduler", "system", now, "campaign.promote")
+        tx.audit_events.push(build_audit_event(ctx, AuditEventMeta {
+            action: "campaign.promote",
+            outcome: "ok",
+            target_id: "campaign:${campaign_id}",
+            scope_key: "global",
+            before_ref: .Some(campaign_status_to_str(camp.status)),
+            after_ref: .Some(campaign_status_to_str(new_status)),
+            content_rev_ref: .None,
+            payload_ref: .None,
+            detail: "promoted=${promoted.len()} held=${held.len()}",
+        }))
+        let _ = Storage.commit(move tx)?
+    }
+
+    (new_status, move promoted, move held)
 }
 
 /// Wzorzec C background scheduler tick: scans `Storage.list_due_transitions(now, limit)` in O(log N + K)

@@ -29,6 +29,8 @@ pub struct ReleaseSummaryDto {
     pub has_conflict: bool,
     pub missing_roles: Vec<str>,
     pub approvals_count: u64,
+    @std.Json(omit_empty: true)
+    pub campaign_id: Option<str>,
 }
 
 @derive(std.Json)
@@ -417,6 +419,7 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
                 has_conflict: !r.conflicts.is_empty(),
                 missing_roles: move mroles,
                 approvals_count: r.approvals.len(),
+                campaign_id: r.campaign_id.clone(),
             })
         }
     }
@@ -469,7 +472,7 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
 }
 
 /// `POST /v1/entities/{id}/releases?scope=...` — schedules a future delta-only `ReleaseRecord`
-/// through `CommandGateway` (idempotency, `If-Match` CAS, multi-error `422`, LIVE rules, `ETag`).
+/// through `CommandGateway` (idempotency, `If-Match` CAS, multi-error `422`, LIVE rules, `ETag`, optional `campaign_id`).
 priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
@@ -512,9 +515,40 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         .Err(r) => return r,
     }
     validate_ident("release_id", release_id) catch { err => return kernel_error_response(err) }
-    let effective_at = match (rel_parse_u64_field(jv, "effective_at")) {
-        .Ok(n) => n,
-        .Err(r) => return r,
+
+    let camp_opt: Option<CampaignRecord> = match (rel_jget(jv, "campaign_id")) {
+        .Some(cv) => {
+            let .Some(cid) = cv.as_str() else {
+                return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "field 'campaign_id' must be a string" })
+            }
+            if cid.trim().is_empty() {
+                .None
+            } else {
+                validate_ident("campaign_id", cid) catch { err => return kernel_error_response(err) }
+                let loaded = Storage.get_campaign(cid) catch { err => return kernel_error_response(err) }
+                let .Some(camp) = loaded else {
+                    return kernel_error_response(KernelError.NotFound { what: "campaign '${cid}'" })
+                }
+                if camp.status == CampaignStatus.Revoked || camp.status == CampaignStatus.Promoted {
+                    return kernel_error_response(KernelError.InvalidSchedule {
+                        reason: "campaign '${cid}' is ${campaign_status_to_str(camp.status)} and cannot accept new releases",
+                    })
+                }
+                .Some(move camp)
+            }
+        },
+        .None => .None,
+    }
+
+    let effective_at = match (rel_jget(jv, "effective_at")) {
+        .Some(_) => match (rel_parse_u64_field(jv, "effective_at")) {
+            .Ok(n) => n,
+            .Err(r) => return r,
+        },
+        .None => match (camp_opt) {
+            .Some(c) => c.effective_at,
+            .None => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required integer field 'effective_at'" }),
+        },
     }
     if effective_at <= server_now {
         return kernel_error_response(KernelError.InvalidSchedule {
@@ -567,6 +601,10 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         return resp
     }
 
+    let camp_id_opt: Option<str> = match (camp_opt) {
+        .Some(c) => .Some(c.campaign_id.clone()),
+        .None => .None,
+    }
     let rec = ReleaseRecord {
         entity_id: entity_id.clone(),
         scope_key: scope_key.clone(),
@@ -583,7 +621,7 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         author_sub: audit_ctx.actor.subject.clone(),
         entered_base_rev_id: .None,
         entered_rev_id: .None,
-        campaign_id: .None,
+        campaign_id: move camp_id_opt,
     }
     let (missing, _, _, _) = compute_release_missing(
         col.name,
@@ -635,6 +673,28 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         checkpoint_rev_index: .None,
     })
     tx.release_puts.push(rec.clone())
+    if camp_opt is .Some(camp) {
+        let new_members = camp.members.clone()
+        let mref = CampaignMember {
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            release_id: release_id.clone(),
+        }
+        if !new_members.contains(mref) {
+            new_members.push(move mref)
+        }
+        tx.campaign_puts.push(CampaignRecord {
+            campaign_id: camp.campaign_id.clone(),
+            name: camp.name.clone(),
+            effective_at: camp.effective_at,
+            policy: camp.policy,
+            status: camp.status,
+            members: move new_members,
+            author_sub: camp.author_sub.clone(),
+            created_at: camp.created_at,
+            updated_at: server_now,
+        })
+    }
     tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
         action: "release.add",
         outcome: "ok",

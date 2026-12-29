@@ -651,6 +651,14 @@ pub fn demo_offer_batch_profile() -> BatchProfile {
             FieldSpec { pattern: "order", field_type: FieldType.Int { min: 0, max: 10_000_000 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
         ],
     })
+    reg.set_collection_ui("offer", UiFieldMeta {
+        label: "Offer",
+        description: "Commercial subscription offer managed via API or Batch ImpEx",
+    })
+    reg.set_field_ui("offer", "price", UiFieldMeta {
+        label: "Monthly Price",
+        description: "Decimal promo price (guarded by approval rules)",
+    })
     BatchProfile {
         name: "offers",
         entity_type: "offer",
@@ -739,6 +747,7 @@ pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malform
             expected_plan_hash: .None,
             caller: CallerIdentity.editor("cli_worker"),
             now: 1500,
+            target_campaign_id: .None,
         }
         let direct_res = apply_batch_plan(direct_plan, direct_req)?
 

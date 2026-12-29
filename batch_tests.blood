@@ -91,6 +91,7 @@ test "Batch TSV: defaults (*), cell formulas, inline & subtable price tiers, Poz
             expected_plan_hash: .Some(plan.dto.plan_hash.clone()),
             caller: CallerIdentity.editor("ania"),
             now: 500,
+            target_campaign_id: .None,
         }
         assert (try apply_batch_plan(plan, blocked_req)) is .Err(KernelError.ApprovalRejected { .. })
 
@@ -106,6 +107,7 @@ test "Batch TSV: defaults (*), cell formulas, inline & subtable price tiers, Poz
             expected_plan_hash: .Some(plan.dto.plan_hash.clone()),
             caller: cfo_caller,
             now: 500,
+            target_campaign_id: .None,
         }
         let res1 = apply_batch_plan(plan, ok_req)?
         assert !res1.replayed
@@ -149,6 +151,7 @@ test "Batch TSV: defaults (*), cell formulas, inline & subtable price tiers, Poz
             expected_plan_hash: .Some(stale_plan.dto.plan_hash.clone()),
             caller: CallerIdentity.editor("ed"),
             now: 720,
+            target_campaign_id: .None,
         }
         assert (try apply_batch_plan(stale_plan, stale_apply)) is .Err(KernelError.StaleToken { .. })
     }
@@ -201,6 +204,7 @@ test "Batch Script (power-users): macros, like + stale-text warning, @other, con
             expected_plan_hash: .None,
             caller: CallerIdentity.editor("power-user"),
             now: 800,
+            target_campaign_id: .None,
         })?
         assert res.applied_count == 4
 

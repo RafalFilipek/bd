@@ -281,6 +281,7 @@ priv fn bench_mega_page_schema() -> SchemaRegistry {
                     BlockSchema {
                         block_type: "banner",
                         strict_fields: true,
+                        sublists: [],
                         fields: [
                             FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
                             FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 0, max_len: 10000 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },

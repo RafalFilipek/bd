@@ -28,6 +28,20 @@ priv const ROUTE_GET_COLLECTION_ENTITIES: u32 = 26
 priv const ROUTE_POST_OVERLAY_APPROVE: u32 = 27
 priv const ROUTE_POST_DRAFT: u32 = 28
 priv const ROUTE_PATCH_RELEASE: u32 = 29
+priv const ROUTE_LIST_DRAFTS: u32 = 30
+priv const ROUTE_DELETE_DRAFT: u32 = 31
+priv const ROUTE_DELETE_DRAFT_QUERY: u32 = 32
+priv const ROUTE_GET_HISTORY: u32 = 33
+priv const ROUTE_GET_DIFF: u32 = 34
+priv const ROUTE_POST_RESTORE: u32 = 35
+priv const ROUTE_GET_USED_BY: u32 = 36
+priv const ROUTE_GET_APPROVALS_INBOX: u32 = 37
+priv const ROUTE_POST_CAMPAIGN: u32 = 38
+priv const ROUTE_LIST_CAMPAIGNS: u32 = 39
+priv const ROUTE_GET_CAMPAIGN: u32 = 40
+priv const ROUTE_POST_CAMPAIGN_RELEASE: u32 = 41
+priv const ROUTE_POST_CAMPAIGN_PROMOTE: u32 = 42
+priv const ROUTE_POST_CAMPAIGN_REVOKE: u32 = 43
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -969,8 +983,16 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig, server_now: u
         })
     }
 
+    let q_batch = parse_query_map(req.query())
+    let target_campaign_id: Option<str> = match (q_batch.lookup("campaign_id")) {
+        .Some(c) => if c.trim().is_empty() { .None } else { .Some(c.trim()) },
+        .None => match (req.header("X-Target-Campaign-Id")) {
+            .Some(c) => if c.trim().is_empty() { .None } else { .Some(c.trim()) },
+            .None => .None,
+        },
+    }
     let expected_hash = req.header("X-Expected-Plan-Hash")
-    let raw_req_hash = canonical_str_hash("${parsed.ctx.scope_key}|${parsed.format}|${expected_hash ?? ""}|${parsed.body_raw}")
+    let raw_req_hash = canonical_str_hash("${parsed.ctx.scope_key}|${parsed.format}|${expected_hash ?? ""}|${target_campaign_id ?? ""}|${parsed.body_raw}")
 
     // 1. Check durable Storage idempotency record FIRST.
     let stored_opt = Storage.get_idempotency(idem_key) catch {
@@ -1011,12 +1033,13 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig, server_now: u
         }
     }
 
-    // 3. Apply atomically in ONE `Storage.commit` with exact `CallerIdentity` rule check + K2-2 propagation!
+    // 3. Apply atomically in ONE `Storage.commit` (either live or staged into `target_campaign_id`)!
     let apply_req = BatchApplyRequest {
         idempotency_key: idem_key,
         expected_plan_hash: move expected_hash,
         caller: parsed.caller,
         now: server_now,
+        target_campaign_id: move target_campaign_id,
     }
     let res = apply_batch_plan_audited(
         plan,
@@ -2340,6 +2363,20 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_POST_OVERLAY => handle_post_overlay(req, cfg, now),
         ROUTE_POST_OVERLAY_APPROVE => handle_post_overlay_approve(req, cfg, now),
         ROUTE_GET_COLLECTION_ENTITIES => handle_get_collection_entities(req, cfg, now),
+        ROUTE_LIST_DRAFTS => handle_get_drafts(req, cfg, now),
+        ROUTE_DELETE_DRAFT => handle_delete_draft(req, cfg, now),
+        ROUTE_DELETE_DRAFT_QUERY => handle_delete_draft(req, cfg, now),
+        ROUTE_GET_HISTORY => handle_get_history(req, cfg, now),
+        ROUTE_GET_DIFF => handle_get_diff(req, cfg, now),
+        ROUTE_POST_RESTORE => handle_post_restore(req, cfg, now),
+        ROUTE_GET_USED_BY => handle_get_used_by(req, cfg, now),
+        ROUTE_GET_APPROVALS_INBOX => handle_get_approvals_inbox(req, cfg, now),
+        ROUTE_POST_CAMPAIGN => handle_post_campaign(req, cfg, now),
+        ROUTE_LIST_CAMPAIGNS => handle_list_campaigns(req, cfg, now),
+        ROUTE_GET_CAMPAIGN => handle_get_campaign(req, cfg, now),
+        ROUTE_POST_CAMPAIGN_RELEASE => handle_post_campaign_release(req, cfg, now),
+        ROUTE_POST_CAMPAIGN_PROMOTE => handle_post_campaign_promote(req, cfg, now),
+        ROUTE_POST_CAMPAIGN_REVOKE => handle_post_campaign_revoke(req, cfg, now),
         _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
     }
 }
@@ -2350,7 +2387,14 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
     b.add(http.Method.Put, "/v1/entities/{id}", ROUTE_PUT_ENTITY)?
     b.add(http.Method.Patch, "/v1/entities/{id}", ROUTE_PATCH_ENTITY)?
+    b.add(http.Method.Get, "/v1/entities/{id}/drafts", ROUTE_LIST_DRAFTS)?
     b.add(http.Method.Post, "/v1/entities/{id}/drafts", ROUTE_POST_DRAFT)?
+    b.add(http.Method.Delete, "/v1/entities/{id}/drafts", ROUTE_DELETE_DRAFT_QUERY)?
+    b.add(http.Method.Delete, "/v1/entities/{id}/drafts/{name}", ROUTE_DELETE_DRAFT)?
+    b.add(http.Method.Get, "/v1/entities/{id}/history", ROUTE_GET_HISTORY)?
+    b.add(http.Method.Get, "/v1/entities/{id}/diff", ROUTE_GET_DIFF)?
+    b.add(http.Method.Post, "/v1/entities/{id}/restore", ROUTE_POST_RESTORE)?
+    b.add(http.Method.Get, "/v1/entities/{id}/used-by", ROUTE_GET_USED_BY)?
     b.add(http.Method.Get, "/v1/entities/{id}/releases", ROUTE_GET_RELEASES)?
     b.add(http.Method.Post, "/v1/entities/{id}/releases", ROUTE_POST_RELEASE)?
     b.add(http.Method.Patch, "/v1/entities/{id}/releases/{rid}", ROUTE_PATCH_RELEASE)?
@@ -2361,6 +2405,13 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Post, "/v1/entities/{id}/hotfix", ROUTE_POST_HOTFIX)?
     b.add(http.Method.Post, "/v1/entities/{id}/overlays", ROUTE_POST_OVERLAY)?
     b.add(http.Method.Post, "/v1/entities/{id}/overlays/{oid}/approve", ROUTE_POST_OVERLAY_APPROVE)?
+    b.add(http.Method.Get, "/v1/approvals/inbox", ROUTE_GET_APPROVALS_INBOX)?
+    b.add(http.Method.Post, "/v1/campaigns", ROUTE_POST_CAMPAIGN)?
+    b.add(http.Method.Get, "/v1/campaigns", ROUTE_LIST_CAMPAIGNS)?
+    b.add(http.Method.Get, "/v1/campaigns/{cid}", ROUTE_GET_CAMPAIGN)?
+    b.add(http.Method.Post, "/v1/campaigns/{cid}/releases", ROUTE_POST_CAMPAIGN_RELEASE)?
+    b.add(http.Method.Post, "/v1/campaigns/{cid}/promote", ROUTE_POST_CAMPAIGN_PROMOTE)?
+    b.add(http.Method.Post, "/v1/campaigns/{cid}/revoke", ROUTE_POST_CAMPAIGN_REVOKE)?
     b.add(http.Method.Get, "/v1/rendered/{id}", ROUTE_GET_RENDERED)?
     b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
     b.add(http.Method.Post, "/v1/batch/plan", ROUTE_POST_BATCH_PLAN)?

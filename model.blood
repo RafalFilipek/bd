@@ -123,6 +123,16 @@ pub fn CallerIdentity.can_audit(c: CallerIdentity) -> bool {
     c.is_admin() || c.has_role("reviewer") || c.has_role("auditor")
 }
 
+/// True iff caller ONLY has the public `"viewer"` role (no editorial, admin, or domain approver roles like `cfo`/`legal`).
+pub fn CallerIdentity.is_viewer_only(c: CallerIdentity) -> bool {
+    for i in 0..c.roles.len() {
+        if c.roles[i] != "viewer" {
+            return false
+        }
+    }
+    true
+}
+
 /// Exact role check against a declarative `ApprovalRule.role` (e.g. `"admin"`, `"cfo"`, `"legal"`).
 /// Only a caller explicitly holding `required_role` (or `"admin"`) satisfies the rule —
 /// generic `"reviewer"` can NEVER forge `"admin"`, `"cfo"`, or `"legal"`!
@@ -273,6 +283,85 @@ pub struct DraftKey {
     pub entity_id: str,
     pub scope_key: str,
     pub draft_name: str,
+}
+
+/// Multi-entity Campaign promotion policy (`R3`):
+/// - `Atomic`: all campaign members enter together ONLY when EVERY member release is `Armed` & conflict-free.
+/// - `Partial`: each armed member release enters independently at `effective_at` while unapproved members wait.
+@derive(Eq, Copy, std.Json)
+pub enum CampaignPolicy {
+    Atomic,
+    Partial,
+}
+
+pub fn campaign_policy_to_str(p: CampaignPolicy) -> str {
+    match (p) {
+        CampaignPolicy.Atomic => "atomic",
+        CampaignPolicy.Partial => "partial",
+    }
+}
+
+pub fn campaign_policy_from_str(raw: str) -> CampaignPolicy fails { KernelError } {
+    let low = std.text.lower(raw.trim())
+    if low == "atomic" {
+        CampaignPolicy.Atomic
+    } else if low == "partial" {
+        CampaignPolicy.Partial
+    } else {
+        fail KernelError.InvalidSchedule { reason: "unknown campaign policy '${raw}' (expected atomic|partial)" }
+    }
+}
+
+/// Lifecycle status of a multi-entity `CampaignRecord`.
+@derive(Eq, Copy, std.Json)
+pub enum CampaignStatus {
+    Open,
+    Armed,
+    Promoted,
+    PartiallyPromoted,
+    Revoked,
+}
+
+pub fn campaign_status_to_str(s: CampaignStatus) -> str {
+    match (s) {
+        CampaignStatus.Open => "open",
+        CampaignStatus.Armed => "armed",
+        CampaignStatus.Promoted => "promoted",
+        CampaignStatus.PartiallyPromoted => "partially_promoted",
+        CampaignStatus.Revoked => "revoked",
+    }
+}
+
+/// Reference to one entity release belonging to a multi-entity `CampaignRecord`.
+@derive(Eq, std.Json)
+pub struct CampaignMember {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub release_id: str,
+}
+
+/// Normalized multi-entity campaign grouping scheduled releases across multiple entities/collections.
+@derive(Eq, std.Json)
+pub struct CampaignRecord {
+    pub campaign_id: str,
+    pub name: str,
+    pub effective_at: u64,
+    pub policy: CampaignPolicy,
+    pub status: CampaignStatus,
+    pub members: Vec<CampaignMember>,
+    pub author_sub: str,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// Lightweight pointer stored in the `pend:` index for O(log N + K) `GET /v1/approvals/inbox`.
+@derive(Eq, std.Json)
+pub struct PendingApprovalRef {
+    /// `"release"` or `"overlay"`.
+    pub kind: str,
+    pub entity_id: str,
+    pub scope_key: str,
+    pub item_id: str,
 }
 
 /// Transactional outbox event committed atomically in the same `Storage.commit` transaction

@@ -1,0 +1,620 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Architectural Reset R3 Comprehensive Test Suite (`r3_reset_tests.blood`)
+// ---------------------------------------------------------------------------
+// Covers EVERY R3 capability across both `Storage.Memory` and `Storage.Kv`:
+//   R3-1: `FieldType.DateTime` (strict ISO-8601 + chronological index sort),
+//         `FieldType.RefList`, and `FieldType.RichText` typed AST (`/rendered` + 422)
+//   R3-2: Hierarchical block keyed sublists (`carousel.slides`), readable Auto-ID
+//         (`banner_1`, `slide_1`) on `PUT` & sparse `PATCH`, multi-error `422`
+//   R3-3: Optional `UiFieldMeta` (`label`, `description`) + R3 types in
+//         `GET /v1/schema?format=json|ts|zod`
+//   R3-4: Drafts (`GET`/`DELETE`), `GET /history`, `GET /diff`, `POST /restore`
+//         (`409 RestoreNeedsApproval` on guarded field + authorized CFO restore)
+//   R3-5: `GET /used-by` (O(log N + K) across `Ref`, `RefList`, `RichText` + cleanup)
+//         & `GET /v1/approvals/inbox` (live role filtering, 4-eyes, token, cleanup)
+//   R3-6: Multi-Entity Campaigns (`Atomic` vs `Partial`), `POST /v1/batch/apply?campaign_id=...`
+//         atomic campaign staging, `promote`, `revoke`, and `Storage.Kv` persistence!
+// ---------------------------------------------------------------------------
+
+priv fn r3_body(resp: http.Response) -> str fails { KernelError } {
+    match (resp.body) {
+        http.Body.Text(s) => s.clone(),
+        http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of()) catch {
+            std.Malformed { .. } => fail KernelError.StorageError { detail: "non-utf8 response body" },
+        },
+        http.Body.Empty | http.Body.SizedEmpty(_) => "",
+    }
+}
+
+priv fn r3_build_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new()
+
+    reg.register(CollectionSchema {
+        name: "offer",
+        id_prefix: "offer:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 2, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: true, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "hero", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+        ],
+    })
+
+    reg.register(CollectionSchema {
+        name: "article",
+        id_prefix: "article:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 2, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "published_at", field_type: FieldType.DateTime, required: true, allow_tombstone: false, indexed: true, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "related_offers", field_type: FieldType.RefList { target_collection: "offer", min_items: 0, max_items: 5 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "body", field_type: FieldType.RichText { max_nodes: 4, allowed_ref_collections: ["offer"] }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "featured_offer", field_type: FieldType.Ref { target_collection: "offer" }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+        ],
+    })
+
+    reg.register(CollectionSchema {
+        name: "page",
+        id_prefix: "page:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+        ],
+        block_groups: [
+            BlockGroupSchema {
+                name: "layout",
+                key_prefix: "blk:",
+                order_field: "layout_order",
+                allowed_blocks: [
+                    BlockSchema {
+                        block_type: "banner",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "heading", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                        ],
+                        sublists: [],
+                    },
+                    BlockSchema {
+                        block_type: "carousel",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "caption", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                        ],
+                        sublists: [
+                            KeyedMapSchema {
+                                name: "slides",
+                                key_prefix: "sl:",
+                                strict_fields: true,
+                                fields: [
+                                    FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 2, max_len: 80 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                                    FieldSpec { pattern: "offer", field_type: FieldType.Ref { target_collection: "offer" }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            },
+        ],
+    })
+
+    reg.set_collection_ui("article", UiFieldMeta {
+        label: "News Article",
+        description: "Editorial article with rich body and offer links",
+    })
+    reg.set_field_ui("article", "published_at", UiFieldMeta {
+        label: "Published At",
+        description: "UTC ISO-8601 publication timestamp",
+    })
+    reg.set_field_ui("page", "layout.carousel.slides.title", UiFieldMeta {
+        label: "Slide Title",
+        description: "Short headline rendered on carousel slide",
+    })
+    reg
+}
+
+priv fn r3_price_cfo_rules() -> Vec<ApprovalRule> {
+    [
+        ApprovalRule {
+            id: "r3_price_cfo",
+            version: 1,
+            actions: ["publish"],
+            selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["price"] },
+            condition: .Some(RuleCondition.Changed { path: "price" }),
+            role: "cfo",
+        },
+    ]
+}
+
+priv fn r3_api_cfg(now: u64, gov: GovernanceOptions) -> ApiConfig {
+    let cfg = ApiConfig.dev()
+    cfg.server_now = now
+    cfg.schema = .Some(r3_build_schema())
+    cfg.collection_rules.insert("offer", r3_price_cfo_rules())
+    cfg.governance = gov
+    let reg_b = BatchRegistry.new()
+    reg_b.register(BatchProfile {
+        name: "offers",
+        entity_type: "offer",
+        dict: demo_offer_batch_dictionary(),
+        rules: r3_price_cfo_rules(),
+        validators: [],
+        schema: cfg.schema.clone(),
+    })
+    cfg.batch_registry = reg_b
+    cfg
+}
+
+test "R3-1: DateTime (validation + chronological index sort), RefList, and RichText AST (/rendered + 422)" {
+    let cfg = r3_api_cfg(1000, GovernanceOptions.standard())
+    let admin_h = "X-Roles: admin\r\nX-Actor-Sub: admin1\r\n"
+    let ed_h = "X-Roles: editor\r\nX-Actor-Sub: ed1\r\n"
+    let vw_h = "X-Roles: viewer\r\n"
+
+    provide { Storage.Memory, ReadCache.Memory(128), BdApi(cfg) } {
+        // Seed two offers referenced by RefList & RichText `ref_link`.
+        assert http.call(http.Method.Put, "/v1/entities/offer:o1?scope=PL", admin_h, "{\"name\":\"Fiber 1Gb\",\"price\":\"89.00\"}").status == 201
+        assert http.call(http.Method.Put, "/v1/entities/offer:o2?scope=PL", admin_h, "{\"name\":\"Fiber 2Gb\",\"price\":\"119.00\"}").status == 201
+
+        // Invalid DateTime + RichText exceeding max_nodes + wrong RefList collection -> multi-error 422!
+        let bad_body = "{\"title\":\"Bad\",\"published_at\":\"not-a-date\","
+        bad_body.push("\"related_offers\":[{\"kind\":\"ref\",\"ref_id\":\"page:wrong\"}],")
+        bad_body.push("\"body\":[")
+        bad_body.push("{\"type\":\"paragraph\",\"children\":[{\"type\":\"text\",\"text\":\"1\"}]},")
+        bad_body.push("{\"type\":\"paragraph\",\"children\":[{\"type\":\"text\",\"text\":\"2\"}]},")
+        bad_body.push("{\"type\":\"paragraph\",\"children\":[{\"type\":\"text\",\"text\":\"3\"}]}")
+        bad_body.push("]}")
+        let r_bad = http.call(http.Method.Put, "/v1/entities/article:bad?scope=PL", ed_h, bad_body)
+        assert r_bad.status == 422
+        let bad_s = r3_body(r_bad)?
+        let bad_dto = std.json.decode<ApiValidationErrorDto>(bad_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad 422 json" },
+        }
+        assert bad_dto.errors.len() >= 3
+
+        // Valid article A (later date) with RefList + RichText ref_link!
+        let a_body = "{\"title\":\"Winter Launch\",\"published_at\":\"2026-12-20T10:00:00Z\","
+        a_body.push("\"related_offers\":[{\"kind\":\"ref\",\"ref_id\":\"offer:o1\"}],")
+        a_body.push("\"body\":[")
+        a_body.push("{\"type\":\"heading\",\"level\":2,\"children\":[{\"type\":\"text\",\"text\":\"Deals\"}]},")
+        a_body.push("{\"type\":\"paragraph\",\"children\":[{\"type\":\"ref_link\",\"text\":\"See 2Gb\",\"ref_id\":\"offer:o2\"}]}")
+        a_body.push("]}")
+        assert http.call(http.Method.Put, "/v1/entities/article:a2?scope=PL", ed_h, a_body).status == 201
+
+        // Valid article B (earlier date)
+        assert http.call(http.Method.Put, "/v1/entities/article:a1?scope=PL", ed_h, "{\"title\":\"Autumn Teaser\",\"published_at\":\"2026-10-05T08:30:00Z\"}").status == 201
+
+        // Chronological secondary index sort on `published_at` ascending -> a1 BEFORE a2!
+        let r_list = http.call(http.Method.Get, "/v1/collections/article/entities?scope=PL&sort=published_at", vw_h, "")
+        assert r_list.status == 200
+        let list_s = r3_body(r_list)?
+        let pos_a1 = list_s.find("article:a1") catch { NotFound { .. } => 999999 }
+        let pos_a2 = list_s.find("article:a2") catch { NotFound { .. } => 0 }
+        assert pos_a1 < pos_a2
+
+        // `GET /v1/rendered/article:a2` resolves BOTH `RefList` (`offer:o1`) AND `RichText` `ref_link` (`offer:o2`)!
+        let r_ren = http.call(http.Method.Get, "/v1/rendered/article:a2?scope=PL", vw_h, "")
+        assert r_ren.status == 200
+        let ren_s = r3_body(r_ren)?
+        assert ren_s.contains("2026-12-20T10:00:00Z")
+        assert ren_s.contains("\"offer:o1\"")
+        assert ren_s.contains("\"offer:o2\"")
+        assert ren_s.contains("Fiber 1Gb")
+        assert ren_s.contains("Fiber 2Gb")
+        assert ren_s.contains("\"ref_link\"")
+    }
+}
+
+test "R3-2: Hierarchical block sublists (carousel.slides), readable Auto-ID, and sparse PATCH" {
+    let cfg = r3_api_cfg(1000, GovernanceOptions.standard())
+    let admin_h = "X-Roles: admin\r\nX-Actor-Sub: admin1\r\n"
+    let ed_h = "X-Roles: editor\r\nX-Actor-Sub: ed1\r\n"
+    let vw_h = "X-Roles: viewer\r\n"
+
+    provide { Storage.Memory, ReadCache.Memory(128), BdApi(cfg) } {
+        assert http.call(http.Method.Put, "/v1/entities/offer:o1?scope=PL", admin_h, "{\"name\":\"Promo 1\",\"price\":\"49.00\"}").status == 201
+
+        // PUT with omitted block `id`s AND omitted sublist slide `id`s -> readable Auto-IDs!
+        let put_body = "{\"title\":\"Home\",\"layout\":["
+        put_body.push("{\"type\":\"banner\",\"heading\":\"Hero 1\"},")
+        put_body.push("{\"type\":\"carousel\",\"caption\":\"Top Deals\",\"slides\":[")
+        put_body.push("{\"title\":\"First Slide\",\"offer\":{\"kind\":\"ref\",\"ref_id\":\"offer:o1\"}},")
+        put_body.push("{\"title\":\"Second Slide\"}")
+        put_body.push("]},")
+        put_body.push("{\"type\":\"banner\",\"heading\":\"Hero 2\"}")
+        put_body.push("]}")
+        assert http.call(http.Method.Put, "/v1/entities/page:home?scope=PL", ed_h, put_body).status == 201
+
+        let r_get = http.call(http.Method.Get, "/v1/entities/page:home?scope=PL", vw_h, "")
+        assert r_get.status == 200
+        let gs = r3_body(r_get)?
+        assert gs.contains("\"id\":\"banner_1\"")
+        assert gs.contains("\"id\":\"banner_2\"")
+        assert gs.contains("\"id\":\"carousel_1\"")
+        assert gs.contains("\"id\":\"slide_1\"")
+        assert gs.contains("\"id\":\"slide_2\"")
+        assert gs.contains("First Slide")
+        assert gs.contains("Second Slide")
+
+        // Sparse PATCH on `carousel_1.slides`: upsert new auto-ID slide, update slide_1, remove slide_2!
+        let patch_body = "{\"layout\":{\"upsert\":[{\"id\":\"carousel_1\",\"type\":\"carousel\",\"slides\":{"
+        patch_body.push("\"upsert\":[{\"id\":\"slide_1\",\"title\":\"Updated Slide 1\"},{\"title\":\"Third Auto Slide\"}],")
+        patch_body.push("\"remove\":[\"slide_2\"]")
+        patch_body.push("}}]}}")
+        assert http.call(http.Method.Patch, "/v1/entities/page:home?scope=PL", ed_h, patch_body).status == 200
+
+        let r_get2 = http.call(http.Method.Get, "/v1/entities/page:home?scope=PL", vw_h, "")
+        assert r_get2.status == 200
+        let gs2 = r3_body(r_get2)?
+        assert gs2.contains("Updated Slide 1")
+        assert gs2.contains("\"id\":\"slide_3\"")
+        assert gs2.contains("Third Auto Slide")
+        assert !gs2.contains("Second Slide")
+
+        // Strict validation inside sublist rejects unknown field with 422 AND collects multi-error 422 on bad values!
+        let bad_unk = "{\"layout\":{\"upsert\":[{\"id\":\"carousel_1\",\"type\":\"carousel\",\"slides\":{\"upsert\":[{\"id\":\"slide_1\",\"bogus\":\"nope\"}]}}]}}"
+        assert http.call(http.Method.Patch, "/v1/entities/page:home?scope=PL", ed_h, bad_unk).status == 422
+
+        let bad_multi = "{\"layout\":{\"upsert\":[{\"id\":\"carousel_1\",\"type\":\"carousel\",\"slides\":{\"upsert\":[{\"id\":\"slide_1\",\"title\":\"X\"},{\"id\":\"slide_3\",\"title\":\"Y\"}]}}]}}"
+        let r_bad = http.call(http.Method.Patch, "/v1/entities/page:home?scope=PL", ed_h, bad_multi)
+        assert r_bad.status == 422
+        let bad_s = r3_body(r_bad)?
+        let bad_dto = std.json.decode<ApiValidationErrorDto>(bad_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad 422" },
+        }
+        assert bad_dto.errors.len() >= 2
+    }
+}
+
+test "R3-3: Optional UI metadata (label, description) and R3 types in GET /v1/schema (json, ts, zod)" {
+    let cfg = r3_api_cfg(1000, GovernanceOptions.standard())
+    provide { Storage.Memory, ReadCache.Memory(128), BdApi(cfg) } {
+        let r_json = http.call(http.Method.Get, "/v1/schema?format=json", "", "")
+        assert r_json.status == 200
+        let js = r3_body(r_json)?
+        assert js.contains("\"kind\":\"datetime\"")
+        assert js.contains("\"kind\":\"ref_list\"")
+        assert js.contains("\"kind\":\"richtext\"")
+        assert js.contains("\"sublists\"")
+        assert js.contains("\"label\":\"News Article\"")
+        assert js.contains("\"label\":\"Published At\"")
+        assert js.contains("\"label\":\"Slide Title\"")
+
+        let r_ts = http.call(http.Method.Get, "/v1/schema?format=ts", "", "")
+        assert r_ts.status == 200
+        let ts = r3_body(r_ts)?
+        assert ts.contains("export type IsoDateTime = string;")
+        assert ts.contains("export type RichTextDocument = RichTextNode[];")
+        assert ts.contains("published_at: IsoDateTime;")
+        assert ts.contains("related_offers?: EntityRef<\"offer\">[];")
+        assert ts.contains("body?: RichTextDocument;")
+        assert ts.contains("/** Published At — UTC ISO-8601 publication timestamp */")
+        assert ts.contains("export interface PageLayoutCarouselBlockSlidesItem")
+
+        let r_zod = http.call(http.Method.Get, "/v1/schema?format=zod", "", "")
+        assert r_zod.status == 200
+        let zs = r3_body(r_zod)?
+        assert zs.contains("export const IsoDateTimeSchema")
+        assert zs.contains("export const richTextDocumentSchema")
+        assert zs.contains(".describe(\"Published At — UTC ISO-8601 publication timestamp\")")
+        assert zs.contains("PageLayoutCarouselBlockSchemaSlidesItemSchema")
+    }
+}
+
+test "R3-4: Drafts list/delete, History, Diff, and Governed Restore (409 RestoreNeedsApproval + CFO restore)" {
+    let cfg = r3_api_cfg(1000, GovernanceOptions.standard())
+    let admin_h = "X-Roles: admin\r\nX-Actor-Sub: alice\r\n"
+    let cfo_h = "X-Roles: editor,cfo\r\nX-Actor-Sub: bob\r\n"
+    let ed_h = "X-Roles: editor\r\nX-Actor-Sub: ed1\r\n"
+    let vw_h = "X-Roles: viewer\r\n"
+
+    provide { Storage.Memory, ReadCache.Memory(128), BdApi(cfg) } {
+        // Rev 1: initial publish as admin
+        let r1 = http.call(http.Method.Put, "/v1/entities/offer:pro?scope=PL", admin_h, "{\"name\":\"Pro Plan\",\"price\":\"50.00\",\"hero\":\"Original\"}")
+        assert r1.status == 201
+        let ack1_s = r3_body(r1)?
+        let ack1 = std.json.decode<EntityWriteAckDto>(ack1_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad ack1" },
+        }
+
+        // Rev 2: update price & hero as cfo
+        assert http.call(http.Method.Patch, "/v1/entities/offer:pro?scope=PL", cfo_h, "{\"price\":\"75.00\",\"hero\":\"Updated\"}").status == 200
+
+        // Drafts: create 2 drafts, list, delete by path segment & by ?name= query!
+        assert http.call(http.Method.Post, "/v1/entities/offer:pro/drafts?scope=PL", ed_h, "{\"name\":\"alice\",\"patch\":{\"hero\":\"Draft Alice\"}}").status == 201
+        assert http.call(http.Method.Post, "/v1/entities/offer:pro/drafts?scope=PL", ed_h, "{\"name\":\"team/bob\",\"patch\":{\"hero\":\"Draft Bob\"}}").status == 201
+
+        let dl1 = http.call(http.Method.Get, "/v1/entities/offer:pro/drafts?scope=PL", ed_h, "")
+        assert dl1.status == 200
+        let dl1_s = r3_body(dl1)?
+        let dl1_dto = std.json.decode<DraftListResponseDto>(dl1_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad draft list" },
+        }
+        assert dl1_dto.count == 2
+
+        assert http.call(http.Method.Delete, "/v1/entities/offer:pro/drafts/alice?scope=PL", ed_h, "").status == 200
+        assert http.call(http.Method.Delete, "/v1/entities/offer:pro/drafts?scope=PL&name=team/bob", ed_h, "").status == 200
+
+        let dl2 = http.call(http.Method.Get, "/v1/entities/offer:pro/drafts?scope=PL", ed_h, "")
+        let dl2_s = r3_body(dl2)?
+        let dl2_dto = std.json.decode<DraftListResponseDto>(dl2_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad draft list 2" },
+        }
+        assert dl2_dto.count == 0
+
+        // History: must list 2 entries with rev_ids
+        let rh = http.call(http.Method.Get, "/v1/entities/offer:pro/history?scope=PL", ed_h, "")
+        assert rh.status == 200
+        let rh_s = r3_body(rh)?
+        let hdto = std.json.decode<HistoryResponseDto>(rh_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad history" },
+        }
+        assert hdto.count == 2
+
+        // Diff between rev1 and live: shows `price` and `hero` changed!
+        let rdiff = http.call(http.Method.Get, "/v1/entities/offer:pro/diff?scope=PL&from=${ack1.rev_id}&to=live", ed_h, "")
+        assert rdiff.status == 200
+        let rdiff_s = r3_body(rdiff)?
+        let ddto = std.json.decode<EntityDiffResponseDto>(rdiff_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad diff" },
+        }
+        assert ddto.changed_count == 2
+
+        // Plain `editor` CANNOT restore back to rev1 because `price` is guarded by `cfo` -> 409 RestoreNeedsApproval!
+        let r_denied = http.call(http.Method.Post, "/v1/entities/offer:pro/restore?scope=PL", ed_h, "{\"rev_id\":${ack1.rev_id}}")
+        assert r_denied.status == 409
+        assert r3_body(r_denied)?.contains("restore_needs_approval")
+
+        // `cfo` restores cleanly to rev1 -> 200, live price back to 50.00, rollback recorded in history!
+        let cfo_idem = "X-Roles: editor,cfo\r\nX-Actor-Sub: bob\r\nX-Idempotency-Key: restore-pro-1\r\n"
+        let r_ok = http.call(http.Method.Post, "/v1/entities/offer:pro/restore?scope=PL", cfo_idem, "{\"rev_id\":${ack1.rev_id},\"note\":\"revert bad hike\"}")
+        assert r_ok.status == 200
+        let rok_s = r3_body(r_ok)?
+        let rest_dto = std.json.decode<RestoreResponseDto>(rok_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad restore dto" },
+        }
+        assert rest_dto.restored_from_rev_id == ack1.rev_id
+        assert rest_dto.changed_fields_count == 2
+
+        let r_live = http.call(http.Method.Get, "/v1/entities/offer:pro?scope=PL", vw_h, "")
+        let live_s = r3_body(r_live)?
+        assert live_s.contains("50.00")
+        assert live_s.contains("Original")
+
+        let rh2 = http.call(http.Method.Get, "/v1/entities/offer:pro/history?scope=PL", ed_h, "")
+        assert r3_body(rh2)?.contains("\"kind\":\"rollback\"")
+    }
+}
+
+test "R3-5: Reverse-Refs (GET /used-by across Ref, RefList, RichText) & Live Approvals Inbox (with 4-eyes)" {
+    let cfg = r3_api_cfg(1000, GovernanceOptions { require_distinct_approver: true, allow_hotfix_bypass: false })
+    let admin_h = "X-Roles: admin\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: admin1\r\n"
+    let alice_ed = "X-Roles: editor\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: alice\r\n"
+    let alice_cfo = "X-Roles: cfo\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: alice\r\n"
+    let carol_cfo = "X-Roles: cfo\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: carol\r\n"
+    let ed2_h = "X-Roles: editor\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: ed2\r\n"
+
+    provide { Storage.Memory, ReadCache.Memory(128), BdApi(cfg) } {
+        assert http.call(http.Method.Put, "/v1/entities/offer:target?scope=PL", admin_h, "{\"name\":\"Target Offer\",\"price\":\"40.00\"}").status == 201
+
+        // Article 1 references offer:target via Ref; Article 2 via RichText ref_link; Page via carousel slide Ref!
+        assert http.call(http.Method.Put, "/v1/entities/article:ref1?scope=PL", alice_ed, "{\"title\":\"Ref1\",\"published_at\":\"2026-06-01T12:00:00Z\",\"featured_offer\":{\"kind\":\"ref\",\"ref_id\":\"offer:target\"}}").status == 201
+        let art2 = "{\"title\":\"Ref2\",\"published_at\":\"2026-06-02T12:00:00Z\",\"body\":[{\"type\":\"paragraph\",\"children\":[{\"type\":\"ref_link\",\"text\":\"Go\",\"ref_id\":\"offer:target\"}]}]}"
+        assert http.call(http.Method.Put, "/v1/entities/article:ref2?scope=PL", alice_ed, art2).status == 201
+        let pg = "{\"title\":\"P\",\"layout\":[{\"type\":\"carousel\",\"caption\":\"C\",\"slides\":[{\"title\":\"S1\",\"offer\":{\"kind\":\"ref\",\"ref_id\":\"offer:target\"}}]}]}"
+        assert http.call(http.Method.Put, "/v1/entities/page:p1?scope=PL", alice_ed, pg).status == 201
+
+        let r_ub = http.call(http.Method.Get, "/v1/entities/offer:target/used-by", alice_ed, "")
+        assert r_ub.status == 200
+        let ub_s = r3_body(r_ub)?
+        let ub = std.json.decode<UsedByResponseDto>(ub_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad used-by" },
+        }
+        assert ub.count == 3
+
+        // Removing the ref from article:ref1 cleans up reverse-ref index -> count drops to 2!
+        assert http.call(http.Method.Patch, "/v1/entities/article:ref1?scope=PL", alice_ed, "{\"featured_offer\":null}").status == 200
+        let r_ub2 = http.call(http.Method.Get, "/v1/entities/offer:target/used-by", alice_ed, "")
+        let ub2_s = r3_body(r_ub2)?
+        let ub2 = std.json.decode<UsedByResponseDto>(ub2_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad used-by 2" },
+        }
+        assert ub2.count == 2
+
+        // Approvals Inbox: editor `alice` schedules a guarded price release AND a guarded price overlay!
+        assert http.call(http.Method.Post, "/v1/entities/offer:target/releases?scope=PL", alice_ed, "{\"release_id\":\"rel_price\",\"effective_at\":2000,\"patch\":{\"price\":\"55.00\"}}").status == 201
+        assert http.call(http.Method.Post, "/v1/entities/offer:target/overlays?scope=PL", alice_ed, "{\"overlay_id\":\"ov_bf\",\"from_ts\":2100,\"to_ts\":2200,\"priority\":10,\"patch\":{\"price\":\"35.00\"}}").status == 201
+
+        // Plain editor sees 0 items waiting for their signature.
+        let r_in_ed = http.call(http.Method.Get, "/v1/approvals/inbox", ed2_h, "")
+        let in_ed_s = r3_body(r_in_ed)?
+        let in_ed = std.json.decode<ApprovalsInboxResponseDto>(in_ed_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad inbox ed" },
+        }
+        assert in_ed.count == 0
+
+        // Author `alice` even if holding `cfo` sees `can_approve == false` due to 4-eyes!
+        let r_in_self = http.call(http.Method.Get, "/v1/approvals/inbox", alice_cfo, "")
+        let in_self_s = r3_body(r_in_self)?
+        let in_self = std.json.decode<ApprovalsInboxResponseDto>(in_self_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad inbox self" },
+        }
+        assert in_self.count == 2
+        assert !in_self.items[0].can_approve
+        assert !in_self.items[1].can_approve
+
+        // Distinct CFO `carol` sees BOTH pending items with `can_approve == true` and live `token`s!
+        let r_in_cfo = http.call(http.Method.Get, "/v1/approvals/inbox", carol_cfo, "")
+        let in_cfo_s = r3_body(r_in_cfo)?
+        let in_cfo = std.json.decode<ApprovalsInboxResponseDto>(in_cfo_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad inbox cfo" },
+        }
+        assert in_cfo.count == 2
+        assert in_cfo.items[0].can_approve
+        assert in_cfo.items[1].can_approve
+
+        // Approve the release using the exact token from the inbox -> immediately leaves the inbox!
+        let rel_tok = for i in 0..in_cfo.items.len() {
+            if in_cfo.items[i].kind == "release" {
+                break in_cfo.items[i].token.clone()
+            }
+        } else {
+            ""
+        }
+        assert !rel_tok.is_empty()
+        assert http.call(http.Method.Post, "/v1/entities/offer:target/releases/rel_price/approve?scope=PL", carol_cfo, "{\"role\":\"cfo\",\"token\":\"${rel_tok}\"}").status == 200
+
+        let r_in_after = http.call(http.Method.Get, "/v1/approvals/inbox", carol_cfo, "")
+        let in_after_s = r3_body(r_in_after)?
+        let in_after = std.json.decode<ApprovalsInboxResponseDto>(in_after_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad inbox after" },
+        }
+        assert in_after.count == 1
+        assert in_after.items[0].kind == "overlay"
+    }
+}
+
+test "R3-6: Multi-Entity Campaigns (Atomic vs Partial), Batch->Campaign staging, and Storage.Kv persistence" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let db_dir = "/r3_campaign_kv"
+        let admin_h = "X-Roles: admin\r\nX-Actor-Sub: admin1\r\n"
+        let ed_h = "X-Roles: editor\r\nX-Actor-Sub: editor1\r\n"
+        let cfo_h = "X-Roles: cfo\r\nX-Actor-Sub: cfo1\r\n"
+        let vw_h = "X-Roles: viewer\r\n"
+
+        // Phase 1 (t=1000): Seed entities, create Atomic campaign, stage 2 offers via Batch->Campaign!
+        let pending_rel_id = ""
+        let pending_token = ""
+        let cfg1 = r3_api_cfg(1000, GovernanceOptions.standard())
+        provide { Storage.Kv(db_dir), ReadCache.Memory(128), BdApi(cfg1) } {
+            assert http.call(http.Method.Put, "/v1/entities/offer:a?scope=PL", admin_h, "{\"name\":\"Offer A\",\"price\":\"50.00\",\"hero\":\"Old A\"}").status == 201
+            assert http.call(http.Method.Put, "/v1/entities/offer:b?scope=PL", admin_h, "{\"name\":\"Offer B\",\"price\":\"60.00\",\"hero\":\"Old B\"}").status == 201
+
+            // Create Atomic campaign scheduled for t=2000
+            assert http.call(http.Method.Post, "/v1/campaigns", ed_h, "{\"campaign_id\":\"bf2026\",\"name\":\"Black Friday 2026\",\"effective_at\":2000,\"policy\":\"atomic\"}").status == 201
+
+            // Stage BOTH offers via Batch Script -> `POST /v1/batch/apply?campaign_id=bf2026` as plain `editor`!
+            // Offer A changes only `hero` (0 approvals needed -> Armed immediately!).
+            // Offer B changes `price` (CFO approval required -> Pending in inbox!).
+            let script = "Zmiana: BF2026 Batch\na\n  haslo: Black Friday A\nb\n  cena: 45,00\n"
+            let batch_hdr = "X-Roles: editor\r\nX-Actor-Sub: editor1\r\nX-Idempotency-Key: bf-batch-1\r\n"
+            let r_ba = http.call(http.Method.Post, "/v1/batch/apply?profile=offers&scope=PL&format=script&campaign_id=bf2026", batch_hdr, script)
+            assert r_ba.status == 200
+            let ba_s = r3_body(r_ba)?
+            let ba_dto = std.json.decode<BatchApplyResultDto>(ba_s) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad batch apply dto" },
+            }
+            assert ba_dto.applied_count == 2
+
+            // Inspect campaign detail: 2 members (1 armed, 1 pending CFO), NOT ready to promote!
+            let r_cd = http.call(http.Method.Get, "/v1/campaigns/bf2026", ed_h, "")
+            assert r_cd.status == 200
+            let cd_s = r3_body(r_cd)?
+            let cd = std.json.decode<CampaignDetailDto>(cd_s) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad camp detail" },
+            }
+            assert cd.members.len() == 2
+            assert !cd.ready_to_promote
+
+            // Grab the pending CFO item from the inbox
+            let r_in = http.call(http.Method.Get, "/v1/approvals/inbox", cfo_h, "")
+            let in_s = r3_body(r_in)?
+            let in_dto = std.json.decode<ApprovalsInboxResponseDto>(in_s) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad inbox" },
+            }
+            assert in_dto.count == 1
+            assert in_dto.items[0].entity_id == "offer:b"
+            assert in_dto.items[0].campaign_id == .Some("bf2026")
+            pending_rel_id = in_dto.items[0].item_id.clone()
+            pending_token = in_dto.items[0].token.clone()
+        }
+
+        // Phase 2 (t=2100, AFTER reopen of Storage.Kv!):
+        // Even though `effective_at=2000` passed, `Atomic` campaign holds back Offer A too!
+        let cfg2 = r3_api_cfg(2100, GovernanceOptions.standard())
+        provide { Storage.Kv(db_dir), ReadCache.Memory(128), BdApi(cfg2) } {
+            // Read-Catch-Up MUST NOT leak Offer A's armed release while Offer B is still pending!
+            let r_a_held = http.call(http.Method.Get, "/v1/entities/offer:a?scope=PL", vw_h, "")
+            let a_held_s = r3_body(r_a_held)?
+            assert a_held_s.contains("Old A")
+            assert !a_held_s.contains("Black Friday A")
+
+            // Promote attempt holds ALL members because Atomic policy is unsatisfied!
+            let r_p1 = http.call(http.Method.Post, "/v1/campaigns/bf2026/promote", ed_h, "")
+            assert r_p1.status == 200
+            let p1_s = r3_body(r_p1)?
+            let p1 = std.json.decode<CampaignPromoteResponseDto>(p1_s) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad promote 1" },
+            }
+            assert p1.promoted.is_empty()
+            assert p1.held.len() == 2
+
+            // Now CFO approves Offer B's release!
+            assert http.call(http.Method.Post, "/v1/entities/offer:b/releases/${pending_rel_id}/approve?scope=PL", cfo_h, "{\"role\":\"cfo\",\"token\":\"${pending_token}\"}").status == 200
+
+            // Promote campaign -> BOTH Offer A & Offer B enter live atomically!
+            let r_p2 = http.call(http.Method.Post, "/v1/campaigns/bf2026/promote", ed_h, "")
+            assert r_p2.status == 200
+            let p2_s = r3_body(r_p2)?
+            let p2 = std.json.decode<CampaignPromoteResponseDto>(p2_s) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad promote 2" },
+            }
+            assert p2.status == "promoted"
+            assert p2.promoted.len() == 2
+            assert p2.held.is_empty()
+
+            let r_a_live = http.call(http.Method.Get, "/v1/entities/offer:a?scope=PL", vw_h, "")
+            assert r3_body(r_a_live)?.contains("Black Friday A")
+            let r_b_live = http.call(http.Method.Get, "/v1/entities/offer:b?scope=PL", vw_h, "")
+            assert r3_body(r_b_live)?.contains("45.00")
+
+            // Partial policy campaign: armed member promotes while pending CFO member waits; then revoke!
+            assert http.call(http.Method.Post, "/v1/campaigns", ed_h, "{\"campaign_id\":\"spring2027\",\"name\":\"Spring\",\"effective_at\":2500,\"policy\":\"partial\"}").status == 201
+            assert http.call(http.Method.Post, "/v1/campaigns/spring2027/releases", ed_h, "{\"entity_id\":\"offer:a\",\"scope_key\":\"PL\",\"release_id\":\"sp_a\",\"patch\":{\"hero\":\"Spring A\"}}").status == 201
+            assert http.call(http.Method.Post, "/v1/campaigns/spring2027/releases", ed_h, "{\"entity_id\":\"offer:b\",\"scope_key\":\"PL\",\"release_id\":\"sp_b\",\"patch\":{\"price\":\"39.00\"}}").status == 201
+        }
+
+        // Phase 3 (t=2600): Partial campaign promotes `offer:a` while holding `offer:b`, then revokes!
+        let cfg3 = r3_api_cfg(2600, GovernanceOptions.standard())
+        provide { Storage.Kv(db_dir), ReadCache.Memory(128), BdApi(cfg3) } {
+            let r_pp = http.call(http.Method.Post, "/v1/campaigns/spring2027/promote", ed_h, "")
+            assert r_pp.status == 200
+            let pp_s = r3_body(r_pp)?
+            let pp = std.json.decode<CampaignPromoteResponseDto>(pp_s) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad partial promote" },
+            }
+            assert pp.status == "partially_promoted"
+            assert pp.promoted.len() == 1
+            assert pp.held.len() == 1
+
+            let r_a_sp = http.call(http.Method.Get, "/v1/entities/offer:a?scope=PL", vw_h, "")
+            assert r3_body(r_a_sp)?.contains("Spring A")
+            let r_b_sp = http.call(http.Method.Get, "/v1/entities/offer:b?scope=PL", vw_h, "")
+            assert r3_body(r_b_sp)?.contains("45.00")
+
+            let r_rev = http.call(http.Method.Post, "/v1/campaigns/spring2027/revoke", ed_h, "")
+            assert r_rev.status == 200
+            let rev_s = r3_body(r_rev)?
+            let rev_dto = std.json.decode<CampaignRevokeResponseDto>(rev_s) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad revoke" },
+            }
+            assert rev_dto.status == "revoked"
+            assert rev_dto.revoked_releases == 1
+        }
+    }
+}

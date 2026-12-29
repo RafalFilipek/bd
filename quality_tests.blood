@@ -348,6 +348,7 @@ test "Storage.Kv + SimFs crash chaos: atomic Storage.commit batch (create+update
                 expected_plan_hash: .Some(plan.dto.plan_hash.clone()),
                 caller: CallerIdentity.editor("ops"),
                 now: 600,
+                target_campaign_id: .None,
             })?
             assert !res.replayed
             assert res.applied_count == 3

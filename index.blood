@@ -20,15 +20,17 @@ pub struct IndexFieldEntry {
     pub unique_per_scope: bool,
 }
 
-/// Atomic per-entity index & unique update applied inside `Storage.commit_batch` or `Storage.put_fast_doc_indexed`.
+/// Atomic per-entity index, unique & reverse-ref update applied inside `Storage.commit`.
 @derive(Eq, std.Json)
 pub struct EntityIndexUpdate {
     pub collection: str,
     pub entity_id: str,
     pub scope_key: str,
-    /// When true, removes the entity from collection listing, secondary indexes, and unique claims in `scope_key`.
+    /// When true, removes the entity from collection listing, secondary indexes, unique claims, and reverse-refs.
     pub deleted: bool,
     pub entries: Vec<IndexFieldEntry>,
+    /// Deduplicated outbound entity IDs referenced via `Ref`, `RefList`, and `RichText` `ref_link` nodes (`used-by`).
+    pub outbound_refs: Vec<str>,
 }
 
 /// Equality filter predicate on a declared indexed or unique field.
@@ -72,7 +74,7 @@ priv fn idx_pad_u64(n: u64) -> str {
     out
 }
 
-/// Order-preserving signed 64-bit integer key (`i64::MIN` -> `00000000000000000000`, `0` -> `09223372036854775808`).
+/// Order-preserving signed 64-bit integer key (`i64::MIN` -> `00000000000000000000`, `0` -> `09223372036854775908`).
 pub fn encode_i64_sortable(n: i64) -> str {
     let bias: u64 = 9223372036854775808
     let u: u64 = if n >= 0 {
@@ -181,7 +183,126 @@ priv fn display_index_val(v: Val) -> str {
     }
 }
 
-/// Extracts all declared `indexed` and `unique` fields (top-level + `GroupSchema`) from `fields`.
+priv fn idx_push_unique_ref(mut refs: Vec<str>, target: str) {
+    let t = target.trim()
+    if !t.is_empty() && !refs.contains(t) {
+        refs.push(move t)
+    }
+}
+
+priv fn idx_collect_refs_by_spec(spec: FieldSpec, v: Val, mut refs: Vec<str>) {
+    match (spec.field_type) {
+        FieldType.Ref { .. } => {
+            if v is Val.Ref(rid) {
+                idx_push_unique_ref(mut refs, rid)
+            }
+        },
+        FieldType.RefList { .. } => {
+            if v is Val.Text(raw) {
+                if !raw.trim().is_empty() {
+                    let parts = raw.split(",")
+                    for i in 0..parts.len() {
+                        idx_push_unique_ref(mut refs, parts[i])
+                    }
+                }
+            }
+        },
+        FieldType.RichText { .. } => {
+            if v is Val.Text(raw) {
+                let rts = extract_richtext_ref_ids(raw)
+                for i in 0..rts.len() {
+                    idx_push_unique_ref(mut refs, rts[i])
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Extracts all unique outbound referenced entity IDs from `fields` (`Val.Ref`, `FieldType.RefList`, `FieldType.RichText` `ref_link`s)
+/// across flat fields, groups, keyed maps, blocks, and block sublists (used for O(log N + K) `used-by` & graph resolution).
+pub fn extract_outbound_refs(col: CollectionSchema, fields: Map<str, Val>) -> Vec<str> {
+    let refs: Vec<str> = []
+    let ks = fields.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        let .Some(v) = fields.lookup(k) else { continue }
+        if v == Val.Tombstone { continue }
+        // Direct `Val.Ref` anywhere (flat, group, keyed map, block, sublist, or untyped).
+        if v is Val.Ref(rid) {
+            idx_push_unique_ref(mut refs, rid)
+            continue
+        }
+        // Check flat field specs (`RefList` / `RichText`).
+        if find_field_spec_in(col.fields.view_of(), k) is .Some(fs) {
+            idx_collect_refs_by_spec(fs, v, mut refs)
+            continue
+        }
+        // Check groups (`group.sub`).
+        let matched_g = for gi in 0..col.groups.len() {
+            if col.groups.get_view(gi) is .Some(g) {
+                let pref = "${g.name}."
+                if k.starts_with(pref) && k.len() > pref.len() {
+                    let sub = k[pref.len()..k.len()]
+                    if find_field_spec_in(g.fields.view_of(), sub) is .Some(fs) {
+                        idx_collect_refs_by_spec(fs, v, mut refs)
+                    }
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if matched_g { continue }
+        // Check keyed maps (`prefix<id>.<sub>`).
+        let matched_km = for ki in 0..col.keyed_maps.len() {
+            if col.keyed_maps.get_view(ki) is .Some(km) {
+                if split_prefixed_entry(k, km.key_prefix) is .Some((_, sub)) {
+                    if find_field_spec_in(km.fields.view_of(), sub) is .Some(fs) {
+                        idx_collect_refs_by_spec(fs, v, mut refs)
+                    }
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if matched_km { continue }
+        // Check block groups (`prefix<bid>.<sub>` and block sublists `prefix<bid>.<sl_prefix><iid>.<field>`).
+        for bi in 0..col.block_groups.len() {
+            if col.block_groups.get_view(bi) is .Some(bg) {
+                if split_prefixed_entry(k, bg.key_prefix) is .Some((bid, sub)) {
+                    if fields.lookup("${bg.key_prefix}${bid}.type") is .Some(Val.Text(btype)) {
+                        if find_block_schema(bg.allowed_blocks.view_of(), btype) is .Some(bs) {
+                            let sl_hit = for sli in 0..bs.sublists.len() {
+                                if bs.sublists.get_view(sli) is .Some(sl) {
+                                    if split_prefixed_entry(sub, sl.key_prefix) is .Some((_, ifld)) {
+                                        if find_field_spec_in(sl.fields.view_of(), ifld) is .Some(fs) {
+                                            idx_collect_refs_by_spec(fs, v, mut refs)
+                                        }
+                                        break true
+                                    }
+                                }
+                            } else {
+                                false
+                            }
+                            if !sl_hit {
+                                if find_field_spec_in(bs.fields.view_of(), sub) is .Some(fs) {
+                                    idx_collect_refs_by_spec(fs, v, mut refs)
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    refs.sort()
+    refs
+}
+
+/// Extracts all declared `indexed` and `unique` fields (top-level + `GroupSchema`) plus `outbound_refs` from `fields`.
 pub fn extract_entity_index_update(
     col: CollectionSchema,
     entity_id: str,
@@ -230,12 +351,14 @@ pub fn extract_entity_index_update(
             }
         }
     }
+    let outbound_refs = extract_outbound_refs(col, fields)
     EntityIndexUpdate {
         collection: col.name.clone(),
         entity_id: entity_id.clone(),
         scope_key: scope_key.clone(),
         deleted: false,
         entries: move entries,
+        outbound_refs: move outbound_refs,
     }
 }
 
@@ -270,7 +393,13 @@ pub fn find_indexed_field_type(col: CollectionSchema, field_path: str) -> Option
 /// into the exact canonical `sort_val` stored in the secondary index.
 pub fn parse_filter_sort_val(ft: FieldType, raw: str) -> str fails { KernelError } {
     match (ft) {
-        FieldType.Text { .. } | FieldType.Enum { .. } | FieldType.StringList { .. } => "s:${raw}",
+        FieldType.Text { .. } | FieldType.Enum { .. } | FieldType.StringList { .. } | FieldType.RefList { .. } | FieldType.RichText { .. } => "s:${raw}",
+        FieldType.DateTime => {
+            if !is_valid_iso_datetime(raw.trim()) {
+                fail KernelError.ChainRejected { reason: "invalid ISO-8601 UTC DateTime filter value '${raw}'" }
+            }
+            "s:${raw.trim()}"
+        },
         FieldType.Int { .. } => {
             let n = std.num.parse_i64(raw.trim()) catch {
                 std.Malformed { .. } | std.Overflow { .. } =>

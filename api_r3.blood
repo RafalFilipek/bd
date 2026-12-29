@@ -1,0 +1,1318 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// R3 UI Workflow & Multi-Entity Campaign HTTP Handlers (`api_r3.blood`)
+// ---------------------------------------------------------------------------
+// Domain-agnostic endpoints built 100% on `CommandGateway`, normalized `Storage`,
+// `ReadCache`, and live `ApprovalRule`s:
+//   GET    /v1/entities/{id}/drafts
+//   DELETE /v1/entities/{id}/drafts/{name}
+//   DELETE /v1/entities/{id}/drafts?name=...
+//   GET    /v1/entities/{id}/history
+//   GET    /v1/entities/{id}/diff?from=<r1>&to=<r2>
+//   POST   /v1/entities/{id}/restore
+//   GET    /v1/entities/{id}/used-by
+//   GET    /v1/approvals/inbox
+//   POST   /v1/campaigns
+//   GET    /v1/campaigns
+//   GET    /v1/campaigns/{cid}
+//   POST   /v1/campaigns/{cid}/releases
+//   POST   /v1/campaigns/{cid}/promote
+//   POST   /v1/campaigns/{cid}/revoke
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct DraftListResponseDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub count: u64,
+    pub drafts: Vec<DraftRecord>,
+}
+
+@derive(std.Json)
+pub struct DraftDeleteResponseDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub draft_name: str,
+    pub deleted: bool,
+}
+
+@derive(std.Json)
+pub struct HistoryEntryDto {
+    pub seq: u64,
+    pub at: u64,
+    pub kind: str,
+    @std.Json(omit_empty: true)
+    pub rev_id: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub parent_rev_id: Option<u64>,
+    pub is_checkpoint: bool,
+    @std.Json(omit_empty: true)
+    pub author: Option<str>,
+    @std.Json(omit_empty: true)
+    pub note: Option<str>,
+    @std.Json(omit_empty: true)
+    pub source_release_id: Option<str>,
+}
+
+@derive(std.Json)
+pub struct HistoryResponseDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub version: u64,
+    pub count: u64,
+    pub entries: Vec<HistoryEntryDto>,
+}
+
+@derive(std.Json)
+pub struct EntityDiffResponseDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub from_ref: str,
+    pub to_ref: str,
+    pub changed_count: u64,
+    pub changes: Vec<FieldChangeDto>,
+}
+
+@derive(std.Json)
+pub struct RestoreResponseDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub restored_from_rev_id: u64,
+    pub new_rev_id: u64,
+    pub version: u64,
+    pub changed_fields_count: u64,
+}
+
+@derive(std.Json)
+pub struct UsedByResponseDto {
+    pub entity_id: str,
+    pub count: u64,
+    pub referenced_by: Vec<ScopeEntityKey>,
+}
+
+@derive(std.Json)
+pub struct InboxItemDto {
+    pub kind: str,
+    pub entity_id: str,
+    pub scope_key: str,
+    pub item_id: str,
+    @std.Json(omit_empty: true)
+    pub campaign_id: Option<str>,
+    pub author: str,
+    pub effective_at: u64,
+    @std.Json(omit_empty: true)
+    pub to_ts: Option<u64>,
+    pub token: str,
+    pub missing_roles: Vec<str>,
+    pub can_approve: bool,
+    pub has_conflict: bool,
+    pub changes: Vec<FieldChangeDto>,
+}
+
+@derive(std.Json)
+pub struct ApprovalsInboxResponseDto {
+    pub actor: str,
+    pub roles: Vec<str>,
+    pub count: u64,
+    pub items: Vec<InboxItemDto>,
+}
+
+@derive(std.Json)
+pub struct CampaignMemberStatusDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub release_id: str,
+    pub status: str,
+    pub effective_at: u64,
+    pub armed: bool,
+    pub has_conflict: bool,
+    pub missing_roles: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct CampaignDetailDto {
+    pub campaign_id: str,
+    pub name: str,
+    pub effective_at: u64,
+    pub policy: str,
+    pub status: str,
+    pub author: str,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub ready_to_promote: bool,
+    pub members: Vec<CampaignMemberStatusDto>,
+}
+
+@derive(std.Json)
+pub struct CampaignListResponseDto {
+    pub count: u64,
+    pub campaigns: Vec<CampaignRecord>,
+}
+
+@derive(std.Json)
+pub struct CampaignPromoteResponseDto {
+    pub campaign_id: str,
+    pub policy: str,
+    pub status: str,
+    pub promoted: Vec<str>,
+    pub held: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct CampaignRevokeResponseDto {
+    pub campaign_id: str,
+    pub status: str,
+    pub revoked_releases: u64,
+}
+
+priv fn r3_field_diffs_to_changes(diffs: [FieldDiff]) -> Vec<FieldChangeDto> {
+    let out: Vec<FieldChangeDto> = Vec.with_capacity(diffs.len())
+    for i in 0..diffs.len() {
+        let d = diffs[i]
+        out.push(FieldChangeDto {
+            path: d.path.clone(),
+            before: match (d.before) { .Some(v) => .Some(Val.to_dto(v)), .None => .None },
+            after: match (d.after) { .Some(v) => .Some(Val.to_dto(v)), .None => .None },
+        })
+    }
+    out
+}
+
+/// `GET /v1/entities/{id}/drafts?scope=...` — lists named drafts on an entity scope.
+priv fn handle_get_drafts(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    if !caller.can_preview() {
+        if record_http_security_denial(req, caller, server_now, "drafts.list", entity_id, "Viewer denied drafts list") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "listing drafts requires Editor or higher role" })
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+
+    let drafts = Storage.list_drafts(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let count = drafts.len()
+    http.Response.json(200, DraftListResponseDto {
+        entity_id,
+        scope_key,
+        count,
+        drafts: move drafts,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `DELETE /v1/entities/{id}/drafts/{name}` and `DELETE /v1/entities/{id}/drafts?name=...`
+priv fn handle_delete_draft(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    let draft_name = match (req.param(1)) {
+        .Some(n) => n,
+        .None => match (q.lookup("name")) {
+            .Some(qn) => qn,
+            .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing draft name" }),
+        },
+    }
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+    validate_ident("draft_name", draft_name) catch { err => return kernel_error_response(err) }
+
+    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "draft.delete", entity_id, "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let (_, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "DELETE", "/v1/entities/${entity_id}/drafts/${draft_name}")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+
+    let existing = Storage.get_draft(entity_id, scope_key, draft_name) catch { err => return kernel_error_response(err) }
+    let .Some(d) = existing else {
+        return kernel_error_response(KernelError.NotFound { what: "draft '${draft_name}' on '${entity_id}@${scope_key}'" })
+    }
+
+    let resp_body = std.json.encode(DraftDeleteResponseDto {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        draft_name: draft_name.clone(),
+        deleted: true,
+    })
+    let tx = StorageCommit.empty()
+    gw_attach_idempotency_tx(mut tx, move idem_opt, 200, .None, resp_body)
+    tx.draft_deletes.push(DraftKey {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        draft_name: draft_name.clone(),
+    })
+    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+        action: "draft.delete",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        before_ref: .Some("rev:${d.rev_id}"),
+        after_ref: .None,
+        content_rev_ref: .Some(d.rev_id),
+        payload_ref: .None,
+        detail: "draft=${draft_name}",
+    }))
+    let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
+    ReadCache.invalidate_entity(entity_id)
+    gw_json_resp_with_etag(200, .None, move resp_body)
+}
+
+/// `GET /v1/entities/{id}/history?scope=...&limit=...` — returns chronological entity timeline + revision metadata.
+priv fn handle_get_history(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    if !caller.can_preview() {
+        if record_http_security_denial(req, caller, server_now, "entity.history", entity_id, "Viewer denied entity history") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "reading history requires Editor or higher role" })
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+
+    let limit: u64 = match (q.lookup("limit")) {
+        .Some(ls) => {
+            let n = std.num.parse_u64(ls) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid limit '${ls}'" }),
+            }
+            if n == 0 || n > MAX_LIST_LIMIT { MAX_LIST_LIMIT } else { n }
+        },
+        .None => 100,
+    }
+
+    let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let .Some(head) = head_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in scope '${scope_key}'" })
+    }
+    let tl = Storage.list_timeline(entity_id, scope_key, .None, limit) catch { err => return kernel_error_response(err) }
+    let entries: Vec<HistoryEntryDto> = Vec.with_capacity(tl.len())
+    for i in 0..tl.len() {
+        if tl.get_view(i) is .Some(ev) {
+            let parent_rid: Option<u64> = .None
+            let is_ckpt = false
+            let author_opt: Option<str> = .None
+            let note_opt: Option<str> = .None
+            if ev.rev_id is .Some(rid) {
+                let rev_opt = Storage.get_revision(rid) catch { err => return kernel_error_response(err) }
+                if rev_opt is .Some(rev) {
+                    parent_rid = rev.parent
+                    is_ckpt = rev.is_checkpoint
+                    author_opt = .Some(rev.author)
+                    note_opt = .Some(rev.note)
+                }
+            }
+            entries.push(HistoryEntryDto {
+                seq: ev.seq,
+                at: ev.at,
+                kind: entry_kind_to_str(ev.kind),
+                rev_id: ev.rev_id,
+                parent_rev_id: parent_rid,
+                is_checkpoint: is_ckpt,
+                author: move author_opt,
+                note: move note_opt,
+                source_release_id: ev.source_release_id.clone(),
+            })
+        }
+    }
+    let count = entries.len()
+    http.Response.json(200, HistoryResponseDto {
+        entity_id,
+        scope_key,
+        version: head.version,
+        count,
+        entries: move entries,
+    })
+    .with_added_header("ETag", gw_etag_for_version(head.version))
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+priv fn r3_load_revision_fields_checked(
+    entity_id: str,
+    scope_key: str,
+    head: EntityHead,
+    ref_token: str,
+) -> Result<Map<str, Val>, http.Response> needs { Storage } {
+    let t = ref_token.trim()
+    if t == "live" {
+        return .Ok(head.fields.clone())
+    }
+    let rid = std.num.parse_u64(t) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Err(http.Response.json(400, ApiErrorDto {
+            error: "bad_query",
+            message: "expected revision id or 'live', got '${ref_token}'",
+        })),
+    }
+    let rev_opt = Storage.get_revision(rid) catch { err => return .Err(kernel_error_response(err)) }
+    let .Some(rev) = rev_opt else {
+        return .Err(kernel_error_response(KernelError.NotFound { what: "revision #${rid}" }))
+    }
+    if rev.entity_id != entity_id {
+        return .Err(kernel_error_response(KernelError.EntityMismatch { expected: entity_id.clone(), actual: rev.entity_id }))
+    }
+    if rev.scope_key != scope_key {
+        return .Err(kernel_error_response(KernelError.ScopeMismatch { expected: scope_key.clone(), actual: rev.scope_key }))
+    }
+    let fields = materialize_lineage(rid) catch { err => return .Err(kernel_error_response(err)) }
+    .Ok(move fields)
+}
+
+/// `GET /v1/entities/{id}/diff?from=<r1>&to=<r2>&scope=...` — exact field-level diff between two revisions (or `live`).
+priv fn handle_get_diff(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    if !caller.can_preview() {
+        if record_http_security_denial(req, caller, server_now, "entity.diff", entity_id, "Viewer denied entity diff") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "diffing revisions requires Editor or higher role" })
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    let .Some(from_ref) = q.lookup("from") else {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "missing required query param 'from'" })
+    }
+    let to_ref = q.lookup("to") ?? "live"
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+
+    let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let .Some(head) = head_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in scope '${scope_key}'" })
+    }
+    let from_fields = match (r3_load_revision_fields_checked(entity_id, scope_key, head, from_ref)) {
+        .Ok(m) => m,
+        .Err(r) => return r,
+    }
+    let to_fields = match (r3_load_revision_fields_checked(entity_id, scope_key, head, to_ref)) {
+        .Ok(m) => m,
+        .Err(r) => return r,
+    }
+    let diffs = compute_delta(from_fields, to_fields)
+    let changes = r3_field_diffs_to_changes(diffs.view_of())
+    let changed_count = changes.len()
+    http.Response.json(200, EntityDiffResponseDto {
+        entity_id,
+        scope_key,
+        from_ref,
+        to_ref,
+        changed_count,
+        changes: move changes,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `POST /v1/entities/{id}/restore?scope=...` — restores an entity to an older `rev_id` through
+/// `CommandGateway` (idempotency, `If-Match` CAS, schema validation, LIVE `ApprovalRule`s -> `409 RestoreNeedsApproval`).
+priv fn handle_post_restore(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "entity.restore", entity_id, "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let (body, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/restore")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let if_match_ver = match (gw_extract_expected_version(req)) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+
+    let jv = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
+    }
+    let target_rev_id = match (rel_parse_u64_field(jv, "rev_id")) {
+        .Ok(n) => n,
+        .Err(r) => return r,
+    }
+    let custom_note: str = match (rel_jget(jv, "note")) {
+        .Some(nv) => nv.as_str() ?? "restore:#${target_rev_id}",
+        .None => "restore:#${target_rev_id}",
+    }
+
+    let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let .Some(head) = head_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in scope '${scope_key}'" })
+    }
+    if head.mode != CollectionMode.Versioned {
+        return kernel_error_response(KernelError.ModeMismatch {
+            collection: head.collection,
+            expected: CollectionMode.label(head.mode),
+            actual: "Versioned",
+        })
+    }
+    if if_match_ver is .Some(ev) {
+        if ev != head.version {
+            return kernel_error_response(KernelError.CasConflict {
+                key: "${entity_id}@${scope_key}",
+                expected: .Some(ev),
+                actual: .Some(head.version),
+            })
+        }
+    }
+
+    let target_fields = match (r3_load_revision_fields_checked(entity_id, scope_key, head, "${target_rev_id}")) {
+        .Ok(m) => m,
+        .Err(r) => return r,
+    }
+
+    let (rules, validators) = resolve_col_rules_and_validators(cfg, head.collection)
+    if cfg.schema is .Some(reg) {
+        let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
+        if gw_validate_document(reg, col, target_fields, .None, validators.view_of(), ValidationMode.Strict, scope_key) is .Err(resp) {
+            return resp
+        }
+    }
+
+    // Enforce LIVE `ApprovalRule`s on restore delta -> `409 RestoreNeedsApproval` if guarded!
+    let diffs = compute_delta(head.fields, target_fields)
+    if !rules.is_empty() {
+        let subj = RuleSubject { type_name: head.collection.clone(), element_id: entity_id.clone(), tags: [] }
+        let reqs = evaluate_required_approvals(rules.view_of(), subj, "publish", diffs.view_of())
+        if !reqs.is_empty() && !caller_satisfies_all_requirements(caller, reqs.view_of()) {
+            if record_http_security_denial(req, caller, server_now, "entity.restore", entity_id, "restore touches guarded field requiring '${reqs[0].role}'") is .Some(er) {
+                return er
+            }
+            return kernel_error_response(KernelError.RestoreNeedsApproval {
+                reason: "restoring rev #${target_rev_id} modifies guarded fields requiring role '${reqs[0].role}'; schedule a release or approve as '${reqs[0].role}'",
+            })
+        }
+    }
+
+    let releases = Storage.list_releases(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let overlays = Storage.list_overlays(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let tl = Storage.list_timeline(entity_id, scope_key, .None, 0) catch { err => return kernel_error_response(err) }
+    let next_seq: u64 = if tl.is_empty() { 1 } else { tl[tl.len() - 1].seq + 1 }
+
+    let delta_patch = compute_put_delta(head.fields, target_fields)
+    let make_ckpt = head.delta_depth + 1 >= CHECKPOINT_INTERVAL
+    let rev_patch = if make_ckpt { target_fields.clone() } else { delta_patch.clone() }
+    let next_depth = if make_ckpt { 0 } else { head.delta_depth + 1 }
+    let next_ver = head.version + 1
+
+    let updated_rels = propagate_delta_to_releases(
+        head.collection,
+        entity_id,
+        head.fields,
+        target_fields,
+        .None,
+        releases.view_of(),
+        rules.view_of(),
+        validators.view_of(),
+        server_now,
+    )
+    let merged_rels = releases.clone()
+    for i in 0..updated_rels.len() {
+        if updated_rels.get_view(i) is .Some(ur) {
+            merged_rels = replace_release_in_list(merged_rels.view_of(), ur.to_owned())
+        }
+    }
+    let next_t = compute_next_transition(server_now, merged_rels.view_of(), overlays.view_of())
+
+    let tx = StorageCommit.empty()
+    tx.head_cas.push(HeadCasCheck {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        expected_version: .Some(head.version),
+    })
+    tx.revs.push(Revision {
+        id: 0,
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        parent: head.live_rev_id,
+        is_checkpoint: make_ckpt,
+        patch: move rev_patch,
+        author: audit_ctx.actor.subject.clone(),
+        created_at: server_now,
+        note: custom_note,
+    })
+    tx.head_puts.push(HeadPut {
+        head: EntityHead {
+            entity_id: head.entity_id.clone(),
+            scope_key: head.scope_key.clone(),
+            collection: head.collection.clone(),
+            mode: head.mode,
+            version: next_ver,
+            state: HeadState.Visible,
+            withdrawal: .None,
+            live_rev_id: head.live_rev_id,
+            last_checkpoint_rev_id: head.last_checkpoint_rev_id,
+            delta_depth: next_depth,
+            fields: target_fields.clone(),
+            next_transition_at: next_t,
+            updated_at: server_now,
+            source_release_id: .None,
+        },
+        live_rev_index: .Some(0),
+        checkpoint_rev_index: if make_ckpt { .Some(0) } else { .None },
+    })
+    tx.timeline_puts.push(TimelinePut {
+        event: TimelineEventRecord {
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            seq: next_seq,
+            at: server_now,
+            kind: EntryKind.Rollback,
+            rev_id: .None,
+            withdrawal: .None,
+            source_release_id: .None,
+        },
+        rev_index: .Some(0),
+    })
+    for i in 0..updated_rels.len() {
+        if updated_rels.get_view(i) is .Some(ur) {
+            tx.release_puts.push(ur.to_owned())
+        }
+    }
+    if cfg.schema is .Some(reg) {
+        if (try reg.resolve_collection(entity_id)) is .Ok(col) {
+            tx.index_updates.push(extract_entity_index_update(col, entity_id, scope_key, target_fields))
+        }
+    }
+    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+        action: "entity.restore",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        before_ref: .Some("v:${head.version}"),
+        after_ref: .Some("v:${next_ver}"),
+        content_rev_ref: .Some(target_rev_id),
+        payload_ref: .None,
+        detail: "restored_from_rev=${target_rev_id} changed=${diffs.len()}",
+    }))
+    tx.outbox_events.push(OutboxEvent {
+        seq: 0,
+        event_type: "entity.restored",
+        collection: head.collection,
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        rev_id: .None,
+        occurred_at: server_now,
+    })
+
+    let cres = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
+    let new_rev_id = if !cres.rev_ids.is_empty() { cres.rev_ids[0] } else { 0 }
+    ReadCache.invalidate_entity(entity_id)
+
+    let resp_body = std.json.encode(RestoreResponseDto {
+        entity_id,
+        scope_key,
+        restored_from_rev_id: target_rev_id,
+        new_rev_id,
+        version: next_ver,
+        changed_fields_count: diffs.len(),
+    })
+    let etag = gw_etag_for_version(next_ver)
+    gw_store_http_idempotency(move idem_opt, 200, .Some(etag.clone()), resp_body) catch {
+        err => return kernel_error_response(err),
+    }
+    gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
+}
+
+/// `GET /v1/entities/{id}/used-by?limit=...` — O(log N + K) reverse-reference lookup (`Ref`, `RefList`, `RichText` `ref_link`).
+priv fn handle_get_used_by(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    if !caller.can_preview() {
+        if record_http_security_denial(req, caller, server_now, "entity.used_by", entity_id, "Viewer denied reverse-ref lookup") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "reading reverse references requires Editor or higher role" })
+    }
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    let q = parse_query_map(req.query())
+    let limit: u64 = match (q.lookup("limit")) {
+        .Some(ls) => {
+            let n = std.num.parse_u64(ls) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid limit '${ls}'" }),
+            }
+            if n == 0 || n > MAX_LIST_LIMIT { MAX_LIST_LIMIT } else { n }
+        },
+        .None => 100,
+    }
+    let refs = Storage.list_reverse_refs(entity_id, limit) catch { err => return kernel_error_response(err) }
+    let count = refs.len()
+    http.Response.json(200, UsedByResponseDto {
+        entity_id,
+        count,
+        referenced_by: move refs,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `GET /v1/approvals/inbox?limit=...&all=true|false` — live "Waiting for my signature" approval queue.
+priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    if caller.is_viewer_only() {
+        if record_http_security_denial(req, caller, server_now, "approvals.inbox", "inbox", "Viewer denied approvals inbox") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "approvals inbox requires an authenticated workflow/approver role" })
+    }
+    let q = parse_query_map(req.query())
+    let show_all = match (q.lookup("all")) {
+        .Some(v) => v == "true" || v == "1",
+        .None => false,
+    }
+    let limit: u64 = match (q.lookup("limit")) {
+        .Some(ls) => {
+            let n = std.num.parse_u64(ls) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid limit '${ls}'" }),
+            }
+            if n == 0 || n > MAX_LIST_LIMIT { MAX_LIST_LIMIT } else { n }
+        },
+        .None => 100,
+    }
+
+    let pending_refs = Storage.list_pending_approvals(limit) catch { err => return kernel_error_response(err) }
+    let caller_canon = PrincipalRef.canonical_id(caller.actor)
+    let items: Vec<InboxItemDto> = []
+
+    for i in 0..pending_refs.len() {
+        let pref = pending_refs[i]
+        let head_opt = Storage.get_head(pref.entity_id, pref.scope_key) catch { err => return kernel_error_response(err) }
+        let .Some(head) = head_opt else { continue }
+        let (rules, validators) = resolve_col_rules_and_validators(cfg, head.collection)
+
+        if pref.kind == "release" {
+            let rels = Storage.list_releases(pref.entity_id, pref.scope_key) catch { err => return kernel_error_response(err) }
+            let .Some(r) = find_release_by_id(rels.view_of(), pref.item_id) else { continue }
+            if r.status != ReleaseStatus.Pending { continue }
+            let prev = build_release_preview_dto(head, r, rules.view_of(), validators.view_of())
+            let holds_role = for ri in 0..prev.missing_roles.len() {
+                if caller.can_satisfy_rule_role(prev.missing_roles[ri]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let self_blocked = cfg.governance.require_distinct_approver
+                && !r.author_sub.is_empty()
+                && (r.author_sub == caller.actor.subject || r.author_sub == caller_canon)
+            let can_approve = holds_role && !self_blocked && !prev.has_conflict
+            if show_all || holds_role {
+                items.push(InboxItemDto {
+                    kind: "release",
+                    entity_id: pref.entity_id.clone(),
+                    scope_key: pref.scope_key.clone(),
+                    item_id: r.release_id.clone(),
+                    campaign_id: r.campaign_id.clone(),
+                    author: r.author_sub.clone(),
+                    effective_at: r.effective_at,
+                    to_ts: .None,
+                    token: prev.token,
+                    missing_roles: prev.missing_roles,
+                    can_approve,
+                    has_conflict: prev.has_conflict,
+                    changes: prev.changes,
+                })
+            }
+        } else if pref.kind == "overlay" {
+            let ovs = Storage.list_overlays(pref.entity_id, pref.scope_key) catch { err => return kernel_error_response(err) }
+            let .Some(ov) = find_overlay_by_id(ovs.view_of(), pref.item_id) else { continue }
+            if ov.approved { continue }
+            let (missing, _, _, _, token) = compute_overlay_missing(head, ov, rules.view_of(), validators.view_of())
+            let mroles: Vec<str> = []
+            for mi in 0..missing.len() {
+                if missing.get_view(mi) is .Some(mr) {
+                    if !mroles.contains(mr.role) {
+                        mroles.push(mr.role.clone())
+                    }
+                }
+            }
+            let holds_role = for ri in 0..mroles.len() {
+                if caller.can_satisfy_rule_role(mroles[ri]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let self_blocked = cfg.governance.require_distinct_approver
+                && !ov.author_sub.is_empty()
+                && (ov.author_sub == caller.actor.subject || ov.author_sub == caller_canon)
+            let can_approve = holds_role && !self_blocked
+            if show_all || holds_role {
+                let target_fields = apply_patch_map(head.fields, ov.patch)
+                let diffs = compute_delta(head.fields, target_fields)
+                items.push(InboxItemDto {
+                    kind: "overlay",
+                    entity_id: pref.entity_id.clone(),
+                    scope_key: pref.scope_key.clone(),
+                    item_id: ov.overlay_id.clone(),
+                    campaign_id: .None,
+                    author: ov.author_sub.clone(),
+                    effective_at: ov.from_ts,
+                    to_ts: .Some(ov.to_ts),
+                    token,
+                    missing_roles: move mroles,
+                    can_approve,
+                    has_conflict: false,
+                    changes: r3_field_diffs_to_changes(diffs.view_of()),
+                })
+            }
+        }
+    }
+
+    let count = items.len()
+    http.Response.json(200, ApprovalsInboxResponseDto {
+        actor: caller.actor.subject.clone(),
+        roles: caller.roles.clone(),
+        count,
+        items: move items,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `POST /v1/campaigns` — creates a multi-entity Campaign (`Atomic` or `Partial`).
+priv fn handle_post_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "campaign.create", "campaign", "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let (body, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/campaigns")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let jv = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
+    }
+    let campaign_id = match (rel_parse_str_field(jv, "campaign_id")) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    validate_ident("campaign_id", campaign_id) catch { err => return kernel_error_response(err) }
+    let name: str = match (rel_jget(jv, "name")) {
+        .Some(nv) => nv.as_str() ?? campaign_id.clone(),
+        .None => campaign_id.clone(),
+    }
+    let effective_at = match (rel_parse_u64_field(jv, "effective_at")) {
+        .Ok(n) => n,
+        .Err(r) => return r,
+    }
+    if effective_at <= server_now {
+        return kernel_error_response(KernelError.InvalidSchedule {
+            reason: "campaign '${campaign_id}' effective_at (${effective_at}) must be strictly in the future (> ${server_now})",
+        })
+    }
+    let policy_str: str = match (rel_jget(jv, "policy")) {
+        .Some(pv) => pv.as_str() ?? "atomic",
+        .None => "atomic",
+    }
+    let policy = campaign_policy_from_str(policy_str) catch { err => return kernel_error_response(err) }
+
+    let existing = Storage.get_campaign(campaign_id) catch { err => return kernel_error_response(err) }
+    if existing.is_some() {
+        return kernel_error_response(KernelError.ChainRejected {
+            reason: "campaign '${campaign_id}' already exists",
+        })
+    }
+
+    let rec = CampaignRecord {
+        campaign_id: campaign_id.clone(),
+        name,
+        effective_at,
+        policy,
+        status: CampaignStatus.Open,
+        members: [],
+        author_sub: audit_ctx.actor.subject.clone(),
+        created_at: server_now,
+        updated_at: server_now,
+    }
+    let detail = CampaignDetailDto {
+        campaign_id: rec.campaign_id.clone(),
+        name: rec.name.clone(),
+        effective_at: rec.effective_at,
+        policy: campaign_policy_to_str(rec.policy),
+        status: campaign_status_to_str(rec.status),
+        author: rec.author_sub.clone(),
+        created_at: rec.created_at,
+        updated_at: rec.updated_at,
+        ready_to_promote: false,
+        members: [],
+    }
+    let resp_body = std.json.encode(detail)
+
+    let tx = StorageCommit.empty()
+    gw_attach_idempotency_tx(mut tx, move idem_opt, 201, .None, resp_body)
+    tx.campaign_puts.push(move rec)
+    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+        action: "campaign.create",
+        outcome: "ok",
+        target_id: "campaign:${campaign_id}",
+        scope_key: "global",
+        before_ref: .None,
+        after_ref: .Some("open"),
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: "policy=${campaign_policy_to_str(policy)} effective_at=${effective_at}",
+    }))
+    let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
+    gw_json_resp_with_etag(201, .None, move resp_body)
+}
+
+/// `GET /v1/campaigns?limit=...`
+priv fn handle_list_campaigns(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    if !caller.can_preview() {
+        if record_http_security_denial(req, caller, server_now, "campaigns.list", "campaigns", "Viewer denied campaigns list") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "listing campaigns requires Editor or higher role" })
+    }
+    let q = parse_query_map(req.query())
+    let limit: u64 = match (q.lookup("limit")) {
+        .Some(ls) => {
+            let n = std.num.parse_u64(ls) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid limit '${ls}'" }),
+            }
+            if n == 0 || n > MAX_LIST_LIMIT { MAX_LIST_LIMIT } else { n }
+        },
+        .None => 100,
+    }
+    let camps = Storage.list_campaigns(limit) catch { err => return kernel_error_response(err) }
+    let count = camps.len()
+    http.Response.json(200, CampaignListResponseDto {
+        count,
+        campaigns: move camps,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `GET /v1/campaigns/{cid}` — returns campaign details + live per-member approval/conflict status.
+priv fn handle_get_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    let cid = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing campaign id" }),
+    }
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    if !caller.can_preview() {
+        if record_http_security_denial(req, caller, server_now, "campaign.get", "campaign:${cid}", "Viewer denied campaign get") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "viewing campaigns requires Editor or higher role" })
+    }
+    let camp_opt = Storage.get_campaign(cid) catch { err => return kernel_error_response(err) }
+    let .Some(camp) = camp_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "campaign '${cid}'" })
+    }
+
+    let member_dtos: Vec<CampaignMemberStatusDto> = []
+    for i in 0..camp.members.len() {
+        let m = camp.members[i]
+        let head_opt = Storage.get_head(m.entity_id, m.scope_key) catch { err => return kernel_error_response(err) }
+        let rels = Storage.list_releases(m.entity_id, m.scope_key) catch { err => return kernel_error_response(err) }
+        let st_str = "missing"
+        let eff_at: u64 = camp.effective_at
+        let armed = false
+        let has_conf = false
+        let mroles: Vec<str> = []
+        if find_release_by_id(rels.view_of(), m.release_id) is .Some(r) {
+            st_str = rel_status_label(r.status)
+            eff_at = r.effective_at
+            armed = r.status == ReleaseStatus.Armed
+            has_conf = !r.conflicts.is_empty()
+            if (r.status == ReleaseStatus.Pending || r.status == ReleaseStatus.Armed) && head_opt is .Some(h) {
+                let (rules, validators) = resolve_col_rules_and_validators(cfg, h.collection)
+                let (missing, _, _, _) = compute_release_missing(h.collection, h.entity_id, h.fields, r, rules.view_of(), validators.view_of())
+                for mi in 0..missing.len() {
+                    if missing.get_view(mi) is .Some(mr) {
+                        if !mroles.contains(mr.role) {
+                            mroles.push(mr.role.clone())
+                        }
+                    }
+                }
+            }
+        }
+        member_dtos.push(CampaignMemberStatusDto {
+            entity_id: m.entity_id.clone(),
+            scope_key: m.scope_key.clone(),
+            release_id: m.release_id.clone(),
+            status: st_str,
+            effective_at: eff_at,
+            armed,
+            has_conflict: has_conf,
+            missing_roles: move mroles,
+        })
+    }
+
+    let ready = is_campaign_ready_for_entry(cid, server_now) catch { err => return kernel_error_response(err) }
+    http.Response.json(200, CampaignDetailDto {
+        campaign_id: camp.campaign_id,
+        name: camp.name,
+        effective_at: camp.effective_at,
+        policy: campaign_policy_to_str(camp.policy),
+        status: campaign_status_to_str(camp.status),
+        author: camp.author_sub,
+        created_at: camp.created_at,
+        updated_at: camp.updated_at,
+        ready_to_promote: ready,
+        members: move member_dtos,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `POST /v1/campaigns/{cid}/releases` — schedules a member release directly into campaign `{cid}`.
+priv fn handle_post_campaign_release(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let cid = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing campaign id" }),
+    }
+    let .Some(reg) = cfg.schema else {
+        return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "POST /v1/campaigns/{cid}/releases requires ApiConfig.schema" })
+    }
+    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "campaign.release_add", "campaign:${cid}", "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let (body, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/campaigns/${cid}/releases")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let jv = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
+    }
+    let entity_id = match (rel_parse_str_field(jv, "entity_id")) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let scope_key: str = match (rel_jget(jv, "scope_key")) {
+        .Some(sv) => sv.as_str() ?? "global",
+        .None => "global",
+    }
+    let release_id = match (rel_parse_str_field(jv, "release_id")) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let .Some(patch_jv) = rel_jget(jv, "patch") else {
+        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required 'patch' object" })
+    }
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+    validate_ident("release_id", release_id) catch { err => return kernel_error_response(err) }
+
+    let camp_opt = Storage.get_campaign(cid) catch { err => return kernel_error_response(err) }
+    let .Some(camp) = camp_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "campaign '${cid}'" })
+    }
+    if camp.status == CampaignStatus.Revoked || camp.status == CampaignStatus.Promoted {
+        return kernel_error_response(KernelError.InvalidSchedule {
+            reason: "campaign '${cid}' is ${campaign_status_to_str(camp.status)} and cannot accept new releases",
+        })
+    }
+
+    let effective_at: u64 = match (rel_jget(jv, "effective_at")) {
+        .Some(_) => match (rel_parse_u64_field(jv, "effective_at")) {
+            .Ok(n) => n,
+            .Err(r) => return r,
+        },
+        .None => camp.effective_at,
+    }
+    if effective_at <= server_now {
+        return kernel_error_response(KernelError.InvalidSchedule {
+            reason: "release '${release_id}' effective_at (${effective_at}) must be strictly in the future (> ${server_now})",
+        })
+    }
+
+    let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
+    if col.mode != CollectionMode.Versioned {
+        return kernel_error_response(KernelError.ModeMismatch {
+            collection: col.name,
+            expected: CollectionMode.label(col.mode),
+            actual: "Versioned",
+        })
+    }
+    let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let .Some(head) = head_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in scope '${scope_key}'" })
+    }
+    let releases = Storage.list_releases(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let overlays = Storage.list_overlays(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    if find_release_by_id(releases.view_of(), release_id).is_some() {
+        return kernel_error_response(KernelError.ChainRejected {
+            reason: "release '${release_id}' already exists on '${entity_id}@${scope_key}'",
+        })
+    }
+
+    let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
+    let delta = dehydrate_patch_json(col, patch_jv, head.fields) catch { err => return kernel_error_response(err) }
+    let next_mat = apply_patch_map(head.fields, delta)
+    let touched: Set<str> = Set.new()
+    let dks = delta.keys_view()
+    for di in 0..dks.len() { let _ = touched.insert(dks[di].clone()) }
+    if gw_validate_document(reg, col, next_mat, .Some(move touched), validators.view_of(), ValidationMode.Strict, scope_key) is .Err(resp) {
+        return resp
+    }
+
+    let rec = ReleaseRecord {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        release_id: release_id.clone(),
+        effective_at,
+        based_on_rev_id: head.live_rev_id,
+        candidate_patch: move delta,
+        armed_patch: .None,
+        armed_at: 0,
+        conflicts: [],
+        approvals: [],
+        epoch: 1,
+        status: ReleaseStatus.Pending,
+        author_sub: audit_ctx.actor.subject.clone(),
+        entered_base_rev_id: .None,
+        entered_rev_id: .None,
+        campaign_id: .Some(cid.clone()),
+    }
+    let (missing, _, _, _) = compute_release_missing(col.name, entity_id, head.fields, rec, rules.view_of(), validators.view_of())
+    if missing.is_empty() {
+        rec.armed_patch = .Some(rec.candidate_patch.clone())
+        rec.armed_at = server_now
+        rec.status = ReleaseStatus.Armed
+    }
+
+    let all_rels = replace_release_in_list(releases.view_of(), rec)
+    let next_t = compute_next_transition(server_now, all_rels.view_of(), overlays.view_of())
+    let updated_head = EntityHead {
+        entity_id: head.entity_id.clone(),
+        scope_key: head.scope_key.clone(),
+        collection: head.collection.clone(),
+        mode: head.mode,
+        version: head.version + 1,
+        state: head.state,
+        withdrawal: head.withdrawal.clone(),
+        live_rev_id: head.live_rev_id,
+        last_checkpoint_rev_id: head.last_checkpoint_rev_id,
+        delta_depth: head.delta_depth,
+        fields: head.fields.clone(),
+        next_transition_at: next_t,
+        updated_at: server_now,
+        source_release_id: head.source_release_id.clone(),
+    }
+
+    let new_members = camp.members.clone()
+    let member_ref = CampaignMember {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        release_id: release_id.clone(),
+    }
+    if !new_members.contains(member_ref) {
+        new_members.push(move member_ref)
+    }
+    let updated_camp = CampaignRecord {
+        campaign_id: camp.campaign_id.clone(),
+        name: camp.name.clone(),
+        effective_at: camp.effective_at,
+        policy: camp.policy,
+        status: camp.status,
+        members: move new_members,
+        author_sub: camp.author_sub.clone(),
+        created_at: camp.created_at,
+        updated_at: server_now,
+    }
+
+    let preview_dto = build_release_preview_dto(updated_head, rec, rules.view_of(), validators.view_of())
+    let resp_body = std.json.encode(preview_dto)
+    let etag = gw_etag_for_version(updated_head.version)
+
+    let tx = StorageCommit.empty()
+    gw_attach_idempotency_tx(mut tx, move idem_opt, 201, .Some(etag.clone()), resp_body)
+    tx.head_cas.push(HeadCasCheck {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        expected_version: .Some(head.version),
+    })
+    tx.head_puts.push(HeadPut {
+        head: move updated_head,
+        live_rev_index: .None,
+        checkpoint_rev_index: .None,
+    })
+    tx.release_puts.push(rec.clone())
+    tx.campaign_puts.push(move updated_camp)
+    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+        action: "campaign.release_add",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        before_ref: .Some("v:${head.version}"),
+        after_ref: .Some("campaign:${cid}/release:${release_id}"),
+        content_rev_ref: head.live_rev_id,
+        payload_ref: .None,
+        detail: "status=${rel_status_label(rec.status)}",
+    }))
+    let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
+    ReadCache.invalidate_entity(entity_id)
+    gw_json_resp_with_etag(201, .Some(move etag), move resp_body)
+}
+
+/// `POST /v1/campaigns/{cid}/promote` — promotes due members according to `Atomic` vs `Partial` policy.
+priv fn handle_post_campaign_promote(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let cid = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing campaign id" }),
+    }
+    let (_, _) = match (gw_authorize_write(req, cfg, server_now, "campaign.promote", "campaign:${cid}", "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let (_, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/campaigns/${cid}/promote")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let camp_opt = Storage.get_campaign(cid) catch { err => return kernel_error_response(err) }
+    let .Some(camp) = camp_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "campaign '${cid}'" })
+    }
+
+    let (new_status, promoted, held) = promote_due_campaign(cid, cfg.schema, server_now) catch {
+        err => return kernel_error_response(err),
+    }
+    for i in 0..camp.members.len() {
+        ReadCache.invalidate_entity(camp.members[i].entity_id)
+    }
+
+    let resp_body = std.json.encode(CampaignPromoteResponseDto {
+        campaign_id: cid,
+        policy: campaign_policy_to_str(camp.policy),
+        status: campaign_status_to_str(new_status),
+        promoted: move promoted,
+        held: move held,
+    })
+    gw_store_http_idempotency(move idem_opt, 200, .None, resp_body) catch {
+        err => return kernel_error_response(err),
+    }
+    gw_json_resp_with_etag(200, .None, move resp_body)
+}
+
+/// `POST /v1/campaigns/{cid}/revoke` — revokes a campaign and all its non-entered member releases atomically.
+priv fn handle_post_campaign_revoke(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let cid = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing campaign id" }),
+    }
+    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "campaign.revoke", "campaign:${cid}", "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let (_, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/campaigns/${cid}/revoke")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let camp_opt = Storage.get_campaign(cid) catch { err => return kernel_error_response(err) }
+    let .Some(camp) = camp_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "campaign '${cid}'" })
+    }
+
+    let tx = StorageCommit.empty()
+    let revoked_count: u64 = 0
+    for i in 0..camp.members.len() {
+        let m = camp.members[i]
+        let rels = Storage.list_releases(m.entity_id, m.scope_key) catch { err => return kernel_error_response(err) }
+        if find_release_by_id(rels.view_of(), m.release_id) is .Some(r) {
+            if r.status == ReleaseStatus.Pending || r.status == ReleaseStatus.Armed {
+                tx.release_puts.push(ReleaseRecord {
+                    entity_id: r.entity_id.clone(),
+                    scope_key: r.scope_key.clone(),
+                    release_id: r.release_id.clone(),
+                    effective_at: r.effective_at,
+                    based_on_rev_id: r.based_on_rev_id,
+                    candidate_patch: r.candidate_patch.clone(),
+                    armed_patch: .None,
+                    armed_at: 0,
+                    conflicts: [],
+                    approvals: r.approvals.clone(),
+                    epoch: r.epoch,
+                    status: ReleaseStatus.Revoked,
+                    author_sub: r.author_sub.clone(),
+                    entered_base_rev_id: r.entered_base_rev_id,
+                    entered_rev_id: r.entered_rev_id,
+                    campaign_id: r.campaign_id.clone(),
+                })
+                revoked_count += 1
+            }
+        }
+    }
+    tx.campaign_puts.push(CampaignRecord {
+        campaign_id: camp.campaign_id.clone(),
+        name: camp.name.clone(),
+        effective_at: camp.effective_at,
+        policy: camp.policy,
+        status: CampaignStatus.Revoked,
+        members: camp.members.clone(),
+        author_sub: camp.author_sub.clone(),
+        created_at: camp.created_at,
+        updated_at: server_now,
+    })
+    let resp_body = std.json.encode(CampaignRevokeResponseDto {
+        campaign_id: cid.clone(),
+        status: "revoked",
+        revoked_releases: revoked_count,
+    })
+    gw_attach_idempotency_tx(mut tx, move idem_opt, 200, .None, resp_body)
+    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+        action: "campaign.revoke",
+        outcome: "ok",
+        target_id: "campaign:${cid}",
+        scope_key: "global",
+        before_ref: .Some(campaign_status_to_str(camp.status)),
+        after_ref: .Some("revoked"),
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: "revoked_releases=${revoked_count}",
+    }))
+    let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
+    for i in 0..camp.members.len() {
+        ReadCache.invalidate_entity(camp.members[i].entity_id)
+    }
+    gw_json_resp_with_etag(200, .None, move resp_body)
+}
