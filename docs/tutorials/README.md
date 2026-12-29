@@ -42,7 +42,7 @@ flowchart LR
 
 ## Zanim zaczniesz
 
-- Wymagania: [Blood `0.0.25`](https://blood-lang.org) oraz Clang 16+.
+- Wymagania: [Blood `0.0.26`](https://blood-lang.org) oraz Clang 16+.
 - Szybki test lokalnego serwera z przykładowym zestawem danych:
   ```bash
   blood run -- serve 8080 ./cms_data --seed-demo

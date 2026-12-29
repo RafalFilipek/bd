@@ -98,7 +98,7 @@ Przed wrzuceniem `bd` na produkcję przejdź przez poniższą checklistę:
 1. **Tryb kompilacji i uruchomienia:**
    - Zawsze buduj binarkę w trybie `--release` (`-O3`).
    - Uruchamiaj na trwałym `Storage.Kv` (katalog na szybkim SSD/NVMe z włączonym `fsync`), nigdy `Storage.Memory`.
-2. **Sieć i bramka (uwaga na status pre-alpha Blood `0.0.25`):**
+2. **Sieć i bramka (uwaga na status pre-alpha Blood `0.0.26`):**
    - `bd` nasłuchuje **wyłącznie na prywatnym interfejsie (`127.0.0.1` / sieć wewnętrzna)**.
    - Terminacja TLS, weryfikacja tokenów OIDC/JWT oraz rate-limiting stoją na dojrzałej bramce (Caddy / Envoy / NGINX / ALB) — nie polegaj na nieaudytowanym `pkg/tls` Blooda.
    - Uruchamiaj warstwę HTTP w trybie **`IdentityMode.Strict`** (`401` bez nagłówków z bramki) i upewnij się, że bramka strippuje wszystkie nagłówki `X-Actor-*`, `X-On-Behalf-*`, `X-Role` przychodzące od klienta.

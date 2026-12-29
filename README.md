@@ -1,6 +1,6 @@
 # bd — Headless Data Management Kernel in Blood
 
-High-performance, headless data management engine written in [Blood](https://blood-lang.org) (`v0.0.25`), unifying:
+High-performance, headless data management engine written in [Blood](https://blood-lang.org) (`v0.0.26`), unifying:
 - **Payload CMS-style Schema-as-Code & Typegen** — global `SchemaRegistry` across CMS, CRM, PIM, Consents (`Enum`, `StringList`, `GroupSchema`, `KeyedMapSchema`, discriminated `BlockGroupSchema`/`BlockSchema`, 3 generic `CollectionMode`s) + `GET /v1/schema?format=json|ts|zod` generating strict TypeScript (`bd-types.ts`), Zod runtime validators (`bd-schemas.ts`), and OpenAPI-ready JSON introspection
 - **SAP Hybris-style multi-dimensional overlays** & atomic WAL batch ingest
 - **`ReleaseChain` temporal release engine** (forward propagation `K2-1`/`K2-2`, sparse time overlays `K2-3`, surgical post-entry rollback & `Withdrawn` `K2-4`/`K2-5`/`K3-3`, data-driven approval rules + `PreviewToken`, idempotent `CommandRunner`, and zero-parse JSON byte-skeleton stitching)
@@ -59,7 +59,7 @@ Every concept has both a **human-readable walkthrough guide (`docs/examples/01..
 
 ## Quick Start & Quality Gates
 
-Requires [Blood `0.0.25`](https://blood-lang.org) and Clang 16+:
+Requires [Blood `0.0.26`](https://blood-lang.org) and Clang 16+:
 
 ```bash
 # Mandatory quality gates (0 errors, 0 lint findings, 63/63 tests)
