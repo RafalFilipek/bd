@@ -119,13 +119,20 @@ Silnik **nie zna pojęć domenowych** (takich jak „zgoda RODO”, „produkt�
 | **`MutableFast`** | Bezpośredni zapis `O(1)` | Zero narzutu grafu rewizji, nadal walidowane przez schemat | Szybko zmieniające się dane: stany magazynowe, ceny live, liczniki CRM |
 | **`AppendOnly`** | Monotoniczny, niemutowalny ledger (`seq`) | Pełna historia zdarzeń + opcjonalne `content_rev_ref` (wskazujące dokładny `rev_id` tekstu!) + szybki odczyt ostatniego stanu | Zarządzanie zgodami (RODO), audyt zmian, strumień zdarzeń CRM |
 
-### Opcje walidacji w `SchemaRegistry`
-- `strict_fields: true` — odrzuca literówki (np. `row:pro.pirce`) przed zapisem błędem `SchemaViolation` (HTTP `422`), sprawdzając długości znaków UTF-8.
-- Wzorce wildcard dla dużych komponentów: `row:*.price`, `row:*.product`, `row:*.cta`.
-- Typowane referencje `FieldType.Ref { target_collection }` — sprawdzają prefiks kolekcji docelowej i opcjonalnie (przez `CommitCheckOptions.verify_refs_exist`) istnienie celu w bazie.
-- Izolacja trybów — próba zapisu `MutableFast` na kolekcji `AppendOnly` zwraca `KernelError.ModeMismatch`.
+### Kompozytowy Schema-as-Code (Single Source of Truth dla CMS, PIM, CRM, Zgód)
+Każdy zapis przechodzi przez silnie typowany [`SchemaRegistry`](../schema.blood) zanim trafi do `Storage` (HTTP **`422 SchemaViolation`** przy dowolnym naruszeniu):
+- **Typy prymitywne i ograniczone:** `Text { min_len, max_len }` (znaki UTF-8), `Int { min, max }`, `Money { allow_negative }` (`decimal.Decimal`), `Bool`, typowane `Ref { target_collection }` (weryfikacja prefiksu + opcjonalnie istnienia celu w `Storage`), zamknięty **`Enum { values }`** oraz **`StringList { delimiter, min_items, max_items }`** (bez pustych elementów).
+- **Struktury kompozytowe (zachowujące rzadkie nakładki, `merge3` i wildcard `ApprovalRule`!):**
+  - **`GroupSchema`** — typowane zagnieżdżone obiekty (`seo.title`, `seo.noindex`, `contact.email`) z własnym `required` i `strict_fields`.
+  - **`KeyedMapSchema`** — typowane mapy/tabele kluczowane (`tier:retail.price`, `row:pro.price`) z per-wierszową walidacją wymaganych pól i `strict_fields`.
+  - **`BlockGroupSchema` + `BlockSchema`** — **dyskryminowane unie bloków w stylu PayloadCMS** (`comp:hero.type = "banner"`, `comp:offer_pro.type = "offer"`, kolejność w `order_field`, np. `components_order`): wymuszają poprawny `block_type`, wymagane pola danego wariantu, odrzucają obce pola między wariantami (`comp:hero.price` na banerze → `422`) oraz sprawdzają integralność `order_field` (zero wiszących lub zduplikowanych ID).
+- **Izolacja trybów i automatyczny Batch:** próba zapisu `MutableFast` na kolekcji `AppendOnly` zwraca `KernelError.ModeMismatch`, a `BatchDictionary.register_schema_fields(col)` wyprowadza typowane kolumny wsadowe bezpośrednio z `CollectionSchema`.
+- **Introspekcja JSON + Codegen TypeScript i Zod (`GET /v1/schema`, [`typegen.blood`](../typegen.blood)):**
+  - `GET /v1/schema` (lub `?format=json`) — bezstratny `SchemaIntrospectionDto` (gotowy pod generator **OpenAPI 3.1**),
+  - `GET /v1/schema?format=ts` — gotowy plik **`bd-types.ts`** (`MoneyString`, `EntityRef<"product">`, interfejsy grup/map, dyskryminowane unie `*Block`, `BdCollections`),
+  - `GET /v1/schema?format=zod` — gotowe walidatory runtime **`bd-schemas.ts`** (`z.discriminatedUnion("type", [...])`, `z.enum([...])`, `z.record(...)`, `.strict()`, `z.infer`, `BdSchemas`) pod formularze frontendowe i BFF.
 
-> Zobacz przykład: `blood run -- example 05` ([`example_05_schema_and_three_modes`](../examples.blood)).
+> Zobacz przykład: `blood run -- example 05` ([`example_05_schema_and_three_modes`](../examples.blood)) oraz testy wielodomenowe w [`typegen_tests.blood`](../typegen_tests.blood).
 
 ---
 
@@ -134,9 +141,9 @@ Silnik **nie zna pojęć domenowych** (takich jak „zgoda RODO”, „produkt�
 Cała logika biznesowa deklaruje wyłącznie `needs { Storage }` ([`storage.blood`](../storage.blood)):
 - **`Storage.Memory`** — czysty RAM (`caps: []`) z indeksami `O(1)`, zero I/O, testy w milisekundach.
 - **`Storage.Kv(dir)`** — wbudowany, crash-safe silnik **LSM + WAL + Blob** (`pkg/kv`), jedna atomowa transakcja `commit_batch` (CAS + rewizje + refy/usunięcia + inwalidacja snapshotów + trwały `IdempotencyRecord` w jednym `WriteBatch`), surowe ramkowanie snapshotów (bez podwójnego parsowania JSON) i persystencja `ReleaseChain` (`put_chain_json`/`get_chain_json`).
-- **Gotowość pod korpo:** wąski kontrakt `service Storage` (26 operacji) mapuje się bezpośrednio na **PostgreSQL** (`pkg/pg` z transakcją SQL + `UPDATE ... WHERE rev = $1`) oraz **MongoDB** (Replica Set + transakcje wielodokumentowe / `findOneAndUpdate`).
+- **Gotowość pod korpo:** wąski kontrakt `service Storage` (30 operacji) mapuje się bezpośrednio na **PostgreSQL** (`pkg/pg` z transakcją SQL + `UPDATE ... WHERE rev = $1`) oraz **MongoDB** (Replica Set + transakcje wielodokumentowe / `findOneAndUpdate`).
 
-### Cztery warstwy weryfikacji jakości w repo (`42/42` testy)
+### Cztery warstwy weryfikacji jakości w repo (`50/50` testów)
 1. **Kompilator + Linter (`blood check`, `blood lint`)** — typy linearne (`Mutex<kv.KvDb>`), kontrola `view`, jawne `caps` i wyczerpujące dopasowanie błędów (`0 lint findings`).
 2. **Formalny model checking + Conformance (`verify_model_tests.blood` + `chain_verify_tests.blood`)** — `pkg/verify` wyczerpująco sprawdza każdą osiągalną krawędź specyfikacji przeciwko **prawdziwemu `engine.blood`** (natywny LCA `merge3` w `publish_live_cas` — bez protez w harnessie!) oraz **prawdziwemu `chain.blood`** (port `ReleaseChain.tla`, `verify.spec.conform`) + 6 mutation gates.
 3. **Property-Based Testing (`quality_tests.blood`, `chain_tests.blood`, `batch_tests.blood`)** — 500 prób `std.Tape`: prawa algebraiczne `merge3`, 150 losowych łańcuchów `ReleaseChain` (`K2-1`..`K3-1`) oraz 150 losowych permutacji skryptów wsadowych (z `* if` i `ClearPrefix`).

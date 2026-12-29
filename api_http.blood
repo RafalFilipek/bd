@@ -10,6 +10,7 @@ priv const ROUTE_GET_CHAIN_ARMED: u32 = 7
 priv const ROUTE_GET_AUDIT: u32 = 8
 priv const ROUTE_GET_AUDIT_PAYLOAD: u32 = 9
 priv const ROUTE_POST_LEDGER: u32 = 10
+priv const ROUTE_GET_SCHEMA: u32 = 11
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -479,6 +480,7 @@ pub struct ApiConfig {
     pub server_now: u64,
     pub identity_mode: IdentityMode,
     pub batch_registry: BatchRegistry,
+    pub schema: Option<SchemaRegistry>,
 }
 
 /// Local development / deterministic test config (`DEFAULT_SERVER_NOW = 1500`, `IdentityMode.Dev`, empty registry).
@@ -487,6 +489,7 @@ pub fn ApiConfig.dev() -> ApiConfig {
         server_now: DEFAULT_SERVER_NOW,
         identity_mode: IdentityMode.Dev,
         batch_registry: BatchRegistry.new(),
+        schema: .None,
     }
 }
 
@@ -496,6 +499,7 @@ pub fn ApiConfig.strict(server_now: u64) -> ApiConfig {
         server_now,
         identity_mode: IdentityMode.Strict,
         batch_registry: BatchRegistry.new(),
+        schema: .None,
     }
 }
 
@@ -914,33 +918,39 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig) -> http.Response n
             payload.insert(pe.field.clone(), move v)
         }
     }
-    let payload_hash = canonical_map_hash(payload)
     let actor_canon = PrincipalRef.canonical_id(audit_ctx.actor)
     let obo_canon: Option<str> = match (audit_ctx.on_behalf_of) {
         .Some(o) => .Some(PrincipalRef.canonical_id(o)),
         .None => .None,
     }
-    let entry = LedgerEntry {
-        seq: 0,
-        entity_id: entity_id.clone(),
-        actor: actor_canon.clone(),
-        at: audit_ctx.at,
-        content_rev_ref: dto.content_rev_ref,
-        payload,
-    }
-    let ev = build_audit_event(audit_ctx, AuditEventMeta {
-        action: "ledger.append",
-        outcome: "ok",
-        target_id: entity_id.clone(),
-        scope_key: "global",
-        before_ref: .None,
-        after_ref: .None,
-        content_rev_ref: dto.content_rev_ref,
-        payload_ref: .None,
-        detail: "payload_hash=${payload_hash}",
-    })
-    let seq = Storage.append_ledger_audited(move entry, move ev) catch {
-        err => return kernel_error_response(err),
+    let seq = if cfg.schema is .Some(reg) {
+        schema_append_ledger_audited(reg, entity_id, dto.content_rev_ref, move payload, audit_ctx) catch {
+            err => return kernel_error_response(err),
+        }
+    } else {
+        let payload_hash = canonical_map_hash(payload)
+        let entry = LedgerEntry {
+            seq: 0,
+            entity_id: entity_id.clone(),
+            actor: actor_canon.clone(),
+            at: audit_ctx.at,
+            content_rev_ref: dto.content_rev_ref,
+            payload,
+        }
+        let ev = build_audit_event(audit_ctx, AuditEventMeta {
+            action: "ledger.append",
+            outcome: "ok",
+            target_id: entity_id.clone(),
+            scope_key: "global",
+            before_ref: .None,
+            after_ref: .None,
+            content_rev_ref: dto.content_rev_ref,
+            payload_ref: .None,
+            detail: "payload_hash=${payload_hash}",
+        })
+        Storage.append_ledger_audited(move entry, move ev) catch {
+            err => return kernel_error_response(err),
+        }
     }
     http.Response.json(201, LedgerAppendResponseDto {
         entity_id,
@@ -1048,6 +1058,35 @@ priv fn handle_get_audit_payload(req: http.Request, cfg: ApiConfig) -> http.Resp
     }
 }
 
+/// Schema Introspection & Codegen endpoint (`GET /v1/schema?format=json|ts|zod`).
+/// Exposes the registered `SchemaRegistry` as lossless JSON DTO, TypeScript (`bd-types.ts`),
+/// or Zod runtime validators (`bd-schemas.ts`).
+priv fn handle_get_schema(req: http.Request, cfg: ApiConfig) -> http.Response {
+    let .Some(reg) = cfg.schema else {
+        return http.Response.json(404, ApiErrorDto {
+            error: "no_schema",
+            message: "no SchemaRegistry configured in ApiConfig.schema",
+        })
+    }
+    let q = parse_query_map(req.query())
+    let fmt = std.text.lower(q.lookup("format") ?? "json")
+    if fmt == "json" {
+        http.Response.text(200, schema_to_json(reg))
+            .with_content_type("application/json; charset=utf-8")
+    } else if fmt == "ts" || fmt == "typescript" {
+        http.Response.text(200, generate_typescript(reg))
+            .with_content_type("text/typescript; charset=utf-8")
+    } else if fmt == "zod" {
+        http.Response.text(200, generate_zod(reg))
+            .with_content_type("text/typescript; charset=utf-8")
+    } else {
+        http.Response.json(400, ApiErrorDto {
+            error: "bad_query",
+            message: "unsupported schema format '${fmt}'; use 'json', 'ts', or 'zod'",
+        })
+    }
+}
+
 priv fn dispatch_bd_request(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
     match (req.route_id()) {
         ROUTE_HEALTH => http.Response.json(200, HealthDto { status: "ok" }),
@@ -1060,6 +1099,7 @@ priv fn dispatch_bd_request(req: http.Request, cfg: ApiConfig) -> http.Response 
         ROUTE_GET_AUDIT => handle_get_audit(req, cfg),
         ROUTE_GET_AUDIT_PAYLOAD => handle_get_audit_payload(req, cfg),
         ROUTE_POST_LEDGER => handle_post_ledger(req, cfg),
+        ROUTE_GET_SCHEMA => handle_get_schema(req, cfg),
         _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
     }
 }
@@ -1075,6 +1115,7 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Get, "/v1/audit", ROUTE_GET_AUDIT)?
     b.add(http.Method.Get, "/v1/audit/payload/{id}", ROUTE_GET_AUDIT_PAYLOAD)?
     b.add(http.Method.Post, "/v1/ledger/{id}", ROUTE_POST_LEDGER)?
+    b.add(http.Method.Get, "/v1/schema", ROUTE_GET_SCHEMA)?
 }
 
 /// Domain-agnostic `http.App` layer for `bd` (CMS, PIM, logistics, CRM, consents, etc.).

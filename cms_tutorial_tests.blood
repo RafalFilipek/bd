@@ -40,20 +40,8 @@ priv fn cms_tut_price_approval_rules() -> Vec<ApprovalRule> {
     ]
 }
 
-priv fn cms_tut_pages_profile() -> BatchProfile {
-    let d = BatchDictionary.new("page:")
-    d.id_column_label = "ID strony"
-    d.list_label = "Strony"
-    d.add_column("Tytuł", "title", BatchColumnKind.Text)
-    d.add_column("Ścieżka", "path", BatchColumnKind.Text)
-    d.add_column("Opis", "description", BatchColumnKind.Text)
-    d.add_column("Kolejność komponentów", "components_order", BatchColumnKind.Text)
-    // Register more specific `comp:*.price` BEFORE generic `comp:*` so price fields parse as `Val.Money`!
-    d.add_column("Cena komponentu", "comp:*.price", BatchColumnKind.Money)
-    d.add_column("Pole komponentu", "comp:*", BatchColumnKind.Text)
-
-    let reg = SchemaRegistry.new()
-    reg.register(CollectionSchema {
+priv fn cms_tut_pages_schema() -> CollectionSchema {
+    CollectionSchema {
         name: "page",
         id_prefix: "page:",
         mode: CollectionMode.Versioned,
@@ -64,10 +52,53 @@ priv fn cms_tut_pages_profile() -> BatchProfile {
             FieldSpec { pattern: "path", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
             FieldSpec { pattern: "description", field_type: FieldType.Text { min_len: 0, max_len: 500 }, required: false, allow_tombstone: true },
             FieldSpec { pattern: "components_order", field_type: FieldType.Text { min_len: 0, max_len: 500 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "comp:*.price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "comp:*", field_type: FieldType.Text { min_len: 0, max_len: 2000 }, required: false, allow_tombstone: true },
         ],
-    })
+        groups: [],
+        keyed_maps: [],
+        block_groups: [
+            BlockGroupSchema {
+                name: "layout",
+                key_prefix: "comp:",
+                order_field: "components_order",
+                allowed_blocks: [
+                    BlockSchema {
+                        block_type: "banner",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 160 }, required: true, allow_tombstone: false },
+                            FieldSpec { pattern: "cta", field_type: FieldType.Text { min_len: 0, max_len: 80 }, required: false, allow_tombstone: true },
+                        ],
+                    },
+                    BlockSchema {
+                        block_type: "carousel",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "items", field_type: FieldType.StringList { delimiter: "|", min_items: 1, max_items: 20 }, required: true, allow_tombstone: false },
+                        ],
+                    },
+                    BlockSchema {
+                        block_type: "offer",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false },
+                            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn cms_tut_pages_profile() -> BatchProfile {
+    let page_col = cms_tut_pages_schema()
+    let d = BatchDictionary.new("page:")
+    d.id_column_label = "ID strony"
+    d.list_label = "Strony"
+    d.register_schema_fields(page_col)
+
+    let reg = SchemaRegistry.new()
+    reg.register(move page_col)
 
     BatchProfile {
         name: "pages",
@@ -80,28 +111,20 @@ priv fn cms_tut_pages_profile() -> BatchProfile {
 }
 
 priv fn cms_tut_settings_profile() -> BatchProfile {
+    let site_col = CollectionSchema.new("site_settings", "site:", CollectionMode.Versioned)
+    site_col.fields = [
+        FieldSpec { pattern: "site_name", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: false, allow_tombstone: false },
+        FieldSpec { pattern: "seo_title_suffix", field_type: FieldType.Text { min_len: 0, max_len: 120 }, required: false, allow_tombstone: true },
+        FieldSpec { pattern: "default_og_image", field_type: FieldType.Text { min_len: 0, max_len: 300 }, required: false, allow_tombstone: true },
+        FieldSpec { pattern: "robots_txt", field_type: FieldType.Text { min_len: 0, max_len: 4000 }, required: false, allow_tombstone: true },
+    ]
     let d = BatchDictionary.new("site:")
     d.id_column_label = "ID"
     d.list_label = "Ustawienia"
-    d.add_column("Nazwa serwisu", "site_name", BatchColumnKind.Text)
-    d.add_column("Sufiks SEO", "seo_title_suffix", BatchColumnKind.Text)
-    d.add_column("Domyślny OG Image", "default_og_image", BatchColumnKind.Text)
-    d.add_column("Robots.txt", "robots_txt", BatchColumnKind.Text)
+    d.register_schema_fields(site_col)
 
     let reg = SchemaRegistry.new()
-    reg.register(CollectionSchema {
-        name: "site_settings",
-        id_prefix: "site:",
-        mode: CollectionMode.Versioned,
-        strict_fields: true,
-        audit: AuditPolicy.Default,
-        fields: [
-            FieldSpec { pattern: "site_name", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: false, allow_tombstone: false },
-            FieldSpec { pattern: "seo_title_suffix", field_type: FieldType.Text { min_len: 0, max_len: 120 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "default_og_image", field_type: FieldType.Text { min_len: 0, max_len: 300 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "robots_txt", field_type: FieldType.Text { min_len: 0, max_len: 4000 }, required: false, allow_tombstone: true },
-        ],
-    })
+    reg.register(move site_col)
 
     BatchProfile {
         name: "settings",
@@ -187,6 +210,39 @@ test "Tutorial 05 CMS end-to-end: Editor/Admin, components, price-only approval,
         reserve_unique_route("/oferty/swiatlowod", "page:fiber", "PL", "adm-1", 1500)?
         assert (try reserve_unique_route("/oferty/swiatlowod", "page:other", "PL", "ed-1", 1501))
             is .Err(KernelError.CasConflict { .. })
+
+        // 2b. Strict `BlockGroupSchema` validation rejects typos, unknown block types, cross-block fields, and incomplete offers (`422`)!
+        let r_bad_type = http.call(
+            http.Method.Post,
+            "/v1/batch/plan?format=script&scope=PL&collection=pages",
+            editor_hdrs,
+            "Zmiana: Nieznany blok\nfiber\n  comp:x1.type: kosmita\n",
+        )
+        assert r_bad_type.status == 422
+
+        let r_bad_typo = http.call(
+            http.Method.Post,
+            "/v1/batch/plan?format=script&scope=PL&collection=pages",
+            editor_hdrs,
+            "Zmiana: Literowka w banerze\nfiber\n  comp:hero.titele: Ups\n",
+        )
+        assert r_bad_typo.status == 422
+
+        let r_bad_foreign = http.call(
+            http.Method.Post,
+            "/v1/batch/plan?format=script&scope=PL&collection=pages",
+            editor_hdrs,
+            "Zmiana: Cena w banerze\nfiber\n  comp:hero.price: 10,00\n",
+        )
+        assert r_bad_foreign.status == 422
+
+        let r_bad_offer = http.call(
+            http.Method.Post,
+            "/v1/batch/plan?format=script&scope=PL&collection=pages",
+            editor_hdrs,
+            "Zmiana: Oferta bez ceny\n+broken\n  title: Strona\n  path: /broken\n  components_order: o1\n  comp:o1.type: offer\n  comp:o1.name: Brak ceny\n",
+        )
+        assert r_bad_offer.status == 422
 
         // 3. Editor freely edits title, description, banner, and carousel (NO price change) -> 200 OK immediately without Admin!
         let non_price_edit = "Zmiana: Edycja banera i karuzeli\nfiber\n  title: Internet Swiatlowodowy 2027\n  comp:hero.title: Swiatlowod 1 Gb/s — Nowa Edycja\n  comp:slides.items: Bez limitu|Wi-Fi 7|Montaz 0 zl\n"

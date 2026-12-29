@@ -62,6 +62,9 @@ pub fn my_shipping_zones_profile() -> BatchProfile {
         mode: CollectionMode.Versioned,
         strict_fields: false,
         audit: AuditPolicy.Default,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
         fields: [
             FieldSpec { pattern: "label", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: false, allow_tombstone: true },
             FieldSpec { pattern: "max_kg", field_type: FieldType.Int { min: 1, max: 50000 }, required: false, allow_tombstone: true },

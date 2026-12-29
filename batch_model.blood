@@ -408,6 +408,65 @@ pub fn BatchDictionary.add_column(mut d: BatchDictionary, label: str, field: str
     d.aliases.insert(std.text.lower(label.trim()), field.clone())
 }
 
+priv fn field_type_to_batch_kind(ft: FieldType) -> BatchColumnKind {
+    match (ft) {
+        FieldType.Text { .. } | FieldType.Enum { .. } | FieldType.StringList { .. } => BatchColumnKind.Text,
+        FieldType.Int { .. } => BatchColumnKind.Int,
+        FieldType.Money { .. } => BatchColumnKind.Money,
+        FieldType.Bool => BatchColumnKind.Bool,
+        FieldType.Ref { .. } => BatchColumnKind.Ref,
+    }
+}
+
+/// Automatically derives typed columns in `BatchDictionary` from a `CollectionSchema`
+/// (`fields`, `groups`, `keyed_maps`, and `block_groups`) so schema types stay a Single Source of Truth!
+pub fn BatchDictionary.register_schema_fields(mut d: BatchDictionary, col: CollectionSchema) {
+    for i in 0..col.fields.len() {
+        if col.fields.get_view(i) is .Some(fs) {
+            d.add_column(fs.pattern, fs.pattern, field_type_to_batch_kind(fs.field_type))
+        }
+    }
+    for gi in 0..col.groups.len() {
+        if col.groups.get_view(gi) is .Some(g) {
+            for fi in 0..g.fields.len() {
+                if g.fields.get_view(fi) is .Some(fs) {
+                    let full = "${g.name}.${fs.pattern}"
+                    d.add_column(full, full, field_type_to_batch_kind(fs.field_type))
+                }
+            }
+        }
+    }
+    for ki in 0..col.keyed_maps.len() {
+        if col.keyed_maps.get_view(ki) is .Some(km) {
+            for fi in 0..km.fields.len() {
+                if km.fields.get_view(fi) is .Some(fs) {
+                    let full = "${km.key_prefix}*.${fs.pattern}"
+                    d.add_column(full, full, field_type_to_batch_kind(fs.field_type))
+                }
+            }
+        }
+    }
+    for bi in 0..col.block_groups.len() {
+        if col.block_groups.get_view(bi) is .Some(bg) {
+            if !bg.order_field.is_empty() {
+                d.add_column(bg.order_field, bg.order_field, BatchColumnKind.Text)
+            }
+            let type_pat = "${bg.key_prefix}*.type"
+            d.add_column(type_pat, type_pat, BatchColumnKind.Text)
+            for ai in 0..bg.allowed_blocks.len() {
+                if bg.allowed_blocks.get_view(ai) is .Some(bs) {
+                    for fi in 0..bs.fields.len() {
+                        if bs.fields.get_view(fi) is .Some(fs) {
+                            let full = "${bg.key_prefix}*.${fs.pattern}"
+                            d.add_column(full, full, field_type_to_batch_kind(fs.field_type))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn BatchDictionary.add_range_series(mut d: BatchDictionary, move spec: RangeSeriesSpec) {
     d.range_series.push(move spec)
 }

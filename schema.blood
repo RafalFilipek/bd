@@ -18,7 +18,8 @@ pub fn CollectionMode.label(m: CollectionMode) -> str {
     }
 }
 
-/// Typed field constraints validated before any write reaches `Storage`.
+/// Typed field constraints validated before any write reaches `Storage`
+/// and exported 1:1 to JSON Schema Introspection, TypeScript (`bd-types.ts`), and Zod (`bd-schemas.ts`).
 @derive(Eq)
 pub enum FieldType {
     Text { min_len: u64, max_len: u64 },
@@ -26,16 +27,55 @@ pub enum FieldType {
     Money { allow_negative: bool },
     Bool,
     Ref { target_collection: str },
+    /// Closed set of allowed string literals (emitted as TS `"a" | "b"` & Zod `z.enum([...])`).
+    Enum { values: Vec<str> },
+    /// Delimited list of non-empty string items stored as `Val.Text` (emitted as TS `string[]` & Zod `z.array(...)`).
+    StringList { delimiter: str, min_items: u64, max_items: u64 },
 }
 
 /// Declarative field specification.
-/// Supports both exact keys (`"headline"`) and single-wildcard component row patterns
-/// (`"row:*.price"`, `"row:*.product"`) for large keyed components like Offer Tables.
+/// Supports exact keys (`"headline"`) and single-wildcard patterns (`"row:*.price"`).
 pub struct FieldSpec {
     pub pattern: str,
     pub field_type: FieldType,
     pub required: bool,
     pub allow_tombstone: bool,
+}
+
+/// Strongly-typed nested object group stored under `<name>.<sub_field>`
+/// (e.g. `seo.title`, `seo.description`, `address.city`, `address.zip`).
+pub struct GroupSchema {
+    pub name: str,
+    pub required: bool,
+    pub strict_fields: bool,
+    pub fields: Vec<FieldSpec>,
+}
+
+/// Strongly-typed keyed table/map stored under `<key_prefix><entry_id>.<sub_field>`
+/// (e.g. Offer Table `row:pro.product`, `row:pro.price`; Shipping Rates `rate:0-50.cost`; CRM `contact:c1.email`).
+pub struct KeyedMapSchema {
+    pub name: str,
+    pub key_prefix: str,
+    pub strict_fields: bool,
+    pub fields: Vec<FieldSpec>,
+}
+
+/// One variant of a discriminated block union (PayloadCMS-style `blocks`),
+/// stored under `<key_prefix><block_id>.type = "<block_type>"` + `<key_prefix><block_id>.<field>`.
+pub struct BlockSchema {
+    pub block_type: str,
+    pub strict_fields: bool,
+    pub fields: Vec<FieldSpec>,
+}
+
+/// Strongly-typed discriminated union of ordered blocks (e.g. CMS `layout` under `comp:`, CRM `timeline` under `act:`).
+/// Enforces valid `block_type`, per-block `required` fields, and per-block `strict_fields`,
+/// while preserving sparse scope overlays, conflict-free `merge3`, and wildcard `ApprovalRule`s!
+pub struct BlockGroupSchema {
+    pub name: str,
+    pub key_prefix: str,
+    pub order_field: str,
+    pub allowed_blocks: Vec<BlockSchema>,
 }
 
 /// Declarative per-collection audit policy configured directly inside `CollectionSchema`.
@@ -50,14 +90,33 @@ pub enum AuditPolicy {
     OnlyFields(Vec<str>),
 }
 
-/// Declarative collection definition in Schema-as-Code.
+/// Declarative collection definition in Schema-as-Code (Single Source of Truth for validation,
+/// `GET /v1/schema`, TypeScript codegen, Zod codegen, and `BatchDictionary` typing).
 pub struct CollectionSchema {
     pub name: str,
     pub id_prefix: str,
     pub mode: CollectionMode,
     pub fields: Vec<FieldSpec>,
+    pub groups: Vec<GroupSchema>,
+    pub keyed_maps: Vec<KeyedMapSchema>,
+    pub block_groups: Vec<BlockGroupSchema>,
     pub strict_fields: bool,
     pub audit: AuditPolicy,
+}
+
+/// Convenience constructor for a strict `CollectionSchema` with empty structural sections.
+pub fn CollectionSchema.new(name: str, id_prefix: str, mode: CollectionMode) -> CollectionSchema {
+    CollectionSchema {
+        name: name.clone(),
+        id_prefix: id_prefix.clone(),
+        mode,
+        fields: [],
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+    }
 }
 
 /// Registry holding all declared collections.
@@ -112,12 +171,33 @@ priv fn pattern_matches(pattern: str, field: str) -> bool {
     field.starts_with(prefix) && field.ends_with(suffix)
 }
 
-priv fn find_field_spec(col: CollectionSchema, field: str) -> Option<FieldSpec> {
-    for i in 0..col.fields.len() {
-        if col.fields.get_view(i) is .Some(fs) {
-            if pattern_matches(fs.pattern, field) {
-                return .Some(fs.to_owned())
-            }
+priv fn find_field_spec_in(fields: [FieldSpec], field: str) -> Option<FieldSpec> {
+    for i in 0..fields.len() {
+        if pattern_matches(fields[i].pattern, field) {
+            return .Some(fields[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn split_prefixed_entry(field: str, prefix: str) -> Option<(str, str)> {
+    if !field.starts_with(prefix) || field.len() <= prefix.len() {
+        return .None
+    }
+    let rest = field[prefix.len()..field.len()]
+    let dot = rest.find(".") catch { NotFound { .. } => return .None }
+    if dot == 0 || dot + 1 >= rest.len() {
+        return .None
+    }
+    let eid = rest[0..dot].clone()
+    let sub = rest[(dot + 1)..rest.len()].clone()
+    .Some((move eid, move sub))
+}
+
+priv fn find_block_schema(allowed_blocks: [BlockSchema], btype: str) -> Option<BlockSchema> {
+    for i in 0..allowed_blocks.len() {
+        if allowed_blocks[i].block_type == btype {
+            return .Some(allowed_blocks[i].clone())
         }
     }
     .None
@@ -240,7 +320,113 @@ priv fn validate_val(
                 reason: "expected Ref value targeting '${target_collection}'",
             },
         },
+        FieldType.Enum { values } => match (val) {
+            Val.Text(s) => {
+                let allowed = for vi in 0..values.len() {
+                    if values[vi] == s {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !allowed {
+                    let joined = std.text.join(values, ", ")
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "enum value '${s}' not in [${joined}]",
+                    }
+                }
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "expected Enum (Text) value",
+            },
+        },
+        FieldType.StringList { delimiter, min_items, max_items } => match (val) {
+            Val.Text(s) => {
+                let trimmed = s.trim()
+                let count: u64 = 0
+                if !trimmed.is_empty() {
+                    let delim = if delimiter.is_empty() { "," } else { delimiter }
+                    let parts = trimmed.split(delim)
+                    for pi in 0..parts.len() {
+                        if parts[pi].trim().is_empty() {
+                            fail KernelError.SchemaViolation {
+                                collection: col_name.clone(),
+                                field: field.clone(),
+                                reason: "empty item inside StringList",
+                            }
+                        }
+                        count += 1
+                    }
+                }
+                if count < min_items || count > max_items {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "StringList item count ${count} outside [${min_items}, ${max_items}]",
+                    }
+                }
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "expected StringList (Text) value",
+            },
+        },
     }
+}
+
+priv fn validate_order_field_val(
+    col_name: str,
+    order_field: str,
+    val: Val,
+    check_required: bool,
+) -> Vec<str> fails { KernelError } {
+    if val == Val.Tombstone {
+        if check_required {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: order_field.clone(),
+                reason: "order field cannot be Tombstone on base write",
+            }
+        }
+        return []
+    }
+    let Val.Text(raw) = val else {
+        fail KernelError.SchemaViolation {
+            collection: col_name.clone(),
+            field: order_field.clone(),
+            reason: "order field must be comma-separated Text",
+        }
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if !raw.trim().is_empty() {
+        let parts = raw.split(",")
+        for i in 0..parts.len() {
+            let id = parts[i].trim()
+            if id.is_empty() {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: order_field.clone(),
+                    reason: "empty block id in order field",
+                }
+            }
+            if seen.contains(id) {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: order_field.clone(),
+                    reason: "duplicate block id '${id}' in order field",
+                }
+            }
+            let _ = seen.insert(id.clone())
+            out.push(move id)
+        }
+    }
+    out
 }
 
 priv fn validate_fields(
@@ -251,26 +437,290 @@ priv fn validate_fields(
     verify_refs_exist: bool,
     ref_scope: str,
 ) needs { Storage } fails { KernelError } {
+    // Track present IDs/groups for structural validation.
+    let present_groups: Set<str> = Set.new()
+    // Map "<km_name>" -> Set of present entry IDs.
+    let km_entries: Map<str, Vec<str>> = Map.new()
+    // Map "<bg_name>" -> Map<block_id, Vec<sub_field>>.
+    let bg_entries: Map<str, Map<str, Vec<str>>> = Map.new()
+    let bg_orders: Map<str, Vec<str>> = Map.new()
+
     let ks = patch.keys_view()
     for i in 0..ks.len() {
         let field = ks[i]
-        if patch.lookup(field) is .Some(val) {
-            match (find_field_spec(col, field)) {
-                .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
-                .None => {
-                    if col.strict_fields {
+        let .Some(val) = patch.lookup(field) else { continue }
+
+        // 1. BlockGroup order_field or `<key_prefix><block_id>.<sub_field>`?
+        let handled_bg = for bi in 0..col.block_groups.len() {
+            if col.block_groups.get_view(bi) is .Some(bg) {
+                if !bg.order_field.is_empty() && field == bg.order_field {
+                    let ids = validate_order_field_val(col.name, field, val, check_required)?
+                    bg_orders.insert(bg.name.clone(), move ids)
+                    break true
+                }
+                if field.starts_with(bg.key_prefix) {
+                    let .Some((bid, sub)) = split_prefixed_entry(field, bg.key_prefix) else {
                         fail KernelError.SchemaViolation {
                             collection: col.name.clone(),
                             field: field.clone(),
-                            reason: "unknown field rejected by strict schema",
+                            reason: "malformed block field key under '${bg.key_prefix}' (expected '${bg.key_prefix}<id>.<field>')",
+                        }
+                    }
+                    let bmap = bg_entries.lookup(bg.name) ?? Map.new()
+                    let subs = bmap.lookup(bid) ?? []
+                    subs.push(move sub)
+                    bmap.insert(move bid, move subs)
+                    bg_entries.insert(bg.name.clone(), move bmap)
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if handled_bg { continue }
+
+        // 2. KeyedMap `<key_prefix><entry_id>.<sub_field>`?
+        let handled_km = for ki in 0..col.keyed_maps.len() {
+            if col.keyed_maps.get_view(ki) is .Some(km) {
+                if field.starts_with(km.key_prefix) {
+                    let .Some((eid, sub)) = split_prefixed_entry(field, km.key_prefix) else {
+                        fail KernelError.SchemaViolation {
+                            collection: col.name.clone(),
+                            field: field.clone(),
+                            reason: "malformed keyed map key under '${km.key_prefix}' (expected '${km.key_prefix}<id>.<field>')",
+                        }
+                    }
+                    match (find_field_spec_in(km.fields.view_of(), sub)) {
+                        .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
+                        .None => {
+                            if km.strict_fields {
+                                fail KernelError.SchemaViolation {
+                                    collection: col.name.clone(),
+                                    field: field.clone(),
+                                    reason: "unknown field '${sub}' in keyed map '${km.name}'",
+                                }
+                            }
+                        },
+                    }
+                    let eids = km_entries.lookup(km.name) ?? []
+                    if !eids.contains(eid) {
+                        eids.push(move eid)
+                    }
+                    km_entries.insert(km.name.clone(), move eids)
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if handled_km { continue }
+
+        // 3. Group `<group.name>.<sub_field>`?
+        let handled_grp = for gi in 0..col.groups.len() {
+            if col.groups.get_view(gi) is .Some(grp) {
+                let gpref = "${grp.name}."
+                if field.starts_with(gpref) && field.len() > gpref.len() {
+                    let sub = field[gpref.len()..field.len()].clone()
+                    match (find_field_spec_in(grp.fields.view_of(), sub)) {
+                        .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
+                        .None => {
+                            if grp.strict_fields {
+                                fail KernelError.SchemaViolation {
+                                    collection: col.name.clone(),
+                                    field: field.clone(),
+                                    reason: "unknown field '${sub}' in group '${grp.name}'",
+                                }
+                            }
+                        },
+                    }
+                    let _ = present_groups.insert(grp.name.clone())
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if handled_grp { continue }
+
+        // 4. Flat collection fields.
+        match (find_field_spec_in(col.fields.view_of(), field)) {
+            .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
+            .None => {
+                if col.strict_fields {
+                    fail KernelError.SchemaViolation {
+                        collection: col.name.clone(),
+                        field: field.clone(),
+                        reason: "unknown field rejected by strict schema",
+                    }
+                }
+            },
+        }
+    }
+
+    // 5. Validate all discriminated blocks inside every `BlockGroupSchema`!
+    for bi in 0..col.block_groups.len() {
+        let .Some(bg) = col.block_groups.get_view(bi) else { continue }
+        let bmap = bg_entries.lookup(bg.name) ?? Map.new()
+        let bids = bmap.keys_view()
+        for j in 0..bids.len() {
+            let bid = bids[j]
+            let type_key = "${bg.key_prefix}${bid}.type"
+            let subs = bmap.lookup(bid) ?? []
+            match (patch.lookup(type_key)) {
+                .Some(Val.Text(btype)) => {
+                    let .Some(bschema) = find_block_schema(bg.allowed_blocks.view_of(), btype) else {
+                        fail KernelError.SchemaViolation {
+                            collection: col.name.clone(),
+                            field: type_key,
+                            reason: "unknown block type '${btype}' in block group '${bg.name}'",
+                        }
+                    }
+                    for si in 0..subs.len() {
+                        let sub = subs[si]
+                        if sub == "type" { continue }
+                        let full_k = "${bg.key_prefix}${bid}.${sub}"
+                        let .Some(sv) = patch.lookup(full_k) else { continue }
+                        match (find_field_spec_in(bschema.fields.view_of(), sub)) {
+                            .Some(spec) => validate_val(reg, col.name, full_k, spec, sv, verify_refs_exist, ref_scope)?,
+                            .None => {
+                                if bschema.strict_fields {
+                                    fail KernelError.SchemaViolation {
+                                        collection: col.name.clone(),
+                                        field: full_k,
+                                        reason: "unknown field '${sub}' for block type '${btype}'",
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    if check_required {
+                        for fi in 0..bschema.fields.len() {
+                            if bschema.fields.get_view(fi) is .Some(fs) {
+                                if fs.required && !fs.pattern.contains("*") {
+                                    let req_k = "${bg.key_prefix}${bid}.${fs.pattern}"
+                                    match (patch.lookup(req_k)) {
+                                        .None | .Some(Val.Tombstone) => fail KernelError.SchemaViolation {
+                                            collection: col.name.clone(),
+                                            field: req_k,
+                                            reason: "required field '${fs.pattern}' missing on block '${bid}' (type '${btype}')",
+                                        },
+                                        .Some(_) => (),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .Some(Val.Tombstone) => {
+                    if check_required {
+                        fail KernelError.SchemaViolation {
+                            collection: col.name.clone(),
+                            field: type_key,
+                            reason: "block discriminator cannot be Tombstone on base write",
+                        }
+                    }
+                },
+                .Some(_) => fail KernelError.SchemaViolation {
+                    collection: col.name.clone(),
+                    field: type_key,
+                    reason: "block discriminator '${type_key}' must be Text",
+                },
+                .None => {
+                    if check_required {
+                        fail KernelError.SchemaViolation {
+                            collection: col.name.clone(),
+                            field: type_key,
+                            reason: "missing block discriminator '${type_key}' in block group '${bg.name}'",
+                        }
+                    }
+                    // Partial delta patch (e.g. scope translation overriding only `comp:hero.title`):
+                    // ensure every touched subfield is valid in at least one allowed block schema.
+                    for si in 0..subs.len() {
+                        let sub = subs[si]
+                        let full_k = "${bg.key_prefix}${bid}.${sub}"
+                        let .Some(sv) = patch.lookup(full_k) else { continue }
+                        let matched_spec: Option<FieldSpec> = .None
+                        for ai in 0..bg.allowed_blocks.len() {
+                            if bg.allowed_blocks.get_view(ai) is .Some(bs) {
+                                if find_field_spec_in(bs.fields.view_of(), sub) is .Some(sp) {
+                                    matched_spec = .Some(move sp)
+                                    break
+                                }
+                            }
+                        }
+                        match (matched_spec) {
+                            .Some(spec) => validate_val(reg, col.name, full_k, spec, sv, verify_refs_exist, ref_scope)?,
+                            .None => fail KernelError.SchemaViolation {
+                                collection: col.name.clone(),
+                                field: full_k,
+                                reason: "unknown block field '${sub}' in block group '${bg.name}'",
+                            },
                         }
                     }
                 },
             }
         }
+        // Verify `order_field` references existing blocks on full/base writes.
+        if check_required && !bg.order_field.is_empty() {
+            if bg_orders.lookup(bg.name) is .Some(ord_ids) {
+                for oi in 0..ord_ids.len() {
+                    let oid = ord_ids[oi]
+                    if !bmap.contains(oid) {
+                        fail KernelError.SchemaViolation {
+                            collection: col.name.clone(),
+                            field: bg.order_field.clone(),
+                            reason: "order references unknown block '${oid}' under '${bg.key_prefix}'",
+                        }
+                    }
+                }
+            }
+        }
     }
 
+    // 6. Required fields check for KeyedMaps, Groups, and flat fields.
     if check_required {
+        for ki in 0..col.keyed_maps.len() {
+            let .Some(km) = col.keyed_maps.get_view(ki) else { continue }
+            let eids = km_entries.lookup(km.name) ?? []
+            for ei in 0..eids.len() {
+                let eid = eids[ei]
+                for fi in 0..km.fields.len() {
+                    if km.fields.get_view(fi) is .Some(fs) {
+                        if fs.required && !fs.pattern.contains("*") {
+                            let req_k = "${km.key_prefix}${eid}.${fs.pattern}"
+                            match (patch.lookup(req_k)) {
+                                .None | .Some(Val.Tombstone) => fail KernelError.SchemaViolation {
+                                    collection: col.name.clone(),
+                                    field: req_k,
+                                    reason: "required field '${fs.pattern}' missing on keyed map entry '${eid}'",
+                                },
+                                .Some(_) => (),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for gi in 0..col.groups.len() {
+            let .Some(grp) = col.groups.get_view(gi) else { continue }
+            if grp.required || present_groups.contains(grp.name) {
+                for fi in 0..grp.fields.len() {
+                    if grp.fields.get_view(fi) is .Some(fs) {
+                        if fs.required && !fs.pattern.contains("*") {
+                            let req_k = "${grp.name}.${fs.pattern}"
+                            match (patch.lookup(req_k)) {
+                                .None | .Some(Val.Tombstone) => fail KernelError.SchemaViolation {
+                                    collection: col.name.clone(),
+                                    field: req_k,
+                                    reason: "required field '${req_k}' missing in group '${grp.name}'",
+                                },
+                                .Some(_) => (),
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for i in 0..col.fields.len() {
             if col.fields.get_view(i) is .Some(fs) {
                 let is_wildcard = fs.pattern.contains("*")

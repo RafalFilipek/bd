@@ -78,25 +78,13 @@ Jak to działa pod spodem w `rules.blood`:
 
 ---
 
-## Krok 3: Konfiguracja profili CMS i serwera `BdApi(ApiConfig)`
+## Krok 3: Konfiguracja silnie typowanego schematu (`BlockGroupSchema`), `BatchProfile` i `BdApi(ApiConfig)`
 
-Rejestrujesz dwie kolekcje (`pages` i `settings`) w `BatchRegistry` i podpinasz je do [`BdApi`](../../api_http.blood#L1081) w trybie `ApiConfig.strict(...)`:
+Zamiast luźnych pól tekstowych `comp:*`, definiujesz w [`SchemaRegistry`](../../schema.blood) **dyskryminowaną unię bloków (`BlockGroupSchema`)** — dokładnie jak `blocks` w PayloadCMS, ale zapisaną pod kluczami `comp:<id>.*` (dzięki czemu nadal działają rzadkie warstwy i18n, bezkonfliktowy `merge3` i wildcard `ApprovalRule` `comp:*.price`!). Dodatkowo `d.register_schema_fields(page_col)` automatycznie wyprowadza kolumny Batch z tego samego schematu:
 
 ```blood
-pub fn cms_pages_profile() -> BatchProfile {
-    let d = BatchDictionary.new("page:")
-    d.id_column_label = "ID strony"
-    d.list_label = "Strony"
-    d.add_column("Tytuł", "title", BatchColumnKind.Text)
-    d.add_column("Ścieżka", "path", BatchColumnKind.Text)
-    d.add_column("Opis", "description", BatchColumnKind.Text)
-    d.add_column("Kolejność komponentów", "components_order", BatchColumnKind.Text)
-    // WAŻNE: bardziej szczegółowy wildcard `comp:*.price` (Money) przed ogólnym `comp:*` (Text)!
-    d.add_column("Cena komponentu", "comp:*.price", BatchColumnKind.Money)
-    d.add_column("Pole komponentu", "comp:*", BatchColumnKind.Text)
-
-    let reg = SchemaRegistry.new()
-    reg.register(CollectionSchema {
+pub fn cms_pages_schema() -> CollectionSchema {
+    CollectionSchema {
         name: "page",
         id_prefix: "page:",
         mode: CollectionMode.Versioned,
@@ -107,10 +95,54 @@ pub fn cms_pages_profile() -> BatchProfile {
             FieldSpec { pattern: "path", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
             FieldSpec { pattern: "description", field_type: FieldType.Text { min_len: 0, max_len: 500 }, required: false, allow_tombstone: true },
             FieldSpec { pattern: "components_order", field_type: FieldType.Text { min_len: 0, max_len: 500 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "comp:*.price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "comp:*", field_type: FieldType.Text { min_len: 0, max_len: 2000 }, required: false, allow_tombstone: true },
         ],
-    })
+        groups: [],
+        keyed_maps: [],
+        block_groups: [
+            BlockGroupSchema {
+                name: "layout",
+                key_prefix: "comp:",
+                order_field: "components_order",
+                allowed_blocks: [
+                    BlockSchema {
+                        block_type: "banner",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 160 }, required: true, allow_tombstone: false },
+                            FieldSpec { pattern: "cta", field_type: FieldType.Text { min_len: 0, max_len: 80 }, required: false, allow_tombstone: true },
+                        ],
+                    },
+                    BlockSchema {
+                        block_type: "carousel",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "items", field_type: FieldType.StringList { delimiter: "|", min_items: 1, max_items: 20 }, required: true, allow_tombstone: false },
+                        ],
+                    },
+                    BlockSchema {
+                        block_type: "offer",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false },
+                            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+pub fn cms_pages_profile() -> BatchProfile {
+    let page_col = cms_pages_schema()
+    let d = BatchDictionary.new("page:")
+    d.id_column_label = "ID strony"
+    d.list_label = "Strony"
+    // Automatycznie rejestruje pola płaskie i pola bloków (w tym `comp:*.price` jako Money!) ze schematu:
+    d.register_schema_fields(page_col)
+
+    let reg = SchemaRegistry.new()
+    reg.register(move page_col)
 
     BatchProfile {
         name: "pages",
@@ -126,7 +158,16 @@ pub fn cms_pages_profile() -> BatchProfile {
 }
 ```
 
-Pełny kod obu profili (`cms_tut_pages_profile`, `cms_tut_settings_profile`) oraz atomowej rezerwacji unikalnej ścieżki (`reserve_unique_route`) znajdziesz w [`cms_tutorial_tests.blood`](../../cms_tutorial_tests.blood).
+**Co gwarantuje silnik przy każdym zapisie (`422 SchemaViolation`):**
+- Nieznany typ bloku (`comp:x1.type: kosmita`) → **`422`**.
+- Literówka w polu bloku (`comp:hero.titele`) → **`422`**.
+- Obce pole w złym typie bloku (np. `comp:hero.price` w `banner`) → **`422`**.
+- Brak wymaganego pola (`offer` bez `price` albo pusta karuzela `items`) → **`422`**.
+- Wiszące lub zduplikowane ID w `components_order` → **`422`**.
+
+Podpinając ten sam `SchemaRegistry` globalnie do `cfg.schema = .Some(reg)` w [`BdApi`](../../api_http.blood), natychmiast dostajesz też endpoint **`GET /v1/schema?format=json|ts|zod`** dla frontendu!
+
+Pełny kod obu profili (`cms_tut_pages_profile`, `cms_tut_settings_profile`), testów negatywnych `422` oraz atomowej rezerwacji unikalnej ścieżki (`reserve_unique_route`) znajdziesz w [`cms_tutorial_tests.blood`](../../cms_tutorial_tests.blood).
 
 ### Jak wymusić unikalny `path` (zero wyścigów)?
 
@@ -214,12 +255,23 @@ Otwórz plik [`examples/cms-ui/index.html`](../../examples/cms-ui/index.html) w 
 
 ---
 
-## Krok 7: Renderowanie stron w aplikacji frontowej (Next.js / Express / SSR)
+## Krok 7: Wygenerowane typy TypeScript + Zod i renderowanie w aplikacji frontowej
 
-Twoja aplikacja frontowa potrzebuje tylko dwóch tras — **`/robots.txt`** oraz **dynamicznej trasy `/:path*`** — i zero logiki CMS-owej:
+Dzięki `cfg.schema = .Some(reg)` w `BdApi`, jednym poleceniem (np. w `npm run gen:types` lub w CI) pobierasz **gotowe typy TypeScript (`PageLayoutBlock`) i walidatory Zod (`PageLayoutBlockSchema`)** prosto ze schematu w Bloodzie:
+
+```bash
+curl -sS "http://127.0.0.1:8080/v1/schema?format=ts"  > src/bd-types.ts
+curl -sS "http://127.0.0.1:8080/v1/schema?format=zod" > src/bd-schemas.ts
+curl -sS "http://127.0.0.1:8080/v1/schema"            > src/bd-schema.json # pod OpenAPI 3.1 / dynamiczny generator formularzy
+```
+
+Twoja aplikacja frontowa potrzebuje tylko dwóch tras — **`/robots.txt`** oraz **dynamicznej trasy `/:path*`** — i zero ręcznie przepisywanych typów:
 
 ```ts
 // frontend/server.ts (np. Express / Next.js Route Handler / Astro SSR)
+import type { PageLayoutBlock } from "./bd-types";
+import { PageLayoutBlockSchema } from "./bd-schemas";
+
 const BD = process.env.BD_INTERNAL_URL || "http://127.0.0.1:8080";
 
 function toRouteEntityId(urlPath: string): string {

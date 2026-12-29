@@ -9,6 +9,9 @@ priv fn build_sample_schema() -> SchemaRegistry {
         id_prefix: "prod:",
         mode: CollectionMode.Versioned,
         strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
         audit: AuditPolicy.Default,
         fields: [
             FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false },
@@ -22,6 +25,9 @@ priv fn build_sample_schema() -> SchemaRegistry {
         id_prefix: "offer:",
         mode: CollectionMode.Versioned,
         strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
         audit: AuditPolicy.Default,
         fields: [
             FieldSpec { pattern: "headline", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
@@ -37,6 +43,9 @@ priv fn build_sample_schema() -> SchemaRegistry {
         id_prefix: "stock:",
         mode: CollectionMode.MutableFast,
         strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
         audit: AuditPolicy.Default,
         fields: [
             FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false },
@@ -50,6 +59,9 @@ priv fn build_sample_schema() -> SchemaRegistry {
         id_prefix: "log:",
         mode: CollectionMode.AppendOnly,
         strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
         audit: AuditPolicy.Default,
         fields: [
             FieldSpec { pattern: "channel", field_type: FieldType.Text { min_len: 1, max_len: 40 }, required: true, allow_tombstone: false },
@@ -63,6 +75,9 @@ priv fn build_sample_schema() -> SchemaRegistry {
         id_prefix: "legal:",
         mode: CollectionMode.Versioned,
         strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
         audit: AuditPolicy.Default,
         fields: [
             FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 5, max_len: 5000 }, required: true, allow_tombstone: false },

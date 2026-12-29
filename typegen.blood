@@ -1,0 +1,605 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Schema Introspection DTO (JSON), TypeScript (`bd-types.ts`), and Zod (`bd-schemas.ts`)
+// Single Source of Truth from `SchemaRegistry` — 100% domain-agnostic (CMS, CRM, PIM, Consents).
+// Designed to also feed OpenAPI 3.1 generation losslessly from the exact same DTO tree.
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct FieldTypeDto {
+    pub kind: str,
+    pub min_len: Option<u64>,
+    pub max_len: Option<u64>,
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub allow_negative: Option<bool>,
+    pub target_collection: Option<str>,
+    pub values: Option<Vec<str>>,
+    pub delimiter: Option<str>,
+    pub min_items: Option<u64>,
+    pub max_items: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct FieldSpecDto {
+    pub pattern: str,
+    pub field_type: FieldTypeDto,
+    pub required: bool,
+    pub allow_tombstone: bool,
+}
+
+@derive(std.Json)
+pub struct GroupSchemaDto {
+    pub name: str,
+    pub required: bool,
+    pub strict_fields: bool,
+    pub fields: Vec<FieldSpecDto>,
+}
+
+@derive(std.Json)
+pub struct KeyedMapSchemaDto {
+    pub name: str,
+    pub key_prefix: str,
+    pub strict_fields: bool,
+    pub fields: Vec<FieldSpecDto>,
+}
+
+@derive(std.Json)
+pub struct BlockSchemaDto {
+    pub block_type: str,
+    pub strict_fields: bool,
+    pub fields: Vec<FieldSpecDto>,
+}
+
+@derive(std.Json)
+pub struct BlockGroupSchemaDto {
+    pub name: str,
+    pub key_prefix: str,
+    pub order_field: str,
+    pub allowed_blocks: Vec<BlockSchemaDto>,
+}
+
+@derive(std.Json)
+pub struct CollectionSchemaDto {
+    pub name: str,
+    pub id_prefix: str,
+    pub mode: str,
+    pub strict_fields: bool,
+    pub audit_policy: str,
+    pub fields: Vec<FieldSpecDto>,
+    pub groups: Vec<GroupSchemaDto>,
+    pub keyed_maps: Vec<KeyedMapSchemaDto>,
+    pub block_groups: Vec<BlockGroupSchemaDto>,
+}
+
+@derive(std.Json)
+pub struct SchemaIntrospectionDto {
+    pub schema_version: str,
+    pub collections: Vec<CollectionSchemaDto>,
+}
+
+priv fn field_type_to_dto(ft: FieldType) -> FieldTypeDto {
+    match (ft) {
+        FieldType.Text { min_len, max_len } => FieldTypeDto {
+            kind: "text",
+            min_len: .Some(min_len),
+            max_len: .Some(max_len),
+            min: .None,
+            max: .None,
+            allow_negative: .None,
+            target_collection: .None,
+            values: .None,
+            delimiter: .None,
+            min_items: .None,
+            max_items: .None,
+        },
+        FieldType.Int { min, max } => FieldTypeDto {
+            kind: "int",
+            min_len: .None,
+            max_len: .None,
+            min: .Some(min),
+            max: .Some(max),
+            allow_negative: .None,
+            target_collection: .None,
+            values: .None,
+            delimiter: .None,
+            min_items: .None,
+            max_items: .None,
+        },
+        FieldType.Money { allow_negative } => FieldTypeDto {
+            kind: "money",
+            min_len: .None,
+            max_len: .None,
+            min: .None,
+            max: .None,
+            allow_negative: .Some(allow_negative),
+            target_collection: .None,
+            values: .None,
+            delimiter: .None,
+            min_items: .None,
+            max_items: .None,
+        },
+        FieldType.Bool => FieldTypeDto {
+            kind: "bool",
+            min_len: .None,
+            max_len: .None,
+            min: .None,
+            max: .None,
+            allow_negative: .None,
+            target_collection: .None,
+            values: .None,
+            delimiter: .None,
+            min_items: .None,
+            max_items: .None,
+        },
+        FieldType.Ref { target_collection } => FieldTypeDto {
+            kind: "ref",
+            min_len: .None,
+            max_len: .None,
+            min: .None,
+            max: .None,
+            allow_negative: .None,
+            target_collection: .Some(target_collection.clone()),
+            values: .None,
+            delimiter: .None,
+            min_items: .None,
+            max_items: .None,
+        },
+        FieldType.Enum { values } => {
+            let vals: Vec<str> = []
+            for i in 0..values.len() { vals.push(values[i].clone()) }
+            FieldTypeDto {
+                kind: "enum",
+                min_len: .None,
+                max_len: .None,
+                min: .None,
+                max: .None,
+                allow_negative: .None,
+                target_collection: .None,
+                values: .Some(move vals),
+                delimiter: .None,
+                min_items: .None,
+                max_items: .None,
+            }
+        },
+        FieldType.StringList { delimiter, min_items, max_items } => FieldTypeDto {
+            kind: "string_list",
+            min_len: .None,
+            max_len: .None,
+            min: .None,
+            max: .None,
+            allow_negative: .None,
+            target_collection: .None,
+            values: .None,
+            delimiter: .Some(delimiter.clone()),
+            min_items: .Some(min_items),
+            max_items: .Some(max_items),
+        },
+    }
+}
+
+priv fn field_specs_to_dto(fields: [FieldSpec]) -> Vec<FieldSpecDto> {
+    let out: Vec<FieldSpecDto> = []
+    for i in 0..fields.len() {
+        out.push(FieldSpecDto {
+            pattern: fields[i].pattern.clone(),
+            field_type: field_type_to_dto(fields[i].field_type),
+            required: fields[i].required,
+            allow_tombstone: fields[i].allow_tombstone,
+        })
+    }
+    out
+}
+
+priv fn audit_policy_label(ap: AuditPolicy) -> str {
+    match (ap) {
+        AuditPolicy.Default => "default",
+        AuditPolicy.AllWrites => "all_writes",
+        AuditPolicy.OnlyFields(ps) => {
+            let joined = std.text.join(ps, ",")
+            "only_fields:${joined}"
+        },
+    }
+}
+
+/// Converts a `SchemaRegistry` into a lossless JSON-serializable introspection DTO
+/// (usable by dynamic Admin UIs, SDK generators, and OpenAPI 3.1 exporters).
+pub fn schema_to_dto(reg: SchemaRegistry) -> SchemaIntrospectionDto {
+    let cols: Vec<CollectionSchemaDto> = []
+    for i in 0..reg.collections.len() {
+        let .Some(c) = reg.collections.get_view(i) else { continue }
+        let gdtos: Vec<GroupSchemaDto> = []
+        for gi in 0..c.groups.len() {
+            if c.groups.get_view(gi) is .Some(g) {
+                gdtos.push(GroupSchemaDto {
+                    name: g.name.clone(),
+                    required: g.required,
+                    strict_fields: g.strict_fields,
+                    fields: field_specs_to_dto(g.fields.view_of()),
+                })
+            }
+        }
+        let kdtos: Vec<KeyedMapSchemaDto> = []
+        for ki in 0..c.keyed_maps.len() {
+            if c.keyed_maps.get_view(ki) is .Some(km) {
+                kdtos.push(KeyedMapSchemaDto {
+                    name: km.name.clone(),
+                    key_prefix: km.key_prefix.clone(),
+                    strict_fields: km.strict_fields,
+                    fields: field_specs_to_dto(km.fields.view_of()),
+                })
+            }
+        }
+        let bgdtos: Vec<BlockGroupSchemaDto> = []
+        for bi in 0..c.block_groups.len() {
+            if c.block_groups.get_view(bi) is .Some(bg) {
+                let bdtos: Vec<BlockSchemaDto> = []
+                for ai in 0..bg.allowed_blocks.len() {
+                    if bg.allowed_blocks.get_view(ai) is .Some(bs) {
+                        bdtos.push(BlockSchemaDto {
+                            block_type: bs.block_type.clone(),
+                            strict_fields: bs.strict_fields,
+                            fields: field_specs_to_dto(bs.fields.view_of()),
+                        })
+                    }
+                }
+                bgdtos.push(BlockGroupSchemaDto {
+                    name: bg.name.clone(),
+                    key_prefix: bg.key_prefix.clone(),
+                    order_field: bg.order_field.clone(),
+                    allowed_blocks: move bdtos,
+                })
+            }
+        }
+        cols.push(CollectionSchemaDto {
+            name: c.name.clone(),
+            id_prefix: c.id_prefix.clone(),
+            mode: CollectionMode.label(c.mode),
+            strict_fields: c.strict_fields,
+            audit_policy: audit_policy_label(c.audit),
+            fields: field_specs_to_dto(c.fields.view_of()),
+            groups: move gdtos,
+            keyed_maps: move kdtos,
+            block_groups: move bgdtos,
+        })
+    }
+    SchemaIntrospectionDto {
+        schema_version: "1.0",
+        collections: move cols,
+    }
+}
+
+pub fn schema_to_json(reg: SchemaRegistry) -> str {
+    std.json.encode(schema_to_dto(reg))
+}
+
+// ---------------------------------------------------------------------------
+// Identifier helpers for TypeScript & Zod emitters
+// ---------------------------------------------------------------------------
+
+priv fn pascal_case(raw: str) -> str {
+    let out = ""
+    let cap_next = true
+    for i in 0..raw.len() {
+        let s = raw[i..(i + 1)]
+        if s == "_" || s == "-" || s == ":" || s == "." || s == " " {
+            cap_next = true
+        } else if cap_next {
+            out.push(std.text.upper(s))
+            cap_next = false
+        } else {
+            out.push(s)
+        }
+    }
+    if out.is_empty() { "Unnamed" } else { out }
+}
+
+priv fn escape_ts_str(raw: str) -> str {
+    let s = raw.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"${s}\""
+}
+
+priv fn ts_prop_key(name: str) -> str {
+    let bs = std.bytes.of_str(name)
+    if bs.is_empty() {
+        return "\"\""
+    }
+    let simple = for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b == 95u8)
+            || (i > 0 && b >= 48u8 && b <= 57u8)
+        if !ok {
+            break false
+        }
+    } else {
+        true
+    }
+    if simple { name.clone() } else { escape_ts_str(name) }
+}
+
+priv fn ts_type_for_field(ft: FieldType) -> str {
+    match (ft) {
+        FieldType.Text { .. } => "string",
+        FieldType.Int { .. } => "number",
+        FieldType.Money { .. } => "MoneyString",
+        FieldType.Bool => "boolean",
+        FieldType.Ref { target_collection } => "EntityRef<${escape_ts_str(target_collection)}>",
+        FieldType.Enum { values } => {
+            if values.is_empty() {
+                "never"
+            } else {
+                let parts: Vec<str> = []
+                for i in 0..values.len() {
+                    parts.push(escape_ts_str(values[i]))
+                }
+                std.text.join(parts, " | ")
+            }
+        },
+        FieldType.StringList { .. } => "string[]",
+    }
+}
+
+/// Generates a complete, strict TypeScript type definitions file (`bd-types.ts`)
+/// from a `SchemaRegistry` — including `Enum` literal unions, `StringList` arrays,
+/// `GroupSchema` interfaces, `KeyedMapSchema` records, and Payload-style discriminated
+/// unions for `BlockGroupSchema`.
+pub fn generate_typescript(reg: SchemaRegistry) -> str {
+    let out = "// Auto-generated by bd SchemaRegistry — DO NOT EDIT MANUALLY\n\n"
+    out.push("export type MoneyString = string;\n")
+    out.push("export interface EntityRef<T extends string = string> {\n")
+    out.push("  readonly kind: \"ref\";\n")
+    out.push("  readonly ref_id: string;\n")
+    out.push("  readonly __target?: T;\n")
+    out.push("}\n\n")
+
+    for i in 0..reg.collections.len() {
+        let .Some(c) = reg.collections.get_view(i) else { continue }
+        let cname = pascal_case(c.name)
+
+        // 1. Nested Groups
+        for gi in 0..c.groups.len() {
+            if c.groups.get_view(gi) is .Some(g) {
+                let gtype = "${cname}${pascal_case(g.name)}Group"
+                out.push("export interface ${gtype} {\n")
+                for fi in 0..g.fields.len() {
+                    if g.fields.get_view(fi) is .Some(fs) {
+                        if fs.pattern.contains("*") { continue }
+                        let opt = if fs.required { "" } else { "?" }
+                        out.push("  ${ts_prop_key(fs.pattern)}${opt}: ${ts_type_for_field(fs.field_type)};\n")
+                    }
+                }
+                out.push("}\n\n")
+            }
+        }
+
+        // 2. KeyedMap Entries
+        for ki in 0..c.keyed_maps.len() {
+            if c.keyed_maps.get_view(ki) is .Some(km) {
+                let ktype = "${cname}${pascal_case(km.name)}Entry"
+                out.push("export interface ${ktype} {\n")
+                for fi in 0..km.fields.len() {
+                    if km.fields.get_view(fi) is .Some(fs) {
+                        if fs.pattern.contains("*") { continue }
+                        let opt = if fs.required { "" } else { "?" }
+                        out.push("  ${ts_prop_key(fs.pattern)}${opt}: ${ts_type_for_field(fs.field_type)};\n")
+                    }
+                }
+                out.push("}\n\n")
+            }
+        }
+
+        // 3. Discriminated Block Unions
+        for bi in 0..c.block_groups.len() {
+            if c.block_groups.get_view(bi) is .Some(bg) {
+                let bg_prefix = "${cname}${pascal_case(bg.name)}"
+                let variant_names: Vec<str> = []
+                for ai in 0..bg.allowed_blocks.len() {
+                    if bg.allowed_blocks.get_view(ai) is .Some(bs) {
+                        let vname = "${bg_prefix}${pascal_case(bs.block_type)}Block"
+                        variant_names.push(vname.clone())
+                        out.push("export interface ${vname} {\n")
+                        out.push("  id: string;\n")
+                        out.push("  type: ${escape_ts_str(bs.block_type)};\n")
+                        for fi in 0..bs.fields.len() {
+                            if bs.fields.get_view(fi) is .Some(fs) {
+                                if fs.pattern.contains("*") { continue }
+                                let opt = if fs.required { "" } else { "?" }
+                                out.push("  ${ts_prop_key(fs.pattern)}${opt}: ${ts_type_for_field(fs.field_type)};\n")
+                            }
+                        }
+                        out.push("}\n\n")
+                    }
+                }
+                if !variant_names.is_empty() {
+                    let union_s = std.text.join(variant_names, " | ")
+                    out.push("export type ${bg_prefix}Block = ${union_s};\n\n")
+                }
+            }
+        }
+
+        // 4. Main Collection Interface
+        out.push("/** Collection `${c.name}` (prefix: `${c.id_prefix}`, mode: `${CollectionMode.label(c.mode)}`) */\n")
+        out.push("export interface ${cname} {\n")
+        for fi in 0..c.fields.len() {
+            if c.fields.get_view(fi) is .Some(fs) {
+                if fs.pattern.contains("*") { continue }
+                let opt = if fs.required { "" } else { "?" }
+                out.push("  ${ts_prop_key(fs.pattern)}${opt}: ${ts_type_for_field(fs.field_type)};\n")
+            }
+        }
+        for gi in 0..c.groups.len() {
+            if c.groups.get_view(gi) is .Some(g) {
+                let gtype = "${cname}${pascal_case(g.name)}Group"
+                let opt = if g.required { "" } else { "?" }
+                out.push("  ${ts_prop_key(g.name)}${opt}: ${gtype};\n")
+            }
+        }
+        for ki in 0..c.keyed_maps.len() {
+            if c.keyed_maps.get_view(ki) is .Some(km) {
+                let ktype = "${cname}${pascal_case(km.name)}Entry"
+                out.push("  ${ts_prop_key(km.name)}?: Record<string, ${ktype}>;\n")
+            }
+        }
+        for bi in 0..c.block_groups.len() {
+            if c.block_groups.get_view(bi) is .Some(bg) {
+                if !bg.allowed_blocks.is_empty() {
+                    let btype = "${cname}${pascal_case(bg.name)}Block"
+                    out.push("  ${ts_prop_key(bg.name)}?: ${btype}[];\n")
+                }
+            }
+        }
+        out.push("}\n\n")
+    }
+
+    // 5. Master Collection Map
+    out.push("export interface BdCollections {\n")
+    for i in 0..reg.collections.len() {
+        if reg.collections.get_view(i) is .Some(c) {
+            out.push("  ${ts_prop_key(c.name)}: ${pascal_case(c.name)};\n")
+        }
+    }
+    out.push("}\n")
+    out.push("export type BdCollectionName = keyof BdCollections;\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zod Validator Emitter (`bd-schemas.ts`) for Frontend Forms & BFF Runtime Checks
+// ---------------------------------------------------------------------------
+
+priv fn zod_expr_for_field(ft: FieldType, reg: SchemaRegistry) -> str {
+    match (ft) {
+        FieldType.Text { min_len, max_len } => "z.string().min(${min_len}).max(${max_len})",
+        FieldType.Int { min, max } => "z.number().int().min(${min}).max(${max})",
+        FieldType.Money { allow_negative } => if allow_negative { "MoneyStringSchema" } else { "NonNegativeMoneyStringSchema" },
+        FieldType.Bool => "z.boolean()",
+        FieldType.Ref { target_collection } => {
+            let pref = match (reg.find_by_name(target_collection)) {
+                .Some(tc) => tc.id_prefix,
+                .None => "",
+            }
+            "entityRefSchema(${escape_ts_str(pref)})"
+        },
+        FieldType.Enum { values } => {
+            let parts: Vec<str> = []
+            for i in 0..values.len() {
+                parts.push(escape_ts_str(values[i]))
+            }
+            let joined = std.text.join(parts, ", ")
+            "z.enum([${joined}])"
+        },
+        FieldType.StringList { min_items, max_items, .. } => "z.array(z.string().min(1)).min(${min_items}).max(${max_items})",
+    }
+}
+
+priv fn emit_zod_fields_body(fields: [FieldSpec], reg: SchemaRegistry) -> str {
+    let out = ""
+    for i in 0..fields.len() {
+        let fs = fields[i]
+        if fs.pattern.contains("*") { continue }
+        let zexpr = zod_expr_for_field(fs.field_type, reg)
+        let suffix = if fs.required { "" } else { ".optional()" }
+        out.push("  ${ts_prop_key(fs.pattern)}: ${zexpr}${suffix},\n")
+    }
+    out
+}
+
+/// Generates ready-to-use Zod runtime validators (`bd-schemas.ts`) mirroring every constraint
+/// of `SchemaRegistry` (`min`/`max`, `z.enum`, `z.discriminatedUnion("type", ...)`, `.strict()`).
+pub fn generate_zod(reg: SchemaRegistry) -> str {
+    let out = "// Auto-generated by bd SchemaRegistry — DO NOT EDIT MANUALLY\n"
+    out.push("import { z } from \"zod\";\n\n")
+    out.push("export const MoneyStringSchema = z.string().regex(/^-?\\d+(\\.\\d+)?$/, \"Invalid decimal money\");\n")
+    out.push("export const NonNegativeMoneyStringSchema = z.string().regex(/^\\d+(\\.\\d+)?$/, \"Negative money not allowed\");\n")
+    out.push("export const entityRefSchema = (prefix: string) => z.object({\n")
+    out.push("  kind: z.literal(\"ref\"),\n")
+    out.push("  ref_id: prefix ? z.string().startsWith(prefix) : z.string().min(1),\n")
+    out.push("});\n\n")
+
+    for i in 0..reg.collections.len() {
+        let .Some(c) = reg.collections.get_view(i) else { continue }
+        let cname = pascal_case(c.name)
+
+        for gi in 0..c.groups.len() {
+            if c.groups.get_view(gi) is .Some(g) {
+                let gname = "${cname}${pascal_case(g.name)}GroupSchema"
+                let strict_s = if g.strict_fields { ".strict()" } else { "" }
+                out.push("export const ${gname} = z.object({\n")
+                out.push(emit_zod_fields_body(g.fields.view_of(), reg))
+                out.push("})${strict_s};\n\n")
+            }
+        }
+
+        for ki in 0..c.keyed_maps.len() {
+            if c.keyed_maps.get_view(ki) is .Some(km) {
+                let kname = "${cname}${pascal_case(km.name)}EntrySchema"
+                let strict_s = if km.strict_fields { ".strict()" } else { "" }
+                out.push("export const ${kname} = z.object({\n")
+                out.push(emit_zod_fields_body(km.fields.view_of(), reg))
+                out.push("})${strict_s};\n\n")
+            }
+        }
+
+        for bi in 0..c.block_groups.len() {
+            if c.block_groups.get_view(bi) is .Some(bg) {
+                let bg_prefix = "${cname}${pascal_case(bg.name)}"
+                let vnames: Vec<str> = []
+                for ai in 0..bg.allowed_blocks.len() {
+                    if bg.allowed_blocks.get_view(ai) is .Some(bs) {
+                        let vname = "${bg_prefix}${pascal_case(bs.block_type)}BlockSchema"
+                        vnames.push(vname.clone())
+                        let strict_s = if bs.strict_fields { ".strict()" } else { "" }
+                        out.push("export const ${vname} = z.object({\n")
+                        out.push("  id: z.string().min(1),\n")
+                        out.push("  type: z.literal(${escape_ts_str(bs.block_type)}),\n")
+                        out.push(emit_zod_fields_body(bs.fields.view_of(), reg))
+                        out.push("})${strict_s};\n\n")
+                    }
+                }
+                if !vnames.is_empty() {
+                    let joined = std.text.join(vnames, ", ")
+                    out.push("export const ${bg_prefix}BlockSchema = z.discriminatedUnion(\"type\", [${joined}]);\n\n")
+                }
+            }
+        }
+
+        let c_strict = if c.strict_fields { ".strict()" } else { "" }
+        out.push("export const ${cname}Schema = z.object({\n")
+        out.push(emit_zod_fields_body(c.fields.view_of(), reg))
+        for gi in 0..c.groups.len() {
+            if c.groups.get_view(gi) is .Some(g) {
+                let gname = "${cname}${pascal_case(g.name)}GroupSchema"
+                let suf = if g.required { "" } else { ".optional()" }
+                out.push("  ${ts_prop_key(g.name)}: ${gname}${suf},\n")
+            }
+        }
+        for ki in 0..c.keyed_maps.len() {
+            if c.keyed_maps.get_view(ki) is .Some(km) {
+                let kname = "${cname}${pascal_case(km.name)}EntrySchema"
+                out.push("  ${ts_prop_key(km.name)}: z.record(z.string().min(1), ${kname}).optional(),\n")
+            }
+        }
+        for bi in 0..c.block_groups.len() {
+            if c.block_groups.get_view(bi) is .Some(bg) {
+                if !bg.allowed_blocks.is_empty() {
+                    let bname = "${cname}${pascal_case(bg.name)}BlockSchema"
+                    out.push("  ${ts_prop_key(bg.name)}: z.array(${bname}).optional(),\n")
+                }
+            }
+        }
+        out.push("})${c_strict};\n")
+        out.push("export type ${cname}Input = z.infer<typeof ${cname}Schema>;\n\n")
+    }
+
+    out.push("export const BdSchemas = {\n")
+    for i in 0..reg.collections.len() {
+        if reg.collections.get_view(i) is .Some(c) {
+            out.push("  ${ts_prop_key(c.name)}: ${pascal_case(c.name)}Schema,\n")
+        }
+    }
+    out.push("} as const;\n")
+    out
+}

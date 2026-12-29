@@ -258,7 +258,10 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
             name: "product",
             id_prefix: "prod:",
             mode: CollectionMode.Versioned,
-            strict_fields: true,
+            groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
                 FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false },
@@ -269,7 +272,10 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
             name: "offer_table",
             id_prefix: "offer:",
             mode: CollectionMode.Versioned,
-            strict_fields: true,
+            groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
                 FieldSpec { pattern: "headline", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false },
@@ -281,7 +287,10 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
             name: "stock",
             id_prefix: "stock:",
             mode: CollectionMode.MutableFast,
-            strict_fields: true,
+            groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
                 FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false },
@@ -291,7 +300,10 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
             name: "legal_text",
             id_prefix: "legal:",
             mode: CollectionMode.Versioned,
-            strict_fields: true,
+            groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
                 FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 5, max_len: 5000 }, required: true, allow_tombstone: false },
@@ -301,7 +313,10 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
             name: "decision_ledger",
             id_prefix: "log:",
             mode: CollectionMode.AppendOnly,
-            strict_fields: true,
+            groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
                 FieldSpec { pattern: "channel", field_type: FieldType.Text { min_len: 1, max_len: 40 }, required: true, allow_tombstone: false },
@@ -659,6 +674,9 @@ pub fn demo_offer_batch_profile() -> BatchProfile {
         name: "offer",
         id_prefix: "offer:",
         mode: CollectionMode.Versioned,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
         strict_fields: false,
         audit: AuditPolicy.Default,
         fields: [
@@ -787,16 +805,16 @@ pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malform
 /// and tamper-evident hash-chain verification (`GET /v1/audit?principal_sub=...&verify=true`).
 pub fn example_10_enterprise_audit_and_delegated_identity() -> str fails { KernelError } {
     provide { Storage.Memory, BdApi(ApiConfig.strict(1500)) } {
-        // 0. Per-collection `CollectionSchema.audit` policy (`AuditPolicy.AllWrites` on a `MutableFast` collection).
+        // 0. Per-collection `CollectionSchema.audit` policy (`AuditPolicy.AllWrites` on a `MutableFast` collection)
+        //    + automatic `BatchDictionary.register_schema_fields` derivation.
+        let fast_col = CollectionSchema.new("live_prices", "price:", CollectionMode.MutableFast)
+        fast_col.audit = AuditPolicy.AllWrites
+        fast_col.fields = [FieldSpec { pattern: "amount", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false }]
+        let fast_dict = BatchDictionary.new("price:")
+        fast_dict.register_schema_fields(fast_col)
+        let _ = fast_dict.is_known_field("amount")
         let fast_reg = SchemaRegistry.new()
-        fast_reg.register(CollectionSchema {
-            name: "live_prices",
-            id_prefix: "price:",
-            mode: CollectionMode.MutableFast,
-            strict_fields: true,
-            audit: AuditPolicy.AllWrites,
-            fields: [FieldSpec { pattern: "amount", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false }],
-        })
+        fast_reg.register(move fast_col)
         let fp: Map<str, Val> = Map.new()
         fp.insert("amount", ex_money("89.99")?)
         schema_put_fast(fast_reg, "price:fiber-1g", "PL", move fp)?

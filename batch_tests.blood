@@ -293,7 +293,10 @@ test "Batch Diagnostics: Levenshtein hints, overlapping tiers, dependency cycles
             id_prefix: "prod:",
             mode: CollectionMode.Versioned,
             strict_fields: true,
-            audit: AuditPolicy.Default,
+            groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        audit: AuditPolicy.Default,
             fields: [FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false }],
         })
         reg.register(CollectionSchema {
@@ -301,7 +304,10 @@ test "Batch Diagnostics: Levenshtein hints, overlapping tiers, dependency cycles
             id_prefix: "offer:",
             mode: CollectionMode.Versioned,
             strict_fields: false,
-            audit: AuditPolicy.Default,
+            groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        audit: AuditPolicy.Default,
             fields: [
                 FieldSpec { pattern: "product", field_type: FieldType.Ref { target_collection: "product" }, required: false, allow_tombstone: true },
             ],
@@ -633,6 +639,9 @@ priv fn logistics_shipping_zones_profile() -> BatchProfile {
         id_prefix: "zone:",
         mode: CollectionMode.Versioned,
         strict_fields: false,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
         audit: AuditPolicy.Default,
         fields: [
             FieldSpec { pattern: "label", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: false, allow_tombstone: true },

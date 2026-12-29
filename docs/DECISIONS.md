@@ -181,6 +181,17 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 
 ---
 
+## ADR-016: Globalny kompozytowy Schema-as-Code (`Enum`, `StringList`, `GroupSchema`, `KeyedMapSchema`, `BlockGroupSchema`) i codegen TypeScript / Zod / JSON (`GET /v1/schema`)
+
+- **Kontekst:** Płaski schemat 5 typów prymitywnych i luźnych wildcardów (`comp:*`) wystarczał dla prostych encji, ale nie dawał silnego typowania wariantów bloków (jak `blocks` w PayloadCMS), zamkniętych słowników (`Enum`), struktur zagnieżdżonych (`seo.*`, `contact.*`) ani jednego źródła prawdy dla generowania typów **TypeScript**, walidatorów **Zod** na frontendzie i przyszłego **OpenAPI 3.1** — globalnie dla wszystkich domen (CMS, PIM, CRM, Zgody).
+- **Decyzja:** Rozszerzyliśmy [`schema.blood`](../schema.blood) i dodaliśmy [`typegen.blood`](../typegen.blood) oraz integrację w [`api_http.blood`](../api_http.blood) i [`batch_model.blood`](../batch_model.blood):
+  1. **Kompozytowe typy na płaskiej reprezentacji kluczowanej:** dodaliśmy `FieldType.Enum`, `FieldType.StringList`, `GroupSchema`, `KeyedMapSchema` oraz dyskryminowane unie **`BlockGroupSchema` / `BlockSchema`**. Dane na dysku nadal leżą pod stabilnymi kluczami (`seo.title`, `tier:b2b.price`, `comp:hero.type` + `comp:hero.title` + `components_order`), dzięki czemu zachowujemy bezkonfliktowy `merge3`, rzadkie warstwy i18n/rynku i wildcard `ApprovalRule` (`comp:*.price`), przy jednoczesnej **100% twardej walidacji per-wariant** (`422` na obcym polu, nieznanym typie bloku, braku wymaganego pola czy wiszącym ID w `order_field`).
+  2. **Single Source of Truth → JSON / TypeScript / Zod (`GET /v1/schema`):** `ApiConfig.schema: Option<SchemaRegistry>` egzekwuje ten sam schemat globalnie (w tym na `POST /v1/ledger/{id}`) i wystawia `GET /v1/schema?format=json` (bezstratne `SchemaIntrospectionDto`, gotowe pod OpenAPI 3.1), `?format=ts` (dyskryminowane unie `*Block`, `EntityRef<T>`, `MoneyString`, `BdCollections`) oraz `?format=zod` (`z.discriminatedUnion("type", [...])`, `z.enum`, `.strict()`, `BdSchemas`).
+  3. **Zero duplikacji z Batch/ImpEx:** `BatchDictionary.register_schema_fields(col)` automatycznie wyprowadza typowane kolumny (w tym `comp:*.price` jako `Money`) wprost z `CollectionSchema`.
+- **Weryfikacja:** [`typegen_tests.blood`](../typegen_tests.blood) (4 domeny w jednym rejestrze: CMS + PIM + CRM + Zgody, walidacja pozytywna i negatywna, `POST /v1/ledger/{id}` `422` → `201`, round-trip `GET /v1/schema` JSON/TS/Zod) oraz zaktualizowany test end-to-end Tutoriala 05 ([`cms_tutorial_tests.blood`](../cms_tutorial_tests.blood)).
+
+---
+
 ## Uwaga bezpieczeństwa (Blood pre-alpha)
 
 Zgodnie z dokumentacją Blood `0.0.25`, wbudowane `pkg/tls` oraz kryptografia są **nieaudytowane**. W `rules.blood` i `audit.blood` świadomie użyliśmy deterministycznego hashowania FNV-1a (z prefiksowaniem długości) zamiast nieaudytowanego `std.crypto`. W środowiskach produkcyjnych terminacja TLS, uwierzytelnianie (OIDC/JWT) oraz opcjonalny zewnętrzny podpis/WORM sink (np. S3 Object Lock / KMS) powinny stać na bramce przed silnikiem `bd` (np. Caddy / Envoy / ALB), a sam proces `bd` powinien słuchać na prywatnym interfejsie (`127.0.0.1` / sieć wewnętrzna).
