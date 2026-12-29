@@ -1,0 +1,732 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Architectural Reset R2 CI Matrix Test Suite (`r2_matrix_tests.blood`)
+// ---------------------------------------------------------------------------
+// Verifies EVERY R2 invariant uniformly across ALL HTTP entry doors:
+//   1. Multi-error structured `422` (`errors: [{path, code, message, params}]`)
+//      across PUT, PATCH, POST /drafts, POST /releases, PATCH /releases/{rid},
+//      resolve-conflict, hotfix, overlays, PUT/PATCH /fast, POST /ledger.
+//   2. Universal `X-Idempotency-Key` replay (`X-Idempotency-Replayed: true`,
+//      zero duplicate audit events) & `409 idempotency_conflict` across ALL
+//      write doors + persistence across `Storage.Kv` reopen.
+//   3. `ETag: "v:<n>"` + `If-Match` / `X-Expected-Version` CAS across all read
+//      (both MISS & HIT!) and write doors.
+//   4. UI Workflow: `POST /v1/entities/{id}/drafts` (`publish_blockers`),
+//      `PATCH /v1/entities/{id}/releases/{rid}` (in-place edit + epoch bump +
+//      approval invalidation + `"release.edit"` audit), and `changes` diff array.
+//   5. Unified 1:1 nested TS/Zod `QueryService` + `ReadCache` invalidation across
+//      `GET /entities`, `GET /rendered`, `POST /mget` (+ `?format=flat` fallback).
+//   6. `IdentityMode.Strict` (`401`), RBAC (`403`), multi-role, & 4-eyes across
+//      all doors + cryptographic SHA-256 audit chain integrity.
+// ---------------------------------------------------------------------------
+
+priv fn r2_body(resp: http.Response) -> str fails { KernelError } {
+    match (resp.body) {
+        http.Body.Text(s) => s.clone(),
+        http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of()) catch {
+            std.Malformed { .. } => fail KernelError.StorageError { detail: "non-utf8 response body" },
+        },
+        http.Body.Empty | http.Body.SizedEmpty(_) => "",
+    }
+}
+
+priv fn r2_hdr(resp: http.Response, name: str) -> Option<str> {
+    resp.header(name)
+}
+
+priv fn r2_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "offer",
+        id_prefix: "offer:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 3, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "stage", field_type: FieldType.Enum { values: ["draft", "live"] }, required: false, allow_tombstone: true, indexed: true, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: true, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "hero", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+        ],
+    })
+    reg.register(CollectionSchema {
+        name: "banner",
+        id_prefix: "banner:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "headline", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+        ],
+    })
+    reg.register(CollectionSchema {
+        name: "page",
+        id_prefix: "page:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "hero_ref", field_type: FieldType.Ref { target_collection: "banner" }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+        ],
+    })
+    reg.register(CollectionSchema {
+        name: "stock",
+        id_prefix: "stock:",
+        mode: CollectionMode.MutableFast,
+        strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        audit: AuditPolicy.AllWrites,
+        fields: [
+            FieldSpec { pattern: "qty", field_type: FieldType.Int { min: 0, max: 100000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "status", field_type: FieldType.Enum { values: ["ok", "low"] }, required: true, allow_tombstone: false, indexed: true, unique: false, unique_per_scope: false },
+        ],
+    })
+    reg.register(CollectionSchema {
+        name: "consent",
+        id_prefix: "consent:",
+        mode: CollectionMode.AppendOnly,
+        strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "channel", field_type: FieldType.Enum { values: ["web", "phone"] }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "note", field_type: FieldType.Text { min_len: 3, max_len: 200 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+        ],
+    })
+    reg
+}
+
+priv fn r2_cfo_rules() -> Vec<ApprovalRule> {
+    [
+        ApprovalRule {
+            id: "r2_price_cfo",
+            version: 1,
+            actions: ["publish"],
+            selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["price"] },
+            condition: .Some(RuleCondition.Changed { path: "price" }),
+            role: "cfo",
+        },
+    ]
+}
+
+priv fn r2_assert_multi_422(resp: http.Response, min_errs: u64) fails { KernelError } {
+    assert resp.status == 422
+    let body = r2_body(resp)?
+    let dto = std.json.decode<ApiValidationErrorDto>(body) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "failed to decode ApiValidationErrorDto: ${body}" },
+    }
+    assert dto.error == "schema_violation"
+    assert dto.errors.len() >= min_errs
+    for i in 0..dto.errors.len() {
+        if dto.errors.get_view(i) is .Some(fe) {
+            assert !fe.path.is_empty()
+            assert !fe.code.is_empty()
+            assert !fe.message.is_empty()
+        }
+    }
+}
+
+test "R2 Matrix 1: Multi-error structured 422 across ALL write doors" {
+    let cfg = ApiConfig.strict(1500)
+    cfg.schema = .Some(r2_schema())
+
+    let ed = "X-Roles: editor,hotfix_publisher\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: ed-1\r\n"
+    let bad_offer = "{\"name\":\"x\",\"stage\":\"bogus\",\"price\":\"-5.00\"}"
+
+    provide { Storage.Memory, ReadCache.Memory(512), BdApi(cfg) } {
+        // 1. PUT /v1/entities -> 3 simultaneous schema errors!
+        r2_assert_multi_422(http.call(http.Method.Put, "/v1/entities/offer:m1?scope=PL", ed, bad_offer), 3)?
+
+        // Seed valid offer:m1
+        assert http.call(http.Method.Put, "/v1/entities/offer:m1?scope=PL", ed, "{\"name\":\"Valid Offer\",\"stage\":\"live\",\"price\":\"99.00\"}").status == 201
+
+        // 2. PATCH /v1/entities -> 3 simultaneous errors!
+        r2_assert_multi_422(http.call(http.Method.Patch, "/v1/entities/offer:m1?scope=PL", ed, bad_offer), 3)?
+
+        // 3. POST /v1/entities/{id}/drafts -> 3 simultaneous hard errors!
+        r2_assert_multi_422(http.call(
+            http.Method.Post,
+            "/v1/entities/offer:m1/drafts?scope=PL",
+            ed,
+            "{\"name\":\"draft/bad\",\"patch\":${bad_offer}}",
+        ), 3)?
+
+        // 4. POST /v1/entities/{id}/releases -> 3 simultaneous errors!
+        r2_assert_multi_422(http.call(
+            http.Method.Post,
+            "/v1/entities/offer:m1/releases?scope=PL",
+            ed,
+            "{\"release_id\":\"rel-bad\",\"effective_at\":2000,\"patch\":${bad_offer}}",
+        ), 3)?
+
+        // Create a valid release so we can test PATCH /releases/{rid} and resolve-conflict
+        assert http.call(
+            http.Method.Post,
+            "/v1/entities/offer:m1/releases?scope=PL",
+            ed,
+            "{\"release_id\":\"rel-m1\",\"effective_at\":2000,\"patch\":{\"hero\":\"Summer Hero\"}}",
+        ).status == 201
+
+        // 5. PATCH /v1/entities/{id}/releases/{rid} -> 3 simultaneous errors!
+        r2_assert_multi_422(http.call(
+            http.Method.Patch,
+            "/v1/entities/offer:m1/releases/rel-m1?scope=PL",
+            ed,
+            "{\"patch\":${bad_offer}}",
+        ), 3)?
+
+        // 6. POST /v1/entities/{id}/hotfix -> 3 simultaneous errors!
+        r2_assert_multi_422(http.call(
+            http.Method.Post,
+            "/v1/entities/offer:m1/hotfix?scope=PL",
+            ed,
+            "{\"seen_head\":\"v:2\",\"patch\":${bad_offer}}",
+        ), 3)?
+
+        // Trigger a K2-2 conflict on rel-m1 via valid hotfix touching `hero`
+        assert http.call(
+            http.Method.Post,
+            "/v1/entities/offer:m1/hotfix?scope=PL",
+            ed,
+            "{\"seen_head\":\"v:2\",\"patch\":{\"hero\":\"Live Hotfix Hero\"}}",
+        ).status == 200
+
+        // 7. POST /v1/entities/{id}/releases/{rid}/resolve-conflict -> 3 simultaneous errors!
+        r2_assert_multi_422(http.call(
+            http.Method.Post,
+            "/v1/entities/offer:m1/releases/rel-m1/resolve-conflict?scope=PL",
+            ed,
+            "{\"seen_pred\":\"v:3\",\"patch\":${bad_offer}}",
+        ), 3)?
+
+        // 8. POST /v1/entities/{id}/overlays -> 3 simultaneous errors!
+        r2_assert_multi_422(http.call(
+            http.Method.Post,
+            "/v1/entities/offer:m1/overlays?scope=PL",
+            ed,
+            "{\"overlay_id\":\"ov-bad\",\"from_ts\":1600,\"to_ts\":2000,\"patch\":${bad_offer}}",
+        ), 3)?
+
+        // 9. PUT & PATCH /v1/fast/{id} -> 2 simultaneous errors!
+        let bad_stock = "{\"qty\":-10,\"status\":\"invalid\"}"
+        r2_assert_multi_422(http.call(http.Method.Put, "/v1/fast/stock:m1?scope=PL", ed, bad_stock), 2)?
+        assert http.call(http.Method.Put, "/v1/fast/stock:m1?scope=PL", ed, "{\"qty\":10,\"status\":\"ok\"}").status == 200
+        r2_assert_multi_422(http.call(http.Method.Patch, "/v1/fast/stock:m1?scope=PL", ed, bad_stock), 2)?
+
+        // 10. POST /v1/ledger/{id} -> 2 simultaneous errors!
+        r2_assert_multi_422(http.call(
+            http.Method.Post,
+            "/v1/ledger/consent:m1",
+            ed,
+            "{\"data\":{\"granted\":true,\"channel\":\"carrier_pigeon\",\"note\":\"x\"}}",
+        ), 2)?
+    }
+}
+
+test "R2 Matrix 2: Universal X-Idempotency-Key replay & 409 conflict across ALL write doors (+ Kv reopen)" {
+    let cfg = ApiConfig.strict(1500)
+    cfg.schema = .Some(r2_schema())
+    cfg.add_rules("offer", r2_cfo_rules())
+
+    let ed = "X-Roles: editor,hotfix_publisher\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: ed-1\r\n"
+    let cfo = "X-Roles: cfo\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: cfo-1\r\n"
+
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/r2_idem_kv"), ReadCache.Memory(512), BdApi(cfg.clone()) } {
+            // 1. PUT /v1/entities
+            let h_put = "${ed}X-Idempotency-Key: idem-put-1\r\n"
+            let r1 = http.call(http.Method.Put, "/v1/entities/offer:id1?scope=PL", h_put, "{\"name\":\"Alpha Offer\",\"stage\":\"live\"}")
+            assert r1.status == 201
+            let b1 = r2_body(r1)?
+            let audit_before = query_audit_page(AuditQuery.empty(), .None)?.events.len()
+
+            let r1_dup = http.call(http.Method.Put, "/v1/entities/offer:id1?scope=PL", h_put, "{\"name\":\"Alpha Offer\",\"stage\":\"live\"}")
+            assert r1_dup.status == 201
+            assert r2_hdr(r1_dup, "X-Idempotency-Replayed") == .Some("true")
+            assert r2_body(r1_dup)? == b1
+            assert query_audit_page(AuditQuery.empty(), .None)?.events.len() == audit_before
+
+            // Conflict on different body with same key
+            assert http.call(http.Method.Put, "/v1/entities/offer:id1?scope=PL", h_put, "{\"name\":\"Different Offer\",\"stage\":\"live\"}").status == 409
+
+            // 2. PATCH /v1/entities
+            let h_patch = "${ed}X-Idempotency-Key: idem-patch-1\r\n"
+            let p1 = http.call(http.Method.Patch, "/v1/entities/offer:id1?scope=PL", h_patch, "{\"hero\":\"Hero One\"}")
+            assert p1.status == 200
+            let p1_dup = http.call(http.Method.Patch, "/v1/entities/offer:id1?scope=PL", h_patch, "{\"hero\":\"Hero One\"}")
+            assert p1_dup.status == 200
+            assert r2_hdr(p1_dup, "X-Idempotency-Replayed") == .Some("true")
+            assert r2_body(p1_dup)? == r2_body(p1)?
+            assert http.call(http.Method.Patch, "/v1/entities/offer:id1?scope=PL", h_patch, "{\"hero\":\"Hero Two\"}").status == 409
+
+            // 3. POST /drafts
+            let h_dr = "${ed}X-Idempotency-Key: idem-draft-1\r\n"
+            let d1 = http.call(http.Method.Post, "/v1/entities/offer:id1/drafts?scope=PL", h_dr, "{\"name\":\"draft/alice\",\"patch\":{\"hero\":\"Draft Hero\"}}")
+            assert d1.status == 201
+            let d1_dup = http.call(http.Method.Post, "/v1/entities/offer:id1/drafts?scope=PL", h_dr, "{\"name\":\"draft/alice\",\"patch\":{\"hero\":\"Draft Hero\"}}")
+            assert d1_dup.status == 201
+            assert r2_hdr(d1_dup, "X-Idempotency-Replayed") == .Some("true")
+            assert http.call(http.Method.Post, "/v1/entities/offer:id1/drafts?scope=PL", h_dr, "{\"name\":\"draft/alice\",\"patch\":{\"hero\":\"Other\"}}").status == 409
+
+            // 4. POST /releases + PATCH /releases/{rid} + POST /approve
+            let h_rel = "${ed}X-Idempotency-Key: idem-rel-1\r\n"
+            let rel1 = http.call(http.Method.Post, "/v1/entities/offer:id1/releases?scope=PL", h_rel, "{\"release_id\":\"rel-id1\",\"effective_at\":2000,\"patch\":{\"price\":\"120.00\"}}")
+            assert rel1.status == 201
+            let rel1_dup = http.call(http.Method.Post, "/v1/entities/offer:id1/releases?scope=PL", h_rel, "{\"release_id\":\"rel-id1\",\"effective_at\":2000,\"patch\":{\"price\":\"120.00\"}}")
+            assert rel1_dup.status == 201
+            assert r2_hdr(rel1_dup, "X-Idempotency-Replayed") == .Some("true")
+
+            let h_prel = "${ed}X-Idempotency-Key: idem-prel-1\r\n"
+            let prel1 = http.call(http.Method.Patch, "/v1/entities/offer:id1/releases/rel-id1?scope=PL", h_prel, "{\"patch\":{\"price\":\"135.00\"}}")
+            assert prel1.status == 200
+            let prel1_body = r2_body(prel1)?
+            let prel_dto = std.json.decode<ReleasePreviewResponseDto>(prel1_body) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad preview json" },
+            }
+            let prel1_dup = http.call(http.Method.Patch, "/v1/entities/offer:id1/releases/rel-id1?scope=PL", h_prel, "{\"patch\":{\"price\":\"135.00\"}}")
+            assert prel1_dup.status == 200
+            assert r2_hdr(prel1_dup, "X-Idempotency-Replayed") == .Some("true")
+
+            let h_app = "${cfo}X-Idempotency-Key: idem-app-1\r\n"
+            let app1 = http.call(http.Method.Post, "/v1/entities/offer:id1/releases/rel-id1/approve?scope=PL", h_app, "{\"role\":\"cfo\",\"token\":\"${prel_dto.token}\"}")
+            assert app1.status == 200
+            let app1_dup = http.call(http.Method.Post, "/v1/entities/offer:id1/releases/rel-id1/approve?scope=PL", h_app, "{\"role\":\"cfo\",\"token\":\"${prel_dto.token}\"}")
+            assert app1_dup.status == 200
+            assert r2_hdr(app1_dup, "X-Idempotency-Replayed") == .Some("true")
+
+            // 5. POST /hotfix
+            let h_hf = "${ed}X-Idempotency-Key: idem-hf-1\r\n"
+            let hf1 = http.call(http.Method.Post, "/v1/entities/offer:id1/hotfix?scope=PL", h_hf, "{\"seen_head\":\"v:5\",\"patch\":{\"hero\":\"Hotfix Hero\"}}")
+            assert hf1.status == 200
+            let hf1_dup = http.call(http.Method.Post, "/v1/entities/offer:id1/hotfix?scope=PL", h_hf, "{\"seen_head\":\"v:5\",\"patch\":{\"hero\":\"Hotfix Hero\"}}")
+            assert hf1_dup.status == 200
+            assert r2_hdr(hf1_dup, "X-Idempotency-Replayed") == .Some("true")
+
+            // 6. POST /overlays + POST /overlays/{oid}/approve
+            let h_ov = "${ed}X-Idempotency-Key: idem-ov-1\r\n"
+            let ov1 = http.call(http.Method.Post, "/v1/entities/offer:id1/overlays?scope=PL", h_ov, "{\"overlay_id\":\"ov-id1\",\"from_ts\":1700,\"to_ts\":2500,\"patch\":{\"price\":\"99.99\"}}")
+            assert ov1.status == 201
+            let ov1_body = r2_body(ov1)?
+            let ov_dto = std.json.decode<OverlayCreateResponseDto>(ov1_body) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad overlay json" },
+            }
+            let ov1_dup = http.call(http.Method.Post, "/v1/entities/offer:id1/overlays?scope=PL", h_ov, "{\"overlay_id\":\"ov-id1\",\"from_ts\":1700,\"to_ts\":2500,\"patch\":{\"price\":\"99.99\"}}")
+            assert ov1_dup.status == 201
+            assert r2_hdr(ov1_dup, "X-Idempotency-Replayed") == .Some("true")
+
+            let h_ov_app = "${cfo}X-Idempotency-Key: idem-ov-app-1\r\n"
+            let ova1 = http.call(http.Method.Post, "/v1/entities/offer:id1/overlays/ov-id1/approve?scope=PL", h_ov_app, "{\"role\":\"cfo\",\"token\":\"${ov_dto.token}\"}")
+            assert ova1.status == 200
+            let ova1_dup = http.call(http.Method.Post, "/v1/entities/offer:id1/overlays/ov-id1/approve?scope=PL", h_ov_app, "{\"role\":\"cfo\",\"token\":\"${ov_dto.token}\"}")
+            assert ova1_dup.status == 200
+            assert r2_hdr(ova1_dup, "X-Idempotency-Replayed") == .Some("true")
+
+            // 7. PUT /fast & POST /ledger
+            let h_fast = "${ed}X-Idempotency-Key: idem-fast-1\r\n"
+            let f1 = http.call(http.Method.Put, "/v1/fast/stock:id1?scope=PL", h_fast, "{\"qty\":42,\"status\":\"ok\"}")
+            assert f1.status == 200
+            let f1_dup = http.call(http.Method.Put, "/v1/fast/stock:id1?scope=PL", h_fast, "{\"qty\":42,\"status\":\"ok\"}")
+            assert f1_dup.status == 200
+            assert r2_hdr(f1_dup, "X-Idempotency-Replayed") == .Some("true")
+
+            let h_led = "${ed}X-Idempotency-Key: idem-led-1\r\n"
+            let l1 = http.call(http.Method.Post, "/v1/ledger/consent:id1", h_led, "{\"data\":{\"granted\":true,\"channel\":\"web\"}}")
+            assert l1.status == 201
+            let l1_dup = http.call(http.Method.Post, "/v1/ledger/consent:id1", h_led, "{\"data\":{\"granted\":true,\"channel\":\"web\"}}")
+            assert l1_dup.status == 201
+            assert r2_hdr(l1_dup, "X-Idempotency-Replayed") == .Some("true")
+            assert r2_body(l1_dup)? == r2_body(l1)?
+        }
+
+        // Reopen durable Storage.Kv and verify HTTP idempotency survives restart!
+        provide { Storage.Kv("/r2_idem_kv"), ReadCache.Memory(512), BdApi(cfg) } {
+            let h_put = "${ed}X-Idempotency-Key: idem-put-1\r\n"
+            let after_restart = http.call(http.Method.Put, "/v1/entities/offer:id1?scope=PL", h_put, "{\"name\":\"Alpha Offer\",\"stage\":\"live\"}")
+            assert after_restart.status == 201
+            assert r2_hdr(after_restart, "X-Idempotency-Replayed") == .Some("true")
+            assert http.call(http.Method.Put, "/v1/entities/offer:id1?scope=PL", h_put, "{\"name\":\"Tampered\",\"stage\":\"live\"}").status == 409
+        }
+    }
+}
+
+test "R2 Matrix 3: ETag + If-Match CAS across ALL read (MISS & HIT) and write doors" {
+    let cfg = ApiConfig.strict(1500)
+    cfg.schema = .Some(r2_schema())
+
+    let ed = "X-Roles: editor,hotfix_publisher\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: ed-1\r\n"
+
+    provide { Storage.Memory, ReadCache.Memory(512), BdApi(cfg) } {
+        // 1. Seed offer:cas1 -> ETag "v:1"
+        let put_r = http.call(http.Method.Put, "/v1/entities/offer:cas1?scope=PL", ed, "{\"name\":\"CAS Offer\",\"stage\":\"live\"}")
+        assert put_r.status == 201
+        assert r2_hdr(put_r, "ETag") == .Some("\"v:1\"")
+
+        // 2. GET /entities & GET /rendered emit identical ETag on BOTH MISS and HIT!
+        let g1 = http.call(http.Method.Get, "/v1/entities/offer:cas1?scope=PL", "", "")
+        assert g1.status == 200
+        assert r2_hdr(g1, "X-Materialized-Cache") == .Some("MISS")
+        assert r2_hdr(g1, "ETag") == .Some("\"v:1\"")
+
+        let g2 = http.call(http.Method.Get, "/v1/entities/offer:cas1?scope=PL", "", "")
+        assert g2.status == 200
+        assert r2_hdr(g2, "X-Materialized-Cache") == .Some("HIT")
+        assert r2_hdr(g2, "ETag") == .Some("\"v:1\"")
+
+        let gr = http.call(http.Method.Get, "/v1/rendered/offer:cas1?scope=PL", "", "")
+        assert gr.status == 200
+        assert r2_hdr(gr, "ETag") == .Some("\"v:1\"")
+
+        // 3. Invalid If-Match -> 400
+        assert http.call(http.Method.Patch, "/v1/entities/offer:cas1?scope=PL", "${ed}If-Match: bogus\r\n", "{\"hero\":\"X\"}").status == 400
+
+        // 4. Stale If-Match: "v:999" -> 409 across ALL write doors!
+        let stale = "${ed}If-Match: \"v:999\"\r\n"
+        assert http.call(http.Method.Put, "/v1/entities/offer:cas1?scope=PL", stale, "{\"name\":\"CAS Offer\",\"stage\":\"live\"}").status == 409
+        assert http.call(http.Method.Patch, "/v1/entities/offer:cas1?scope=PL", stale, "{\"hero\":\"Stale\"}").status == 409
+        assert http.call(http.Method.Post, "/v1/entities/offer:cas1/drafts?scope=PL", stale, "{\"name\":\"draft/s\",\"patch\":{\"hero\":\"Stale\"}}").status == 409
+        assert http.call(http.Method.Post, "/v1/entities/offer:cas1/releases?scope=PL", stale, "{\"release_id\":\"rel-s\",\"effective_at\":2000,\"patch\":{\"hero\":\"Stale\"}}").status == 409
+        assert http.call(http.Method.Post, "/v1/entities/offer:cas1/hotfix?scope=PL", stale, "{\"patch\":{\"hero\":\"Stale\"}}").status == 409
+
+        // 5. Matching If-Match advances ETag monotonically: v:1 -> v:2 -> v:3 -> v:4 -> v:5!
+        let m2 = http.call(http.Method.Patch, "/v1/entities/offer:cas1?scope=PL", "${ed}If-Match: \"v:1\"\r\n", "{\"hero\":\"V2\"}")
+        assert m2.status == 200
+        assert r2_hdr(m2, "ETag") == .Some("\"v:2\"")
+
+        let m3 = http.call(http.Method.Post, "/v1/entities/offer:cas1/releases?scope=PL", "${ed}If-Match: \"v:2\"\r\n", "{\"release_id\":\"rel-c\",\"effective_at\":2000,\"patch\":{\"hero\":\"Rel\"}}")
+        assert m3.status == 201
+        assert r2_hdr(m3, "ETag") == .Some("\"v:3\"")
+
+        // Stale If-Match on PATCH /releases/{rid} -> 409; matching -> 200 (v:4)
+        assert http.call(http.Method.Patch, "/v1/entities/offer:cas1/releases/rel-c?scope=PL", "${ed}If-Match: \"v:2\"\r\n", "{\"patch\":{\"hero\":\"Rel2\"}}").status == 409
+        let m4 = http.call(http.Method.Patch, "/v1/entities/offer:cas1/releases/rel-c?scope=PL", "${ed}If-Match: \"v:3\"\r\n", "{\"patch\":{\"hero\":\"Rel2\"}}")
+        assert m4.status == 200
+        assert r2_hdr(m4, "ETag") == .Some("\"v:4\"")
+
+        // Hotfix with If-Match header (without body seen_head!) -> 200 (v:5)
+        let m5 = http.call(http.Method.Post, "/v1/entities/offer:cas1/hotfix?scope=PL", "${ed}If-Match: \"v:4\"\r\n", "{\"patch\":{\"stage\":\"draft\"}}")
+        assert m5.status == 200
+        assert r2_hdr(m5, "ETag") == .Some("\"v:5\"")
+
+        // Fast collection ETag + If-Match CAS
+        let fp1 = http.call(http.Method.Put, "/v1/fast/stock:cas1?scope=PL", ed, "{\"qty\":5,\"status\":\"low\"}")
+        assert fp1.status == 200
+        assert r2_hdr(fp1, "ETag") == .Some("\"v:1\"")
+        assert r2_hdr(http.call(http.Method.Get, "/v1/fast/stock:cas1?scope=PL", "", ""), "ETag") == .Some("\"v:1\"")
+        assert http.call(http.Method.Patch, "/v1/fast/stock:cas1?scope=PL", stale, "{\"qty\":10}").status == 409
+        let fp2 = http.call(http.Method.Patch, "/v1/fast/stock:cas1?scope=PL", "${ed}If-Match: \"v:1\"\r\n", "{\"qty\":10}")
+        assert fp2.status == 200
+        assert r2_hdr(fp2, "ETag") == .Some("\"v:2\"")
+    }
+}
+
+test "R2 Matrix 4: UI Workflow — POST /drafts (blockers) + PATCH /releases/{rid} (epoch/invalidation) + preview.changes diff" {
+    let cfg = ApiConfig.strict(1500)
+    cfg.schema = .Some(r2_schema())
+    cfg.add_rules("offer", r2_cfo_rules())
+
+    let ed = "X-Roles: editor\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: alice\r\n"
+    let cfo = "X-Roles: cfo\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: bob-cfo\r\n"
+
+    provide { Storage.Memory, ReadCache.Memory(512), BdApi(cfg) } {
+        // 1. Create incomplete draft BEFORE entity exists via dedicated POST /v1/entities/{id}/drafts!
+        let dr1 = http.call(
+            http.Method.Post,
+            "/v1/entities/offer:wf1/drafts?scope=PL",
+            ed,
+            "{\"name\":\"draft/alice\",\"patch\":{\"hero\":\"WIP Hero\"}}",
+        )
+        assert dr1.status == 201
+        let dr1_b = r2_body(dr1)?
+        let dr1_dto = std.json.decode<EntityWriteAckDto>(dr1_b) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad draft ack" },
+        }
+        assert dr1_dto.mode == "draft"
+        assert !dr1_dto.published
+        assert dr1_dto.overlay == .Some("draft/alice")
+        assert !dr1_dto.publish_blockers.is_empty()
+
+        // Complete the draft (add required `name`) -> 200 with zero blockers!
+        let dr2 = http.call(
+            http.Method.Post,
+            "/v1/entities/offer:wf1/drafts?scope=PL",
+            ed,
+            "{\"name\":\"draft/alice\",\"patch\":{\"name\":\"Launch Offer\"}}",
+        )
+        assert dr2.status == 200
+        let dr2_b = r2_body(dr2)?
+        let dr2_dto = std.json.decode<EntityWriteAckDto>(dr2_b) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad draft ack 2" },
+        }
+        assert dr2_dto.publish_blockers.is_empty()
+
+        // 2. Publish initial live version of offer:wf1 (admin/cfo sets initial price=100.00)
+        assert http.call(
+            http.Method.Put,
+            "/v1/entities/offer:wf1?scope=PL",
+            "X-Roles: editor,cfo\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: bob-cfo\r\n",
+            "{\"name\":\"Launch Offer\",\"stage\":\"live\",\"price\":\"100.00\"}",
+        ).status == 201
+
+        // 3. Schedule release changing BOTH `name` and `price` -> verify structured `changes` diff!
+        let rel_resp = http.call(
+            http.Method.Post,
+            "/v1/entities/offer:wf1/releases?scope=PL",
+            ed,
+            "{\"release_id\":\"rel-wf\",\"effective_at\":2500,\"patch\":{\"name\":\"Summer Offer\",\"price\":\"120.00\"}}",
+        )
+        assert rel_resp.status == 201
+        let rel_b = r2_body(rel_resp)?
+        let p1 = std.json.decode<ReleasePreviewResponseDto>(rel_b) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad release preview" },
+        }
+        assert !p1.armed
+        assert p1.missing_roles.contains("cfo")
+        assert p1.changes.len() == 2
+        let saw_name_diff = false
+        let saw_price_diff = false
+        for i in 0..p1.changes.len() {
+            if p1.changes.get_view(i) is .Some(ch) {
+                if ch.path == "name" && ch.before == .Some(Val.to_dto(Val.Text("Launch Offer"))) && ch.after == .Some(Val.to_dto(Val.Text("Summer Offer"))) {
+                    saw_name_diff = true
+                }
+                if ch.path == "price" && ch.before == .Some(Val.to_dto(r1_money("100.00")?)) && ch.after == .Some(Val.to_dto(r1_money("120.00")?)) {
+                    saw_price_diff = true
+                }
+            }
+        }
+        assert saw_name_diff
+        assert saw_price_diff
+
+        // 4. Approve release as CFO -> armed: true!
+        let app1 = http.call(
+            http.Method.Post,
+            "/v1/entities/offer:wf1/releases/rel-wf/approve?scope=PL",
+            cfo,
+            "{\"role\":\"cfo\",\"token\":\"${p1.token}\"}",
+        )
+        assert app1.status == 200
+        let app1_b = r2_body(app1)?
+        let p_armed = std.json.decode<ReleasePreviewResponseDto>(app1_b) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad armed preview" },
+        }
+        assert p_armed.armed
+
+        // 5. Edit armed release IN PLACE via PATCH /v1/entities/{id}/releases/{rid} changing price ->
+        //    epoch increments (1 -> 2), prior CFO approval is INVALIDATED, and `changes` updates!
+        let edit_resp = http.call(
+            http.Method.Patch,
+            "/v1/entities/offer:wf1/releases/rel-wf?scope=PL",
+            ed,
+            "{\"effective_at\":2800,\"patch\":{\"price\":\"149.99\"}}",
+        )
+        assert edit_resp.status == 200
+        let edit_b = r2_body(edit_resp)?
+        let p2 = std.json.decode<ReleasePreviewResponseDto>(edit_b) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad edited preview" },
+        }
+        let rels_after_edit = Storage.list_releases("offer:wf1", "PL")?
+        assert rels_after_edit.len() == 1
+        assert rels_after_edit[0].epoch == 2
+        assert rels_after_edit[0].effective_at == 2800
+        assert !p2.armed
+        assert p2.missing_roles.contains("cfo")
+        assert p2.token != p1.token
+        let saw_updated_price = false
+        for i in 0..p2.changes.len() {
+            if p2.changes.get_view(i) is .Some(ch) {
+                if ch.path == "price" && ch.before == .Some(Val.to_dto(r1_money("100.00")?)) && ch.after == .Some(Val.to_dto(r1_money("149.99")?)) {
+                    saw_updated_price = true
+                }
+            }
+        }
+        assert saw_updated_price
+
+        // Old token rejected (409), new token arms release again!
+        assert http.call(
+            http.Method.Post,
+            "/v1/entities/offer:wf1/releases/rel-wf/approve?scope=PL",
+            cfo,
+            "{\"role\":\"cfo\",\"token\":\"${p1.token}\"}",
+        ).status == 409
+        let app2 = http.call(
+            http.Method.Post,
+            "/v1/entities/offer:wf1/releases/rel-wf/approve?scope=PL",
+            cfo,
+            "{\"role\":\"cfo\",\"token\":\"${p2.token}\"}",
+        )
+        assert app2.status == 200
+        let app2_b = r2_body(app2)?
+        let p_rearmed = std.json.decode<ReleasePreviewResponseDto>(app2_b) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad rearmed preview" },
+        }
+        assert p_rearmed.armed
+
+        // Verify "release.edit" audit entry recorded!
+        let audit_page = query_audit_page(AuditQuery.empty(), .None)?
+        let found_edit_audit = false
+        for i in 0..audit_page.events.len() {
+            if audit_page.events.get_view(i) is .Some(ev) {
+                if ev.action == "release.edit" && ev.outcome == "ok" {
+                    found_edit_audit = true
+                }
+            }
+        }
+        assert found_edit_audit
+    }
+}
+
+test "R2 Matrix 5: Unified 1:1 nested TS/Zod QueryService + ReadCache across GET /entities, GET /rendered, POST /mget (+ ?format=flat)" {
+    let cfg = ApiConfig.strict(1500)
+    cfg.schema = .Some(r2_schema())
+
+    let ed = "X-Roles: editor\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: ed-1\r\n"
+
+    provide { Storage.Memory, ReadCache.Memory(512), BdApi(cfg) } {
+        assert http.call(http.Method.Put, "/v1/entities/banner:b1?scope=PL", ed, "{\"headline\":\"Spring Promo\"}").status == 201
+        assert http.call(http.Method.Put, "/v1/entities/page:p1?scope=PL", ed, "{\"title\":\"Home Page\",\"hero_ref\":{\"kind\":\"ref\",\"ref_id\":\"banner:b1\"}}").status == 201
+
+        // 1. GET /v1/entities/{id} -> 1:1 nested JSON, MISS -> HIT
+        let e1 = http.call(http.Method.Get, "/v1/entities/page:p1?scope=PL", "", "")
+        assert e1.status == 200
+        assert r2_hdr(e1, "X-Materialized-Cache") == .Some("MISS")
+        assert r2_hdr(e1, "ETag") == .Some("\"v:1\"")
+        let e1_b = r2_body(e1)?
+        assert e1_b.contains("\"data\":{\"title\":\"Home Page\",\"hero_ref\":{\"kind\":\"ref\",\"ref_id\":\"banner:b1\"}}")
+        let e2 = http.call(http.Method.Get, "/v1/entities/page:p1?scope=PL", "", "")
+        assert r2_hdr(e2, "X-Materialized-Cache") == .Some("HIT")
+        assert r2_hdr(e2, "ETag") == .Some("\"v:1\"")
+
+        // 2. GET /v1/rendered/{id} -> 1:1 nested JSON + nested refs, MISS -> HIT
+        let r1 = http.call(http.Method.Get, "/v1/rendered/page:p1?scope=PL", "", "")
+        assert r1.status == 200
+        assert r2_hdr(r1, "X-Materialized-Cache") == .Some("MISS")
+        let r1_b = r2_body(r1)?
+        assert r1_b.contains("\"data\":{\"title\":\"Home Page\",\"hero_ref\":{\"kind\":\"ref\",\"ref_id\":\"banner:b1\"}}")
+        assert r1_b.contains("\"refs\":{\"banner:b1\":{\"headline\":\"Spring Promo\"}}")
+        let r2 = http.call(http.Method.Get, "/v1/rendered/page:p1?scope=PL", "", "")
+        assert r2_hdr(r2, "X-Materialized-Cache") == .Some("HIT")
+
+        // 3. POST /v1/mget -> 1:1 nested JSON + ReadCache MISS -> HIT!
+        let mget_body = "{\"ids\":[\"page:p1\",\"banner:b1\",\"page:missing\"],\"scope\":[\"PL\"]}"
+        let m1 = http.call(http.Method.Post, "/v1/mget", "", mget_body)
+        assert m1.status == 200
+        assert r2_hdr(m1, "X-Materialized-Cache") == .Some("MISS")
+        let m1_b = r2_body(m1)?
+        assert m1_b.contains("\"collection\":\"page\"")
+        assert m1_b.contains("\"data\":{\"title\":\"Home Page\",\"hero_ref\":{\"kind\":\"ref\",\"ref_id\":\"banner:b1\"}}")
+        assert m1_b.contains("\"data\":{\"headline\":\"Spring Promo\"}")
+        assert m1_b.contains("\"missing\":[\"page:missing\"]")
+
+        let m2 = http.call(http.Method.Post, "/v1/mget", "", mget_body)
+        assert m2.status == 200
+        assert r2_hdr(m2, "X-Materialized-Cache") == .Some("HIT")
+
+        // 4. PATCH invalidates ReadCache across ALL THREE read doors!
+        assert http.call(http.Method.Patch, "/v1/entities/page:p1?scope=PL", ed, "{\"title\":\"Updated Home\"}").status == 200
+        let e3 = http.call(http.Method.Get, "/v1/entities/page:p1?scope=PL", "", "")
+        assert r2_hdr(e3, "X-Materialized-Cache") == .Some("MISS")
+        assert r2_hdr(e3, "ETag") == .Some("\"v:2\"")
+        assert r2_body(e3)?.contains("Updated Home")
+
+        let r3 = http.call(http.Method.Get, "/v1/rendered/page:p1?scope=PL", "", "")
+        assert r2_hdr(r3, "X-Materialized-Cache") == .Some("MISS")
+        assert r2_body(r3)?.contains("Updated Home")
+
+        let m3 = http.call(http.Method.Post, "/v1/mget", "", mget_body)
+        assert r2_hdr(m3, "X-Materialized-Cache") == .Some("MISS")
+        assert r2_body(m3)?.contains("Updated Home")
+
+        // 5. `?format=flat` fallback on all three doors!
+        assert r2_body(http.call(http.Method.Get, "/v1/entities/page:p1?scope=PL&format=flat", "", ""))?.contains("\"fields\":[")
+        assert r2_body(http.call(http.Method.Get, "/v1/rendered/page:p1?scope=PL&format=flat", "", ""))?.contains("\"fields\":[")
+        assert r2_body(http.call(http.Method.Post, "/v1/mget?format=flat", "", mget_body))?.contains("\"fields\":[")
+    }
+}
+
+test "R2 Matrix 6: Strict Identity (401), RBAC (403), 4-Eyes & SHA-256 Audit Chain across ALL write doors" {
+    let cfg = ApiConfig.strict(1500)
+    cfg.governance = GovernanceOptions {
+        require_distinct_approver: true,
+        allow_hotfix_bypass: false,
+    }
+    cfg.schema = .Some(r2_schema())
+    cfg.add_rules("offer", r2_cfo_rules())
+
+    let viewer = "X-Role: Viewer\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: v-1\r\n"
+    let anon_ed = "X-Roles: editor,hotfix_publisher\r\n"
+    let ed_cfo = "X-Roles: editor,cfo,hotfix_publisher\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: alice\r\n"
+    let cfo2 = "X-Roles: cfo\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: bob-cfo\r\n"
+    let rev = "X-Role: Reviewer\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: rev-1\r\n"
+
+    provide { Storage.Memory, ReadCache.Memory(512), BdApi(cfg) } {
+        // Seed offer:sec1 as authenticated editor+cfo
+        assert http.call(http.Method.Put, "/v1/entities/offer:sec1?scope=PL", ed_cfo, "{\"name\":\"Sec Offer\",\"price\":\"50.00\"}").status == 201
+
+        // 1. Anonymous (missing X-Actor-Idp/Sub under Strict) -> 401 across ALL write doors!
+        assert http.call(http.Method.Put, "/v1/entities/offer:sec1?scope=PL", anon_ed, "{\"name\":\"X\"}").status == 401
+        assert http.call(http.Method.Patch, "/v1/entities/offer:sec1?scope=PL", anon_ed, "{\"hero\":\"X\"}").status == 401
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/drafts?scope=PL", anon_ed, "{\"name\":\"draft/a\",\"patch\":{\"hero\":\"X\"}}").status == 401
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/releases?scope=PL", anon_ed, "{\"release_id\":\"r0\",\"effective_at\":2000,\"patch\":{\"hero\":\"X\"}}").status == 401
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/hotfix?scope=PL", anon_ed, "{\"seen_head\":\"v:1\",\"patch\":{\"hero\":\"X\"}}").status == 401
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/overlays?scope=PL", anon_ed, "{\"overlay_id\":\"o0\",\"from_ts\":1600,\"to_ts\":2000,\"patch\":{\"hero\":\"X\"}}").status == 401
+        assert http.call(http.Method.Put, "/v1/fast/stock:sec1?scope=PL", anon_ed, "{\"qty\":1,\"status\":\"ok\"}").status == 401
+        assert http.call(http.Method.Post, "/v1/ledger/consent:sec1", anon_ed, "{\"data\":{\"granted\":true,\"channel\":\"web\"}}").status == 401
+
+        // 2. Viewer -> 403 across ALL write doors!
+        assert http.call(http.Method.Put, "/v1/entities/offer:sec1?scope=PL", viewer, "{\"name\":\"X\"}").status == 403
+        assert http.call(http.Method.Patch, "/v1/entities/offer:sec1?scope=PL", viewer, "{\"hero\":\"X\"}").status == 403
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/drafts?scope=PL", viewer, "{\"name\":\"draft/a\",\"patch\":{\"hero\":\"X\"}}").status == 403
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/releases?scope=PL", viewer, "{\"release_id\":\"r0\",\"effective_at\":2000,\"patch\":{\"hero\":\"X\"}}").status == 403
+        assert http.call(http.Method.Patch, "/v1/entities/offer:sec1/releases/r0?scope=PL", viewer, "{\"patch\":{\"hero\":\"X\"}}").status == 403
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/hotfix?scope=PL", viewer, "{\"seen_head\":\"v:1\",\"patch\":{\"hero\":\"X\"}}").status == 403
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/overlays?scope=PL", viewer, "{\"overlay_id\":\"o0\",\"from_ts\":1600,\"to_ts\":2000,\"patch\":{\"hero\":\"X\"}}").status == 403
+        assert http.call(http.Method.Put, "/v1/fast/stock:sec1?scope=PL", viewer, "{\"qty\":1,\"status\":\"ok\"}").status == 403
+        assert http.call(http.Method.Post, "/v1/ledger/consent:sec1", viewer, "{\"data\":{\"granted\":true,\"channel\":\"web\"}}").status == 403
+
+        // 3. 4-Eyes enforcement on BOTH release approval AND overlay approval!
+        let r_rel = http.call(http.Method.Post, "/v1/entities/offer:sec1/releases?scope=PL", ed_cfo, "{\"release_id\":\"rel-4e\",\"effective_at\":2000,\"patch\":{\"price\":\"75.00\"}}")
+        assert r_rel.status == 201
+        let r_rel_b = r2_body(r_rel)?
+        let p_rel = std.json.decode<ReleasePreviewResponseDto>(r_rel_b) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad preview" },
+        }
+        // Self-approval blocked (403) even though alice holds `cfo`!
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/releases/rel-4e/approve?scope=PL", ed_cfo, "{\"role\":\"cfo\",\"token\":\"${p_rel.token}\"}").status == 403
+        // Generic Reviewer cannot impersonate `cfo` (403)!
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/releases/rel-4e/approve?scope=PL", rev, "{\"role\":\"cfo\",\"token\":\"${p_rel.token}\"}").status == 403
+        // Distinct CFO succeeds (200)!
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/releases/rel-4e/approve?scope=PL", cfo2, "{\"role\":\"cfo\",\"token\":\"${p_rel.token}\"}").status == 200
+
+        let r_ov = http.call(http.Method.Post, "/v1/entities/offer:sec1/overlays?scope=PL", ed_cfo, "{\"overlay_id\":\"ov-4e\",\"from_ts\":1600,\"to_ts\":2200,\"patch\":{\"price\":\"60.00\"}}")
+        assert r_ov.status == 201
+        let r_ov_b = r2_body(r_ov)?
+        let p_ov = std.json.decode<OverlayCreateResponseDto>(r_ov_b) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad overlay" },
+        }
+        assert !p_ov.approved
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/overlays/ov-4e/approve?scope=PL", ed_cfo, "{\"role\":\"cfo\",\"token\":\"${p_ov.token}\"}").status == 403
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/overlays/ov-4e/approve?scope=PL", rev, "{\"role\":\"cfo\",\"token\":\"${p_ov.token}\"}").status == 403
+        assert http.call(http.Method.Post, "/v1/entities/offer:sec1/overlays/ov-4e/approve?scope=PL", cfo2, "{\"role\":\"cfo\",\"token\":\"${p_ov.token}\"}").status == 200
+
+        // 4. Verify SHA-256 audit hash chain integrity across all allowed & denied events!
+        let ver = verify_audit_chain()?
+        assert ver.valid
+        assert ver.event_count >= 18
+    }
+}

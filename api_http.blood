@@ -26,6 +26,8 @@ priv const ROUTE_POST_HOTFIX: u32 = 24
 priv const ROUTE_POST_OVERLAY: u32 = 25
 priv const ROUTE_GET_COLLECTION_ENTITIES: u32 = 26
 priv const ROUTE_POST_OVERLAY_APPROVE: u32 = 27
+priv const ROUTE_POST_DRAFT: u32 = 28
+priv const ROUTE_PATCH_RELEASE: u32 = 29
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -723,28 +725,10 @@ priv fn handle_get_entity(req: http.Request, cfg: ApiConfig, server_now: u64) ->
         .None => false,
     }
 
-    let res = resolve_graph_cached(
-        entity_id,
-        includes.view_of(),
-        ctx,
-        cfg.schema,
-        include_origins,
-        want_flat,
-    ) catch {
-        err => return kernel_error_response(err),
-    }
-
-    let cc = cache_control_header(res.cacheable, server_now, res.valid_until)
-    let tags_csv = std.text.join(res.cache_tags, ",")
-    let x_cache = if res.hit_cache { "HIT" } else { "MISS" }
-    http.Response.text(200, move res.json_body)
-        .with_content_type("application/json; charset=utf-8")
-        .with_added_header("Cache-Control", cc)
-        .with_added_header("Cache-Tag", tags_csv)
-        .with_added_header("X-Materialized-Cache", x_cache)
+    qs_render_entity_graph(entity_id, includes.view_of(), ctx, cfg, server_now, include_origins, want_flat)
 }
 
-priv fn handle_post_mget(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+priv fn handle_post_mget(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
     if req.body_bytes().len() > MAX_BATCH_BYTES {
         return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_BATCH_BYTES} bytes" })
     }
@@ -794,18 +778,12 @@ priv fn handle_post_mget(req: http.Request, cfg: ApiConfig, server_now: u64) -> 
         }
     }
 
-    let res = resolve_mget(payload.ids.view_of(), ctx) catch {
-        err => return kernel_error_response(err),
-    }
-
-    let tags_header = std.text.join(res.cache_tags, ",")
-    let dto = MgetResponse.to_dto(res)
-    http.Response.json(200, dto)
-        .with_added_header("Cache-Control", "private, no-store")
-        .with_added_header("Cache-Tag", tags_header)
+    let q = parse_query_map(req.query())
+    let want_flat = q.lookup("format") == .Some("flat")
+    qs_render_mget(payload.ids.view_of(), ctx, cfg, want_flat)
 }
 
-/// `GET /v1/rendered/{id}` — resolves root entity + ALL referenced entities (`include=*`) via `ReadCache`.
+/// `GET /v1/rendered/{id}` — resolves root entity + ALL referenced entities (`include=*`) via unified `QueryService`.
 priv fn handle_get_rendered(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
@@ -857,25 +835,13 @@ priv fn handle_get_rendered(req: http.Request, cfg: ApiConfig, server_now: u64) 
         }
     }
 
-    let all_inc: Vec<str> = ["*"]
-    let res = resolve_graph_cached(
-        entity_id,
-        all_inc.view_of(),
-        ctx,
-        cfg.schema,
-        false,
-        false,
-    ) catch {
-        err => return kernel_error_response(err),
+    let want_flat = q.lookup("format") == .Some("flat")
+    let include_origins = match (q.lookup("meta")) {
+        .Some(m) => m.contains("origins"),
+        .None => false,
     }
-    let cc = cache_control_header(res.cacheable, server_now, res.valid_until)
-    let tags_csv = std.text.join(res.cache_tags, ",")
-    let x_cache = if res.hit_cache { "HIT" } else { "MISS" }
-    http.Response.text(200, move res.json_body)
-        .with_content_type("application/json; charset=utf-8")
-        .with_added_header("Cache-Control", cc)
-        .with_added_header("Cache-Tag", tags_csv)
-        .with_added_header("X-Materialized-Cache", x_cache)
+    let all_inc: Vec<str> = ["*"]
+    qs_render_entity_graph(entity_id, all_inc.view_of(), ctx, cfg, server_now, include_origins, want_flat)
 }
 
 priv struct ParsedBatchHttp {
@@ -1068,38 +1034,19 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig, server_now: u
 }
 
 /// Generic `POST /v1/ledger/{id}` endpoint for `AppendOnly` collections (e.g. consents, CRM events).
+/// Wired through `CommandGateway`: unified auth, universal `X-Idempotency-Key`, and multi-error `422`.
 priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
-    if req.body_bytes().len() > MAX_WRITE_BYTES {
-        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_WRITE_BYTES} bytes" })
-    }
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
     }
-    let caller = extract_http_caller(req)
-    if !caller.can_write() {
-        if record_http_security_denial(req, caller, server_now, "ledger.append", entity_id, "caller lacks write role") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto {
-            error: "forbidden",
-            message: "ledger write requires Editor or higher role",
-        })
+    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "ledger.append", entity_id, "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
-    let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
-        channel: "api",
-        reason: "ledger.append",
-    })) {
-        .Ok(c) => c,
-        .Err(resp) => {
-            if record_http_security_denial(req, caller, server_now, "ledger.append", entity_id, "identity validation failed") is .Some(er) {
-                return er
-            }
-            return resp
-        },
-    }
-    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
+    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/ledger/${entity_id}")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
     validate_ident("entity_id", entity_id) catch {
         err => return kernel_error_response(err),
@@ -1157,6 +1104,25 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -
             return kernel_error_response(KernelError.NotFound { what: "referenced content revision #${rid}" })
         }
     }
+
+    if cfg.schema is .Some(reg) {
+        let col = reg.resolve_collection(entity_id) catch {
+            err => return kernel_error_response(err),
+        }
+        if col.mode != CollectionMode.AppendOnly {
+            return kernel_error_response(KernelError.ModeMismatch {
+                collection: col.name,
+                expected: CollectionMode.label(col.mode),
+                actual: "AppendOnly",
+            })
+        }
+        let col_validators = cfg.collection_validators.lookup(col.name) ?? []
+        let _ = match (gw_validate_document(reg, col, payload, .None, col_validators.view_of(), ValidationMode.Strict, "global")) {
+            .Ok(b) => b,
+            .Err(resp) => return resp,
+        }
+    }
+
     let actor_canon = PrincipalRef.canonical_id(audit_ctx.actor)
     let obo_canon: Option<str> = match (audit_ctx.on_behalf_of) {
         .Some(o) => .Some(PrincipalRef.canonical_id(o)),
@@ -1195,14 +1161,17 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -
             err => return kernel_error_response(err),
         }
     }
-    http.Response.json(201, LedgerAppendResponseDto {
+    let resp_body = std.json.encode(LedgerAppendResponseDto {
         entity_id,
         seq,
         actor: move actor_canon,
         on_behalf_of: move obo_canon,
         at: server_now,
     })
-    .with_added_header("Cache-Control", "private, no-store")
+    gw_store_http_idempotency(move idem_ctx, 201, .None, resp_body) catch {
+        err => return kernel_error_response(err),
+    }
+    gw_json_resp_with_etag(201, .None, move resp_body)
 }
 
 /// Security & Compliance Audit Query endpoint (`GET /v1/audit`, Reviewer/Admin only, cursor-paginated).
@@ -1347,16 +1316,13 @@ priv enum WriteKind {
 }
 
 /// `PUT /v1/entities/{id}` (full nested JSON) and `PATCH /v1/entities/{id}` (sparse delta for 600 KB+ docs).
-/// Unified R1 behavior:
-/// - Reads effective baseline via Wzorzec C `compute_effective_scope(entity_id, scope_key, server_now, server_now)`
-///   so PUT/PATCH ALWAYS sees active releases (zero split-brain!).
-/// - Enforces exact `CallerIdentity.can_satisfy_rule_role(role)` for EVERY `ApprovalRule` requirement!
-/// - Commits via ONE atomic `publish_entity_live_audited` (`Storage.commit` with 32-delta checkpoints,
-///   `K2-2` release propagation, scope-safe indexes, SHA-256 audit, outbox) + `ReadCache.invalidate_entity`!
+/// Wired through unified `CommandGateway`:
+/// - Single auth & `IdentityMode.Strict` + SHA-256 denial gate (`gw_authorize_write`).
+/// - Universal `X-Idempotency-Key` replay / `409` conflict protection (`gw_extract_body_and_idem`).
+/// - Optimistic concurrency via `If-Match: "v:<n>"` / `X-Expected-Version` (+ legacy `X-Expected-Rev`).
+/// - Multi-error structured `422` (`gw_validate_document`) + live `ApprovalRule` gate (`gw_enforce_live_rules`).
+/// - Atomic `publish_entity_live_audited` (`Storage.commit` + `K2-2` propagation) + `ETag: "v:<n>"`.
 priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, kind: WriteKind) -> http.Response needs { Storage, ReadCache } {
-    if req.body_bytes().len() > MAX_WRITE_BYTES {
-        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_WRITE_BYTES} bytes" })
-    }
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -1367,28 +1333,15 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
             message: "PUT/PATCH /v1/entities requires ApiConfig.schema",
         })
     }
-    let caller = extract_http_caller(req)
     let action_name = if kind == WriteKind.Patch { "entity.patch" } else { "entity.put" }
-    if !caller.can_write() {
-        if record_http_security_denial(req, caller, server_now, action_name, entity_id, "caller lacks write role") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto {
-            error: "forbidden",
-            message: "entity write requires Editor or higher role",
-        })
+    let method_tag = if kind == WriteKind.Patch { "PATCH" } else { "PUT" }
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, action_name, entity_id, "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
-    let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
-        channel: "api",
-        reason: action_name.clone(),
-    })) {
-        .Ok(c) => c,
-        .Err(resp) => {
-            if record_http_security_denial(req, caller, server_now, action_name, entity_id, "identity validation failed") is .Some(er) {
-                return er
-            }
-            return resp
-        },
+    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, method_tag, "/v1/entities/${entity_id}")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
 
     validate_ident("entity_id", entity_id) catch {
@@ -1451,9 +1404,6 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
         })
     }
 
-    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
-    }
     let jv = std.json.decode<std.json.Value>(body) catch {
         std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
     }
@@ -1487,7 +1437,7 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
         .None => live_rev_opt,
     }
 
-    // Optional optimistic concurrency checks (`X-Expected-Rev` or `X-Expected-Version`).
+    // Optional optimistic concurrency checks (`X-Expected-Rev` for rev_id, `If-Match` / `X-Expected-Version` for head.version).
     if req.header("X-Expected-Rev") is .Some(exp_s) {
         let exp_rev = std.num.parse_u64(exp_s.trim()) catch {
             std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_header", message: "invalid X-Expected-Rev" }),
@@ -1500,12 +1450,9 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
             })
         }
     }
-    let expected_head_ver: Option<u64> = match (req.header("X-Expected-Version")) {
-        .Some(exp_vs) => match (parse_expected_version_str(exp_vs)) {
-            .Some(v) => .Some(v),
-            .None => return http.Response.json(400, ApiErrorDto { error: "bad_header", message: "invalid X-Expected-Version" }),
-        },
-        .None => .None,
+    let expected_head_ver = match (gw_extract_expected_version(req)) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
     }
     if expected_head_ver.is_some() && expected_head_ver != live_ver_opt {
         return kernel_error_response(KernelError.CasConflict {
@@ -1614,40 +1561,26 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
         materialized = move inherited_base
     }
 
-    // Full server-side schema & cross-field validation on post-patch state (delta-optimized for PATCH on 600 KB docs!).
-    let blockers = if kind == WriteKind.Patch && base_rev_opt.is_some() {
-        validate_fields_delta_with_mode(reg, col, materialized, delta, val_mode, false, scope_key) catch {
-            err => return kernel_error_response(err),
+    // Multi-error server-side schema & cross-field validation (delta-optimized for PATCH on 600 KB+ docs!).
+    let only_touched: Option<Set<str>> = if kind == WriteKind.Patch && base_rev_opt.is_some() {
+        let tset: Set<str> = Set.new()
+        let dks = delta.keys_view()
+        for di in 0..dks.len() {
+            let _ = tset.insert(dks[di].clone())
         }
+        .Some(move tset)
     } else {
-        validate_fields_with_mode(reg, col, materialized, val_mode, false, scope_key) catch {
-            err => return kernel_error_response(err),
-        }
+        .None
     }
-    if !col_validators.is_empty() {
-        let vblockers = check_content_validators_for_mode(col.name, col_validators.view_of(), materialized, val_mode) catch {
-            err => return kernel_error_response(err),
-        }
-        for vi in 0..vblockers.len() {
-            if vblockers.get_view(vi) is .Some(vb) {
-                blockers.push(vb.to_owned())
-            }
-        }
+    let blockers = match (gw_validate_document(reg, col, materialized, only_touched, col_validators.view_of(), val_mode, scope_key)) {
+        .Ok(b) => b,
+        .Err(resp) => return resp,
     }
 
-    // Enforce exact multi-role `ApprovalRule`s on direct publish (Issue #1 bug #4 FIXED!).
+    // Enforce exact multi-role `ApprovalRule`s on direct publish through unified `CommandGateway`.
     if has_rules {
-        let subj = RuleSubject { type_name: col.name.clone(), element_id: entity_id.clone(), tags: [] }
-        let reqs = evaluate_required_approvals(col_rules.view_of(), subj, "publish", d_eval.view_of())
-        if !reqs.is_empty() && !caller_satisfies_all_requirements(caller, reqs.view_of()) {
-            if record_http_security_denial(req, caller, server_now, "entity.publish", entity_id, "approval rule requires '${reqs[0].role}'") is .Some(er) {
-                return er
-            }
-            return kernel_error_response(KernelError.InsufficientApprovals {
-                rev_id: 0,
-                have: 0,
-                need: reqs.len(),
-            })
+        if gw_enforce_live_rules(req, caller, server_now, entity_id, col.name, col_rules.view_of(), d_eval.view_of(), "entity.publish") is .Some(resp) {
+            return resp
         }
     }
 
@@ -1695,6 +1628,7 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
     }
 
     let status: u16 = if base_rev_opt.is_none() { 201 } else { 200 }
+    let etag: Option<str> = if out_version > 0 { .Some(gw_etag_for_version(out_version)) } else { .None }
     let ack = EntityWriteAckDto {
         entity_id: entity_id.clone(),
         collection: col.name.clone(),
@@ -1707,22 +1641,170 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
         changed_fields_count: changed_count,
         publish_blockers: move blockers,
     }
-    if data_copy is .Some(mat_doc) {
-        let ack_json = std.json.encode(ack)
-        let data_json = project_fields_to_json_str(col, mat_doc) catch {
-            err => return kernel_error_response(err),
-        }
-        let prefix = ack_json[0..(ack_json.len() - 1)]
-        let combined = "${prefix},\"data\":${data_json}}"
-        return http.Response.text(status, move combined)
-            .with_content_type("application/json; charset=utf-8")
-            .with_added_header("Cache-Control", "private, no-store")
+    let resp_body = match (data_copy) {
+        .Some(mat_doc) => {
+            let ack_json = std.json.encode(ack)
+            let data_json = project_fields_to_json_str(col, mat_doc) catch {
+                err => return kernel_error_response(err),
+            }
+            let prefix = ack_json[0..(ack_json.len() - 1)]
+            "${prefix},\"data\":${data_json}}"
+        },
+        .None => std.json.encode(ack),
     }
-    http.Response.json(status, ack)
-        .with_added_header("Cache-Control", "private, no-store")
+    gw_store_http_idempotency(move idem_ctx, status, etag, resp_body) catch {
+        err => return kernel_error_response(err),
+    }
+    gw_json_resp_with_etag(status, etag, move resp_body)
 }
 
-/// `GET /v1/fast/{id}?scope=PL` — reads a `MutableFast` `EntityHead` as clean nested JSON 1:1 with TS/Zod.
+/// `POST /v1/entities/{id}/drafts?scope=...` — dedicated UI draft endpoint (`ValidationMode.Draft`)
+/// returning structured `422` on hard schema violations and `publish_blockers` for incomplete fields,
+/// with universal `X-Idempotency-Key` and optional `If-Match` CAS against the live head!
+priv fn handle_post_draft(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let .Some(reg) = cfg.schema else {
+        return http.Response.json(404, ApiErrorDto {
+            error: "no_schema",
+            message: "POST /v1/entities/{id}/drafts requires ApiConfig.schema",
+        })
+    }
+    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "draft.save", entity_id, "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/drafts")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
+    if col.mode != CollectionMode.Versioned {
+        return kernel_error_response(KernelError.ModeMismatch {
+            collection: col.name,
+            expected: CollectionMode.label(col.mode),
+            actual: "Versioned",
+        })
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+
+    let jv = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
+    }
+
+    let draft_name: str = match (rel_jget(jv, "name")) {
+        .Some(nv) => nv.as_str() ?? "",
+        .None => match (rel_jget(jv, "draft_name")) {
+            .Some(nv) => nv.as_str() ?? "",
+            .None => q.lookup("name") ?? (q.lookup("overlay") ?? "draft/${audit_ctx.actor.subject}"),
+        },
+    }
+    let draft_name_trimmed = draft_name.trim()
+    if draft_name_trimmed.is_empty() {
+        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "draft name cannot be empty" })
+    }
+    validate_ident("draft_name", draft_name_trimmed) catch { err => return kernel_error_response(err) }
+
+    let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let live_rev_opt: Option<u64> = match (head_opt) {
+        .Some(h) => h.live_rev_id,
+        .None => .None,
+    }
+    let live_ver_opt: Option<u64> = match (head_opt) {
+        .Some(h) => .Some(h.version),
+        .None => .None,
+    }
+    let expected_head_ver = match (gw_extract_expected_version(req)) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    if expected_head_ver.is_some() && expected_head_ver != live_ver_opt {
+        return kernel_error_response(KernelError.CasConflict {
+            key: "${entity_id}@${scope_key}",
+            expected: expected_head_ver,
+            actual: live_ver_opt,
+        })
+    }
+
+    let existing_draft = Storage.get_draft(entity_id, scope_key, draft_name_trimmed) catch {
+        err => return kernel_error_response(err),
+    }
+    let is_new_draft = existing_draft.is_none()
+    let base_rev_opt: Option<u64> = match (existing_draft) {
+        .Some(dr) => .Some(dr.rev_id),
+        .None => live_rev_opt,
+    }
+    let base_fields: Map<str, Val> = match (existing_draft) {
+        .Some(dr) => materialize_lineage(dr.rev_id) catch { err => return kernel_error_response(err) },
+        .None => {
+            let eff = compute_effective_scope(entity_id, scope_key, server_now, server_now) catch {
+                err => return kernel_error_response(err),
+            }
+            match (eff) {
+                .Some(e) => if e.state == HeadState.Visible { e.fields } else { Map.new() },
+                .None => Map.new(),
+            }
+        },
+    }
+
+    let delta: Map<str, Val> = Map.new()
+    if rel_jget(jv, "patch") is .Some(patch_jv) {
+        delta = dehydrate_patch_json(col, patch_jv, base_fields) catch {
+            err => return kernel_error_response(err),
+        }
+    } else if rel_jget(jv, "data") is .Some(data_jv) {
+        let desired = dehydrate_put_json(col, data_jv) catch {
+            err => return kernel_error_response(err),
+        }
+        delta = compute_put_delta(base_fields, desired)
+    } else {
+        return http.Response.json(400, ApiErrorDto {
+            error: "bad_json",
+            message: "POST /v1/entities/{id}/drafts requires 'patch' or 'data' object",
+        })
+    }
+
+    let materialized = apply_patch_map(base_fields, delta)
+    let col_validators = cfg.collection_validators.lookup(col.name) ?? []
+    let blockers = match (gw_validate_document(reg, col, materialized, .None, col_validators.view_of(), ValidationMode.Draft, scope_key)) {
+        .Ok(b) => b,
+        .Err(resp) => return resp,
+    }
+
+    let changed_count = delta.len()
+    let is_ckpt = base_rev_opt.is_none()
+    let rev_id = save_draft_audited(entity_id, scope_key, draft_name_trimmed, base_rev_opt, is_ckpt, move delta, audit_ctx) catch {
+        err => return kernel_error_response(err),
+    }
+    ReadCache.invalidate_entity(entity_id)
+
+    let status: u16 = if is_new_draft { 201 } else { 200 }
+    let out_version = live_ver_opt ?? 0
+    let etag: Option<str> = if out_version > 0 { .Some(gw_etag_for_version(out_version)) } else { .None }
+    let resp_body = std.json.encode(EntityWriteAckDto {
+        entity_id: entity_id.clone(),
+        collection: col.name,
+        scope_key: scope_key.clone(),
+        rev_id,
+        version: out_version,
+        mode: "draft",
+        published: false,
+        overlay: .Some(move draft_name_trimmed),
+        changed_fields_count: changed_count,
+        publish_blockers: move blockers,
+    })
+    gw_store_http_idempotency(move idem_ctx, status, etag, resp_body) catch {
+        err => return kernel_error_response(err),
+    }
+    gw_json_resp_with_etag(status, etag, move resp_body)
+}
+
+/// `GET /v1/fast/{id}?scope=PL` — reads a `MutableFast` `EntityHead` as clean nested JSON 1:1 with TS/Zod + `ETag`.
 priv fn handle_get_fast(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
@@ -1736,6 +1818,7 @@ priv fn handle_get_fast(req: http.Request, cfg: ApiConfig) -> http.Response need
     let .Some(head) = head_opt else {
         return kernel_error_response(KernelError.NotFound { what: "fast doc '${entity_id}' in scope '${scope_key}'" })
     }
+    let etag = gw_etag_for_version(head.version)
     let doc = head.fields
     if cfg.schema is .Some(reg) {
         if (try reg.resolve_collection(entity_id)) is .Ok(col) {
@@ -1757,6 +1840,7 @@ priv fn handle_get_fast(req: http.Request, cfg: ApiConfig) -> http.Response need
             }
             return http.Response.text(200, move body)
                 .with_content_type("application/json; charset=utf-8")
+                .with_added_header("ETag", etag)
                 .with_added_header("Cache-Control", "no-cache")
         }
     }
@@ -1768,14 +1852,12 @@ priv fn handle_get_fast(req: http.Request, cfg: ApiConfig) -> http.Response need
         }
     }
     http.Response.json(200, entries)
+        .with_added_header("ETag", etag)
         .with_added_header("Cache-Control", "no-cache")
 }
 
-/// `PUT /v1/fast/{id}` and `PATCH /v1/fast/{id}` for `MutableFast` collections.
+/// `PUT /v1/fast/{id}` and `PATCH /v1/fast/{id}` for `MutableFast` collections wired through `CommandGateway`.
 priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, server_now: u64, kind: WriteKind) -> http.Response needs { Storage, ReadCache } {
-    if req.body_bytes().len() > MAX_WRITE_BYTES {
-        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_WRITE_BYTES} bytes" })
-    }
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -1783,25 +1865,15 @@ priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, server_now: u64, ki
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "PUT/PATCH /v1/fast requires ApiConfig.schema" })
     }
-    let caller = extract_http_caller(req)
     let action_name = if kind == WriteKind.Patch { "fast.patch" } else { "fast.put" }
-    if !caller.can_write() {
-        if record_http_security_denial(req, caller, server_now, action_name, entity_id, "caller lacks write role") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "fast write requires Editor or higher role" })
+    let method_tag = if kind == WriteKind.Patch { "PATCH" } else { "PUT" }
+    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, action_name, entity_id, "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
-    let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
-        channel: "api",
-        reason: action_name.clone(),
-    })) {
-        .Ok(c) => c,
-        .Err(resp) => {
-            if record_http_security_denial(req, caller, server_now, action_name, entity_id, "identity validation failed") is .Some(er) {
-                return er
-            }
-            return resp
-        },
+    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, method_tag, "/v1/fast/${entity_id}")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
     validate_ident("entity_id", entity_id) catch {
         err => return kernel_error_response(err),
@@ -1821,14 +1893,26 @@ priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, server_now: u64, ki
     validate_ident("scope_key", scope_key) catch {
         err => return kernel_error_response(err),
     }
-    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
-    }
     let jv = std.json.decode<std.json.Value>(body) catch {
         std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
     }
     let prev_head = Storage.get_head(entity_id, scope_key) catch {
         err => return kernel_error_response(err),
+    }
+    let prev_ver_opt: Option<u64> = match (prev_head) {
+        .Some(h) => .Some(h.version),
+        .None => .None,
+    }
+    let expected_head_ver = match (gw_extract_expected_version(req)) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    if expected_head_ver.is_some() && expected_head_ver != prev_ver_opt {
+        return kernel_error_response(KernelError.CasConflict {
+            key: "${entity_id}@${scope_key}",
+            expected: expected_head_ver,
+            actual: prev_ver_opt,
+        })
     }
     let existing: Map<str, Val> = match (prev_head) {
         .Some(h) => h.fields,
@@ -1850,23 +1934,32 @@ priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, server_now: u64, ki
         next_doc = apply_patch_map(existing, delta)
     }
 
-    if cfg.collection_validators.lookup(col.name) is .Some(vals) {
-        let _ = check_content_validators_for_mode(col.name, vals.view_of(), next_doc, ValidationMode.Strict) catch {
-            err => return kernel_error_response(err),
-        }
+    let col_validators = cfg.collection_validators.lookup(col.name) ?? []
+    let _ = match (gw_validate_document(reg, col, next_doc, .None, col_validators.view_of(), ValidationMode.Strict, scope_key)) {
+        .Ok(b) => b,
+        .Err(resp) => return resp,
     }
 
     schema_put_fast_audited(reg, entity_id, scope_key, move next_doc, audit_ctx) catch {
         err => return kernel_error_response(err),
     }
     ReadCache.invalidate_entity(entity_id)
-    http.Response.json(200, FastWriteAckDto {
+
+    let next_ver: u64 = match (prev_ver_opt) {
+        .Some(v) => v + 1,
+        .None => 1,
+    }
+    let etag = gw_etag_for_version(next_ver)
+    let resp_body = std.json.encode(FastWriteAckDto {
         entity_id,
         collection: col.name,
         scope_key,
         changed_fields_count: changed_count,
     })
-    .with_added_header("Cache-Control", "private, no-store")
+    gw_store_http_idempotency(move idem_ctx, 200, .Some(etag.clone()), resp_body) catch {
+        err => return kernel_error_response(err),
+    }
+    gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }
 
 /// `GET /v1/ledger/{id}?latest=true|false&cursor=<seq>&limit=<n>` — reads `AppendOnly` history.
@@ -2223,6 +2316,7 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_GET_ENTITY => handle_get_entity(req, cfg, now),
         ROUTE_PUT_ENTITY => handle_write_entity(req, cfg, now, WriteKind.Put),
         ROUTE_PATCH_ENTITY => handle_write_entity(req, cfg, now, WriteKind.Patch),
+        ROUTE_POST_DRAFT => handle_post_draft(req, cfg, now),
         ROUTE_GET_RENDERED => handle_get_rendered(req, cfg, now),
         ROUTE_POST_MGET => handle_post_mget(req, cfg, now),
         ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req, cfg, now),
@@ -2237,6 +2331,7 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_GET_SCHEMA => handle_get_schema(req, cfg),
         ROUTE_GET_RELEASES => handle_get_releases(req, cfg, now),
         ROUTE_POST_RELEASE => handle_post_release(req, cfg, now),
+        ROUTE_PATCH_RELEASE => handle_patch_release(req, cfg, now),
         ROUTE_GET_RELEASE_PREVIEW => handle_get_release_preview(req, cfg, now),
         ROUTE_POST_RELEASE_APPROVE => handle_post_release_approve(req, cfg, now),
         ROUTE_POST_RELEASE_REVOKE => handle_post_release_revoke(req, cfg, now),
@@ -2255,8 +2350,10 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
     b.add(http.Method.Put, "/v1/entities/{id}", ROUTE_PUT_ENTITY)?
     b.add(http.Method.Patch, "/v1/entities/{id}", ROUTE_PATCH_ENTITY)?
+    b.add(http.Method.Post, "/v1/entities/{id}/drafts", ROUTE_POST_DRAFT)?
     b.add(http.Method.Get, "/v1/entities/{id}/releases", ROUTE_GET_RELEASES)?
     b.add(http.Method.Post, "/v1/entities/{id}/releases", ROUTE_POST_RELEASE)?
+    b.add(http.Method.Patch, "/v1/entities/{id}/releases/{rid}", ROUTE_PATCH_RELEASE)?
     b.add(http.Method.Get, "/v1/entities/{id}/releases/{rid}/preview", ROUTE_GET_RELEASE_PREVIEW)?
     b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/approve", ROUTE_POST_RELEASE_APPROVE)?
     b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/revoke", ROUTE_POST_RELEASE_REVOKE)?

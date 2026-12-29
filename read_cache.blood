@@ -8,11 +8,12 @@ namespace cms_poc
 // contention. Swappable between `ReadCache.Memory` (bounded in-process cache),
 // `ReadCache.Noop` (CDN-only / benchmark baseline), or a future Redis adapter.
 
-/// Cached serialized HTTP response body with CDN surrogate tags and optional expiry boundary.
+/// Cached serialized HTTP response body with CDN surrogate tags, head version, and optional expiry boundary.
 pub struct CachedResponse {
     pub json_body: str,
     pub cache_tags_csv: str,
     pub valid_until: Option<u64>,
+    pub version: u64,
 }
 
 /// Optional ephemeral read-side cache effect (independent of transactional `Storage`).

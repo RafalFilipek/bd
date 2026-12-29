@@ -454,6 +454,75 @@ pub struct ValidationBlocker {
     pub reason: str,
 }
 
+/// Key/value machine-readable parameter attached to a `FieldErrorDto` (e.g. `min`, `max`, `expected`).
+@derive(std.Json, Eq)
+pub struct ErrorParamDto {
+    pub key: str,
+    pub value: str,
+}
+
+/// Structured, UI-ready validation error (`R2` contract: `[{ path, code, message, params }]`).
+@derive(std.Json, Eq)
+pub struct FieldErrorDto {
+    pub path: str,
+    pub code: str,
+    pub message: str,
+    @std.Json(omit_empty: true)
+    pub params: Vec<ErrorParamDto>,
+}
+
+/// Full result of validating a document: all hard `errors` (HTTP `422`) and `blockers` (draft warnings).
+pub struct ValidationOutcome {
+    pub errors: Vec<FieldErrorDto>,
+    pub blockers: Vec<ValidationBlocker>,
+}
+
+priv fn classify_schema_reason(reason: str) -> str {
+    let low = std.text.lower(reason)
+    if low.contains("unknown field") {
+        "unknown_field"
+    } else if low.contains("unknown block type") {
+        "unknown_block_type"
+    } else if low.contains("missing block discriminator") || low.contains("block discriminator") {
+        "invalid_block_discriminator"
+    } else if low.contains("order ") || low.contains("order field") {
+        "invalid_block_order"
+    } else if low.contains("tombstone") {
+        "tombstone_disallowed"
+    } else if low.contains("required") {
+        "required"
+    } else if low.contains("below minimum") || low.contains("shorter than") || low.contains("min_len") {
+        "min_violation"
+    } else if low.contains("exceeds maximum") || low.contains("longer than") || low.contains("max_len") {
+        "max_violation"
+    } else if low.contains("negative money") {
+        "negative_money"
+    } else if low.contains("not in allowed") || low.contains("not allowed") {
+        "invalid_enum"
+    } else if low.contains("target") || low.contains("ref") {
+        "invalid_ref"
+    } else if low.contains("expected ") || low.contains("must be ") {
+        "type_mismatch"
+    } else {
+        "schema_violation"
+    }
+}
+
+priv fn push_kernel_validation_err(mut errors: Vec<FieldErrorDto>, err: KernelError) fails { KernelError } {
+    match (err) {
+        KernelError.SchemaViolation { field, reason, .. } => {
+            let code = classify_schema_reason(reason)
+            errors.push(FieldErrorDto {
+                path: field.clone(),
+                code,
+                message: reason.clone(),
+                params: [],
+            })
+        },
+        other => fail other.clone(),
+    }
+}
+
 priv fn field_is_present(patch: Map<str, Val>, key: str) -> bool {
     match (patch.get_view(key)) {
         .Some(v) => v != Val.Tombstone,
@@ -468,7 +537,9 @@ priv fn should_check_val(only_touched: Option<Set<str>>, field: str) -> bool {
     }
 }
 
-priv fn validate_fields_core(
+/// Runs ALL schema checks in one pass without failing fast, returning EVERY hard `FieldErrorDto`
+/// and every `ValidationBlocker` (deterministically sorted by `path`).
+priv fn validate_fields_collect(
     reg: SchemaRegistry,
     col: CollectionSchema,
     patch: Map<str, Val>,
@@ -477,17 +548,19 @@ priv fn validate_fields_core(
     collect_blockers_only: bool,
     verify_refs_exist: bool,
     ref_scope: str,
-) -> Vec<ValidationBlocker> needs { Storage } fails { KernelError } {
+) -> ValidationOutcome needs { Storage } fails { KernelError } {
+    let errors: Vec<FieldErrorDto> = []
     let blockers: Vec<ValidationBlocker> = []
-    // Track present IDs/groups for structural validation.
     let present_groups: Set<str> = Set.new()
-    // Map "<km_name>" -> Set of present entry IDs.
     let km_entries: Map<str, Vec<str>> = Map.new()
-    // Map "<bg_name>" -> Map<block_id, Vec<sub_field>>.
     let bg_entries: Map<str, Map<str, Vec<str>>> = Map.new()
     let bg_orders: Map<str, Vec<str>> = Map.new()
 
-    let ks = patch.keys_view()
+    let ks_raw = patch.keys_view()
+    let ks: Vec<str> = Vec.with_capacity(ks_raw.len())
+    for i in 0..ks_raw.len() { ks.push(ks_raw[i].clone()) }
+    ks.sort()
+
     for i in 0..ks.len() {
         let field = ks[i]
         let touched = should_check_val(only_touched, field)
@@ -497,17 +570,22 @@ priv fn validate_fields_core(
             if col.block_groups.get_view(bi) is .Some(bg) {
                 if !bg.order_field.is_empty() && field == bg.order_field {
                     let .Some(val) = patch.lookup(field) else { break true }
-                    let ids = validate_order_field_val(col.name, field, val, check_required)?
-                    bg_orders.insert(bg.name.clone(), move ids)
+                    let r_ord = try validate_order_field_val(col.name, field, val, check_required)
+                    match (r_ord) {
+                        .Ok(ids) => bg_orders.insert(bg.name.clone(), ids.clone()),
+                        .Err(e) => push_kernel_validation_err(mut errors, e.clone())?,
+                    }
                     break true
                 }
                 if field.starts_with(bg.key_prefix) {
                     let .Some((bid, sub)) = split_prefixed_entry(field, bg.key_prefix) else {
-                        fail KernelError.SchemaViolation {
-                            collection: col.name.clone(),
-                            field: field.clone(),
-                            reason: "malformed block field key under '${bg.key_prefix}' (expected '${bg.key_prefix}<id>.<field>')",
-                        }
+                        errors.push(FieldErrorDto {
+                            path: field.clone(),
+                            code: "malformed_key",
+                            message: "malformed block field key under '${bg.key_prefix}' (expected '${bg.key_prefix}<id>.<field>')",
+                            params: [ErrorParamDto { key: "prefix", value: bg.key_prefix.clone() }],
+                        })
+                        break true
                     }
                     let bmap = bg_entries.lookup(bg.name) ?? Map.new()
                     let subs = bmap.lookup(bid) ?? []
@@ -527,23 +605,31 @@ priv fn validate_fields_core(
             if col.keyed_maps.get_view(ki) is .Some(km) {
                 if field.starts_with(km.key_prefix) {
                     let .Some((eid, sub)) = split_prefixed_entry(field, km.key_prefix) else {
-                        fail KernelError.SchemaViolation {
-                            collection: col.name.clone(),
-                            field: field.clone(),
-                            reason: "malformed keyed map key under '${km.key_prefix}' (expected '${km.key_prefix}<id>.<field>')",
-                        }
+                        errors.push(FieldErrorDto {
+                            path: field.clone(),
+                            code: "malformed_key",
+                            message: "malformed keyed map key under '${km.key_prefix}' (expected '${km.key_prefix}<id>.<field>')",
+                            params: [ErrorParamDto { key: "prefix", value: km.key_prefix.clone() }],
+                        })
+                        break true
                     }
                     if touched {
                         let .Some(val) = patch.lookup(field) else { break true }
                         match (find_field_spec_in(km.fields.view_of(), sub)) {
-                            .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
+                            .Some(spec) => {
+                                let r_v = try validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)
+                                if r_v is .Err(e) {
+                                    push_kernel_validation_err(mut errors, e.clone())?
+                                }
+                            },
                             .None => {
                                 if km.strict_fields {
-                                    fail KernelError.SchemaViolation {
-                                        collection: col.name.clone(),
-                                        field: field.clone(),
-                                        reason: "unknown field '${sub}' in keyed map '${km.name}'",
-                                    }
+                                    errors.push(FieldErrorDto {
+                                        path: field.clone(),
+                                        code: "unknown_field",
+                                        message: "unknown field '${sub}' in keyed map '${km.name}'",
+                                        params: [ErrorParamDto { key: "map", value: km.name.clone() }],
+                                    })
                                 }
                             },
                         }
@@ -570,14 +656,20 @@ priv fn validate_fields_core(
                         let .Some(val) = patch.lookup(field) else { break true }
                         let sub = field[gpref.len()..field.len()].clone()
                         match (find_field_spec_in(grp.fields.view_of(), sub)) {
-                            .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
+                            .Some(spec) => {
+                                let r_v = try validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)
+                                if r_v is .Err(e) {
+                                    push_kernel_validation_err(mut errors, e.clone())?
+                                }
+                            },
                             .None => {
                                 if grp.strict_fields {
-                                    fail KernelError.SchemaViolation {
-                                        collection: col.name.clone(),
-                                        field: field.clone(),
-                                        reason: "unknown field '${sub}' in group '${grp.name}'",
-                                    }
+                                    errors.push(FieldErrorDto {
+                                        path: field.clone(),
+                                        code: "unknown_field",
+                                        message: "unknown field '${sub}' in group '${grp.name}'",
+                                        params: [ErrorParamDto { key: "group", value: grp.name.clone() }],
+                                    })
                                 }
                             },
                         }
@@ -595,14 +687,20 @@ priv fn validate_fields_core(
         if touched {
             let .Some(val) = patch.lookup(field) else { continue }
             match (find_field_spec_in(col.fields.view_of(), field)) {
-                .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
+                .Some(spec) => {
+                    let r_v = try validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)
+                    if r_v is .Err(e) {
+                        push_kernel_validation_err(mut errors, e.clone())?
+                    }
+                },
                 .None => {
                     if col.strict_fields {
-                        fail KernelError.SchemaViolation {
-                            collection: col.name.clone(),
-                            field: field.clone(),
-                            reason: "unknown field rejected by strict schema",
-                        }
+                        errors.push(FieldErrorDto {
+                            path: field.clone(),
+                            code: "unknown_field",
+                            message: "unknown field rejected by strict schema",
+                            params: [],
+                        })
                     }
                 },
             }
@@ -613,7 +711,11 @@ priv fn validate_fields_core(
     for bi in 0..col.block_groups.len() {
         let .Some(bg) = col.block_groups.get_view(bi) else { continue }
         let bmap = bg_entries.lookup(bg.name) ?? Map.new()
-        let bids = bmap.keys_view()
+        let bids_raw = bmap.keys_view()
+        let bids: Vec<str> = Vec.with_capacity(bids_raw.len())
+        for j in 0..bids_raw.len() { bids.push(bids_raw[j].clone()) }
+        bids.sort()
+
         for j in 0..bids.len() {
             let bid = bids[j]
             let type_key = "${bg.key_prefix}${bid}.type"
@@ -621,11 +723,16 @@ priv fn validate_fields_core(
             match (patch.lookup(type_key)) {
                 .Some(Val.Text(btype)) => {
                     let .Some(bschema) = find_block_schema(bg.allowed_blocks.view_of(), btype) else {
-                        fail KernelError.SchemaViolation {
-                            collection: col.name.clone(),
-                            field: type_key,
-                            reason: "unknown block type '${btype}' in block group '${bg.name}'",
-                        }
+                        errors.push(FieldErrorDto {
+                            path: type_key,
+                            code: "unknown_block_type",
+                            message: "unknown block type '${btype}' in block group '${bg.name}'",
+                            params: [
+                                ErrorParamDto { key: "block_type", value: btype.clone() },
+                                ErrorParamDto { key: "group", value: bg.name.clone() },
+                            ],
+                        })
+                        continue
                     }
                     for si in 0..subs.len() {
                         let sub = subs[si]
@@ -634,14 +741,20 @@ priv fn validate_fields_core(
                         if !should_check_val(only_touched, full_k) { continue }
                         let .Some(sv) = patch.lookup(full_k) else { continue }
                         match (find_field_spec_in(bschema.fields.view_of(), sub)) {
-                            .Some(spec) => validate_val(reg, col.name, full_k, spec, sv, verify_refs_exist, ref_scope)?,
+                            .Some(spec) => {
+                                let r_v = try validate_val(reg, col.name, full_k, spec, sv, verify_refs_exist, ref_scope)
+                                if r_v is .Err(e) {
+                                    push_kernel_validation_err(mut errors, e.clone())?
+                                }
+                            },
                             .None => {
                                 if bschema.strict_fields {
-                                    fail KernelError.SchemaViolation {
-                                        collection: col.name.clone(),
-                                        field: full_k,
-                                        reason: "unknown field '${sub}' for block type '${btype}'",
-                                    }
+                                    errors.push(FieldErrorDto {
+                                        path: full_k,
+                                        code: "unknown_field",
+                                        message: "unknown field '${sub}' for block type '${btype}'",
+                                        params: [ErrorParamDto { key: "block_type", value: btype.clone() }],
+                                    })
                                 }
                             },
                         }
@@ -664,71 +777,83 @@ priv fn validate_fields_core(
                 },
                 .Some(Val.Tombstone) => {
                     if check_required {
-                        fail KernelError.SchemaViolation {
-                            collection: col.name.clone(),
-                            field: type_key,
-                            reason: "block discriminator cannot be Tombstone on base write",
-                        }
+                        errors.push(FieldErrorDto {
+                            path: type_key,
+                            code: "tombstone_disallowed",
+                            message: "block discriminator cannot be Tombstone on base write",
+                            params: [],
+                        })
                     }
                 },
-                .Some(_) => fail KernelError.SchemaViolation {
-                    collection: col.name.clone(),
-                    field: type_key,
-                    reason: "block discriminator '${type_key}' must be Text",
+                .Some(_) => {
+                    errors.push(FieldErrorDto {
+                        path: type_key.clone(),
+                        code: "invalid_block_discriminator",
+                        message: "block discriminator '${type_key}' must be Text",
+                        params: [],
+                    })
                 },
                 .None => {
                     if check_required {
-                        fail KernelError.SchemaViolation {
-                            collection: col.name.clone(),
-                            field: type_key,
-                            reason: "missing block discriminator '${type_key}' in block group '${bg.name}'",
-                        }
-                    }
-                    // Partial delta patch (e.g. scope translation overriding only `comp:hero.title`):
-                    // ensure every touched subfield is valid in at least one allowed block schema.
-                    for si in 0..subs.len() {
-                        let sub = subs[si]
-                        let full_k = "${bg.key_prefix}${bid}.${sub}"
-                        let .Some(sv) = patch.lookup(full_k) else { continue }
-                        let matched_spec: Option<FieldSpec> = .None
-                        for ai in 0..bg.allowed_blocks.len() {
-                            if bg.allowed_blocks.get_view(ai) is .Some(bs) {
-                                if find_field_spec_in(bs.fields.view_of(), sub) is .Some(sp) {
-                                    matched_spec = .Some(move sp)
-                                    break
+                        errors.push(FieldErrorDto {
+                            path: type_key.clone(),
+                            code: "invalid_block_discriminator",
+                            message: "missing block discriminator '${type_key}' in block group '${bg.name}'",
+                            params: [ErrorParamDto { key: "group", value: bg.name.clone() }],
+                        })
+                    } else {
+                        for si in 0..subs.len() {
+                            let sub = subs[si]
+                            let full_k = "${bg.key_prefix}${bid}.${sub}"
+                            let .Some(sv) = patch.lookup(full_k) else { continue }
+                            let matched_spec: Option<FieldSpec> = .None
+                            for ai in 0..bg.allowed_blocks.len() {
+                                if bg.allowed_blocks.get_view(ai) is .Some(bs) {
+                                    if find_field_spec_in(bs.fields.view_of(), sub) is .Some(sp) {
+                                        matched_spec = .Some(move sp)
+                                        break
+                                    }
                                 }
                             }
-                        }
-                        match (matched_spec) {
-                            .Some(spec) => validate_val(reg, col.name, full_k, spec, sv, verify_refs_exist, ref_scope)?,
-                            .None => fail KernelError.SchemaViolation {
-                                collection: col.name.clone(),
-                                field: full_k,
-                                reason: "unknown block field '${sub}' in block group '${bg.name}'",
-                            },
+                            match (matched_spec) {
+                                .Some(spec) => {
+                                    let r_v = try validate_val(reg, col.name, full_k, spec, sv, verify_refs_exist, ref_scope)
+                                    if r_v is .Err(e) {
+                                        push_kernel_validation_err(mut errors, e.clone())?
+                                    }
+                                },
+                                .None => {
+                                    errors.push(FieldErrorDto {
+                                        path: full_k,
+                                        code: "unknown_field",
+                                        message: "unknown block field '${sub}' in block group '${bg.name}'",
+                                        params: [ErrorParamDto { key: "group", value: bg.name.clone() }],
+                                    })
+                                },
+                            }
                         }
                     }
                 },
             }
         }
-        // Verify `order_field` references existing blocks on full/base writes.
         if check_required && !bg.order_field.is_empty() {
             if bg_orders.lookup(bg.name) is .Some(ord_ids) {
                 for oi in 0..ord_ids.len() {
                     let oid = ord_ids[oi]
                     if !bmap.contains(oid) {
-                        fail KernelError.SchemaViolation {
-                            collection: col.name.clone(),
-                            field: bg.order_field.clone(),
-                            reason: "order references unknown block '${oid}' under '${bg.key_prefix}'",
-                        }
+                        errors.push(FieldErrorDto {
+                            path: bg.order_field.clone(),
+                            code: "invalid_block_order",
+                            message: "order references unknown block '${oid}' under '${bg.key_prefix}'",
+                            params: [ErrorParamDto { key: "block_id", value: oid.clone() }],
+                        })
                     }
                 }
             }
         }
     }
 
-    // 6. Required fields check for KeyedMaps, Groups, and flat fields (zero-clone view lookups!).
+    // 6. Required fields check for KeyedMaps, Groups, and flat fields.
     if check_required {
         for ki in 0..col.keyed_maps.len() {
             let .Some(km) = col.keyed_maps.get_view(ki) else { continue }
@@ -791,14 +916,101 @@ priv fn validate_fields_core(
         }
     }
 
-    if !collect_blockers_only && !blockers.is_empty() {
-        fail KernelError.SchemaViolation {
-            collection: col.name.clone(),
-            field: blockers[0].field.clone(),
-            reason: blockers[0].reason.clone(),
+    if !collect_blockers_only {
+        for bi in 0..blockers.len() {
+            if blockers.get_view(bi) is .Some(b) {
+                errors.push(FieldErrorDto {
+                    path: b.field.clone(),
+                    code: "required",
+                    message: b.reason.clone(),
+                    params: [],
+                })
+            }
         }
     }
-    blockers
+
+    ValidationOutcome {
+        errors: move errors,
+        blockers: move blockers,
+    }
+}
+
+/// Unified multi-error document validator used by `CommandGateway` across ALL entry doors
+/// (`PUT`, `PATCH`, `POST /drafts`, `POST/PATCH /releases`, `resolve-conflict`, `hotfix`, `overlays`, `fast`, `ledger`).
+/// Returns EVERY schema error + EVERY `ContentValidator` violation in one pass (zero fail-fast truncation!).
+pub fn collect_document_validation(
+    reg: SchemaRegistry,
+    col: CollectionSchema,
+    materialized: Map<str, Val>,
+    only_touched: Option<Set<str>>,
+    validators: [ContentValidator],
+    mode: ValidationMode,
+    verify_refs_exist: bool,
+    ref_scope: str,
+) -> ValidationOutcome needs { Storage } fails { KernelError } {
+    let draft_only = mode == ValidationMode.Draft
+    let out = validate_fields_collect(
+        reg,
+        col,
+        materialized,
+        only_touched,
+        true,
+        draft_only,
+        verify_refs_exist,
+        ref_scope,
+    )?
+    for i in 0..validators.len() {
+        let single: Vec<ContentValidator> = [validators[i].clone()]
+        let res = try run_validators(col.name, single.view_of(), materialized)
+        if res is .Err(err) {
+            match (err) {
+                KernelError.SchemaViolation { field, reason, .. } => {
+                    if mode == ValidationMode.Strict {
+                        out.errors.push(FieldErrorDto {
+                            path: field.clone(),
+                            code: "validator_failed",
+                            message: reason.clone(),
+                            params: [],
+                        })
+                    } else {
+                        out.blockers.push(ValidationBlocker { field: field.clone(), reason: reason.clone() })
+                    }
+                },
+                other => fail other.clone(),
+            }
+        }
+    }
+    out
+}
+
+priv fn validate_fields_core(
+    reg: SchemaRegistry,
+    col: CollectionSchema,
+    patch: Map<str, Val>,
+    only_touched: Option<Set<str>>,
+    check_required: bool,
+    collect_blockers_only: bool,
+    verify_refs_exist: bool,
+    ref_scope: str,
+) -> Vec<ValidationBlocker> needs { Storage } fails { KernelError } {
+    let out = validate_fields_collect(
+        reg,
+        col,
+        patch,
+        only_touched,
+        check_required,
+        collect_blockers_only,
+        verify_refs_exist,
+        ref_scope,
+    )?
+    if !out.errors.is_empty() {
+        fail KernelError.SchemaViolation {
+            collection: col.name.clone(),
+            field: out.errors[0].path.clone(),
+            reason: out.errors[0].message.clone(),
+        }
+    }
+    out.blockers
 }
 
 priv fn validate_fields(
@@ -866,13 +1078,13 @@ pub fn check_content_validators_for_mode(
                     if mode == ValidationMode.Strict {
                         fail KernelError.SchemaViolation {
                             collection: collection.clone(),
-                            field,
-                            reason,
+                            field: field.clone(),
+                            reason: reason.clone(),
                         }
                     }
-                    blockers.push(ValidationBlocker { field, reason })
+                    blockers.push(ValidationBlocker { field: field.clone(), reason: reason.clone() })
                 },
-                other => fail other,
+                other => fail other.clone(),
             }
         }
     }

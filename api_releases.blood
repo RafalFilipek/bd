@@ -54,6 +54,15 @@ pub struct ReleaseListResponseDto {
     pub overlays: Vec<OverlaySummaryDto>,
 }
 
+@derive(std.Json, Eq)
+pub struct FieldChangeDto {
+    pub path: str,
+    @std.Json(omit_empty: true)
+    pub before: Option<ValDto>,
+    @std.Json(omit_empty: true)
+    pub after: Option<ValDto>,
+}
+
 @derive(std.Json)
 pub struct ReleasePreviewResponseDto {
     pub entity_id: str,
@@ -67,6 +76,7 @@ pub struct ReleasePreviewResponseDto {
     @std.Json(omit_empty: true)
     pub seen_pred: Option<str>,
     pub conflicts: Vec<FieldConflictDto>,
+    pub changes: Vec<FieldChangeDto>,
 }
 
 @derive(std.Json)
@@ -257,6 +267,18 @@ priv fn build_release_preview_dto(
             })
         }
     }
+    let target_fields = apply_patch_map(head.fields, r.candidate_patch)
+    let diffs = compute_delta(head.fields, target_fields)
+    let changes: Vec<FieldChangeDto> = Vec.with_capacity(diffs.len())
+    for i in 0..diffs.len() {
+        if diffs.get_view(i) is .Some(d) {
+            changes.push(FieldChangeDto {
+                path: d.path.clone(),
+                before: match (d.before) { .Some(v) => .Some(Val.to_dto(v)), .None => .None },
+                after: match (d.after) { .Some(v) => .Some(Val.to_dto(v)), .None => .None },
+            })
+        }
+    }
     ReleasePreviewResponseDto {
         entity_id: head.entity_id.clone(),
         scope_key: head.scope_key.clone(),
@@ -268,6 +290,7 @@ priv fn build_release_preview_dto(
         missing_roles: move missing_roles,
         seen_pred: if has_conflict { .Some("v:${head.version}") } else { .None },
         conflicts: move conflicts,
+        changes: move changes,
     }
 }
 
@@ -441,14 +464,13 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
         releases: move rels,
         overlays: move ovs,
     })
+    .with_added_header("ETag", gw_etag_for_version(head.version))
     .with_added_header("Cache-Control", "private, no-store")
 }
 
-/// `POST /v1/entities/{id}/releases?scope=...` — schedules a future delta-only `ReleaseRecord` evaluated against LIVE rules.
+/// `POST /v1/entities/{id}/releases?scope=...` — schedules a future delta-only `ReleaseRecord`
+/// through `CommandGateway` (idempotency, `If-Match` CAS, multi-error `422`, LIVE rules, `ETag`).
 priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    if req.body_bytes().len() > MAX_WRITE_BYTES {
-        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body too large" })
-    }
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -456,25 +478,19 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "POST /v1/entities/{id}/releases requires ApiConfig.schema" })
     }
-    let caller = extract_http_caller(req)
-    if !caller.can_write() {
-        if record_http_security_denial(req, caller, server_now, "release.add", entity_id, "caller lacks write role") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "scheduling releases requires Editor or higher role" })
+    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "release.add", entity_id, "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
-    let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
-        channel: "api",
-        reason: "release.add",
-    })) {
-        .Ok(c) => c,
-        .Err(resp) => {
-            if record_http_security_denial(req, caller, server_now, "release.add", entity_id, "identity validation failed") is .Some(er) {
-                return er
-            }
-            return resp
-        },
+    let (body, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/releases")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
+    let if_match_ver = match (gw_extract_expected_version(req)) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+
     let q = parse_query_map(req.query())
     let scope_key = q.lookup("scope") ?? "global"
     validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
@@ -488,9 +504,6 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         })
     }
 
-    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
-    }
     let jv = std.json.decode<std.json.Value>(body) catch {
         std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
     }
@@ -518,6 +531,15 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
             what: "live entity '${entity_id}' in scope '${scope_key}' (create entity before scheduling releases)",
         })
     }
+    if if_match_ver is .Some(ev) {
+        if ev != head.version {
+            return kernel_error_response(KernelError.CasConflict {
+                key: "${entity_id}@${scope_key}",
+                expected: .Some(ev),
+                actual: .Some(head.version),
+            })
+        }
+    }
     let releases = Storage.list_releases(entity_id, scope_key) catch { err => return kernel_error_response(err) }
     let overlays = Storage.list_overlays(entity_id, scope_key) catch { err => return kernel_error_response(err) }
     if find_release_by_id(releases.view_of(), release_id).is_some() {
@@ -538,11 +560,11 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         err => return kernel_error_response(err),
     }
     let next_mat = apply_patch_map(base_state, delta)
-    let _ = validate_fields_delta_with_mode(reg, col, next_mat, delta, ValidationMode.Strict, false, scope_key) catch {
-        err => return kernel_error_response(err),
-    }
-    run_validators(col.name, validators.view_of(), next_mat) catch {
-        err => return kernel_error_response(err),
+    let touched: Set<str> = Set.new()
+    let dks = delta.keys_view()
+    for di in 0..dks.len() { let _ = touched.insert(dks[di].clone()) }
+    if gw_validate_document(reg, col, next_mat, .Some(move touched), validators.view_of(), ValidationMode.Strict, scope_key) is .Err(resp) {
+        return resp
     }
 
     let rec = ReleaseRecord {
@@ -596,14 +618,19 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         source_release_id: head.source_release_id.clone(),
     }
 
+    let preview_dto = build_release_preview_dto(updated_head, rec, rules.view_of(), validators.view_of())
+    let resp_body = std.json.encode(preview_dto)
+    let etag = gw_etag_for_version(updated_head.version)
+
     let tx = StorageCommit.empty()
+    gw_attach_idempotency_tx(mut tx, move idem_opt, 201, .Some(etag.clone()), resp_body)
     tx.head_cas.push(HeadCasCheck {
         entity_id: entity_id.clone(),
         scope_key: scope_key.clone(),
         expected_version: .Some(head.version),
     })
     tx.head_puts.push(HeadPut {
-        head: updated_head.clone(),
+        head: move updated_head,
         live_rev_index: .None,
         checkpoint_rev_index: .None,
     })
@@ -631,9 +658,206 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
     let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
     ReadCache.invalidate_entity(entity_id)
 
-    let preview_dto = build_release_preview_dto(updated_head, rec, rules.view_of(), validators.view_of())
-    http.Response.json(201, preview_dto)
-        .with_added_header("Cache-Control", "private, no-store")
+    gw_json_resp_with_etag(201, .Some(etag), resp_body)
+}
+
+/// `PATCH /v1/entities/{id}/releases/{rid}?scope=...` — edits an existing `Pending`/`Armed` release
+/// in place through `CommandGateway`: merges sparse `patch`, updates optional `effective_at`,
+/// runs full multi-error `422` validation, recalculates LIVE `ApprovalRule`s (invalidating stale
+/// approvals when `delta_hash` changes), enforces `If-Match` CAS & `X-Idempotency-Key`, and logs SHA-256 audit!
+priv fn handle_patch_release(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let release_id = match (req.param(1)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing release id" }),
+    }
+    let .Some(reg) = cfg.schema else {
+        return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "PATCH /v1/entities/{id}/releases/{rid} requires ApiConfig.schema" })
+    }
+    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "release.edit", entity_id, "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let (body, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "PATCH", "/v1/entities/${entity_id}/releases/${release_id}")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let if_match_ver = match (gw_extract_expected_version(req)) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
+
+    let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let .Some(head) = head_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in '${scope_key}'" })
+    }
+    if if_match_ver is .Some(ev) {
+        if ev != head.version {
+            return kernel_error_response(KernelError.CasConflict {
+                key: "${entity_id}@${scope_key}",
+                expected: .Some(ev),
+                actual: .Some(head.version),
+            })
+        }
+    }
+    let releases = Storage.list_releases(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let overlays = Storage.list_overlays(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let .Some(r) = find_release_by_id(releases.view_of(), release_id) else {
+        return kernel_error_response(KernelError.NotFound { what: "release '${release_id}' on '${entity_id}@${scope_key}'" })
+    }
+    if r.status != ReleaseStatus.Pending && r.status != ReleaseStatus.Armed {
+        return kernel_error_response(KernelError.ChainRejected {
+            reason: "cannot edit release '${release_id}' in status '${rel_status_label(r.status)}'",
+        })
+    }
+
+    let jv = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
+    }
+    let new_effective_at = r.effective_at
+    if rel_jget(jv, "effective_at").is_some() {
+        let ea = match (rel_parse_u64_field(jv, "effective_at")) {
+            .Ok(n) => n,
+            .Err(resp) => return resp,
+        }
+        if ea <= server_now {
+            return kernel_error_response(KernelError.InvalidSchedule {
+                reason: "release '${release_id}' effective_at (${ea}) must be strictly in the future (> ${server_now})",
+            })
+        }
+        new_effective_at = ea
+    }
+
+    let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
+    let (_, old_dhash, _, _) = compute_release_missing(
+        col.name,
+        entity_id,
+        head.fields,
+        r,
+        rules.view_of(),
+        validators.view_of(),
+    )
+
+    let prev_target = apply_patch_map(head.fields, r.candidate_patch)
+    let next_target = match (rel_jget(jv, "patch")) {
+        .Some(patch_jv) => {
+            let edit_delta = dehydrate_patch_json(col, patch_jv, prev_target) catch {
+                err => return kernel_error_response(err),
+            }
+            apply_patch_map(prev_target, edit_delta)
+        },
+        .None => prev_target,
+    }
+    if gw_validate_document(reg, col, next_target, .None, validators.view_of(), ValidationMode.Strict, scope_key) is .Err(resp) {
+        return resp
+    }
+
+    let new_patch = compute_put_delta(head.fields, next_target)
+    r.effective_at = new_effective_at
+    r.candidate_patch = move new_patch
+    let (missing_after, new_dhash, _, _) = compute_release_missing(
+        col.name,
+        entity_id,
+        head.fields,
+        r,
+        rules.view_of(),
+        validators.view_of(),
+    )
+    if new_dhash != old_dhash {
+        r.epoch += 1
+        r.approvals = []
+        r.author_sub = audit_ctx.actor.subject.clone()
+        r.armed_patch = .None
+        r.armed_at = 0
+        r.status = ReleaseStatus.Pending
+        let (recheck_missing, _, _, _) = compute_release_missing(
+            col.name,
+            entity_id,
+            head.fields,
+            r,
+            rules.view_of(),
+            validators.view_of(),
+        )
+        if recheck_missing.is_empty() && r.conflicts.is_empty() {
+            r.armed_patch = .Some(r.candidate_patch.clone())
+            r.armed_at = server_now
+            r.status = ReleaseStatus.Armed
+        }
+    } else if missing_after.is_empty() && r.conflicts.is_empty() {
+        r.armed_patch = .Some(r.candidate_patch.clone())
+        if r.armed_at == 0 {
+            r.armed_at = server_now
+        }
+        r.status = ReleaseStatus.Armed
+    }
+
+    let all_rels = replace_release_in_list(releases.view_of(), r)
+    let next_t = compute_next_transition(server_now, all_rels.view_of(), overlays.view_of())
+    let updated_head = EntityHead {
+        entity_id: head.entity_id.clone(),
+        scope_key: head.scope_key.clone(),
+        collection: head.collection.clone(),
+        mode: head.mode,
+        version: head.version + 1,
+        state: head.state,
+        withdrawal: head.withdrawal.clone(),
+        live_rev_id: head.live_rev_id,
+        last_checkpoint_rev_id: head.last_checkpoint_rev_id,
+        delta_depth: head.delta_depth,
+        fields: head.fields.clone(),
+        next_transition_at: next_t,
+        updated_at: server_now,
+        source_release_id: head.source_release_id.clone(),
+    }
+
+    let preview_dto = build_release_preview_dto(updated_head, r, rules.view_of(), validators.view_of())
+    let resp_body = std.json.encode(preview_dto)
+    let etag = gw_etag_for_version(updated_head.version)
+
+    let tx = StorageCommit.empty()
+    gw_attach_idempotency_tx(mut tx, move idem_opt, 200, .Some(etag.clone()), resp_body)
+    tx.head_cas.push(HeadCasCheck {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        expected_version: .Some(head.version),
+    })
+    tx.head_puts.push(HeadPut {
+        head: move updated_head,
+        live_rev_index: .None,
+        checkpoint_rev_index: .None,
+    })
+    tx.release_puts.push(r.clone())
+    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+        action: "release.edit",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        before_ref: .Some("v:${head.version}"),
+        after_ref: .Some("release:${release_id}@${r.effective_at}:epoch=${r.epoch}"),
+        content_rev_ref: head.live_rev_id,
+        payload_ref: .None,
+        detail: "status=${rel_status_label(r.status)}",
+    }))
+    tx.outbox_events.push(OutboxEvent {
+        seq: 0,
+        event_type: "release.edited",
+        collection: col.name,
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        rev_id: head.live_rev_id,
+        occurred_at: server_now,
+    })
+    let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
+    ReadCache.invalidate_entity(entity_id)
+
+    gw_json_resp_with_etag(200, .Some(etag), resp_body)
 }
 
 /// `GET /v1/entities/{id}/releases/{rid}/preview?scope=...` — returns canonical `PreviewToken`, `missing_roles`, and conflicts.
@@ -669,15 +893,13 @@ priv fn handle_get_release_preview(req: http.Request, cfg: ApiConfig, server_now
     let (rules, validators) = resolve_col_rules_and_validators(cfg, head.collection)
     let dto = build_release_preview_dto(head, r, rules.view_of(), validators.view_of())
     http.Response.json(200, dto)
+        .with_added_header("ETag", gw_etag_for_version(head.version))
         .with_added_header("Cache-Control", "private, no-store")
 }
 
 /// `POST /v1/entities/{id}/releases/{rid}/approve?scope=...` — signs approval with exact `CallerIdentity` role check,
-/// optional 4-eyes distinct-approver check, canonical `PreviewToken`, and atomic `EntityHead` CAS!
+/// unified 4-eyes check, universal `X-Idempotency-Key`, canonical `PreviewToken`, and atomic `EntityHead` CAS!
 priv fn handle_post_release_approve(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    if req.body_bytes().len() > MAX_WRITE_BYTES {
-        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body too large" })
-    }
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -699,8 +921,9 @@ priv fn handle_post_release_approve(req: http.Request, cfg: ApiConfig, server_no
             return resp
         },
     }
-    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
+    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/releases/${release_id}/approve")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
     let dto = std.json.decode<ReleaseApproveRequestDto>(body) catch {
         std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "expected { role, token }" }),
@@ -727,14 +950,8 @@ priv fn handle_post_release_approve(req: http.Request, cfg: ApiConfig, server_no
         return kernel_error_response(KernelError.NotFound { what: "release '${release_id}' on '${entity_id}@${scope_key}'" })
     }
 
-    if cfg.governance.require_distinct_approver && !r.author_sub.is_empty() && r.author_sub == audit_ctx.actor.subject {
-        if record_http_security_denial(req, caller, server_now, "release.approve", entity_id, "4-eyes violation: author cannot self-approve") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto {
-            error: "forbidden",
-            message: "distinct approver required: author '${audit_ctx.actor.subject}' cannot self-approve release '${release_id}'",
-        })
+    if gw_enforce_4eyes(cfg, req, caller, audit_ctx, server_now, "release.approve", entity_id, r.author_sub) is .Some(resp) {
+        return resp
     }
     if r.status != ReleaseStatus.Pending && r.status != ReleaseStatus.Armed {
         return kernel_error_response(KernelError.ApprovalRejected {
@@ -830,6 +1047,11 @@ priv fn handle_post_release_approve(req: http.Request, cfg: ApiConfig, server_no
         source_release_id: head.source_release_id.clone(),
     }
 
+    let preview_dto = build_release_preview_dto(updated_head, r, rules.view_of(), validators.view_of())
+    let resp_body = std.json.encode(preview_dto)
+    let etag = gw_etag_for_version(updated_head.version)
+    let rel_status_str = rel_status_label(r.status)
+
     let tx = StorageCommit.empty()
     tx.head_cas.push(HeadCasCheck {
         entity_id: entity_id.clone(),
@@ -837,37 +1059,36 @@ priv fn handle_post_release_approve(req: http.Request, cfg: ApiConfig, server_no
         expected_version: .Some(head.version),
     })
     tx.head_puts.push(HeadPut {
-        head: updated_head.clone(),
+        head: move updated_head,
         live_rev_index: .None,
         checkpoint_rev_index: .None,
     })
-    tx.release_puts.push(r.clone())
+    tx.release_puts.push(move r)
     tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
         action: "release.approve",
         outcome: "ok",
         target_id: entity_id.clone(),
         scope_key: scope_key.clone(),
         before_ref: .Some("v:${head.version}"),
-        after_ref: .Some("release:${release_id}:${rel_status_label(r.status)}"),
+        after_ref: .Some("release:${release_id}:${rel_status_str}"),
         content_rev_ref: head.live_rev_id,
         payload_ref: .None,
-        detail: "role=${dto.role},armed=${r.status == ReleaseStatus.Armed}",
+        detail: "role=${dto.role},armed=${preview_dto.armed}",
     }))
     tx.outbox_events.push(OutboxEvent {
         seq: 0,
-        event_type: if r.status == ReleaseStatus.Armed { "release.armed" } else { "release.approved" },
-        collection: head.collection.clone(),
+        event_type: if preview_dto.armed { "release.armed" } else { "release.approved" },
+        collection: head.collection,
         entity_id: entity_id.clone(),
         scope_key: scope_key.clone(),
         rev_id: head.live_rev_id,
         occurred_at: server_now,
     })
+    gw_attach_idempotency_tx(mut tx, move idem_ctx, 200, .Some(etag.clone()), resp_body)
     let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
     ReadCache.invalidate_entity(entity_id)
 
-    let preview_dto = build_release_preview_dto(updated_head, r, rules.view_of(), validators.view_of())
-    http.Response.json(200, preview_dto)
-        .with_added_header("Cache-Control", "private, no-store")
+    gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }
 
 /// `POST /v1/entities/{id}/releases/{rid}/revoke?scope=...` — disarms pre-entry or performs surgical post-entry rollback (`K2-4`/`K2-5`).
@@ -899,6 +1120,10 @@ priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig, server_now
             return resp
         },
     }
+    let (_, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/releases/${release_id}/revoke")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
     let q = parse_query_map(req.query())
     let scope_key = q.lookup("scope") ?? "global"
     let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
@@ -912,7 +1137,7 @@ priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig, server_now
     }
 
     if r.status == ReleaseStatus.Revoked {
-        return http.Response.json(200, ReleaseRevokeResponseDto {
+        let resp_body = std.json.encode(ReleaseRevokeResponseDto {
             entity_id,
             scope_key,
             release_id,
@@ -920,7 +1145,7 @@ priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig, server_now
             collisions: [],
             withdrawn_reason: .None,
         })
-        .with_added_header("Cache-Control", "private, no-store")
+        return gw_json_resp_with_etag(200, .Some(gw_etag_for_version(head.version)), move resp_body)
     }
 
     // Pre-entry disarm (Pending OR Armed with effective_at > server_now).
@@ -930,6 +1155,15 @@ priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig, server_now
         r.armed_patch = .None
         let all_rels = replace_release_in_list(releases.view_of(), r)
         let next_t = compute_next_transition(server_now, all_rels.view_of(), overlays.view_of())
+        let etag = gw_etag_for_version(head.version + 1)
+        let resp_body = std.json.encode(ReleaseRevokeResponseDto {
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            release_id: release_id.clone(),
+            outcome: "disarmed",
+            collisions: [],
+            withdrawn_reason: .None,
+        })
         let tx = StorageCommit.empty()
         tx.head_cas.push(HeadCasCheck {
             entity_id: entity_id.clone(),
@@ -977,17 +1211,10 @@ priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig, server_now
             rev_id: head.live_rev_id,
             occurred_at: server_now,
         })
+        gw_attach_idempotency_tx(mut tx, move idem_ctx, 200, .Some(etag.clone()), resp_body)
         let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
         ReadCache.invalidate_entity(entity_id)
-        return http.Response.json(200, ReleaseRevokeResponseDto {
-            entity_id,
-            scope_key,
-            release_id,
-            outcome: "disarmed",
-            collisions: [],
-            withdrawn_reason: .None,
-        })
-        .with_added_header("Cache-Control", "private, no-store")
+        return gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
     }
 
     // Post-entry surgical rollback (Entered OR Armed already past effective_at).
@@ -1044,6 +1271,16 @@ priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig, server_now
     let next_t = compute_next_transition(server_now, all_rels.view_of(), overlays.view_of())
     let tl = Storage.list_timeline(entity_id, scope_key, .None, 0) catch { err => return kernel_error_response(err) }
     let next_seq: u64 = if tl.is_empty() { 1 } else { tl[tl.len() - 1].seq + 1 }
+    let coll_count = collisions.len()
+    let etag = gw_etag_for_version(head.version + 1)
+    let resp_body = std.json.encode(ReleaseRevokeResponseDto {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        release_id: release_id.clone(),
+        outcome: "rolled_back",
+        collisions: move collisions,
+        withdrawn_reason: .None,
+    })
 
     let tx = StorageCommit.empty()
     tx.head_cas.push(HeadCasCheck {
@@ -1110,7 +1347,7 @@ priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig, server_now
         after_ref: .Some("v:${head.version + 1},revs:__REV_IDS__"),
         content_rev_ref: head.live_rev_id,
         payload_ref: .None,
-        detail: "outcome=rolled_back,collisions=${collisions.len()}",
+        detail: "outcome=rolled_back,collisions=${coll_count}",
     }))
     tx.outbox_events.push(OutboxEvent {
         seq: 0,
@@ -1121,26 +1358,16 @@ priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig, server_now
         rev_id: .None,
         occurred_at: server_now,
     })
+    gw_attach_idempotency_tx(mut tx, move idem_ctx, 200, .Some(etag.clone()), resp_body)
     let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
     ReadCache.invalidate_entity(entity_id)
 
-    http.Response.json(200, ReleaseRevokeResponseDto {
-        entity_id,
-        scope_key,
-        release_id,
-        outcome: "rolled_back",
-        collisions: move collisions,
-        withdrawn_reason: .None,
-    })
-    .with_added_header("Cache-Control", "private, no-store")
+    gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }
 
 /// `POST /v1/entities/{id}/releases/{rid}/resolve-conflict?scope=...` — resolves K2-2 conflict with
-/// full `SchemaRegistry` + LIVE `ContentValidator` validation (`422` on violation) and atomic `EntityHead` CAS!
+/// unified `CommandGateway` multi-error `422` validation, universal `X-Idempotency-Key`, and atomic `EntityHead` CAS!
 priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    if req.body_bytes().len() > MAX_WRITE_BYTES {
-        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body too large" })
-    }
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -1152,24 +1379,13 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "resolve-conflict requires ApiConfig.schema" })
     }
-    let caller = extract_http_caller(req)
-    if !caller.can_write() {
-        if record_http_security_denial(req, caller, server_now, "release.resolve_conflict", entity_id, "caller lacks write role") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "conflict resolution requires Editor or higher role" })
+    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "release.resolve_conflict", entity_id, "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
-    let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
-        channel: "api",
-        reason: "release.resolve_conflict",
-    })) {
-        .Ok(c) => c,
-        .Err(resp) => {
-            if record_http_security_denial(req, caller, server_now, "release.resolve_conflict", entity_id, "identity validation failed") is .Some(er) {
-                return er
-            }
-            return resp
-        },
+    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/releases/${release_id}/resolve-conflict")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
     let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
     let q = parse_query_map(req.query())
@@ -1189,9 +1405,6 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
         })
     }
 
-    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
-    }
     let jv = std.json.decode<std.json.Value>(body) catch {
         std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
     }
@@ -1199,7 +1412,7 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
         .Ok(s) => s,
         .Err(r_err) => return r_err,
     }
-    let exp_ver = match (parse_expected_version_str(seen_pred)) {
+    let exp_ver = match (gw_parse_version_token(seen_pred)) {
         .Some(v) => v,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid 'seen_pred' version token" }),
     }
@@ -1218,13 +1431,10 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
     }
     let resolved_target = apply_patch_map(prev_candidate, res_delta)
 
-    // P0 FIX: validate post-resolution document against BOTH SchemaRegistry AND LIVE ContentValidators!
-    let _ = validate_fields_with_mode(reg, col, resolved_target, ValidationMode.Strict, false, scope_key) catch {
-        err => return kernel_error_response(err),
-    }
     let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
-    run_validators(col.name, validators.view_of(), resolved_target) catch {
-        err => return kernel_error_response(err),
+    let _ = match (gw_validate_document(reg, col, resolved_target, .None, validators.view_of(), ValidationMode.Strict, scope_key)) {
+        .Ok(b) => b,
+        .Err(resp) => return resp,
     }
 
     let new_patch = compute_put_delta(head.fields, resolved_target)
@@ -1270,6 +1480,11 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
         source_release_id: head.source_release_id.clone(),
     }
 
+    let preview_dto = build_release_preview_dto(updated_head, r, rules.view_of(), validators.view_of())
+    let resp_body = std.json.encode(preview_dto)
+    let etag = gw_etag_for_version(updated_head.version)
+    let new_epoch = r.epoch
+
     let tx = StorageCommit.empty()
     tx.head_cas.push(HeadCasCheck {
         entity_id: entity_id.clone(),
@@ -1277,37 +1492,34 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
         expected_version: .Some(head.version),
     })
     tx.head_puts.push(HeadPut {
-        head: updated_head.clone(),
+        head: move updated_head,
         live_rev_index: .None,
         checkpoint_rev_index: .None,
     })
-    tx.release_puts.push(r.clone())
+    tx.release_puts.push(move r)
     tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
         action: "release.resolve_conflict",
         outcome: "ok",
         target_id: entity_id.clone(),
         scope_key: scope_key.clone(),
         before_ref: .Some("v:${head.version}"),
-        after_ref: .Some("release:${release_id}:epoch:${r.epoch}"),
+        after_ref: .Some("release:${release_id}:epoch:${new_epoch}"),
         content_rev_ref: head.live_rev_id,
         payload_ref: .None,
-        detail: "armed=${r.status == ReleaseStatus.Armed}",
+        detail: "armed=${preview_dto.armed}",
     }))
+    gw_attach_idempotency_tx(mut tx, move idem_ctx, 200, .Some(etag.clone()), resp_body)
     let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
     ReadCache.invalidate_entity(entity_id)
 
-    let preview_dto = build_release_preview_dto(updated_head, r, rules.view_of(), validators.view_of())
-    http.Response.json(200, preview_dto)
-        .with_added_header("Cache-Control", "private, no-store")
+    gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }
 
-/// `POST /v1/entities/{id}/hotfix?scope=...` — emergency Live hotfix with mandatory `seen_head` CAS,
+/// `POST /v1/entities/{id}/hotfix?scope=...` — emergency Live hotfix with mandatory `seen_head`/`If-Match` CAS,
+/// unified `CommandGateway` multi-error `422` validation, universal `X-Idempotency-Key`,
 /// `ApprovalRule` enforcement (or audited `hotfix.break_glass` when `allow_hotfix_bypass: true`),
 /// and atomic `K2-2` forward propagation + index update in ONE `Storage.commit`!
 priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    if req.body_bytes().len() > MAX_WRITE_BYTES {
-        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body too large" })
-    }
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -1315,24 +1527,13 @@ priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "POST /v1/entities/{id}/hotfix requires ApiConfig.schema" })
     }
-    let caller = extract_http_caller(req)
-    if !caller.can_hotfix() {
-        if record_http_security_denial(req, caller, server_now, "release.hotfix", entity_id, "hotfix requires HotfixPublisher or Admin") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "hotfix requires HotfixPublisher or Admin role" })
+    let (caller, audit_ctx) = match (gw_authorize_hotfix(req, cfg, server_now, entity_id)) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
-    let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
-        channel: "api",
-        reason: "release.hotfix",
-    })) {
-        .Ok(c) => c,
-        .Err(resp) => {
-            if record_http_security_denial(req, caller, server_now, "release.hotfix", entity_id, "identity validation failed") is .Some(er) {
-                return er
-            }
-            return resp
-        },
+    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/hotfix")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
     let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
     let q = parse_query_map(req.query())
@@ -1340,9 +1541,6 @@ priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -
     validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
     validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
 
-    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
-    }
     let jv = std.json.decode<std.json.Value>(body) catch {
         std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
     }
@@ -1350,7 +1548,7 @@ priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -
         return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required 'patch' object" })
     }
 
-    // P0 FIX: require explicit `seen_head` (in body) OR `If-Match` / `X-Expected-Version` header — NEVER silently overwrite!
+    // Require explicit `seen_head` (in body) OR `If-Match` / `X-Expected-Version` header — NEVER silently overwrite!
     let raw_seen: Option<str> = match (rel_jget(jv, "seen_head")) {
         .Some(sv) => sv.as_str(),
         .None => match (req.header("If-Match")) {
@@ -1364,7 +1562,7 @@ priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -
             message: "POST /v1/entities/{id}/hotfix requires explicit 'seen_head' (or If-Match header) for optimistic concurrency",
         })
     }
-    let .Some(expected_ver) = parse_expected_version_str(seen_str) else {
+    let .Some(expected_ver) = gw_parse_version_token(seen_str) else {
         return http.Response.json(400, ApiErrorDto {
             error: "bad_seen_head",
             message: "invalid 'seen_head' version '${seen_str}'; expected 'v:<version>'",
@@ -1392,12 +1590,10 @@ priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -
         err => return kernel_error_response(err),
     }
     let next_mat = apply_patch_map(base_map, delta)
-    let _ = validate_fields_delta_with_mode(reg, col, next_mat, delta, ValidationMode.Strict, false, scope_key) catch {
-        err => return kernel_error_response(err),
-    }
     let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
-    run_validators(col.name, validators.view_of(), next_mat) catch {
-        err => return kernel_error_response(err),
+    let _ = match (gw_validate_document(reg, col, next_mat, .None, validators.view_of(), ValidationMode.Strict, scope_key)) {
+        .Ok(b) => b,
+        .Err(resp) => return resp,
     }
 
     // Governance check: enforce LIVE ApprovalRules on hotfix unless `allow_hotfix_bypass` break-glass is enabled!
@@ -1444,22 +1640,23 @@ priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -
     }
     ReadCache.invalidate_entity(entity_id)
 
-    http.Response.json(200, HotfixResponseDto {
+    let etag = gw_etag_for_version(new_ver)
+    let resp_body = std.json.encode(HotfixResponseDto {
         entity_id,
         scope_key,
         at: server_now,
         seen_head: "v:${new_ver}",
         conflicted_releases: move conflicted,
     })
-    .with_added_header("Cache-Control", "private, no-store")
+    gw_store_http_idempotency(move idem_ctx, 200, .Some(etag.clone()), resp_body) catch {
+        err => return kernel_error_response(err),
+    }
+    gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }
 
 /// `POST /v1/entities/{id}/overlays?scope=...` — registers a time-bounded sparse `TimeOverlayRecord` (`K2-3`).
-/// P0 FIX (Issue #1 bug #3): NEVER accepts client-supplied `approved: true`; evaluates LIVE `ApprovalRule`s!
+/// Wired through `CommandGateway`: multi-error `422`, universal `X-Idempotency-Key`, LIVE `ApprovalRule`s, and `ETag`.
 priv fn handle_post_overlay(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    if req.body_bytes().len() > MAX_WRITE_BYTES {
-        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body too large" })
-    }
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -1467,24 +1664,13 @@ priv fn handle_post_overlay(req: http.Request, cfg: ApiConfig, server_now: u64) 
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "POST /v1/entities/{id}/overlays requires ApiConfig.schema" })
     }
-    let caller = extract_http_caller(req)
-    if !caller.can_write() {
-        if record_http_security_denial(req, caller, server_now, "overlay.create", entity_id, "caller lacks write role") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "creating overlays requires Editor or higher role" })
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "overlay.create", entity_id, "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
-    let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
-        channel: "api",
-        reason: "overlay.create",
-    })) {
-        .Ok(c) => c,
-        .Err(resp) => {
-            if record_http_security_denial(req, caller, server_now, "overlay.create", entity_id, "identity validation failed") is .Some(er) {
-                return er
-            }
-            return resp
-        },
+    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/overlays")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
     let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
     let q = parse_query_map(req.query())
@@ -1492,9 +1678,6 @@ priv fn handle_post_overlay(req: http.Request, cfg: ApiConfig, server_now: u64) 
     validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
     validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
 
-    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
-    }
     let jv = std.json.decode<std.json.Value>(body) catch {
         std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
     }
@@ -1545,12 +1728,10 @@ priv fn handle_post_overlay(req: http.Request, cfg: ApiConfig, server_now: u64) 
         err => return kernel_error_response(err),
     }
     let next_mat = apply_patch_map(head.fields, delta)
-    let _ = validate_fields_delta_with_mode(reg, col, next_mat, delta, ValidationMode.Strict, false, scope_key) catch {
-        err => return kernel_error_response(err),
-    }
     let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
-    run_validators(col.name, validators.view_of(), next_mat) catch {
-        err => return kernel_error_response(err),
+    let _ = match (gw_validate_document(reg, col, next_mat, .None, validators.view_of(), ValidationMode.Strict, scope_key)) {
+        .Ok(b) => b,
+        .Err(resp) => return resp,
     }
 
     let ov = TimeOverlayRecord {
@@ -1604,6 +1785,19 @@ priv fn handle_post_overlay(req: http.Request, cfg: ApiConfig, server_now: u64) 
 
     let all_ovs = replace_overlay_in_list(overlays.view_of(), ov)
     let next_t = compute_next_transition(server_now, releases.view_of(), all_ovs.view_of())
+    let etag = gw_etag_for_version(head.version + 1)
+    let resp_body = std.json.encode(OverlayCreateResponseDto {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        overlay_id: overlay_id.clone(),
+        from_ts,
+        to_ts,
+        priority,
+        approved: auto_approved,
+        token,
+        missing_roles: move missing_roles,
+    })
+
     let tx = StorageCommit.empty()
     tx.head_cas.push(HeadCasCheck {
         entity_id: entity_id.clone(),
@@ -1651,28 +1845,16 @@ priv fn handle_post_overlay(req: http.Request, cfg: ApiConfig, server_now: u64) 
         rev_id: head.live_rev_id,
         occurred_at: server_now,
     })
+    gw_attach_idempotency_tx(mut tx, move idem_ctx, 201, .Some(etag.clone()), resp_body)
     let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
     ReadCache.invalidate_entity(entity_id)
 
-    http.Response.json(201, OverlayCreateResponseDto {
-        entity_id,
-        scope_key,
-        overlay_id,
-        from_ts,
-        to_ts,
-        priority,
-        approved: auto_approved,
-        token,
-        missing_roles: move missing_roles,
-    })
-    .with_added_header("Cache-Control", "private, no-store")
+    gw_json_resp_with_etag(201, .Some(move etag), move resp_body)
 }
 
-/// `POST /v1/entities/{id}/overlays/{oid}/approve?scope=...` — signs approval for a pending `TimeOverlayRecord`!
+/// `POST /v1/entities/{id}/overlays/{oid}/approve?scope=...` — signs approval for a pending `TimeOverlayRecord`
+/// with unified 4-eyes enforcement, universal `X-Idempotency-Key`, and `ETag`!
 priv fn handle_post_overlay_approve(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    if req.body_bytes().len() > MAX_WRITE_BYTES {
-        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body too large" })
-    }
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -1694,8 +1876,9 @@ priv fn handle_post_overlay_approve(req: http.Request, cfg: ApiConfig, server_no
             return resp
         },
     }
-    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
+    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/overlays/${overlay_id}/approve")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
     }
     let dto = std.json.decode<OverlayApproveRequestDto>(body) catch {
         std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "expected { role, token? }" }),
@@ -1722,14 +1905,8 @@ priv fn handle_post_overlay_approve(req: http.Request, cfg: ApiConfig, server_no
         return kernel_error_response(KernelError.NotFound { what: "overlay '${overlay_id}' on '${entity_id}@${scope_key}'" })
     }
 
-    if cfg.governance.require_distinct_approver && !ov.author_sub.is_empty() && ov.author_sub == audit_ctx.actor.subject {
-        if record_http_security_denial(req, caller, server_now, "overlay.approve", entity_id, "4-eyes violation: author cannot self-approve overlay") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto {
-            error: "forbidden",
-            message: "distinct approver required: author '${audit_ctx.actor.subject}' cannot self-approve overlay '${overlay_id}'",
-        })
+    if gw_enforce_4eyes(cfg, req, caller, audit_ctx, server_now, "overlay.approve", entity_id, ov.author_sub) is .Some(resp) {
+        return resp
     }
 
     let (rules, validators) = resolve_col_rules_and_validators(cfg, head.collection)
@@ -1781,6 +1958,20 @@ priv fn handle_post_overlay_approve(req: http.Request, cfg: ApiConfig, server_no
 
     let all_ovs = replace_overlay_in_list(overlays.view_of(), ov)
     let next_t = compute_next_transition(server_now, releases.view_of(), all_ovs.view_of())
+    let etag = gw_etag_for_version(head.version + 1)
+    let resp_body = std.json.encode(OverlayCreateResponseDto {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        overlay_id: ov.overlay_id.clone(),
+        from_ts: ov.from_ts,
+        to_ts: ov.to_ts,
+        priority: ov.priority,
+        approved: ov.approved,
+        token: next_token,
+        missing_roles: move rem_roles,
+    })
+    let ov_approved = ov.approved
+
     let tx = StorageCommit.empty()
     tx.head_cas.push(HeadCasCheck {
         entity_id: entity_id.clone(),
@@ -1807,40 +1998,30 @@ priv fn handle_post_overlay_approve(req: http.Request, cfg: ApiConfig, server_no
         live_rev_index: .None,
         checkpoint_rev_index: .None,
     })
-    tx.overlay_puts.push(ov.clone())
+    tx.overlay_puts.push(move ov)
     tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
         action: "overlay.approve",
         outcome: "ok",
         target_id: entity_id.clone(),
         scope_key: scope_key.clone(),
         before_ref: .Some("v:${head.version}"),
-        after_ref: .Some("overlay:${overlay_id}:approved=${ov.approved}"),
+        after_ref: .Some("overlay:${overlay_id}:approved=${ov_approved}"),
         content_rev_ref: head.live_rev_id,
         payload_ref: .None,
         detail: "role=${dto.role}",
     }))
     tx.outbox_events.push(OutboxEvent {
         seq: 0,
-        event_type: if ov.approved { "overlay.armed" } else { "overlay.approved" },
+        event_type: if ov_approved { "overlay.armed" } else { "overlay.approved" },
         collection: head.collection,
         entity_id: entity_id.clone(),
         scope_key: scope_key.clone(),
         rev_id: head.live_rev_id,
         occurred_at: server_now,
     })
+    gw_attach_idempotency_tx(mut tx, move idem_ctx, 200, .Some(etag.clone()), resp_body)
     let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
     ReadCache.invalidate_entity(entity_id)
 
-    http.Response.json(200, OverlayCreateResponseDto {
-        entity_id,
-        scope_key,
-        overlay_id: ov.overlay_id,
-        from_ts: ov.from_ts,
-        to_ts: ov.to_ts,
-        priority: ov.priority,
-        approved: ov.approved,
-        token: next_token,
-        missing_roles: move rem_roles,
-    })
-    .with_added_header("Cache-Control", "private, no-store")
+    gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }

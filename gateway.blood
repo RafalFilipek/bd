@@ -1,0 +1,583 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Unified CommandGateway & QueryService (`gateway.blood`) — Architectural Reset R2
+// ---------------------------------------------------------------------------
+// Single canonical gate for ALL write doors (`PUT`, `PATCH`, `POST /drafts`,
+// `POST/PATCH /releases`, `approve`, `revoke`, `resolve-conflict`, `hotfix`,
+// `overlays`, `overlays/approve`, `fast`, `ledger`, `batch`) and ALL read doors
+// (`GET /entities`, `GET /rendered`, `POST /mget`):
+//   1. Universal `X-Idempotency-Key` check + atomic replay/conflict (`409`)
+//   2. Universal `ETag: "v:<n>"` + `If-Match` / `X-Expected-Version` CAS
+//   3. Single authorization + `IdentityMode.Strict` + denial SHA-256 audit gate
+//   4. Multi-error structured `422` validation (`errors: [{ path, code, message, params }]`)
+//   5. Uniform live `ApprovalRule` & 4-eyes `GovernanceOptions` enforcement
+//   6. Unified 1:1 nested TS/Zod `QueryService` with `ReadCache` across GET/rendered/mget
+// ---------------------------------------------------------------------------
+
+/// Structured multi-error HTTP `422` payload returned by ALL write doors.
+@derive(std.Json)
+pub struct ApiValidationErrorDto {
+    pub error: str,
+    pub message: str,
+    pub errors: Vec<FieldErrorDto>,
+}
+
+/// Persisted replay envelope for universal HTTP `X-Idempotency-Key`.
+@derive(std.Json)
+pub struct HttpIdemEnvelopeDto {
+    pub status: u16,
+    @std.Json(omit_empty: true)
+    pub etag: Option<str>,
+    pub body: str,
+}
+
+/// Active idempotency context carried from pre-check into atomic commit.
+pub struct HttpIdemContext {
+    pub storage_key: str,
+    pub request_hash: str,
+    pub audit_label: str,
+}
+
+/// Result of pre-checking `X-Idempotency-Key` on an incoming HTTP mutation.
+pub enum HttpIdemCheck {
+    None,
+    Fresh(HttpIdemContext),
+    Replay(http.Response),
+    Conflict(http.Response),
+}
+
+/// Builds a strong RFC 9110 `ETag` header from `EntityHead.version`.
+pub fn gw_etag_for_version(version: u64) -> str {
+    "\"v:${version}\""
+}
+
+/// Builds a structured HTTP `422` response containing EVERY validation error (`[{path, code, message, params}]`).
+pub fn gw_validation_error_response(move errors: Vec<FieldErrorDto>) -> http.Response {
+    let summary = if errors.is_empty() {
+        "schema validation failed"
+    } else if errors.len() == 1 {
+        "${errors[0].path}: ${errors[0].message}"
+    } else {
+        "${errors[0].path}: ${errors[0].message} (+${errors.len() - 1} more)"
+    }
+    http.Response.json(422, ApiValidationErrorDto {
+        error: "schema_violation",
+        message: move summary,
+        errors: move errors,
+    })
+}
+
+/// Parses an optimistic concurrency version token (`"v:3"`, `v:3`, `W/"v:3"`, or raw `"3"`).
+pub fn gw_parse_version_token(raw: str) -> Option<u64> {
+    let t = raw.trim().replace("\"", "")
+    let digits = if t.starts_with("W/v:") {
+        t[4..t.len()].clone()
+    } else if t.starts_with("W/") {
+        t[2..t.len()].clone()
+    } else if t.starts_with("v:") {
+        t[2..t.len()].clone()
+    } else {
+        t
+    }
+    if digits.is_empty() {
+        return .None
+    }
+    let parsed = std.num.parse_u64(digits) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some(parsed)
+}
+
+/// Extracts optional optimistic CAS version from `If-Match` or `X-Expected-Version` (`EntityHead.version`).
+pub fn gw_extract_expected_version(req: http.Request) -> Result<Option<u64>, http.Response> {
+    let raw_opt: Option<str> = match (req.header("If-Match")) {
+        .Some(v) => .Some(v),
+        .None => req.header("X-Expected-Version"),
+    }
+    match (raw_opt) {
+        .None => .Ok(.None),
+        .Some(raw) => {
+            if raw.trim() == "*" {
+                return .Ok(.None)
+            }
+            match (gw_parse_version_token(raw)) {
+                .Some(v) => .Ok(.Some(v)),
+                .None => .Err(http.Response.json(400, ApiErrorDto {
+                    error: "bad_if_match",
+                    message: "invalid If-Match / X-Expected-Version header '${raw}' (expected '\"v:<n>\"' or '<n>')",
+                })),
+            }
+        },
+    }
+}
+
+/// Computes a deterministic SHA-256 request fingerprint for universal `X-Idempotency-Key` protection.
+pub fn gw_http_request_hash(method_tag: str, path: str, query_bytes: [u8], body: str) -> str {
+    let q_str = std.text.from_utf8_slice(query_bytes) catch {
+        std.Malformed { .. } => "<non-utf8:${query_bytes.len()}>",
+    }
+    "http1:${sha256_hex("${method_tag}|${path.len()}:${path}|${q_str.len()}:${q_str}|${body.len()}:${body}")}"
+}
+
+/// Checks `X-Idempotency-Key` before executing any HTTP mutation:
+/// - Same key + same fingerprint -> immediate replay (`X-Idempotency-Replayed: true`, zero duplicate writes)
+/// - Same key + different fingerprint -> `409 Conflict` (`idempotency_conflict`)
+/// - Malformed empty key -> `400 Bad Request`
+pub fn gw_check_http_idempotency(
+    req: http.Request,
+    method_tag: str,
+    path: str,
+    body: str,
+) -> HttpIdemCheck needs { Storage } {
+    let .Some(raw_key) = req.header("X-Idempotency-Key") else {
+        return HttpIdemCheck.None
+    }
+    let key = raw_key.trim()
+    if key.is_empty() {
+        return HttpIdemCheck.Conflict(http.Response.json(400, ApiErrorDto {
+            error: "bad_idempotency_key",
+            message: "X-Idempotency-Key header cannot be empty",
+        }))
+    }
+    let storage_key = "http:${key}"
+    let req_hash = gw_http_request_hash(method_tag, path, req.query(), body)
+    let audit_label = "http:${method_tag}:${path}"
+
+    let existing_opt = Storage.get_idempotency(storage_key) catch {
+        err => return HttpIdemCheck.Conflict(kernel_error_response(err)),
+    }
+    if existing_opt is .Some(rec) {
+        if rec.request_hash != req_hash || rec.audit_label != audit_label {
+            return HttpIdemCheck.Conflict(kernel_error_response(KernelError.IdempotencyConflict { key }))
+        }
+        let env = std.json.decode<HttpIdemEnvelopeDto>(rec.result_json) catch {
+            std.json.Bad { .. } => return HttpIdemCheck.Conflict(http.Response.json(500, ApiErrorDto {
+                error: "corrupt_idempotency",
+                message: "stored idempotency envelope is corrupt",
+            })),
+        }
+        let resp = http.Response.text(env.status, env.body)
+            .with_content_type("application/json; charset=utf-8")
+            .with_added_header("Cache-Control", "private, no-store")
+            .with_added_header("X-Idempotency-Replayed", "true")
+        if env.etag is .Some(et) {
+            resp = resp.with_added_header("ETag", et)
+        }
+        return HttpIdemCheck.Replay(resp)
+    }
+
+    HttpIdemCheck.Fresh(HttpIdemContext {
+        storage_key: move storage_key,
+        request_hash: move req_hash,
+        audit_label: move audit_label,
+    })
+}
+
+/// Attaches a persisted `HttpIdemEnvelopeDto` to a `StorageCommit` so the idempotency record
+/// commits ATOMICALLY with the mutation (`P1b`: zero trace on failure/crash!).
+pub fn gw_attach_idempotency_tx(
+    mut tx: StorageCommit,
+    move idem_opt: Option<HttpIdemContext>,
+    status: u16,
+    etag: Option<str>,
+    body: str,
+) {
+    if idem_opt is .Some(ic) {
+        let env_json = std.json.encode(HttpIdemEnvelopeDto {
+            status,
+            etag: etag.clone(),
+            body: body.clone(),
+        })
+        tx.idempotency_key = .Some(ic.storage_key.clone())
+        tx.idempotency_record = .Some(IdempotencyRecord {
+            request_hash: ic.request_hash.clone(),
+            audit_label: ic.audit_label.clone(),
+            result_json: move env_json,
+        })
+    }
+}
+
+/// Persists an `HttpIdemEnvelopeDto` after an audited write whose response includes server-allocated IDs
+/// (e.g. `rev_id` from `publish_entity_live_audited` or `seq` from `schema_append_ledger_audited`).
+pub fn gw_store_http_idempotency(
+    move idem_opt: Option<HttpIdemContext>,
+    status: u16,
+    etag: Option<str>,
+    body: str,
+) needs { Storage } fails { KernelError } {
+    if idem_opt is .Some(ic) {
+        let tx = StorageCommit.empty()
+        gw_attach_idempotency_tx(mut tx, .Some(ic.clone()), status, etag, body)
+        let _ = Storage.commit(move tx)?
+    }
+}
+
+/// Unified request body reader + size-cap guard + `X-Idempotency-Key` replay/conflict gate.
+pub fn gw_extract_body_and_idem(
+    req: http.Request,
+    max_bytes: u64,
+    method_tag: str,
+    path: str,
+) -> Result<(str, Option<HttpIdemContext>), http.Response> needs { Storage } {
+    if req.body_bytes().len() > max_bytes {
+        return .Err(http.Response.json(413, ApiErrorDto {
+            error: "payload_too_large",
+            message: "request body exceeds ${max_bytes} bytes",
+        }))
+    }
+    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return .Err(http.Response.json(400, ApiErrorDto {
+            error: "bad_utf8",
+            message: "invalid utf8 body",
+        })),
+    }
+    match (gw_check_http_idempotency(req, method_tag, path, body)) {
+        HttpIdemCheck.None => .Ok((move body, .None)),
+        HttpIdemCheck.Fresh(ic) => .Ok((move body, .Some(move ic))),
+        HttpIdemCheck.Replay(resp) => .Err(resp),
+        HttpIdemCheck.Conflict(resp) => .Err(resp),
+    }
+}
+
+/// Builds a JSON HTTP response with `Cache-Control: private, no-store` and optional strong `ETag`.
+pub fn gw_json_resp_with_etag(status: u16, etag: Option<str>, move body: str) -> http.Response {
+    let resp = http.Response.text(status, move body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_added_header("Cache-Control", "private, no-store")
+    if etag is .Some(et) {
+        resp = resp.with_added_header("ETag", et)
+    }
+    resp
+}
+
+/// Single write authorization gate used across ALL HTTP mutation endpoints:
+/// enforces `IdentityMode.Strict` (`401`), checks `caller.can_write()` (`403`), and logs SHA-256 denials.
+pub fn gw_authorize_write(
+    req: http.Request,
+    cfg: ApiConfig,
+    server_now: u64,
+    action: str,
+    target_id: str,
+    default_channel: str,
+) -> Result<(CallerIdentity, AuditContext), http.Response> needs { Storage } {
+    let caller = extract_http_caller(req)
+    let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
+        channel: default_channel.clone(),
+        reason: action.clone(),
+    })) {
+        .Ok(c) => c,
+        .Err(resp) => {
+            if record_http_security_denial(req, caller, server_now, action, target_id, "identity validation failed") is .Some(er) {
+                return .Err(er)
+            }
+            return .Err(resp)
+        },
+    }
+    if !caller.can_write() {
+        if record_http_security_denial(req, caller, server_now, action, target_id, "caller lacks write role") is .Some(er) {
+            return .Err(er)
+        }
+        return .Err(http.Response.json(403, ApiErrorDto {
+            error: "forbidden",
+            message: "${action} requires Editor or higher role",
+        }))
+    }
+    .Ok((move caller, move audit_ctx))
+}
+
+/// Single hotfix authorization gate (`IdentityMode.Strict` `401` + `caller.can_hotfix()` `403` + SHA-256 denial audit).
+pub fn gw_authorize_hotfix(
+    req: http.Request,
+    cfg: ApiConfig,
+    server_now: u64,
+    target_id: str,
+) -> Result<(CallerIdentity, AuditContext), http.Response> needs { Storage } {
+    let caller = extract_http_caller(req)
+    let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
+        channel: "api",
+        reason: "release.hotfix",
+    })) {
+        .Ok(c) => c,
+        .Err(resp) => {
+            if record_http_security_denial(req, caller, server_now, "release.hotfix", target_id, "identity validation failed") is .Some(er) {
+                return .Err(er)
+            }
+            return .Err(resp)
+        },
+    }
+    if !caller.can_hotfix() {
+        if record_http_security_denial(req, caller, server_now, "release.hotfix", target_id, "hotfix requires HotfixPublisher or Admin") is .Some(er) {
+            return .Err(er)
+        }
+        return .Err(http.Response.json(403, ApiErrorDto {
+            error: "forbidden",
+            message: "hotfix requires HotfixPublisher or Admin role",
+        }))
+    }
+    .Ok((move caller, move audit_ctx))
+}
+
+/// Single multi-error validation gate: collects ALL schema + `ContentValidator` violations in one pass
+/// and returns structured `422` (`ApiValidationErrorDto`) or `.Ok(publish_blockers)`.
+pub fn gw_validate_document(
+    reg: SchemaRegistry,
+    col: CollectionSchema,
+    materialized: Map<str, Val>,
+    only_touched: Option<Set<str>>,
+    validators: [ContentValidator],
+    mode: ValidationMode,
+    scope_key: str,
+) -> Result<Vec<ValidationBlocker>, http.Response> needs { Storage } {
+    let outcome = collect_document_validation(
+        reg,
+        col,
+        materialized,
+        only_touched,
+        validators,
+        mode,
+        false,
+        scope_key,
+    ) catch {
+        err => return .Err(kernel_error_response(err)),
+    }
+    if !outcome.errors.is_empty() {
+        return .Err(gw_validation_error_response(move outcome.errors))
+    }
+    .Ok(outcome.blockers)
+}
+
+/// Single live `ApprovalRule` enforcement gate for direct publishes (`PUT`/`PATCH`/`Hotfix`).
+pub fn gw_enforce_live_rules(
+    req: http.Request,
+    caller: CallerIdentity,
+    server_now: u64,
+    entity_id: str,
+    col_name: str,
+    rules: [ApprovalRule],
+    d_eval: [FieldDiff],
+    action_label: str,
+) -> Option<http.Response> needs { Storage } {
+    if rules.is_empty() {
+        return .None
+    }
+    let subj = RuleSubject { type_name: col_name.clone(), element_id: entity_id.clone(), tags: [] }
+    let reqs = evaluate_required_approvals(rules, subj, "publish", d_eval)
+    if !reqs.is_empty() && !caller_satisfies_all_requirements(caller, reqs.view_of()) {
+        if record_http_security_denial(req, caller, server_now, action_label, entity_id, "approval rule requires '${reqs[0].role}'") is .Some(er) {
+            return .Some(er)
+        }
+        return .Some(kernel_error_response(KernelError.InsufficientApprovals {
+            rev_id: 0,
+            have: 0,
+            need: reqs.len(),
+        }))
+    }
+    .None
+}
+
+/// Single 4-eyes (`require_distinct_approver`) check used uniformly by release & overlay approval doors.
+pub fn gw_enforce_4eyes(
+    cfg: ApiConfig,
+    req: http.Request,
+    caller: CallerIdentity,
+    audit_ctx: AuditContext,
+    server_now: u64,
+    action: str,
+    entity_id: str,
+    author_sub: str,
+) -> Option<http.Response> needs { Storage } {
+    if !cfg.governance.require_distinct_approver {
+        return .None
+    }
+    let approver_canon = PrincipalRef.canonical_id(audit_ctx.actor)
+    if !author_sub.is_empty() && (author_sub == audit_ctx.actor.subject || author_sub == approver_canon) {
+        if record_http_security_denial(req, caller, server_now, action, entity_id, "4-eyes policy forbids self-approval") is .Some(er) {
+            return .Some(er)
+        }
+        return .Some(http.Response.json(403, ApiErrorDto {
+            error: "forbidden",
+            message: "distinct approver required: author '${audit_ctx.actor.subject}' cannot self-approve",
+        }))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Unified QueryService (`GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `POST /v1/mget`)
+// ---------------------------------------------------------------------------
+
+/// Renders a single entity graph through the unified `QueryService` + `ReadCache` with `ETag: "v:<n>"`.
+/// Used identically by BOTH `GET /v1/entities/{id}` AND `GET /v1/rendered/{id}` (1:1 nested TS/Zod JSON
+/// whenever `cfg.schema` resolves the collection, or flat `GraphResponseDto` fallback when schemaless).
+priv fn qs_render_entity_graph(
+    entity_id: str,
+    includes: [str],
+    ctx: ReadContext,
+    cfg: ApiConfig,
+    server_now: u64,
+    include_origins: bool,
+    want_flat: bool,
+) -> http.Response needs { Storage, ReadCache } {
+    let cached = resolve_graph_cached(
+        entity_id,
+        includes,
+        ctx,
+        cfg.schema,
+        include_origins,
+        want_flat,
+    ) catch {
+        err => return kernel_error_response(err),
+    }
+
+    let cc = cache_control_header(cached.cacheable, server_now, cached.valid_until)
+    let tags_header = std.text.join(cached.cache_tags, ",")
+    let hit_hdr = if cached.hit_cache { "HIT" } else { "MISS" }
+
+    http.Response.text(200, cached.json_body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_added_header("ETag", gw_etag_for_version(cached.version))
+        .with_added_header("Cache-Control", cc)
+        .with_added_header("Cache-Tag", tags_header)
+        .with_added_header("X-Materialized-Cache", hit_hdr)
+}
+
+/// Unified DataLoader batch fetch (`POST /v1/mget`):
+/// - When `cfg.schema` is present and `!want_flat`: renders each matched entity as 1:1 nested TS/Zod JSON
+///   (reusing `ReadCache` for live non-preview requests!).
+/// - When `cfg.schema` is `.None` or `want_flat`: returns flat `MgetResponseDto`.
+priv fn qs_render_mget(
+    ids: [str],
+    ctx: ReadContext,
+    cfg: ApiConfig,
+    want_flat: bool,
+) -> http.Response needs { Storage, ReadCache } {
+    if want_flat || cfg.schema.is_none() {
+        let res = resolve_mget(ids, ctx) catch {
+            err => return kernel_error_response(err),
+        }
+        let tags_header = std.text.join(res.cache_tags, ",")
+        let dto = MgetResponse.to_dto(res)
+        return http.Response.json(200, dto)
+            .with_added_header("Cache-Control", "private, no-store")
+            .with_added_header("Cache-Tag", tags_header)
+    }
+
+    let .Some(reg) = cfg.schema else {
+        return http.Response.json(500, ApiErrorDto { error: "internal", message: "missing schema" })
+    }
+    let scope_copy = ctx.scope_chain.clone()
+    let scope_csv = std.text.join(scope_copy, ",")
+    let is_preview = ctx.is_preview()
+    if is_preview && !ctx.caller.can_preview() {
+        return kernel_error_response(KernelError.Forbidden { reason: "preview/time-travel requires Editor or higher role" })
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"entities\":[")
+    let missing: Vec<str> = []
+    let tags: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let emitted: u64 = 0
+    let cache_hits: u64 = 0
+
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if seen.contains(id) { continue }
+        let _ = seen.insert(id.clone())
+        let ckey = "mget|nested|${id}|${scope_csv}"
+        let used_cache = false
+        if !is_preview {
+            if ReadCache.get(ckey) is .Some(cached) {
+                let expired = match (cached.valid_until) {
+                    .Some(vu) => ctx.now >= vu,
+                    .None => false,
+                }
+                if !expired {
+                    if emitted > 0 { out.push_byte(44u8) }
+                    out.push_str(cached.json_body)
+                    emitted += 1
+                    cache_hits += 1
+                    tags.push("entity:${id}")
+                    used_cache = true
+                }
+            }
+        }
+        if used_cache { continue }
+
+        let r_ent = try resolve_entity(id, ctx)
+        match (r_ent) {
+            .Ok(ent) => {
+                let item_buf = std.bytes.Bytes.new()
+                let col_res = try reg.resolve_collection(id)
+                match (col_res) {
+                    .Ok(col) => {
+                        item_buf.push_str("{\"entity_id\":")
+                        push_json_str_val(mut item_buf, ent.entity_id)
+                        item_buf.push_str(",\"collection\":")
+                        push_json_str_val(mut item_buf, col.name)
+                        item_buf.push_str(",\"version\":")
+                        item_buf.push_u64(ent.version)
+                        item_buf.push_str(",\"data\":")
+                        push_projected_fields_json(mut item_buf, col, ent.fields)
+                        item_buf.push_str(",\"active_revs\":[")
+                        for ri in 0..ent.active_revs.len() {
+                            if ri > 0 { item_buf.push_byte(44u8) }
+                            item_buf.push_u64(ent.active_revs[ri])
+                        }
+                        item_buf.push_str("]}")
+                    },
+                    .Err(_) => {
+                        let flat_s = std.json.encode(ResolvedEntity.to_dto(ent))
+                        item_buf.push_str(flat_s)
+                    },
+                }
+                let item_s = item_buf.to_str() catch {
+                    std.Malformed { .. } => return http.Response.json(500, ApiErrorDto { error: "internal", message: "utf8 error in mget" }),
+                }
+                if !is_preview {
+                    let dep_ids: Vec<str> = [id.clone()]
+                    let vu = next_scheduled_transition(dep_ids.view_of(), scope_copy.view_of(), ctx.now) catch {
+                        err => return kernel_error_response(err),
+                    }
+                    ReadCache.put(ckey, dep_ids.view_of(), CachedResponse {
+                        json_body: item_s.clone(),
+                        cache_tags_csv: "entity:${id}",
+                        valid_until: vu,
+                        version: ent.version,
+                    })
+                }
+                if emitted > 0 { out.push_byte(44u8) }
+                out.push_str(item_s)
+                emitted += 1
+                tags.push("entity:${id}")
+            },
+            .Err(KernelError.NotFound { .. }) => missing.push(id.clone()),
+            .Err(e) => return kernel_error_response(e.clone()),
+        }
+    }
+
+    out.push_str("],\"missing\":[")
+    for mi in 0..missing.len() {
+        if mi > 0 { out.push_byte(44u8) }
+        push_json_str_val(mut out, missing[mi])
+    }
+    out.push_str("],\"cache_tags\":[")
+    for ti in 0..tags.len() {
+        if ti > 0 { out.push_byte(44u8) }
+        push_json_str_val(mut out, tags[ti])
+    }
+    out.push_str("],\"cacheable\":")
+    out.push_str(if !is_preview { "true}" } else { "false}" })
+
+    let body_s = out.to_str() catch {
+        std.Malformed { .. } => return http.Response.json(500, ApiErrorDto { error: "internal", message: "utf8 error in mget body" }),
+    }
+    let tags_header = std.text.join(tags, ",")
+    let hit_hdr = if emitted > 0 && cache_hits == emitted { "HIT" } else { "MISS" }
+    http.Response.text(200, move body_s)
+        .with_content_type("application/json; charset=utf-8")
+        .with_added_header("Cache-Control", "private, no-store")
+        .with_added_header("Cache-Tag", tags_header)
+        .with_added_header("X-Materialized-Cache", hit_hdr)
+}

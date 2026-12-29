@@ -835,7 +835,7 @@ priv fn resolve_graph_cached(
                     cacheable: true,
                     valid_until: cached.valid_until,
                     hit_cache: true,
-                    version: 0,
+                    version: cached.version,
                 }
             }
         }
@@ -872,6 +872,7 @@ priv fn resolve_graph_cached(
             json_body: body.clone(),
             cache_tags_csv: move tags_csv,
             valid_until,
+            version: ver,
         })
     }
 

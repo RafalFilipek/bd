@@ -46,7 +46,7 @@ pub struct CallerIdentity {
 
 pub fn normalize_role_token(raw: str) -> str {
     let low = std.text.lower(raw.trim())
-    if low == "hotfixpublisher" {
+    if low == "hotfixpublisher" || low == "hotfix_publisher" || low == "hotfix-publisher" {
         "hotfix"
     } else {
         low
