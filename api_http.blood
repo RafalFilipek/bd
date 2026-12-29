@@ -6,7 +6,6 @@ priv const ROUTE_POST_MGET: u32 = 3
 priv const ROUTE_GET_RENDERED: u32 = 4
 priv const ROUTE_POST_BATCH_PLAN: u32 = 5
 priv const ROUTE_POST_BATCH_APPLY: u32 = 6
-priv const ROUTE_GET_CHAIN_ARMED: u32 = 7
 priv const ROUTE_GET_AUDIT: u32 = 8
 priv const ROUTE_GET_AUDIT_PAYLOAD: u32 = 9
 priv const ROUTE_POST_LEDGER: u32 = 10
@@ -26,6 +25,7 @@ priv const ROUTE_POST_RELEASE_RESOLVE: u32 = 23
 priv const ROUTE_POST_HOTFIX: u32 = 24
 priv const ROUTE_POST_OVERLAY: u32 = 25
 priv const ROUTE_GET_COLLECTION_ENTITIES: u32 = 26
+priv const ROUTE_POST_OVERLAY_APPROVE: u32 = 27
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -57,6 +57,7 @@ pub struct EntityWriteAckDto {
     pub collection: str,
     pub scope_key: str,
     pub rev_id: u64,
+    pub version: u64,
     pub mode: str,
     pub published: bool,
     @std.Json(omit_empty: true)
@@ -87,20 +88,6 @@ pub struct LedgerAppendResponseDto {
     @std.Json(omit_empty: true)
     pub on_behalf_of: Option<str>,
     pub at: u64,
-}
-
-@derive(std.Json)
-pub struct ArmedChainResponseDto {
-    pub element_id: str,
-    pub scope_key: str,
-    pub state: str,
-    pub fields: Vec<PatchEntryDto>,
-    @std.Json(omit_empty: true)
-    pub withdrawal_kind: Option<str>,
-    @std.Json(omit_empty: true)
-    pub redirect_hint: Option<str>,
-    @std.Json(omit_empty: true)
-    pub next_transition: Option<u64>,
 }
 
 priv fn parse_csv(raw: str) -> Vec<str> {
@@ -212,7 +199,7 @@ priv fn kernel_error_response(err: KernelError) -> http.Response {
         KernelError.InvalidSchedule { reason } =>
             http.Response.json(400, ApiErrorDto { error: "invalid_schedule", message: reason.clone() }),
         KernelError.CasConflict { key, .. } =>
-            http.Response.json(409, ApiErrorDto { error: "cas_conflict", message: "concurrent update on ref '${key}'" }),
+            http.Response.json(409, ApiErrorDto { error: "cas_conflict", message: "concurrent update on '${key}'" }),
         KernelError.SchemaViolation { collection, field, reason } =>
             http.Response.json(422, ApiErrorDto { error: "schema_violation", message: "${collection}.${field}: ${reason}" }),
         KernelError.ModeMismatch { collection, expected, actual } =>
@@ -245,7 +232,7 @@ priv fn push_json_str_val(mut out: std.bytes.Bytes, s: str) {
     })
 }
 
-priv fn render_nested_graph_json(
+pub fn render_nested_graph_json(
     reg: SchemaRegistry,
     col: CollectionSchema,
     graph: GraphResponse,
@@ -311,338 +298,18 @@ priv fn render_nested_graph_json(
     }
 }
 
-priv fn handle_get_entity(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
-    let entity_id = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
-    }
-
-    let q = parse_query_map(req.query())
-    let scope_chain: Vec<str> = match (q.lookup("scope")) {
-        .Some(s) => parse_csv(s),
-        .None => ["global"],
-    }
-    let includes: Vec<str> = match (q.lookup("include")) {
-        .Some(s) => parse_csv(s),
-        .None => [],
-    }
-    let overlays: Vec<str> = match (q.lookup("overlay")) {
-        .Some(s) => parse_csv(s),
-        .None => [],
-    }
-
-    if scope_chain.is_empty() || scope_chain.len() > MAX_SCOPES {
-        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "scope count must be 1..${MAX_SCOPES}" })
-    }
-    if includes.len() > MAX_INCLUDES {
-        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "include count exceeds ${MAX_INCLUDES}" })
-    }
-    if overlays.len() > MAX_OVERLAYS {
-        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "overlay count exceeds ${MAX_OVERLAYS}" })
-    }
-
-    // Never trust client-supplied `?now=` — always use authoritative `server_now`!
-    let as_of_ts: u64 = match (q.lookup("as_of")) {
-        .Some(s) => std.num.parse_u64(s) catch {
-            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'as_of' timestamp" }),
-            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'as_of' timestamp overflow" }),
-        },
-        .None => server_now,
-    }
-
-    let pins: Map<str, u64> = match (q.lookup("pin")) {
-        .Some(s) => parse_pins_csv(s) catch {
-            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'pin' format (use entity:rev)" }),
-            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'pin' revision overflow" }),
-        },
-        .None => Map.new(),
-    }
-    if pins.len() > MAX_PINS {
-        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "pin count exceeds ${MAX_PINS}" })
-    }
-
-    let role = match (req.header("X-Role")) {
-        .Some(r) => Role.parse(r),
-        .None => Role.Viewer,
-    }
-
-    let scope_copy = scope_chain.clone()
-    let ctx = ReadContext.live(server_now, move scope_chain)
-    ctx.as_of = as_of_ts
-    ctx.overlays = move overlays
-    ctx.pins = move pins
-    ctx.actor_role = role
-
-    let want_flat = q.lookup("format") == .Some("flat")
-    let include_origins = match (q.lookup("meta")) {
-        .Some(m) => m.contains("origins"),
-        .None => false,
-    }
-
-    // When `cfg.schema` knows this entity's collection and `?format=flat` is NOT set,
-    // stream clean nested JSON (`data` 1:1 with TS/Zod, optional `origins` beside `data`).
-    if !want_flat {
-        if cfg.schema is .Some(reg) {
-            if (try reg.resolve_collection(entity_id)) is .Ok(col) {
-                let graph = resolve_graph(entity_id, includes.view_of(), ctx) catch {
-                    err => return kernel_error_response(err),
-                }
-                let dep_ids: Vec<str> = [entity_id.clone()]
-                let rks_v = graph.refs.keys_view()
-                for ri in 0..rks_v.len() {
-                    dep_ids.push(rks_v[ri].clone())
-                }
-                let valid_until = next_scheduled_transition(dep_ids.view_of(), scope_copy.view_of(), server_now) catch {
-                    err => return kernel_error_response(err),
-                }
-                let tags_csv = std.text.join(graph.cache_tags, ",")
-                let cc = cache_control_header(graph.cacheable, server_now, valid_until)
-                let body = render_nested_graph_json(reg, col, graph, scope_copy.view_of(), include_origins) catch {
-                    err => return kernel_error_response(err),
-                }
-                return http.Response.text(200, move body)
-                    .with_content_type("application/json; charset=utf-8")
-                    .with_added_header("Cache-Control", cc)
-                    .with_added_header("Cache-Tag", tags_csv)
-            }
-        }
-    }
-
-    let res = resolve_graph_json(entity_id, includes.view_of(), ctx) catch {
-        err => return kernel_error_response(err),
-    }
-
-    let cc = cache_control_header(res.cacheable, server_now, res.valid_until)
-    let x_cache = if res.hit_materialized { "HIT" } else { "MISS" }
-    http.Response.text(200, move res.json_body)
-        .with_content_type("application/json; charset=utf-8")
-        .with_added_header("Cache-Control", cc)
-        .with_added_header("Cache-Tag", res.cache_tags_csv)
-        .with_added_header("X-Materialized-Cache", x_cache)
-}
-
-priv fn handle_post_mget(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
-    if req.body_bytes().len() > MAX_BATCH_BYTES {
-        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_BATCH_BYTES} bytes" })
-    }
-    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_body", message: "request body is not valid UTF-8" }),
-    }
-    let payload = std.json.decode<MgetRequestDto>(body_str) catch {
-        std.json.Bad { .. } => return http.Response.json(422, ApiErrorDto { error: "bad_json", message: "invalid MgetRequestDto JSON" }),
-    }
-
-    if payload.ids.len() > MAX_MGET_IDS {
-        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "ids count exceeds ${MAX_MGET_IDS}" })
-    }
-    let scope_chain: Vec<str> = if payload.scope.is_empty() { ["global"] } else { payload.scope.clone() }
-    if scope_chain.len() > MAX_SCOPES {
-        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "scope count exceeds ${MAX_SCOPES}" })
-    }
-    let overlays = payload.overlays ?? []
-    if overlays.len() > MAX_OVERLAYS {
-        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "overlay count exceeds ${MAX_OVERLAYS}" })
-    }
-    let pins: Map<str, u64> = Map.new()
-    if payload.pins is .Some(ps) {
-        if ps.len() > MAX_PINS {
-            return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "pin count exceeds ${MAX_PINS}" })
-        }
-        for i in 0..ps.len() {
-            if ps.get_view(i) is .Some(p) {
-                pins.insert(p.entity_id.clone(), p.rev_id)
-            }
-        }
-    }
-
-    // Never trust client `payload.now` — always use authoritative `server_now`!
-    let as_of_ts = payload.as_of ?? server_now
-    let role = match (req.header("X-Role")) {
-        .Some(r) => Role.parse(r),
-        .None => Role.Viewer,
-    }
-
-    let ctx = ReadContext {
-        now: server_now,
-        as_of: as_of_ts,
-        scope_chain,
-        overlays,
-        pins,
-        actor_role: role,
-    }
-
-    let res = resolve_mget(payload.ids.view_of(), ctx) catch {
-        err => return kernel_error_response(err),
-    }
-
-    let tags_header = std.text.join(res.cache_tags, ",")
-    let dto = MgetResponse.to_dto(res)
-    // HTTP POST responses must NEVER emit `Cache-Control: public`.
-    http.Response.json(200, dto)
-        .with_added_header("Cache-Control", "private, no-store")
-        .with_added_header("Cache-Tag", tags_header)
-}
-
-priv fn handle_get_rendered(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
-    let entity_id = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
-    }
-    let q = parse_query_map(req.query())
-    let scope_chain: Vec<str> = match (q.lookup("scope")) {
-        .Some(s) => parse_csv(s),
-        .None => ["global"],
-    }
-    let overlays: Vec<str> = match (q.lookup("overlay")) {
-        .Some(s) => parse_csv(s),
-        .None => [],
-    }
-    if scope_chain.is_empty() || scope_chain.len() > MAX_SCOPES {
-        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "scope count must be 1..${MAX_SCOPES}" })
-    }
-    if overlays.len() > MAX_OVERLAYS {
-        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "overlay count exceeds ${MAX_OVERLAYS}" })
-    }
-
-    let as_of_ts: u64 = match (q.lookup("as_of")) {
-        .Some(s) => std.num.parse_u64(s) catch {
-            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'as_of'" }),
-            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'as_of' overflow" }),
-        },
-        .None => server_now,
-    }
-    let pins: Map<str, u64> = match (q.lookup("pin")) {
-        .Some(s) => parse_pins_csv(s) catch {
-            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'pin' format (use entity:rev)" }),
-            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'pin' revision overflow" }),
-        },
-        .None => Map.new(),
-    }
-    if pins.len() > MAX_PINS {
-        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "pin count exceeds ${MAX_PINS}" })
-    }
-
-    let role = match (req.header("X-Role")) {
-        .Some(r) => Role.parse(r),
-        .None => Role.Viewer,
-    }
-
-    let ctx = ReadContext.live(server_now, move scope_chain)
-    ctx.as_of = as_of_ts
-    ctx.overlays = move overlays
-    ctx.pins = move pins
-    ctx.actor_role = role
-
-    let res = render_entity_stitched(entity_id, ctx) catch {
-        err => return kernel_error_response(err),
-    }
-    let cc = cache_control_header(res.cacheable, server_now, res.valid_until)
-    let tags_csv = std.text.join(res.cache_tags, ",")
-    let x_cache = if res.hit_cache { "HIT" } else { "MISS" }
-    http.Response.bytes(200, move res.bytes)
-        .with_content_type("application/json; charset=utf-8")
-        .with_added_header("Cache-Control", cc)
-        .with_added_header("Cache-Tag", tags_csv)
-        .with_added_header("X-Materialized-Cache", x_cache)
-}
-
-priv fn handle_get_chain_armed(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
-    let element_id = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing element id" }),
-    }
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "PL"
-    let as_of_ts: u64 = match (q.lookup("as_of")) {
-        .Some(s) => std.num.parse_u64(s) catch {
-            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'as_of'" }),
-            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'as_of' overflow" }),
-        },
-        .None => server_now,
-    }
-    let role = match (req.header("X-Role")) {
-        .Some(r) => Role.parse(r),
-        .None => Role.Viewer,
-    }
-    let is_preview = as_of_ts != server_now
-    if is_preview && !role.can_preview() {
-        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "preview requires Editor or higher role" })
-    }
-
-    let chain_opt = load_chain(element_id, scope_key) catch {
-        err => return kernel_error_response(err),
-    }
-    let .Some(ch) = chain_opt else {
-        return http.Response.json(404, ApiErrorDto { error: "not_found", message: "release chain '${element_id}' not found" })
-    }
-    let armed = ch.resolve_armed(as_of_ts)
-    let dto = match (armed.state) {
-        ArmedState.Empty => ArmedChainResponseDto {
-            element_id: element_id.clone(),
-            scope_key: scope_key.clone(),
-            state: "empty",
-            fields: [],
-            withdrawal_kind: .None,
-            redirect_hint: .None,
-            next_transition: armed.next_transition,
-        },
-        ArmedState.Visible(m) => {
-            let entries: Vec<PatchEntryDto> = []
-            let ks = sorted_keys(m)
-            for i in 0..ks.len() {
-                if m.lookup(ks[i]) is .Some(v) {
-                    entries.push(PatchEntryDto { field: ks[i].clone(), value: Val.to_dto(v) })
-                }
-            }
-            ArmedChainResponseDto {
-                element_id: element_id.clone(),
-                scope_key: scope_key.clone(),
-                state: "visible",
-                fields: move entries,
-                withdrawal_kind: .None,
-                redirect_hint: .None,
-                next_transition: armed.next_transition,
-            }
-        },
-        ArmedState.Withdrawn(w) => ArmedChainResponseDto {
-            element_id: element_id.clone(),
-            scope_key: scope_key.clone(),
-            state: "withdrawn",
-            fields: [],
-            withdrawal_kind: .Some(match (w.kind) {
-                WithdrawalKind.Temporary => "temporary",
-                WithdrawalKind.Permanent => "permanent",
-                WithdrawalKind.Urgent => "urgent",
-            }),
-            redirect_hint: w.redirect_hint.clone(),
-            next_transition: armed.next_transition,
-        },
-    }
-    let cc = cache_control_header(!is_preview, server_now, armed.next_transition)
-    http.Response.json(200, dto)
-        .with_added_header("Cache-Control", cc)
-        .with_added_header("Cache-Tag", "entity:${element_id}")
-}
-
-priv struct ParsedBatchHttp {
-    pub role: Role,
-    pub format: str,
-    pub body_raw: str,
-    pub prog: BatchProgram,
-    pub ctx: BatchContext,
-}
-
 @derive(Eq, Copy)
 pub enum IdentityMode {
     Dev,
     Strict,
 }
 
-/// Complete domain-agnostic HTTP configuration injected via `BdApi(cfg)`.
+/// Complete domain-agnostic HTTP configuration injected via `BdApi(cfg)` / `BdApiLive(cfg)`.
 pub struct ApiConfig {
     pub server_now: u64,
     pub use_system_clock: bool,
     pub identity_mode: IdentityMode,
+    pub governance: GovernanceOptions,
     pub batch_registry: BatchRegistry,
     pub schema: Option<SchemaRegistry>,
     pub collection_validators: Map<str, Vec<ContentValidator>>,
@@ -655,6 +322,7 @@ pub fn ApiConfig.dev() -> ApiConfig {
         server_now: DEFAULT_SERVER_NOW,
         use_system_clock: false,
         identity_mode: IdentityMode.Dev,
+        governance: GovernanceOptions.standard(),
         batch_registry: BatchRegistry.new(),
         schema: .None,
         collection_validators: Map.new(),
@@ -668,6 +336,7 @@ pub fn ApiConfig.strict(server_now: u64) -> ApiConfig {
         server_now,
         use_system_clock: false,
         identity_mode: IdentityMode.Strict,
+        governance: GovernanceOptions.standard(),
         batch_registry: BatchRegistry.new(),
         schema: .None,
         collection_validators: Map.new(),
@@ -681,6 +350,7 @@ pub fn ApiConfig.production() -> ApiConfig {
         server_now: 0,
         use_system_clock: true,
         identity_mode: IdentityMode.Strict,
+        governance: GovernanceOptions.standard(),
         batch_registry: BatchRegistry.new(),
         schema: .None,
         collection_validators: Map.new(),
@@ -709,14 +379,113 @@ priv struct HttpAuditDefaults {
     pub reason: str,
 }
 
-/// Extracts structured external identity & delegation headers injected by the corporate API gateway/OIDC proxy:
-/// - `X-Actor-Idp`, `X-Actor-Sub`, `X-Actor-Display`, `X-Actor-Kind` (required in `IdentityMode.Strict` -> `401`)
-/// - Optional delegated subject: `X-On-Behalf-Idp`, `X-On-Behalf-Sub`, `X-On-Behalf-Display`, `X-On-Behalf-Kind`
-/// - Evidence & tracing: `X-Auth-Context`, `X-Channel`, `X-Correlation-Id`, `X-Ticket-Ref`, `X-Reason`
+/// Parses multi-role `CallerIdentity` from HTTP headers:
+/// - `X-Roles` (comma-separated, e.g. `"editor,cfo,legal"`) OR legacy single `X-Role` (e.g. `"Editor"`, `"Admin"`)
+/// - Optional `X-Claims` (`"tenant=acme,region=PL"`)
+/// - `X-Actor-Idp` / `X-Actor-Sub` / `X-Actor-Display` / `X-Actor-Kind` (or fallback `X-Actor`)
+/// - Optional delegated `X-On-Behalf-Idp` / `X-On-Behalf-Sub`
+priv fn extract_http_caller(req: http.Request) -> CallerIdentity {
+    let raw_roles = match (req.header("X-Roles")) {
+        .Some(v) => if v.trim().is_empty() { req.header("X-Role") ?? "" } else { v },
+        .None => req.header("X-Role") ?? "",
+    }
+    let roles: Vec<str> = []
+    let parts = parse_csv(raw_roles)
+    for i in 0..parts.len() {
+        let low = normalize_role_token(parts[i])
+        if !low.is_empty() && !roles.contains(low) {
+            roles.push(move low)
+        }
+    }
+    if roles.is_empty() {
+        roles.push("viewer")
+    }
+
+    let raw_idp = match (req.header("X-Actor-Idp")) {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    let raw_sub = match (req.header("X-Actor-Sub")) {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    let actor = if !raw_idp.is_empty() && !raw_sub.is_empty() {
+        let disp = match (req.header("X-Actor-Display")) {
+            .Some(v) => if v.trim().is_empty() { raw_sub.clone() } else { v.trim() },
+            .None => raw_sub.clone(),
+        }
+        let kind = match (req.header("X-Actor-Kind")) {
+            .Some(v) => if v.trim().is_empty() { "human" } else { v.trim() },
+            .None => "human",
+        }
+        PrincipalRef { idp: raw_idp, subject: raw_sub, display: disp, kind }
+    } else {
+        let legacy = match (req.header("X-Actor")) {
+            .Some(v) => if v.trim().is_empty() { "anonymous" } else { v.trim() },
+            .None => "anonymous",
+        }
+        PrincipalRef { idp: "http-dev", subject: legacy.clone(), display: legacy, kind: "human" }
+    }
+
+    let obo_idp = match (req.header("X-On-Behalf-Idp")) { .Some(v) => v.trim(), .None => "" }
+    let obo_sub = match (req.header("X-On-Behalf-Sub")) { .Some(v) => v.trim(), .None => "" }
+    let on_behalf_of: Option<PrincipalRef> = if !obo_idp.is_empty() && !obo_sub.is_empty() {
+        let obo_disp = match (req.header("X-On-Behalf-Display")) {
+            .Some(v) => if v.trim().is_empty() { obo_sub.clone() } else { v.trim() },
+            .None => obo_sub.clone(),
+        }
+        let obo_kind = match (req.header("X-On-Behalf-Kind")) {
+            .Some(v) => if v.trim().is_empty() { "customer" } else { v.trim() },
+            .None => "customer",
+        }
+        .Some(PrincipalRef { idp: obo_idp, subject: obo_sub, display: obo_disp, kind: obo_kind })
+    } else {
+        .None
+    }
+
+    let claims: Map<str, str> = Map.new()
+    if req.header("X-Claims") is .Some(raw_claims) {
+        let cpairs = parse_csv(raw_claims)
+        for i in 0..cpairs.len() {
+            let p = cpairs[i]
+            let eq = p.find("=") catch { NotFound { .. } => p.len() }
+            if eq > 0 && eq + 1 < p.len() {
+                claims.insert(p[0..eq].trim(), p[(eq + 1)..p.len()].trim())
+            }
+        }
+    }
+
+    CallerIdentity {
+        actor,
+        on_behalf_of,
+        roles: move roles,
+        claims,
+    }
+}
+
+/// Enforces `IdentityMode.Strict` verified gateway identity (`X-Actor-Idp` + `X-Actor-Sub`) on
+/// privileged reads (`audit`, `releases`, `preview`, `ledger`, `batch/plan`, `?as_of=`/`?overlay=`/`?pin=`).
+priv fn require_strict_identity(req: http.Request, cfg: ApiConfig) -> Result<(), http.Response> {
+    if cfg.identity_mode != IdentityMode.Strict {
+        return .Ok(())
+    }
+    let raw_idp = match (req.header("X-Actor-Idp")) { .Some(v) => v.trim(), .None => "" }
+    let raw_sub = match (req.header("X-Actor-Sub")) { .Some(v) => v.trim(), .None => "" }
+    if raw_idp.is_empty() || raw_sub.is_empty() {
+        return .Err(http.Response.json(401, ApiErrorDto {
+            error: "unauthenticated",
+            message: "strict identity mode requires verified X-Actor-Idp and X-Actor-Sub headers",
+        }))
+    }
+    .Ok(())
+}
+
+/// Extracts structured external identity & delegation headers injected by the corporate API gateway/OIDC proxy.
 priv fn extract_http_audit_context(
     req: http.Request,
-    role: Role,
+    caller: CallerIdentity,
     cfg: ApiConfig,
+    server_now: u64,
     defaults: HttpAuditDefaults,
 ) -> Result<AuditContext, http.Response> {
     let raw_idp = match (req.header("X-Actor-Idp")) {
@@ -828,19 +597,19 @@ priv fn extract_http_audit_context(
     .Ok(AuditContext {
         actor,
         on_behalf_of,
-        actor_role: role_label(role),
+        actor_role: caller.roles_csv(),
         auth_context: auth_ctx,
         channel,
         correlation_id: corr_id,
         ticket_ref,
         reason,
-        at: cfg.server_now,
+        at: server_now,
     })
 }
 
 priv fn record_http_security_denial(
     req: http.Request,
-    role: Role,
+    caller: CallerIdentity,
     server_now: u64,
     action: str,
     target_id: str,
@@ -860,7 +629,7 @@ priv fn record_http_security_denial(
     let ctx = AuditContext {
         actor: PrincipalRef { idp, subject: sub.clone(), display: sub, kind: "human" },
         on_behalf_of: .None,
-        actor_role: role_label(role),
+        actor_role: caller.roles_csv(),
         auth_context: req.header("X-Auth-Context") ?? "http",
         channel: req.header("X-Channel") ?? "api",
         correlation_id: req.header("X-Correlation-Id") ?? "",
@@ -868,7 +637,8 @@ priv fn record_http_security_denial(
         reason: "access denied",
         at: server_now,
     }
-    let ev = build_audit_event(ctx, AuditEventMeta {
+    let tx = StorageCommit.empty()
+    tx.audit_events.push(build_audit_event(ctx, AuditEventMeta {
         action: action.clone(),
         outcome: "denied",
         target_id: target_id.clone(),
@@ -878,23 +648,255 @@ priv fn record_http_security_denial(
         content_rev_ref: .None,
         payload_ref: .None,
         detail: detail.clone(),
-    })
-    let _ = Storage.append_audit(move ev) catch {
+    }))
+    let _ = Storage.commit(move tx) catch {
         err => return .Some(kernel_error_response(err)),
     }
     .None
 }
 
+priv fn handle_get_entity(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+
+    let q = parse_query_map(req.query())
+    let scope_chain: Vec<str> = match (q.lookup("scope")) {
+        .Some(s) => parse_csv(s),
+        .None => ["global"],
+    }
+    let includes: Vec<str> = match (q.lookup("include")) {
+        .Some(s) => parse_csv(s),
+        .None => [],
+    }
+    let overlays: Vec<str> = match (q.lookup("overlay")) {
+        .Some(s) => parse_csv(s),
+        .None => [],
+    }
+
+    if scope_chain.is_empty() || scope_chain.len() > MAX_SCOPES {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "scope count must be 1..${MAX_SCOPES}" })
+    }
+    if includes.len() > MAX_INCLUDES {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "include count exceeds ${MAX_INCLUDES}" })
+    }
+    if overlays.len() > MAX_OVERLAYS {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "overlay count exceeds ${MAX_OVERLAYS}" })
+    }
+
+    let as_of_ts: u64 = match (q.lookup("as_of")) {
+        .Some(s) => std.num.parse_u64(s) catch {
+            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'as_of' timestamp" }),
+            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'as_of' timestamp overflow" }),
+        },
+        .None => server_now,
+    }
+
+    let pins: Map<str, u64> = match (q.lookup("pin")) {
+        .Some(s) => parse_pins_csv(s) catch {
+            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'pin' format (use entity:rev)" }),
+            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'pin' revision overflow" }),
+        },
+        .None => Map.new(),
+    }
+    if pins.len() > MAX_PINS {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "pin count exceeds ${MAX_PINS}" })
+    }
+
+    let caller = extract_http_caller(req)
+    let ctx = ReadContext.live(server_now, move scope_chain)
+    ctx.as_of = as_of_ts
+    ctx.overlays = move overlays
+    ctx.pins = move pins
+    ctx.caller = caller
+
+    if ctx.is_preview() {
+        if require_strict_identity(req, cfg) is .Err(resp) {
+            return resp
+        }
+    }
+
+    let want_flat = q.lookup("format") == .Some("flat")
+    let include_origins = match (q.lookup("meta")) {
+        .Some(m) => m.contains("origins"),
+        .None => false,
+    }
+
+    let res = resolve_graph_cached(
+        entity_id,
+        includes.view_of(),
+        ctx,
+        cfg.schema,
+        include_origins,
+        want_flat,
+    ) catch {
+        err => return kernel_error_response(err),
+    }
+
+    let cc = cache_control_header(res.cacheable, server_now, res.valid_until)
+    let tags_csv = std.text.join(res.cache_tags, ",")
+    let x_cache = if res.hit_cache { "HIT" } else { "MISS" }
+    http.Response.text(200, move res.json_body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_added_header("Cache-Control", cc)
+        .with_added_header("Cache-Tag", tags_csv)
+        .with_added_header("X-Materialized-Cache", x_cache)
+}
+
+priv fn handle_post_mget(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    if req.body_bytes().len() > MAX_BATCH_BYTES {
+        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_BATCH_BYTES} bytes" })
+    }
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_body", message: "request body is not valid UTF-8" }),
+    }
+    let payload = std.json.decode<MgetRequestDto>(body_str) catch {
+        std.json.Bad { .. } => return http.Response.json(422, ApiErrorDto { error: "bad_json", message: "invalid MgetRequestDto JSON" }),
+    }
+
+    if payload.ids.len() > MAX_MGET_IDS {
+        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "ids count exceeds ${MAX_MGET_IDS}" })
+    }
+    let scope_chain: Vec<str> = if payload.scope.is_empty() { ["global"] } else { payload.scope.clone() }
+    if scope_chain.len() > MAX_SCOPES {
+        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "scope count exceeds ${MAX_SCOPES}" })
+    }
+    let overlays = payload.overlays ?? []
+    if overlays.len() > MAX_OVERLAYS {
+        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "overlay count exceeds ${MAX_OVERLAYS}" })
+    }
+    let pins: Map<str, u64> = Map.new()
+    if payload.pins is .Some(ps) {
+        if ps.len() > MAX_PINS {
+            return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "pin count exceeds ${MAX_PINS}" })
+        }
+        for i in 0..ps.len() {
+            if ps.get_view(i) is .Some(p) {
+                pins.insert(p.entity_id.clone(), p.rev_id)
+            }
+        }
+    }
+
+    let as_of_ts = payload.as_of ?? server_now
+    let caller = extract_http_caller(req)
+    let ctx = ReadContext {
+        now: server_now,
+        as_of: as_of_ts,
+        scope_chain,
+        overlays,
+        pins,
+        caller,
+    }
+    if ctx.is_preview() {
+        if require_strict_identity(req, cfg) is .Err(resp) {
+            return resp
+        }
+    }
+
+    let res = resolve_mget(payload.ids.view_of(), ctx) catch {
+        err => return kernel_error_response(err),
+    }
+
+    let tags_header = std.text.join(res.cache_tags, ",")
+    let dto = MgetResponse.to_dto(res)
+    http.Response.json(200, dto)
+        .with_added_header("Cache-Control", "private, no-store")
+        .with_added_header("Cache-Tag", tags_header)
+}
+
+/// `GET /v1/rendered/{id}` — resolves root entity + ALL referenced entities (`include=*`) via `ReadCache`.
+priv fn handle_get_rendered(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let q = parse_query_map(req.query())
+    let scope_chain: Vec<str> = match (q.lookup("scope")) {
+        .Some(s) => parse_csv(s),
+        .None => ["global"],
+    }
+    let overlays: Vec<str> = match (q.lookup("overlay")) {
+        .Some(s) => parse_csv(s),
+        .None => [],
+    }
+    if scope_chain.is_empty() || scope_chain.len() > MAX_SCOPES {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "scope count must be 1..${MAX_SCOPES}" })
+    }
+    if overlays.len() > MAX_OVERLAYS {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "overlay count exceeds ${MAX_OVERLAYS}" })
+    }
+
+    let as_of_ts: u64 = match (q.lookup("as_of")) {
+        .Some(s) => std.num.parse_u64(s) catch {
+            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'as_of'" }),
+            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'as_of' overflow" }),
+        },
+        .None => server_now,
+    }
+    let pins: Map<str, u64> = match (q.lookup("pin")) {
+        .Some(s) => parse_pins_csv(s) catch {
+            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'pin' format (use entity:rev)" }),
+            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'pin' revision overflow" }),
+        },
+        .None => Map.new(),
+    }
+    if pins.len() > MAX_PINS {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "pin count exceeds ${MAX_PINS}" })
+    }
+
+    let caller = extract_http_caller(req)
+    let ctx = ReadContext.live(server_now, move scope_chain)
+    ctx.as_of = as_of_ts
+    ctx.overlays = move overlays
+    ctx.pins = move pins
+    ctx.caller = caller
+    if ctx.is_preview() {
+        if require_strict_identity(req, cfg) is .Err(resp) {
+            return resp
+        }
+    }
+
+    let all_inc: Vec<str> = ["*"]
+    let res = resolve_graph_cached(
+        entity_id,
+        all_inc.view_of(),
+        ctx,
+        cfg.schema,
+        false,
+        false,
+    ) catch {
+        err => return kernel_error_response(err),
+    }
+    let cc = cache_control_header(res.cacheable, server_now, res.valid_until)
+    let tags_csv = std.text.join(res.cache_tags, ",")
+    let x_cache = if res.hit_cache { "HIT" } else { "MISS" }
+    http.Response.text(200, move res.json_body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_added_header("Cache-Control", cc)
+        .with_added_header("Cache-Tag", tags_csv)
+        .with_added_header("X-Materialized-Cache", x_cache)
+}
+
+priv struct ParsedBatchHttp {
+    pub caller: CallerIdentity,
+    pub format: str,
+    pub body_raw: str,
+    pub prog: BatchProgram,
+    pub ctx: BatchContext,
+}
+
 priv fn parse_batch_http_inputs(
     req: http.Request,
     cfg: ApiConfig,
+    server_now: u64,
 ) -> Result<ParsedBatchHttp, http.Response> needs { Storage } {
-    let role = match (req.header("X-Role")) {
-        .Some(r) => Role.parse(r),
-        .None => Role.Viewer,
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return .Err(resp)
     }
-    if role == Role.Viewer {
-        if record_http_security_denial(req, role, cfg.server_now, "batch.access", "batch", "Viewer denied batch access") is .Some(er) {
+    let caller = extract_http_caller(req)
+    if !caller.can_write() {
+        if record_http_security_denial(req, caller, server_now, "batch.access", "batch", "caller lacks write role") is .Some(er) {
             return .Err(er)
         }
         return .Err(http.Response.json(403, ApiErrorDto {
@@ -924,7 +926,6 @@ priv fn parse_batch_http_inputs(
         }))
     }
 
-    // Resolve domain collection profile dynamically from injected `BatchRegistry` (zero hardcoded domains!).
     let profile = match (q.lookup("collection")) {
         .Some(col_name) => match (cfg.batch_registry.find(col_name)) {
             .Some(p) => p,
@@ -949,10 +950,10 @@ priv fn parse_batch_http_inputs(
     }
 
     let author_label = req.header("X-Actor-Sub") ?? (req.header("X-Actor") ?? "http-editor")
-    let ctx = BatchContext.for_profile(scope_key, cfg.server_now, author_label, profile)
+    let ctx = BatchContext.for_profile(scope_key, server_now, author_label, profile)
 
     .Ok(ParsedBatchHttp {
-        role,
+        caller,
         format,
         body_raw: move body,
         prog,
@@ -960,8 +961,8 @@ priv fn parse_batch_http_inputs(
     })
 }
 
-priv fn handle_post_batch_plan(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
-    let parsed = match (parse_batch_http_inputs(req, cfg)) {
+priv fn handle_post_batch_plan(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    let parsed = match (parse_batch_http_inputs(req, cfg, server_now)) {
         .Ok(p) => p,
         .Err(resp) => return resp,
     }
@@ -972,26 +973,25 @@ priv fn handle_post_batch_plan(req: http.Request, cfg: ApiConfig) -> http.Respon
     http.Response.json(status, plan.dto)
 }
 
-priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
-    let parsed = match (parse_batch_http_inputs(req, cfg)) {
+priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let parsed = match (parse_batch_http_inputs(req, cfg, server_now)) {
         .Ok(p) => p,
         .Err(resp) => return resp,
     }
 
-    let audit_ctx = match (extract_http_audit_context(req, parsed.role, cfg, HttpAuditDefaults {
+    let audit_ctx = match (extract_http_audit_context(req, parsed.caller, cfg, server_now, HttpAuditDefaults {
         channel: "batch-${parsed.format}",
         reason: parsed.prog.change_name.clone(),
     })) {
         .Ok(c) => c,
         .Err(resp) => {
-            if record_http_security_denial(req, parsed.role, cfg.server_now, "batch.apply", "batch", "identity validation failed") is .Some(er) {
+            if record_http_security_denial(req, parsed.caller, server_now, "batch.apply", "batch", "identity validation failed") is .Some(er) {
                 return er
             }
             return resp
         },
     }
 
-    // Require explicit non-empty `X-Idempotency-Key` (never default to colliding `"batch-tsv"`!).
     let idem_key = match (req.header("X-Idempotency-Key")) {
         .Some(k) => k.trim(),
         .None => "",
@@ -1006,13 +1006,13 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig) -> http.Respo
     let expected_hash = req.header("X-Expected-Plan-Hash")
     let raw_req_hash = canonical_str_hash("${parsed.ctx.scope_key}|${parsed.format}|${expected_hash ?? ""}|${parsed.body_raw}")
 
-    // 1. Check durable Storage idempotency record FIRST (crash-safe & survives restarts!).
+    // 1. Check durable Storage idempotency record FIRST.
     let stored_opt = Storage.get_idempotency(idem_key) catch {
         err => return kernel_error_response(err),
     }
     if stored_opt is .Some(rec) {
         if rec.request_hash != raw_req_hash || rec.audit_label != "batch.apply" {
-            if record_http_security_denial(req, parsed.role, cfg.server_now, "batch.apply", "batch:${idem_key}", "idempotency conflict") is .Some(er) {
+            if record_http_security_denial(req, parsed.caller, server_now, "batch.apply", "batch:${idem_key}", "idempotency conflict") is .Some(er) {
                 return er
             }
             return kernel_error_response(KernelError.IdempotencyConflict { key: idem_key })
@@ -1038,42 +1038,47 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig) -> http.Respo
         return http.Response.json(422, plan.dto)
     }
 
-    // 3. Apply atomically in ONE `Storage.commit_batch` with archived raw TSV/script + hash-chained `AuditEvent`!
-    let require_zero = parsed.role != Role.Reviewer && parsed.role != Role.Admin
+    let touched_ids: Vec<str> = []
+    for i in 0..plan.dto.entities.len() {
+        if plan.dto.entities.get_view(i) is .Some(ep) {
+            touched_ids.push(ep.entity_id.clone())
+        }
+    }
+
+    // 3. Apply atomically in ONE `Storage.commit` with exact `CallerIdentity` rule check + K2-2 propagation!
     let apply_req = BatchApplyRequest {
         idempotency_key: idem_key,
         expected_plan_hash: move expected_hash,
-        author: PrincipalRef.canonical_id(audit_ctx.actor),
-        now: cfg.server_now,
-        require_zero_approvals: require_zero,
+        caller: parsed.caller,
+        now: server_now,
     }
-    let dummy_runner = CommandRunner.new()
     let res = apply_batch_plan_audited(
         plan,
         apply_req,
         raw_req_hash,
         audit_ctx,
         .Some(parsed.body_raw),
-        mut dummy_runner,
     ) catch {
         err => return kernel_error_response(err),
+    }
+    for i in 0..touched_ids.len() {
+        ReadCache.invalidate_entity(touched_ids[i])
     }
     http.Response.json(200, res)
 }
 
-/// Generic `POST /v1/ledger/{id}` endpoint for `AppendOnly` collections (e.g. consents, CRM events)
-/// supporting full external identity binding + delegated call-center actions (`X-On-Behalf-*`, `X-Ticket-Ref`).
-priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+/// Generic `POST /v1/ledger/{id}` endpoint for `AppendOnly` collections (e.g. consents, CRM events).
+priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    if req.body_bytes().len() > MAX_WRITE_BYTES {
+        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_WRITE_BYTES} bytes" })
+    }
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
     }
-    let role = match (req.header("X-Role")) {
-        .Some(r) => Role.parse(r),
-        .None => Role.Viewer,
-    }
-    if role == Role.Viewer {
-        if record_http_security_denial(req, role, cfg.server_now, "ledger.append", entity_id, "Viewer denied ledger write") is .Some(er) {
+    let caller = extract_http_caller(req)
+    if !caller.can_write() {
+        if record_http_security_denial(req, caller, server_now, "ledger.append", entity_id, "caller lacks write role") is .Some(er) {
             return er
         }
         return http.Response.json(403, ApiErrorDto {
@@ -1081,13 +1086,13 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig) -> http.Response n
             message: "ledger write requires Editor or higher role",
         })
     }
-    let audit_ctx = match (extract_http_audit_context(req, role, cfg, HttpAuditDefaults {
+    let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
         channel: "api",
         reason: "ledger.append",
     })) {
         .Ok(c) => c,
         .Err(resp) => {
-            if record_http_security_denial(req, role, cfg.server_now, "ledger.append", entity_id, "identity validation failed") is .Some(er) {
+            if record_http_security_denial(req, caller, server_now, "ledger.append", entity_id, "identity validation failed") is .Some(er) {
                 return er
             }
             return resp
@@ -1104,7 +1109,6 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig) -> http.Response n
     let payload: Map<str, Val> = Map.new()
     let parsed_nested = false
 
-    // Try clean nested JSON `{ "content_rev_ref"?: 1, "data": { ... } }` first when schema knows this collection.
     if cfg.schema is .Some(reg) {
         if (try reg.resolve_collection(entity_id)) is .Ok(col) {
             if (try std.json.decode<std.json.Value>(body)) is .Ok(jv) {
@@ -1183,7 +1187,11 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig) -> http.Response n
             payload_ref: .None,
             detail: "payload_hash=${payload_hash}",
         })
-        Storage.append_ledger_audited(move entry, move ev) catch {
+        Storage.append_ledger(LedgerCommit {
+            entry: move entry,
+            audit_event: move ev,
+            outbox_event: .None,
+        }) catch {
             err => return kernel_error_response(err),
         }
     }
@@ -1192,21 +1200,19 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig) -> http.Response n
         seq,
         actor: move actor_canon,
         on_behalf_of: move obo_canon,
-        at: cfg.server_now,
+        at: server_now,
     })
     .with_added_header("Cache-Control", "private, no-store")
 }
 
-/// Security & Compliance Audit Query endpoint (`GET /v1/audit`, Reviewer/Admin only).
-/// Supports filtering by `target_id`, `actor_sub`, `on_behalf_sub`, `principal_sub`,
-/// `correlation_id`, `action`, `outcome`, `from_ts`, `to_ts`, `limit`, and `?verify=true`.
-priv fn handle_get_audit(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
-    let role = match (req.header("X-Role")) {
-        .Some(r) => Role.parse(r),
-        .None => Role.Viewer,
+/// Security & Compliance Audit Query endpoint (`GET /v1/audit`, Reviewer/Admin only, cursor-paginated).
+priv fn handle_get_audit(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
     }
-    if !role_can_audit(role) {
-        if record_http_security_denial(req, role, cfg.server_now, "audit.read", "audit", "audit log requires Reviewer or Admin role") is .Some(er) {
+    let caller = extract_http_caller(req)
+    if !caller.can_audit() {
+        if record_http_security_denial(req, caller, server_now, "audit.read", "audit", "audit log requires Reviewer or Admin role") is .Some(er) {
             return er
         }
         return http.Response.json(403, ApiErrorDto {
@@ -1241,9 +1247,22 @@ priv fn handle_get_audit(req: http.Request, cfg: ApiConfig) -> http.Response nee
         }
         aq.limit = v
     }
+    let cursor_seq: Option<u64> = match (qm.lookup("cursor")) {
+        .Some(s) => {
+            if s.is_empty() {
+                .None
+            } else {
+                let v = std.num.parse_u64(s) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'cursor'" }),
+                }
+                .Some(v)
+            }
+        },
+        .None => .None,
+    }
     let want_verify = (qm.lookup("verify") ?? "") == "true"
 
-    let events = query_audit(aq) catch {
+    let page = query_audit_page(aq, cursor_seq) catch {
         err => return kernel_error_response(err),
     }
     let ver: Option<AuditChainVerification> = if want_verify {
@@ -1254,27 +1273,28 @@ priv fn handle_get_audit(req: http.Request, cfg: ApiConfig) -> http.Response nee
     } else {
         .None
     }
-    let total = events.len()
+    let total = page.events.len()
     http.Response.json(200, AuditQueryResponseDto {
-        events: move events,
+        events: page.events,
         total,
+        next_cursor_seq: page.next_cursor_seq,
         verification: move ver,
     })
     .with_added_header("Cache-Control", "private, no-store")
 }
 
 /// Retrieves an archived immutable Batch TSV/script source payload (`GET /v1/audit/payload/{id}`, Reviewer/Admin only).
-priv fn handle_get_audit_payload(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+priv fn handle_get_audit_payload(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
     let pid = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing payload id" }),
     }
-    let role = match (req.header("X-Role")) {
-        .Some(r) => Role.parse(r),
-        .None => Role.Viewer,
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
     }
-    if !role_can_audit(role) {
-        if record_http_security_denial(req, role, cfg.server_now, "audit.payload", pid, "audit payload requires Reviewer or Admin role") is .Some(er) {
+    let caller = extract_http_caller(req)
+    if !caller.can_audit() {
+        if record_http_security_denial(req, caller, server_now, "audit.payload", pid, "audit payload requires Reviewer or Admin role") is .Some(er) {
             return er
         }
         return http.Response.json(403, ApiErrorDto {
@@ -1294,8 +1314,6 @@ priv fn handle_get_audit_payload(req: http.Request, cfg: ApiConfig) -> http.Resp
 }
 
 /// Schema Introspection & Codegen endpoint (`GET /v1/schema?format=json|ts|zod`).
-/// Exposes the registered `SchemaRegistry` as lossless JSON DTO, TypeScript (`bd-types.ts`),
-/// or Zod runtime validators (`bd-schemas.ts`).
 priv fn handle_get_schema(req: http.Request, cfg: ApiConfig) -> http.Response {
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto {
@@ -1328,14 +1346,14 @@ priv enum WriteKind {
     Patch,
 }
 
-/// `PUT /v1/entities/{id}` (full nested JSON) and `PATCH /v1/entities/{id}` (tiny sparse delta for 600 KB+ docs).
-/// Query params:
-/// - `scope=<scope_key>` (default `"global"`), optional `scope_chain=global,PL` for inherited validation context
-/// - `mode=strict|draft` (default `"strict"`; `draft` collects missing required / cross-field violations in `publish_blockers`)
-/// - `publish=true|false` (default `true` for strict without `overlay`, `false` for `draft` or when `overlay` is set)
-/// - `overlay=<ref_name>` (e.g. `draft/ewa` — saves revision onto named overlay without touching Live)
-/// - `return=ack|data` (default `"ack"` — avoids echoing 600 KB documents back over the wire!)
-priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) -> http.Response needs { Storage } {
+/// `PUT /v1/entities/{id}` (full nested JSON) and `PATCH /v1/entities/{id}` (sparse delta for 600 KB+ docs).
+/// Unified R1 behavior:
+/// - Reads effective baseline via Wzorzec C `compute_effective_scope(entity_id, scope_key, server_now, server_now)`
+///   so PUT/PATCH ALWAYS sees active releases (zero split-brain!).
+/// - Enforces exact `CallerIdentity.can_satisfy_rule_role(role)` for EVERY `ApprovalRule` requirement!
+/// - Commits via ONE atomic `publish_entity_live_audited` (`Storage.commit` with 32-delta checkpoints,
+///   `K2-2` release propagation, scope-safe indexes, SHA-256 audit, outbox) + `ReadCache.invalidate_entity`!
+priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, kind: WriteKind) -> http.Response needs { Storage, ReadCache } {
     if req.body_bytes().len() > MAX_WRITE_BYTES {
         return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_WRITE_BYTES} bytes" })
     }
@@ -1349,13 +1367,10 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
             message: "PUT/PATCH /v1/entities requires ApiConfig.schema",
         })
     }
-    let role = match (req.header("X-Role")) {
-        .Some(r) => Role.parse(r),
-        .None => Role.Viewer,
-    }
+    let caller = extract_http_caller(req)
     let action_name = if kind == WriteKind.Patch { "entity.patch" } else { "entity.put" }
-    if role == Role.Viewer {
-        if record_http_security_denial(req, role, cfg.server_now, action_name, entity_id, "Viewer denied entity write") is .Some(er) {
+    if !caller.can_write() {
+        if record_http_security_denial(req, caller, server_now, action_name, entity_id, "caller lacks write role") is .Some(er) {
             return er
         }
         return http.Response.json(403, ApiErrorDto {
@@ -1363,13 +1378,13 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
             message: "entity write requires Editor or higher role",
         })
     }
-    let audit_ctx = match (extract_http_audit_context(req, role, cfg, HttpAuditDefaults {
+    let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
         channel: "api",
         reason: action_name.clone(),
     })) {
         .Ok(c) => c,
         .Err(resp) => {
-            if record_http_security_denial(req, role, cfg.server_now, action_name, entity_id, "identity validation failed") is .Some(er) {
+            if record_http_security_denial(req, caller, server_now, action_name, entity_id, "identity validation failed") is .Some(er) {
                 return er
             }
             return resp
@@ -1443,22 +1458,36 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
         std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
     }
 
-    // Load current revision & materialized fields in this scope/overlay (for sparse delta & CAS).
-    let live_rev_opt = get_ref("live", entity_id, scope_key) catch {
+    // Load current effective live head (Wzorzec C catch-up!) + optional draft overlay.
+    let head_opt = Storage.get_head(entity_id, scope_key) catch {
         err => return kernel_error_response(err),
     }
+    let eff_live_opt = compute_effective_scope(entity_id, scope_key, server_now, server_now) catch {
+        err => return kernel_error_response(err),
+    }
+    let live_rev_opt: Option<u64> = match (head_opt) {
+        .Some(h) => h.live_rev_id,
+        .None => .None,
+    }
+    let live_ver_opt: Option<u64> = match (head_opt) {
+        .Some(h) => .Some(h.version),
+        .None => .None,
+    }
+
     let base_rev_opt: Option<u64> = match (overlay_opt) {
         .Some(ov) => {
-            let ov_rev = get_ref(ov, entity_id, scope_key) catch {
+            let dr_opt = Storage.get_draft(entity_id, scope_key, ov) catch {
                 err => return kernel_error_response(err),
             }
-            match (ov_rev) {
-                .Some(r) => .Some(r),
+            match (dr_opt) {
+                .Some(dr) => .Some(dr.rev_id),
                 .None => live_rev_opt,
             }
         },
         .None => live_rev_opt,
     }
+
+    // Optional optimistic concurrency checks (`X-Expected-Rev` or `X-Expected-Version`).
     if req.header("X-Expected-Rev") is .Some(exp_s) {
         let exp_rev = std.num.parse_u64(exp_s.trim()) catch {
             std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_header", message: "invalid X-Expected-Rev" }),
@@ -1471,19 +1500,45 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
             })
         }
     }
-
-    let scope_existing: Map<str, Val> = match (base_rev_opt) {
-        .Some(rid) => materialize_lineage(rid) catch {
-            err => return kernel_error_response(err),
+    let expected_head_ver: Option<u64> = match (req.header("X-Expected-Version")) {
+        .Some(exp_vs) => match (parse_expected_version_str(exp_vs)) {
+            .Some(v) => .Some(v),
+            .None => return http.Response.json(400, ApiErrorDto { error: "bad_header", message: "invalid X-Expected-Version" }),
         },
-        .None => Map.new(),
+        .None => .None,
+    }
+    if expected_head_ver.is_some() && expected_head_ver != live_ver_opt {
+        return kernel_error_response(KernelError.CasConflict {
+            key: "${entity_id}@${scope_key}",
+            expected: expected_head_ver,
+            actual: live_ver_opt,
+        })
     }
 
-    // Optional inherited scope chain for full cross-field validation (e.g. `?scope=PL&scope_chain=global,PL`).
-    let has_rules = match (cfg.collection_rules.lookup(col.name)) {
-        .Some(rs) => do_publish && !rs.is_empty(),
-        .None => false,
+    let scope_existing: Map<str, Val> = match (overlay_opt) {
+        .Some(ov) => {
+            let dr_opt = Storage.get_draft(entity_id, scope_key, ov) catch {
+                err => return kernel_error_response(err),
+            }
+            match (dr_opt) {
+                .Some(dr) => materialize_lineage(dr.rev_id) catch { err => return kernel_error_response(err) },
+                .None => match (eff_live_opt) {
+                    .Some(e) => if e.state == HeadState.Visible { e.fields } else { Map.new() },
+                    .None => Map.new(),
+                },
+            }
+        },
+        .None => match (eff_live_opt) {
+            .Some(e) => if e.state == HeadState.Visible { e.fields } else { Map.new() },
+            .None => Map.new(),
+        },
     }
+
+    let col_rules = cfg.collection_rules.lookup(col.name) ?? []
+    let col_validators = cfg.collection_validators.lookup(col.name) ?? []
+    let has_rules = do_publish && !col_rules.is_empty()
+
+    let scope_base = scope_existing.clone()
     let scope_chain_opt = q.lookup("scope_chain")
     let delta: Map<str, Val> = Map.new()
     let materialized: Map<str, Val> = Map.new()
@@ -1492,10 +1547,10 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
         let inherited_base: Map<str, Val> = match (scope_chain_opt) {
             .Some(sc_csv) => {
                 let scs = parse_csv(sc_csv)
-                let read_ctx = ReadContext.live(cfg.server_now, move scs)
+                let read_ctx = ReadContext.live(server_now, move scs)
                 if overlay_opt is .Some(ov) {
                     read_ctx.overlays = [ov.clone()]
-                    read_ctx.actor_role = role
+                    read_ctx.caller = caller.clone()
                 }
                 match (try resolve_entity(entity_id, read_ctx)) {
                     .Ok(res) => res.fields,
@@ -1516,10 +1571,10 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
         let inherited_base: Map<str, Val> = match (scope_chain_opt) {
             .Some(sc_csv) => {
                 let scs = parse_csv(sc_csv)
-                let read_ctx = ReadContext.live(cfg.server_now, move scs)
+                let read_ctx = ReadContext.live(server_now, move scs)
                 if overlay_opt is .Some(ov) {
                     read_ctx.overlays = [ov.clone()]
-                    read_ctx.actor_role = role
+                    read_ctx.caller = caller.clone()
                 }
                 match (try resolve_entity(entity_id, read_ctx)) {
                     .Ok(res) => res.fields,
@@ -1531,7 +1586,6 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
         delta = dehydrate_patch_json(col, jv, inherited_base) catch {
             err => return kernel_error_response(err),
         }
-        // Compute FieldDiff ONLY for keys in `delta` (O(|delta|), zero full-map scan on 600 KB docs!).
         if has_rules {
             let dks = delta.keys_view()
             for di in 0..dks.len() {
@@ -1546,7 +1600,6 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
                 }
             }
         }
-        // Mutate `inherited_base` IN PLACE into `materialized` (ZERO 600 KB clone!).
         let dks = delta.keys_view()
         for di in 0..dks.len() {
             let dk = dks[di]
@@ -1561,8 +1614,7 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
         materialized = move inherited_base
     }
 
-    // Full server-side schema & cross-field validation on the materialized post-patch state!
-    // For PATCH on an existing validated document, skip redundant UTF-8 re-scans of untouched 500 KB fields!
+    // Full server-side schema & cross-field validation on post-patch state (delta-optimized for PATCH on 600 KB docs!).
     let blockers = if kind == WriteKind.Patch && base_rev_opt.is_some() {
         validate_fields_delta_with_mode(reg, col, materialized, delta, val_mode, false, scope_key) catch {
             err => return kernel_error_response(err),
@@ -1572,8 +1624,8 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
             err => return kernel_error_response(err),
         }
     }
-    if cfg.collection_validators.lookup(col.name) is .Some(vals) {
-        let vblockers = check_content_validators_for_mode(col.name, vals.view_of(), materialized, val_mode) catch {
+    if !col_validators.is_empty() {
+        let vblockers = check_content_validators_for_mode(col.name, col_validators.view_of(), materialized, val_mode) catch {
             err => return kernel_error_response(err),
         }
         for vi in 0..vblockers.len() {
@@ -1583,66 +1635,62 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
         }
     }
 
-    // If publishing directly, enforce collection `ApprovalRule`s against the real delta!
+    // Enforce exact multi-role `ApprovalRule`s on direct publish (Issue #1 bug #4 FIXED!).
     if has_rules {
-        if cfg.collection_rules.lookup(col.name) is .Some(rules) {
-            let subj = RuleSubject { type_name: col.name.clone(), element_id: entity_id.clone(), tags: [] }
-            let reqs = evaluate_required_approvals(rules.view_of(), subj, "publish", d_eval.view_of())
-            if !reqs.is_empty() && role != Role.Reviewer && role != Role.Admin {
-                if record_http_security_denial(req, role, cfg.server_now, "entity.publish", entity_id, "approval rule requires higher role") is .Some(er) {
-                    return er
-                }
-                return kernel_error_response(KernelError.InsufficientApprovals {
-                    rev_id: 0,
-                    have: 0,
-                    need: reqs.len(),
-                })
+        let subj = RuleSubject { type_name: col.name.clone(), element_id: entity_id.clone(), tags: [] }
+        let reqs = evaluate_required_approvals(col_rules.view_of(), subj, "publish", d_eval.view_of())
+        if !reqs.is_empty() && !caller_satisfies_all_requirements(caller, reqs.view_of()) {
+            if record_http_security_denial(req, caller, server_now, "entity.publish", entity_id, "approval rule requires '${reqs[0].role}'") is .Some(er) {
+                return er
             }
+            return kernel_error_response(KernelError.InsufficientApprovals {
+                rev_id: 0,
+                have: 0,
+                need: reqs.len(),
+            })
         }
     }
 
     let changed_count = delta.len()
     let rev_id: u64 = 0
+    let out_version: u64 = live_ver_opt ?? 0
     let published = false
+    let want_return_data = q.lookup("return") == .Some("data")
+    let data_copy: Option<Map<str, Val>> = if want_return_data { .Some(materialized.clone()) } else { .None }
+
     if do_publish && overlay_opt.is_none() {
-        let has_chain = (load_chain(entity_id, scope_key) catch {
-            err => return kernel_error_response(err),
-        }).is_some()
-        let sync_delta: Option<Map<str, Val>> = if has_chain { .Some(delta.clone()) } else { .None }
         let idx_upd = extract_entity_index_update(col, entity_id, scope_key, materialized)
-        rev_id = commit_and_publish_live_indexed_audited(
-            entity_id,
-            scope_key,
-            live_rev_opt,
-            move delta,
-            move idx_upd,
-            role,
-            audit_ctx,
-        ) catch {
+        let scope_next = apply_scope_patch(scope_base, delta)
+        let (rid, new_ver, _) = publish_entity_live_audited(LivePublishInput {
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            collection: col.name.clone(),
+            expected_version: expected_head_ver,
+            delta: move delta,
+            next_fields: move scope_next,
+            idx_update: .Some(move idx_upd),
+            rules: col_rules,
+            validators: col_validators,
+            caller,
+            ctx: audit_ctx,
+            action_label: action_name,
+            entry_kind: EntryKind.Hotfix,
+        }) catch {
             err => return kernel_error_response(err),
         }
-        if sync_delta is .Some(sd) {
-            if (load_chain(entity_id, scope_key) catch { err => return kernel_error_response(err) }) is .Some(ch) {
-                let sh = ch.head(cfg.server_now).seen_head
-                if !sd.is_empty() {
-                    ch.hotfix(cfg.server_now, sd, sh) catch {
-                        err => return kernel_error_response(err),
-                    }
-                    save_chain_audited(ch, scope_key, audit_ctx) catch {
-                        err => return kernel_error_response(err),
-                    }
-                }
-            }
-        }
+        ReadCache.invalidate_entity(entity_id)
+        rev_id = rid
+        out_version = new_ver
         published = true
-    } else {
-        rev_id = commit_rev_audited(entity_id, scope_key, base_rev_opt, move delta, audit_ctx) catch {
+    } else if overlay_opt is .Some(ov) {
+        let is_ckpt = base_rev_opt.is_none()
+        rev_id = save_draft_audited(entity_id, scope_key, ov, base_rev_opt, is_ckpt, move delta, audit_ctx) catch {
             err => return kernel_error_response(err),
         }
-        if overlay_opt is .Some(ov) {
-            set_ref(ov, entity_id, scope_key, rev_id) catch {
-                err => return kernel_error_response(err),
-            }
+    } else {
+        let is_ckpt = base_rev_opt.is_none()
+        rev_id = commit_rev_audited(entity_id, scope_key, base_rev_opt, is_ckpt, move delta, audit_ctx) catch {
+            err => return kernel_error_response(err),
         }
     }
 
@@ -1652,18 +1700,18 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
         collection: col.name.clone(),
         scope_key: scope_key.clone(),
         rev_id,
+        version: out_version,
         mode: mode_str,
         published,
         overlay: overlay_opt,
         changed_fields_count: changed_count,
         publish_blockers: move blockers,
     }
-    if q.lookup("return") == .Some("data") {
+    if data_copy is .Some(mat_doc) {
         let ack_json = std.json.encode(ack)
-        let data_json = project_fields_to_json_str(col, materialized) catch {
+        let data_json = project_fields_to_json_str(col, mat_doc) catch {
             err => return kernel_error_response(err),
         }
-        // Splice `"data":...` cleanly into ack object only when explicitly requested.
         let prefix = ack_json[0..(ack_json.len() - 1)]
         let combined = "${prefix},\"data\":${data_json}}"
         return http.Response.text(status, move combined)
@@ -1674,7 +1722,7 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
         .with_added_header("Cache-Control", "private, no-store")
 }
 
-/// `GET /v1/fast/{id}?scope=PL` — reads a `MutableFast` entity as clean nested JSON 1:1 with TS/Zod.
+/// `GET /v1/fast/{id}?scope=PL` — reads a `MutableFast` `EntityHead` as clean nested JSON 1:1 with TS/Zod.
 priv fn handle_get_fast(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
@@ -1682,12 +1730,13 @@ priv fn handle_get_fast(req: http.Request, cfg: ApiConfig) -> http.Response need
     }
     let q = parse_query_map(req.query())
     let scope_key = q.lookup("scope") ?? "global"
-    let doc_opt = Storage.get_fast_doc(entity_id, scope_key) catch {
+    let head_opt = Storage.get_head(entity_id, scope_key) catch {
         err => return kernel_error_response(err),
     }
-    let .Some(doc) = doc_opt else {
+    let .Some(head) = head_opt else {
         return kernel_error_response(KernelError.NotFound { what: "fast doc '${entity_id}' in scope '${scope_key}'" })
     }
+    let doc = head.fields
     if cfg.schema is .Some(reg) {
         if (try reg.resolve_collection(entity_id)) is .Ok(col) {
             let data_json = project_fields_to_json_str(col, doc) catch {
@@ -1722,9 +1771,8 @@ priv fn handle_get_fast(req: http.Request, cfg: ApiConfig) -> http.Response need
         .with_added_header("Cache-Control", "no-cache")
 }
 
-/// `PUT /v1/fast/{id}` and `PATCH /v1/fast/{id}` for `MutableFast` collections
-/// (enforcing `SchemaRegistry` and `CollectionSchema.audit` `Default`/`AllWrites`/`OnlyFields`).
-priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, kind: WriteKind) -> http.Response needs { Storage } {
+/// `PUT /v1/fast/{id}` and `PATCH /v1/fast/{id}` for `MutableFast` collections.
+priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, server_now: u64, kind: WriteKind) -> http.Response needs { Storage, ReadCache } {
     if req.body_bytes().len() > MAX_WRITE_BYTES {
         return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_WRITE_BYTES} bytes" })
     }
@@ -1735,24 +1783,21 @@ priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, kind: WriteKind) ->
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "PUT/PATCH /v1/fast requires ApiConfig.schema" })
     }
-    let role = match (req.header("X-Role")) {
-        .Some(r) => Role.parse(r),
-        .None => Role.Viewer,
-    }
+    let caller = extract_http_caller(req)
     let action_name = if kind == WriteKind.Patch { "fast.patch" } else { "fast.put" }
-    if role == Role.Viewer {
-        if record_http_security_denial(req, role, cfg.server_now, action_name, entity_id, "Viewer denied fast write") is .Some(er) {
+    if !caller.can_write() {
+        if record_http_security_denial(req, caller, server_now, action_name, entity_id, "caller lacks write role") is .Some(er) {
             return er
         }
         return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "fast write requires Editor or higher role" })
     }
-    let audit_ctx = match (extract_http_audit_context(req, role, cfg, HttpAuditDefaults {
+    let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
         channel: "api",
         reason: action_name.clone(),
     })) {
         .Ok(c) => c,
         .Err(resp) => {
-            if record_http_security_denial(req, role, cfg.server_now, action_name, entity_id, "identity validation failed") is .Some(er) {
+            if record_http_security_denial(req, caller, server_now, action_name, entity_id, "identity validation failed") is .Some(er) {
                 return er
             }
             return resp
@@ -1782,9 +1827,13 @@ priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, kind: WriteKind) ->
     let jv = std.json.decode<std.json.Value>(body) catch {
         std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
     }
-    let existing = (Storage.get_fast_doc(entity_id, scope_key) catch {
+    let prev_head = Storage.get_head(entity_id, scope_key) catch {
         err => return kernel_error_response(err),
-    }) ?? Map.new()
+    }
+    let existing: Map<str, Val> = match (prev_head) {
+        .Some(h) => h.fields,
+        .None => Map.new(),
+    }
 
     let next_doc: Map<str, Val> = Map.new()
     let changed_count: u64 = 0
@@ -1810,6 +1859,7 @@ priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, kind: WriteKind) ->
     schema_put_fast_audited(reg, entity_id, scope_key, move next_doc, audit_ctx) catch {
         err => return kernel_error_response(err),
     }
+    ReadCache.invalidate_entity(entity_id)
     http.Response.json(200, FastWriteAckDto {
         entity_id,
         collection: col.name,
@@ -1819,24 +1869,53 @@ priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, kind: WriteKind) ->
     .with_added_header("Cache-Control", "private, no-store")
 }
 
-/// `GET /v1/ledger/{id}?latest=true|false` — reads `AppendOnly` history or latest entry as nested JSON.
-priv fn handle_get_ledger(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+/// `GET /v1/ledger/{id}?latest=true|false&cursor=<seq>&limit=<n>` — reads `AppendOnly` history.
+/// P0 Security Fix: requires authenticated `Editor`/`Reviewer`/`Admin` (blocks anonymous `Viewer` with `403`!).
+priv fn handle_get_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
     }
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    if !caller.can_write() && !caller.can_audit() {
+        if record_http_security_denial(req, caller, server_now, "ledger.read", entity_id, "Viewer denied ledger read") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto {
+            error: "forbidden",
+            message: "reading ledger history requires Editor, Reviewer, or Admin role",
+        })
+    }
+
     let q = parse_query_map(req.query())
     let only_latest = q.lookup("latest") == .Some("true") || q.lookup("latest") == .Some("1")
-    let entries: Vec<LedgerEntry> = if only_latest {
-        let latest = latest_ledger_entry(entity_id) catch {
+    let limit: u64 = match (q.lookup("limit")) {
+        .Some(s) => std.num.parse_u64(s) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'limit'" }),
+        },
+        .None => 100,
+    }
+    let cursor_seq: Option<u64> = match (q.lookup("cursor")) {
+        .Some(s) => if s.is_empty() {
+            .None
+        } else {
+            let v = std.num.parse_u64(s) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'cursor'" }),
+            }
+            .Some(v)
+        },
+        .None => .None,
+    }
+    let page = if only_latest {
+        Storage.query_ledger(entity_id, .None, true, 1) catch {
             err => return kernel_error_response(err),
         }
-        match (latest) {
-            .Some(e) => [move e],
-            .None => [],
-        }
     } else {
-        Storage.list_ledger(entity_id) catch {
+        let desc = q.lookup("desc") == .Some("true") || q.lookup("desc") == .Some("1")
+        Storage.query_ledger(entity_id, cursor_seq, desc, limit) catch {
             err => return kernel_error_response(err),
         }
     }
@@ -1853,10 +1932,14 @@ priv fn handle_get_ledger(req: http.Request, cfg: ApiConfig) -> http.Response ne
     out.push_str("{\"entity_id\":")
     push_json_str_val(mut out, entity_id)
     out.push_str(",\"count\":")
-    out.push_u64(entries.len())
+    out.push_u64(page.entries.len())
+    if page.next_cursor_seq is .Some(nc) {
+        out.push_str(",\"next_cursor\":")
+        out.push_u64(nc)
+    }
     out.push_str(",\"entries\":[")
-    for i in 0..entries.len() {
-        if entries.get_view(i) is .Some(e) {
+    for i in 0..page.entries.len() {
+        if page.entries.get_view(i) is .Some(e) {
             if i > 0 { out.push_byte(44u8) }
             out.push_str("{\"seq\":")
             out.push_u64(e.seq)
@@ -1895,8 +1978,6 @@ priv fn handle_get_ledger(req: http.Request, cfg: ApiConfig) -> http.Response ne
 }
 
 /// `GET /v1/collections/{col}/entities?scope=PL&filter[stage]=qualified&sort=updated_at:desc&limit=50&cursor=...`
-/// Portable O(log N + K) secondary-index listing returning nested JSON 1:1 with TS/Zod and opaque cursor pagination.
-/// Strictly rejects filtering or sorting on undeclared/unindexed fields with HTTP 400.
 priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
     let col_name = match (req.param(0)) {
         .Some(c) => c,
@@ -1942,16 +2023,18 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         },
         .None => server_now,
     }
-    let role = match (req.header("X-Role")) {
-        .Some(r) => Role.parse(r),
-        .None => Role.Viewer,
-    }
+    let caller = extract_http_caller(req)
     let is_preview = as_of_ts != server_now
-    if is_preview && !role.can_preview() {
-        return http.Response.json(403, ApiErrorDto {
-            error: "forbidden",
-            message: "preview with as_of requires Editor or higher role",
-        })
+    if is_preview {
+        if require_strict_identity(req, cfg) is .Err(resp) {
+            return resp
+        }
+        if !caller.can_preview() {
+            return http.Response.json(403, ApiErrorDto {
+                error: "forbidden",
+                message: "preview with as_of requires Editor or higher role",
+            })
+        }
     }
 
     let limit: u64 = match (q.lookup("limit")) {
@@ -1965,7 +2048,6 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'limit' must be between 1 and ${MAX_LIST_LIMIT}" })
     }
 
-    // Parse & validate `filter[<field>]=<val>` parameters — strictly indexed/unique fields only!
     let filters: Vec<IndexFilter> = []
     let qks = q.keys_view()
     let sorted_qks: Vec<str> = []
@@ -1989,7 +2071,6 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         }
     }
 
-    // Parse & validate `sort=<field>[:asc|desc]` — strictly entity_id or declared indexed/unique field!
     let sort_field: Option<str> = .None
     let sort_desc = false
     if q.lookup("sort") is .Some(raw_sort) {
@@ -2027,7 +2108,7 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         .None => .None,
     }
 
-    let page = Storage.query_index(IndexQuery {
+    let page = Storage.query_collection(IndexQuery {
         collection: col.name.clone(),
         scope_key: scope_key.clone(),
         filters: move filters,
@@ -2039,32 +2120,44 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         err => return kernel_error_response(err),
     }
 
-    // Materialize matching entities into nested JSON 1:1 with TS/Zod.
     let items_buf = std.bytes.Bytes.new()
     let returned_count: u64 = 0
     let returned_ids: Vec<str> = []
-    for i in 0..page.entity_ids.len() {
-        let eid = page.entity_ids[i]
-        if col.mode == CollectionMode.MutableFast {
-            let doc_opt = Storage.get_fast_doc(eid, scope_key) catch {
-                err => return kernel_error_response(err),
+    if col.mode == CollectionMode.MutableFast {
+        let req_keys: Vec<ScopeEntityKey> = Vec.with_capacity(page.entity_ids.len())
+        for i in 0..page.entity_ids.len() {
+            req_keys.push(ScopeEntityKey { entity_id: page.entity_ids[i].clone(), scope_key: scope_key.clone() })
+        }
+        let heads = Storage.mget_heads(req_keys.view_of()) catch {
+            err => return kernel_error_response(err),
+        }
+        let head_map: Map<str, EntityHead> = Map.new()
+        for i in 0..heads.len() {
+            if heads.get_view(i) is .Some(h) {
+                head_map.insert(h.entity_id.clone(), h.to_owned())
             }
-            if doc_opt is .Some(doc) {
+        }
+        for i in 0..page.entity_ids.len() {
+            let eid = page.entity_ids[i]
+            if head_map.lookup(eid) is .Some(h) {
                 if returned_count > 0 { items_buf.push_byte(44u8) }
                 items_buf.push_str("{\"entity_id\":")
                 push_json_str_val(mut items_buf, eid)
                 items_buf.push_str(",\"scope_chain\":[")
                 push_json_str_val(mut items_buf, scope_key)
                 items_buf.push_str("],\"data\":")
-                push_projected_fields_json(mut items_buf, col, doc)
+                push_projected_fields_json(mut items_buf, col, h.fields)
                 items_buf.push_str(",\"active_revs\":[]}")
                 returned_count += 1
                 returned_ids.push(eid.clone())
             }
-        } else {
+        }
+    } else {
+        for i in 0..page.entity_ids.len() {
+            let eid = page.entity_ids[i]
             let ctx = ReadContext.live(server_now, scope_chain.clone())
             ctx.as_of = as_of_ts
-            ctx.actor_role = role
+            ctx.caller = caller.clone()
             if (try resolve_entity(eid, ctx)) is .Ok(resolved) {
                 if returned_count > 0 { items_buf.push_byte(44u8) }
                 items_buf.push_str("{\"entity_id\":")
@@ -2124,36 +2217,34 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         .with_added_header("Cache-Control", cc)
 }
 
-priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> http.Response needs { Storage } {
-    let eff = cfg.clone()
-    eff.server_now = now
+priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> http.Response needs { Storage, ReadCache } {
     match (req.route_id()) {
         ROUTE_HEALTH => http.Response.json(200, HealthDto { status: "ok" }),
-        ROUTE_GET_ENTITY => handle_get_entity(req, eff, eff.server_now),
-        ROUTE_PUT_ENTITY => handle_write_entity(req, eff, WriteKind.Put),
-        ROUTE_PATCH_ENTITY => handle_write_entity(req, eff, WriteKind.Patch),
-        ROUTE_GET_RENDERED => handle_get_rendered(req, eff.server_now),
-        ROUTE_POST_MGET => handle_post_mget(req, eff.server_now),
-        ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req, eff),
-        ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, eff),
-        ROUTE_GET_CHAIN_ARMED => handle_get_chain_armed(req, eff.server_now),
-        ROUTE_GET_AUDIT => handle_get_audit(req, eff),
-        ROUTE_GET_AUDIT_PAYLOAD => handle_get_audit_payload(req, eff),
-        ROUTE_POST_LEDGER => handle_post_ledger(req, eff),
-        ROUTE_GET_LEDGER => handle_get_ledger(req, eff),
-        ROUTE_GET_FAST => handle_get_fast(req, eff),
-        ROUTE_PUT_FAST => handle_write_fast(req, eff, WriteKind.Put),
-        ROUTE_PATCH_FAST => handle_write_fast(req, eff, WriteKind.Patch),
-        ROUTE_GET_SCHEMA => handle_get_schema(req, eff),
-        ROUTE_GET_RELEASES => handle_get_releases(req, eff),
-        ROUTE_POST_RELEASE => handle_post_release(req, eff),
-        ROUTE_GET_RELEASE_PREVIEW => handle_get_release_preview(req, eff),
-        ROUTE_POST_RELEASE_APPROVE => handle_post_release_approve(req, eff),
-        ROUTE_POST_RELEASE_REVOKE => handle_post_release_revoke(req, eff),
-        ROUTE_POST_RELEASE_RESOLVE => handle_post_release_resolve_conflict(req, eff),
-        ROUTE_POST_HOTFIX => handle_post_hotfix(req, eff),
-        ROUTE_POST_OVERLAY => handle_post_overlay(req, eff),
-        ROUTE_GET_COLLECTION_ENTITIES => handle_get_collection_entities(req, eff, eff.server_now),
+        ROUTE_GET_ENTITY => handle_get_entity(req, cfg, now),
+        ROUTE_PUT_ENTITY => handle_write_entity(req, cfg, now, WriteKind.Put),
+        ROUTE_PATCH_ENTITY => handle_write_entity(req, cfg, now, WriteKind.Patch),
+        ROUTE_GET_RENDERED => handle_get_rendered(req, cfg, now),
+        ROUTE_POST_MGET => handle_post_mget(req, cfg, now),
+        ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req, cfg, now),
+        ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, cfg, now),
+        ROUTE_GET_AUDIT => handle_get_audit(req, cfg, now),
+        ROUTE_GET_AUDIT_PAYLOAD => handle_get_audit_payload(req, cfg, now),
+        ROUTE_POST_LEDGER => handle_post_ledger(req, cfg, now),
+        ROUTE_GET_LEDGER => handle_get_ledger(req, cfg, now),
+        ROUTE_GET_FAST => handle_get_fast(req, cfg),
+        ROUTE_PUT_FAST => handle_write_fast(req, cfg, now, WriteKind.Put),
+        ROUTE_PATCH_FAST => handle_write_fast(req, cfg, now, WriteKind.Patch),
+        ROUTE_GET_SCHEMA => handle_get_schema(req, cfg),
+        ROUTE_GET_RELEASES => handle_get_releases(req, cfg, now),
+        ROUTE_POST_RELEASE => handle_post_release(req, cfg, now),
+        ROUTE_GET_RELEASE_PREVIEW => handle_get_release_preview(req, cfg, now),
+        ROUTE_POST_RELEASE_APPROVE => handle_post_release_approve(req, cfg, now),
+        ROUTE_POST_RELEASE_REVOKE => handle_post_release_revoke(req, cfg, now),
+        ROUTE_POST_RELEASE_RESOLVE => handle_post_release_resolve_conflict(req, cfg, now),
+        ROUTE_POST_HOTFIX => handle_post_hotfix(req, cfg, now),
+        ROUTE_POST_OVERLAY => handle_post_overlay(req, cfg, now),
+        ROUTE_POST_OVERLAY_APPROVE => handle_post_overlay_approve(req, cfg, now),
+        ROUTE_GET_COLLECTION_ENTITIES => handle_get_collection_entities(req, cfg, now),
         _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
     }
 }
@@ -2172,11 +2263,11 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/resolve-conflict", ROUTE_POST_RELEASE_RESOLVE)?
     b.add(http.Method.Post, "/v1/entities/{id}/hotfix", ROUTE_POST_HOTFIX)?
     b.add(http.Method.Post, "/v1/entities/{id}/overlays", ROUTE_POST_OVERLAY)?
+    b.add(http.Method.Post, "/v1/entities/{id}/overlays/{oid}/approve", ROUTE_POST_OVERLAY_APPROVE)?
     b.add(http.Method.Get, "/v1/rendered/{id}", ROUTE_GET_RENDERED)?
     b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
     b.add(http.Method.Post, "/v1/batch/plan", ROUTE_POST_BATCH_PLAN)?
     b.add(http.Method.Post, "/v1/batch/apply", ROUTE_POST_BATCH_APPLY)?
-    b.add(http.Method.Get, "/v1/chains/{id}/armed", ROUTE_GET_CHAIN_ARMED)?
     b.add(http.Method.Get, "/v1/audit", ROUTE_GET_AUDIT)?
     b.add(http.Method.Get, "/v1/audit/payload/{id}", ROUTE_GET_AUDIT_PAYLOAD)?
     b.add(http.Method.Post, "/v1/ledger/{id}", ROUTE_POST_LEDGER)?
@@ -2187,8 +2278,8 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Get, "/v1/schema", ROUTE_GET_SCHEMA)?
 }
 
-/// Deterministic domain-agnostic `http.App` layer for `bd` using `cfg.server_now` (pure `needs { Storage }`).
-pub layer BdApi(cfg: ApiConfig): http.App needs { Storage } {
+/// Deterministic domain-agnostic `http.App` layer for `bd` using `cfg.server_now` (`needs { Storage, ReadCache }`).
+pub layer BdApi(cfg: ApiConfig): http.App needs { Storage, ReadCache } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_bd_routes(mut b)?
     }
@@ -2198,9 +2289,8 @@ pub layer BdApi(cfg: ApiConfig): http.App needs { Storage } {
     }
 }
 
-/// Production live-clock `http.App` layer for `bd` reading authoritative wall-clock UTC time
-/// via Blood's `std.sys.Clock` effect (`std.sys.Clock.Live` in `serve`, mockable in tests).
-pub layer BdApiLive(cfg: ApiConfig): http.App needs { Storage, std.sys.Clock } {
+/// Live-clock domain-agnostic `http.App` layer for production servers (`needs { Storage, ReadCache, std.sys.Clock }`).
+pub layer BdApiLive(cfg: ApiConfig): http.App needs { Storage, ReadCache, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_bd_routes(mut b)?
     }

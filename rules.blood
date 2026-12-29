@@ -192,7 +192,7 @@ pub struct ApprovalRequirement {
 
 /// Recorded approval bound to `(rule_id, rule_version, role, delta_hash, delta_version, config_hash)`.
 /// Note: deliberately does NOT store `base_hash` so `K2-2` (approval survives clean upstream propagation) holds!
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct RuleApproval {
     pub rule_id: str,
     pub rule_version: u64,

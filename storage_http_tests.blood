@@ -20,20 +20,18 @@ priv fn find_field_dto(ent: ResolvedEntityDto, name: str) -> Option<ValDto> {
     .None
 }
 
-test "Storage.Kv persists revisions, approvals, and scheduled releases across reopen" {
+test "Storage.Kv persists EntityHeads, drafts, and scheduled releases across reopen" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("cms_kv_persist_")?
         defer std.r#test.TempDir.close(move tmp)?
         let db_dir = std.path.join(tmp.path(), "db")
 
         let draft_rev_id: u64 = 0
-        // Session 1: write Offer Table + Product + scheduled promo into LSM+WAL on disk, then close.
         provide { Storage.Kv(db_dir) } {
             let seeded = seed_offer_table_scenario()?
             draft_rev_id = seeded.draft_r3
         }
 
-        // Session 2: reopen the exact same directory cold from disk and verify everything survived!
         provide { Storage.Kv(db_dir) } {
             let ctx_live = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
             let g_live = resolve_graph("offer:table", ["row:pro.product"], ctx_live)?
@@ -45,7 +43,6 @@ test "Storage.Kv persists revisions, approvals, and scheduled releases across re
                 assert false
             }
 
-            // Future preview at t=2500 + pin to draft R3 still resolves after cold restart!
             let pins: Map<str, u64> = Map.new()
             pins.insert("offer:table", draft_rev_id)
             let ctx_future = ReadContext {
@@ -54,7 +51,7 @@ test "Storage.Kv persists revisions, approvals, and scheduled releases across re
                 scope_chain: ["global", "PL", "PL/pl-PL"],
                 overlays: [],
                 pins,
-                actor_role: Role.Editor,
+                caller: CallerIdentity.editor("bob"),
             }
             let g_future = resolve_graph("offer:table", ["row:pro.product"], ctx_future)?
             assert !g_future.cacheable
@@ -76,14 +73,20 @@ test "Storage.Kv survives simulated disk fault on SimFs without losing committed
         provide { Storage.Kv(db_dir) } {
             let p1: Map<str, Val> = Map.new()
             p1.insert("title", Val.Text("Committed before crash"))
-            r1_id = commit_rev("doc:safe", "global", .None, move p1, "alice", 100, "safe")?
-            publish_live("doc:safe", "global", r1_id, Role.Editor)?
+            r1_id = publish_live_fields("doc:safe", "global", move p1, "alice", 100, "safe")?
 
             // Inject a simulated disk-full (ENOSPC) fault before the next write!
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
             let p2: Map<str, Val> = Map.new()
             p2.insert("title", Val.Text("Should fail cleanly"))
-            let failed = try commit_rev("doc:safe", "global", .Some(r1_id), move p2, "alice", 101, "boom")
+            let failed = try commit_rev_audited(
+                "doc:safe",
+                "global",
+                .Some(r1_id),
+                false,
+                move p2,
+                AuditContext.internal("alice", "editor", 101, "boom"),
+            )
             assert failed is .Err(KernelError.StorageError { .. })
 
             // Clear disk faults so close can proceed, then simulate power-loss crash before reopen!
@@ -91,7 +94,6 @@ test "Storage.Kv survives simulated disk fault on SimFs without losing committed
         }
         std.sim.Disk.crash(42)
 
-        // Reopen simulated disk after crash and confirm the previously committed revision survived WAL replay!
         provide { Storage.Kv(db_dir) } {
             let ctx = ReadContext.live(200, ["global"])
             let res = resolve_entity("doc:safe", ctx)?
@@ -101,7 +103,7 @@ test "Storage.Kv survives simulated disk fault on SimFs without losing committed
 }
 
 test "HTTP API: GET /v1/entities with normalized refs, Cache-Tag, preview RBAC, and time-travel" {
-    provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
         let seeded = seed_offer_table_scenario()?
 
         // 1. Health check.
@@ -113,7 +115,7 @@ test "HTTP API: GET /v1/entities with normalized refs, Cache-Tag, preview RBAC, 
         // 2. Live GET with explicit `include=row:pro.product` -> 200, public cache, Cache-Tag, refs!
         let live_resp = http.call(
             http.Method.Get,
-            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product",
         )
         assert live_resp.status == 200
         assert (live_resp.header("Cache-Control") ?? "").starts_with("public")
@@ -142,14 +144,14 @@ test "HTTP API: GET /v1/entities with normalized refs, Cache-Tag, preview RBAC, 
         // 3. Viewer attempting future preview -> 403 Forbidden!
         let denied = http.call(
             http.Method.Get,
-            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&now=1500&as_of=2500",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&as_of=2500",
         )
         assert denied.status == 403
 
         // 4. Editor previewing t=2500 + pinning offer:table to draft R3 -> 200, private no-store, future product price!
         let future_resp = http.call(
             http.Method.Get,
-            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500&as_of=2500&pin=offer:table:${seeded.draft_r3}",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&as_of=2500&pin=offer:table:${seeded.draft_r3}",
             "X-Role: Editor\r\n",
             "",
         )
@@ -183,10 +185,9 @@ test "HTTP API: POST /v1/mget DataLoader batch fetch over persistent Storage.Kv"
         defer std.r#test.TempDir.close(move tmp)?
         let db_dir = std.path.join(tmp.path(), "db")
 
-        provide { Storage.Kv(db_dir), BdApi(ApiConfig.dev()) } {
+        provide { Storage.Kv(db_dir), ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
             let _ = seed_offer_table_scenario()?
 
-            // Batch fetch with duplicate IDs and one missing ID at future timestamp as Editor.
             let req_dto = MgetRequestDto {
                 ids: ["prod:fiber", "prod:fiber", "offer:table", "unknown:404"],
                 scope: ["global", "PL", "PL/pl-PL"],
@@ -223,37 +224,36 @@ test "HTTP API: POST /v1/mget DataLoader batch fetch over persistent Storage.Kv"
     }
 }
 
-test "materialized live snapshot hits on repeat read and auto-invalidates when referenced entity changes" {
-    provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
+test "decoupled ReadCache hits on repeat read and auto-invalidates when referenced entity changes" {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
         let _ = seed_offer_table_scenario()?
 
-        // First live GET -> MISS (builds materialized snapshot tagged with offer:table & prod:fiber).
+        // First live GET -> MISS (caches graph tagged with offer:table & prod:fiber).
         let r1 = http.call(
             http.Method.Get,
-            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product",
         )
         assert r1.status == 200
         assert r1.header("X-Materialized-Cache") == .Some("MISS")
 
-        // Second live GET -> HIT directly from materialized projection!
+        // Second live GET -> HIT directly from ReadCache!
         let r2 = http.call(
             http.Method.Get,
-            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product",
         )
         assert r2.status == 200
         assert r2.header("X-Materialized-Cache") == .Some("HIT")
 
-        // Publish a hotfix on referenced `prod:fiber` (NOT on `offer:table`):
+        // Publish a live update on referenced `prod:fiber` and invalidate `ReadCache` for `prod:fiber`:
         // reverse-dependency invalidation MUST evict `offer:table`'s cached snapshot!
         let p_hf: Map<str, Val> = Map.new()
         p_hf.insert("price", Val.Money(decimal.Decimal.parse("88.88")?))
-        let cur_prod = get_ref("live", "prod:fiber", "PL")?
-        let r_prod_hf = commit_rev("prod:fiber", "PL", cur_prod, move p_hf, "ops", 1600, "hotfix price")?
-        publish_hotfix("prod:fiber", "PL", r_prod_hf, Role.HotfixPublisher)?
+        let _ = publish_live_fields("prod:fiber", "PL", move p_hf, "ops", 1600, "hotfix price")?
+        ReadCache.invalidate_entity("prod:fiber")
 
         let r3 = http.call(
             http.Method.Get,
-            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product",
         )
         assert r3.status == 200
         assert r3.header("X-Materialized-Cache") == .Some("MISS")

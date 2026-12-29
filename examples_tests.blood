@@ -5,18 +5,17 @@ test "all 10 runnable examples execute cleanly and prove documented behavior" {
         let out1 = run_example_by_name("01")?
         assert out1.contains("Oferta Swiatlowodowa")
         assert out1.contains("199.99")
+        assert !out1.contains("row:pro.badge = \"Most Popular\"  [scope=PL")
 
         let out2 = run_example_by_name("02")?
-        assert out2.contains("after revoke: true")
-        assert out2.contains("R2 approvals=2/2 vs branched draft R3 approvals=0/2")
-        assert out2.contains("rejected after hotfix:  true")
+        assert out2.contains("Stale CAS publish rejected after hotfix:   true")
         assert out2.contains("clean=true")
         assert out2.contains("conflict_field='row:pro.price'")
 
         let out3 = run_example_by_name("03")?
         assert out3.contains("preview (403):   true")
         assert out3.contains("price=79.99")
-        assert out3.contains("price=99.99")
+        assert out3.contains("HIT LATA (Draft)")
 
         let out4 = run_example_by_name("04")?
         assert out4.contains("1st GET status=200 X-Materialized-Cache=MISS")
@@ -43,9 +42,9 @@ test "all 10 runnable examples execute cleanly and prove documented behavior" {
         assert out7.contains("surgical rollback: true")
 
         let out8 = run_example_by_name("08")?
-        assert out8.contains("Skeleton slots: 1 ref(s)")
-        assert out8.contains("\"price\":\"99.99\"")
-        assert out8.contains("\"price\":\"79.99\"")
+        assert out8.contains("GET /v1/rendered/offer:table (LIVE, status=200, cache=MISS, 2nd=HIT)")
+        assert out8.contains("\"money\":\"99.99\"")
+        assert out8.contains("\"money\":\"79.99\"")
 
         let out9 = run_example_by_name("09")?
         assert out9.contains("POST /v1/batch/plan  (TSV, status=200)")

@@ -57,7 +57,7 @@ GET /v1/rendered/offer:table (as_of=2500, status=200, Cache-Control=private, no-
 ## Gdzie szukać w kodzie
 
 - Scenariusz: [`example_08_json_skeleton_rendering`](../../examples.blood#L575-L608)
-- `materialize_skeleton`, `stitch_skeleton`, `render_entity_stitched`: [`skeleton.blood`](../../skeleton.blood)
+- `ReadCache` i zbuforowane renderowanie `GET /v1/rendered/{id}`: [`read_cache.blood`](../../read_cache.blood), [`engine.blood`](../../engine.blood)
 - Endpoint `GET /v1/rendered/{id}`: [`api_http.blood`](../../api_http.blood)
 
 ---

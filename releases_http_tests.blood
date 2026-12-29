@@ -81,20 +81,27 @@ test "M2 Unified Temporal Model: GET /v1/entities/{id}?as_of= reads ReleaseChain
     let ed_hdrs = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ed-1\r\n"
     let adm_hdrs = "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: adm-1\r\n"
 
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         // 1. Seed initial Live page via M1 PUT.
         let init_put = "{\"title\":\"Fiber\",\"path\":\"/fiber\",\"layout\":[{\"id\":\"hero\",\"type\":\"banner\",\"title\":\"Winter 1Gb\",\"cta\":\"Order\"},{\"id\":\"offer_pro\",\"type\":\"offer\",\"name\":\"Pro 1Gb\",\"price\":\"99.99\"}]}"
         let r0 = http.call(http.Method.Put, "/v1/entities/page:fiber?scope=PL", adm_hdrs, init_put)
         assert r0.status == 201
 
-        // Viewer denied GET /releases; Editor sees empty list cleanly.
-        let r_list_v = http.call(http.Method.Get, "/v1/entities/page:fiber/releases?scope=PL")
+        // Anonymous GET /releases blocked (401 in strict mode); verified Viewer gets 403; Editor sees empty list cleanly.
+        let r_list_anon = http.call(http.Method.Get, "/v1/entities/page:fiber/releases?scope=PL")
+        assert r_list_anon.status == 401
+        let r_list_v = http.call(
+            http.Method.Get,
+            "/v1/entities/page:fiber/releases?scope=PL",
+            "X-Role: Viewer\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: vw-1\r\n",
+            "",
+        )
         assert r_list_v.status == 403
         let r_list0 = http.call(http.Method.Get, "/v1/entities/page:fiber/releases?scope=PL", ed_hdrs, "")
         assert r_list0.status == 200
         assert m2_body(r_list0)?.contains("\"releases\":[]")
 
-        // 2. Schedule non-price banner release at t=2030 (30s from now=2000) -> auto-bootstraps chain & auto-arms!
+        // 2. Schedule non-price banner release at t=2030 (30s from now=2000) -> auto-arms!
         let rel1_req = "{\"release_id\":\"rel-spring\",\"effective_at\":2030,\"patch\":{\"layout\":{\"upsert\":[{\"id\":\"hero\",\"title\":\"Spring 1Gb\"}]}}}"
         let r_rel1 = http.call(http.Method.Post, "/v1/entities/page:fiber/releases?scope=PL", ed_hdrs, rel1_req)
         assert r_rel1.status == 201
@@ -147,7 +154,7 @@ test "M2 Unified Temporal Model: GET /v1/entities/{id}?as_of= reads ReleaseChain
         let post_body = m2_body(r_post)?
         assert post_body.contains("Spring 1Gb") && post_body.contains("\"price\":\"69.99\"")
 
-        // 5. Add time-bounded sparse overlay (Black Weekend 2700..2800) via POST /overlays!
+        // 5. Add time-bounded sparse overlay (Black Weekend 2700..2800) via POST /overlays (non-price -> auto-approved)!
         let ov_req = "{\"overlay_id\":\"black-weekend\",\"from_ts\":2700,\"to_ts\":2800,\"priority\":10,\"patch\":{\"layout\":{\"upsert\":[{\"id\":\"hero\",\"cta\":\"WEEKEND ONLY\"}]}}}"
         let r_ov = http.call(http.Method.Post, "/v1/entities/page:fiber/overlays?scope=PL", ed_hdrs, ov_req)
         assert r_ov.status == 201
@@ -174,7 +181,7 @@ test "M2 Hotfix Propagation (K2-2), Conflict Resolution (seen_pred), and Pre/Pos
     let hf_hdrs = "X-Role: HotfixPublisher\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ops-1\r\n"
     let adm_hdrs = "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: adm-1\r\n"
 
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         // 1. Seed page and schedule + approve `rel-may` (price 100.00 -> 80.00 at t=2500).
         let init_put = "{\"title\":\"Base\",\"path\":\"/promo\",\"layout\":[{\"id\":\"o1\",\"type\":\"offer\",\"name\":\"Plan A\",\"price\":\"100.00\"}]}"
         assert http.call(http.Method.Put, "/v1/entities/page:promo?scope=PL", adm_hdrs, init_put).status == 201
@@ -193,9 +200,18 @@ test "M2 Hotfix Propagation (K2-2), Conflict Resolution (seen_pred), and Pre/Pos
         let app_req = std.json.encode(ReleaseApproveRequestDto { role: "admin", token: rel_dto.token })
         assert http.call(http.Method.Post, "/v1/entities/page:promo/releases/rel-may/approve?scope=PL", adm_hdrs, app_req).status == 200
 
+        // Fetch current seen_head for optimistic CAS!
+        let r_list = http.call(http.Method.Get, "/v1/entities/page:promo/releases?scope=PL", ed_hdrs, "")
+        let list_raw = m2_body(r_list)?
+        let list_dto = std.json.decode<ReleaseListResponseDto>(list_raw) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad list dto" },
+        }
+
         // 2. Clean Hotfix on UNRELATED field (`title: "Base 2027"`):
-        //    - Editor gets 403; HotfixPublisher gets 200 with 0 conflicts; `rel-may` STAYS armed (K2-2)!
-        let hf1 = "{\"patch\":{\"title\":\"Base 2027\"}}"
+        //    - Omitting seen_head -> 400!
+        //    - Editor -> 403; HotfixPublisher with seen_head -> 200 with 0 conflicts; `rel-may` STAYS armed (K2-2)!
+        assert http.call(http.Method.Post, "/v1/entities/page:promo/hotfix?scope=PL", hf_hdrs, "{\"patch\":{\"title\":\"No CAS\"}}").status == 400
+        let hf1 = "{\"seen_head\":\"${list_dto.seen_head}\",\"patch\":{\"title\":\"Base 2027\"}}"
         assert http.call(http.Method.Post, "/v1/entities/page:promo/hotfix?scope=PL", ed_hdrs, hf1).status == 403
         let r_hf1 = http.call(http.Method.Post, "/v1/entities/page:promo/hotfix?scope=PL", hf_hdrs, hf1)
         assert r_hf1.status == 200
@@ -209,9 +225,12 @@ test "M2 Hotfix Propagation (K2-2), Conflict Resolution (seen_pred), and Pre/Pos
         let fut1_s = m2_body(r_fut1)?
         assert fut1_s.contains("Base 2027") && fut1_s.contains("\"price\":\"80.00\"")
 
-        // 3. Conflicting Hotfix touches SAME price field (`90.00`) -> `rel-may` flagged with conflict!
-        let hf2 = "{\"patch\":{\"layout\":{\"upsert\":[{\"id\":\"o1\",\"price\":\"90.00\"}]}}}"
-        let r_hf2 = http.call(http.Method.Post, "/v1/entities/page:promo/hotfix?scope=PL", hf_hdrs, hf2)
+        // 3. Conflicting Hotfix touches SAME price field (`90.00`):
+        //    - HotfixPublisher blocked (409) because `comp:*.price` requires `admin` and `allow_hotfix_bypass` is false!
+        //    - Admin succeeds (200) and `rel-may` is flagged with conflict!
+        let hf2 = "{\"seen_head\":\"${hf1_dto.seen_head}\",\"patch\":{\"layout\":{\"upsert\":[{\"id\":\"o1\",\"price\":\"90.00\"}]}}}"
+        assert http.call(http.Method.Post, "/v1/entities/page:promo/hotfix?scope=PL", hf_hdrs, hf2).status == 409
+        let r_hf2 = http.call(http.Method.Post, "/v1/entities/page:promo/hotfix?scope=PL", adm_hdrs, hf2)
         assert r_hf2.status == 200
         let hf2_s = m2_body(r_hf2)?
         let hf2_dto = std.json.decode<HotfixResponseDto>(hf2_s) catch {
@@ -266,7 +285,7 @@ test "M2 Hotfix Propagation (K2-2), Conflict Resolution (seen_pred), and Pre/Pos
     let cfg_t2 = ApiConfig.strict(3000)
     cfg_t2.schema = .Some(build_m2_schema())
 
-    provide { Storage.Memory } {
+    provide { Storage.Memory, ReadCache.Memory(1024) } {
         provide { BdApi(cfg_t1) } {
             let init_p = "{\"title\":\"Before\",\"path\":\"/rb\",\"layout\":[{\"id\":\"o1\",\"type\":\"offer\",\"name\":\"Plan B\",\"price\":\"120.00\"}]}"
             assert http.call(http.Method.Put, "/v1/entities/page:rb?scope=PL", adm_hdrs, init_p).status == 201
@@ -279,7 +298,7 @@ test "M2 Hotfix Propagation (K2-2), Conflict Resolution (seen_pred), and Pre/Pos
             assert r_add.status == 201
         }
         provide { BdApi(cfg_t2) } {
-            // At t=3000, `rel-auto` is already LIVE (`title == "After"`).
+            // At t=3000, `rel-auto` is already LIVE (`title == "After"` via Wzorzec C Read-Catch-Up).
             let r_live_after = http.call(http.Method.Get, "/v1/entities/page:rb?scope=PL")
             assert m2_body(r_live_after)?.contains("\"title\":\"After\"")
 

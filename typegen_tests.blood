@@ -264,7 +264,7 @@ test "Rich Schema validation across CMS, PIM, CRM, and Consents (Enum, StringLis
 test "HTTP GET /v1/schema (JSON, TypeScript, Zod) and global POST /v1/ledger schema enforcement" {
     // 1. Without `cfg.schema`, `GET /v1/schema` returns 404.
     let cfg_empty = ApiConfig.dev()
-    provide { Storage.Memory, BdApi(cfg_empty) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg_empty) } {
         let r404 = http.call(http.Method.Get, "/v1/schema")
         assert r404.status == 404
     }
@@ -276,7 +276,7 @@ test "HTTP GET /v1/schema (JSON, TypeScript, Zod) and global POST /v1/ledger sch
 
     let agent_hdrs = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: cc-7\r\nX-Actor-Display: Jan Konsultant\r\nX-On-Behalf-Idp: customer-id\r\nX-On-Behalf-Sub: cust-42\r\nX-Ticket-Ref: CALL-991\r\n"
 
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         // 2a. Default `GET /v1/schema` returns lossless JSON SchemaIntrospectionDto
         let r_json = http.call(http.Method.Get, "/v1/schema")
         assert r_json.status == 200

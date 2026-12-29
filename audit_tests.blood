@@ -16,180 +16,127 @@ priv fn audit_test_money(s: str) -> Val fails { KernelError } {
     Val.Money(d)
 }
 
-test "audit: CMS end-to-end who/what/when/why trail across policy, commit, approve, revoke, schedule, publish, hotfix, chain, and fast opt-in" {
+test "audit: CMS end-to-end who/what/when/why SHA-256 per-stream trail across publish, draft, hotfix, denial, and fast opt-in" {
     provide { Storage.Memory } {
-        let admin_p = PrincipalRef { idp: "corp-oidc", subject: "emp-admin-1", display: "Anna Admin", kind: "human" }
         let editor_p = PrincipalRef { idp: "corp-oidc", subject: "emp-ed-7", display: "Kamil Edytor", kind: "human" }
-        let rev1_p = PrincipalRef { idp: "corp-oidc", subject: "emp-rev-1", display: "Ewa Recenzent", kind: "human" }
-        let rev2_p = PrincipalRef { idp: "corp-oidc", subject: "emp-rev-2", display: "Piotr Recenzent", kind: "human" }
         let ops_p = PrincipalRef { idp: "corp-oidc", subject: "emp-ops-9", display: "Tomek Ops", kind: "human" }
+        let viewer_id = CallerIdentity.viewer()
+        let editor_id = CallerIdentity { actor: editor_p.clone(), on_behalf_of: .None, roles: ["editor"], claims: Map.new() }
+        let ops_id = CallerIdentity { actor: ops_p.clone(), on_behalf_of: .None, roles: ["hotfix"], claims: Map.new() }
 
-        // 1. Admin tightens ApprovalPolicy (before -> after captured in audit log!).
-        set_policy_audited("offer:table", ApprovalPolicy.strict(2, 0), AuditContext {
-            actor: admin_p,
-            on_behalf_of: .None,
-            actor_role: role_label(Role.Admin),
-            auth_context: "oidc:jwt:mfa",
-            channel: "cms-admin",
-            correlation_id: "corr-cms-1",
-            ticket_ref: .Some("SEC-101"),
-            reason: "Require 2 reviewers for offer tables",
-            at: 1000,
-        })?
+        // 1. Viewer publish attempt fails AND records security denial!
+        let p0: Map<str, Val> = Map.new()
+        p0.insert("headline", Val.Text("Blocked"))
+        let denied_pub = (try publish_entity_live_audited(LivePublishInput {
+            entity_id: "offer:table",
+            scope_key: "PL",
+            collection: "offer",
+            expected_version: .None,
+            delta: p0.clone(),
+            next_fields: move p0,
+            idx_update: .None,
+            rules: [],
+            validators: [],
+            caller: viewer_id,
+            ctx: AuditContext {
+                actor: editor_p.clone(),
+                on_behalf_of: .None,
+                actor_role: "viewer",
+                auth_context: "oidc:jwt:mfa",
+                channel: "cms-ui",
+                correlation_id: "corr-cms-1",
+                ticket_ref: .Some("ZGL-3001"),
+                reason: "Try unauthorized publish",
+                at: 1005,
+            },
+            action_label: "publish.live",
+            entry_kind: EntryKind.Initial,
+        })) is .Err(KernelError.Forbidden { .. })
+        assert denied_pub
 
-        // 2. Editor commits revision.
+        // 2. Editor publishes live initial EntityHead.
         let p1: Map<str, Val> = Map.new()
         p1.insert("headline", Val.Text("Oferta Zima"))
         p1.insert("price", audit_test_money("99.00")?)
-        let r1 = commit_rev_audited("offer:table", "PL", .None, move p1, AuditContext {
-            actor: editor_p.clone(),
-            on_behalf_of: .None,
-            actor_role: role_label(Role.Editor),
-            auth_context: "oidc:jwt:mfa",
-            channel: "cms-ui",
-            correlation_id: "corr-cms-1",
-            ticket_ref: .Some("ZGL-3001"),
-            reason: "Nowy cennik zimowy",
-            at: 1010,
-        })?
-
-        // 3. Premature publish attempt fails AND records security denial!
-        let denied_pub = (try publish_live_audited("offer:table", "PL", r1, Role.Editor, AuditContext {
-            actor: editor_p.clone(),
-            on_behalf_of: .None,
-            actor_role: role_label(Role.Editor),
-            auth_context: "oidc:jwt:mfa",
-            channel: "cms-ui",
-            correlation_id: "corr-cms-1",
-            ticket_ref: .Some("ZGL-3001"),
-            reason: "Try early publish",
-            at: 1015,
-        })) is .Err(KernelError.InsufficientApprovals { .. })
-        assert denied_pub
-
-        // 4. Reviewer 1 approves, Reviewer 2 approves -> revokes -> re-approves.
-        approve_rev_audited(r1, Role.Reviewer, AuditContext {
-            actor: rev1_p,
-            on_behalf_of: .None,
-            actor_role: role_label(Role.Reviewer),
-            auth_context: "oidc:jwt:mfa",
-            channel: "cms-ui",
-            correlation_id: "corr-cms-1",
-            ticket_ref: .Some("ZGL-3001"),
-            reason: "Verified copy",
-            at: 1020,
-        })?
-        approve_rev_audited(r1, Role.Reviewer, AuditContext {
-            actor: rev2_p.clone(),
-            on_behalf_of: .None,
-            actor_role: role_label(Role.Reviewer),
-            auth_context: "oidc:jwt:mfa",
-            channel: "cms-ui",
-            correlation_id: "corr-cms-1",
-            ticket_ref: .Some("ZGL-3001"),
-            reason: "Verified margin",
-            at: 1025,
-        })?
-        revoke_rev_audited(r1, Role.Reviewer, AuditContext {
-            actor: rev2_p.clone(),
-            on_behalf_of: .None,
-            actor_role: role_label(Role.Reviewer),
-            auth_context: "oidc:jwt:mfa",
-            channel: "cms-ui",
-            correlation_id: "corr-cms-1",
-            ticket_ref: .Some("ZGL-3001"),
-            reason: "Double checking VAT",
-            at: 1030,
-        })?
-        approve_rev_audited(r1, Role.Reviewer, AuditContext {
-            actor: rev2_p.clone(),
-            on_behalf_of: .None,
-            actor_role: role_label(Role.Reviewer),
-            auth_context: "oidc:jwt:mfa",
-            channel: "cms-ui",
-            correlation_id: "corr-cms-1",
-            ticket_ref: .Some("ZGL-3001"),
-            reason: "VAT confirmed OK",
-            at: 1035,
-        })?
-
-        // 5. Schedule + Publish CAS + Hotfix.
-        schedule_release_audited(ScheduledRef {
-            release_id: "rel-winter",
+        let (r1, v1, _) = publish_entity_live_audited(LivePublishInput {
             entity_id: "offer:table",
             scope_key: "PL",
-            rev_id: r1,
-            effective_from: 2000,
-            effective_until: .Some(3000),
-        }, Role.Editor, AuditContext {
+            collection: "offer",
+            expected_version: .None,
+            delta: p1.clone(),
+            next_fields: move p1,
+            idx_update: .None,
+            rules: [],
+            validators: [],
+            caller: editor_id,
+            ctx: AuditContext {
+                actor: editor_p.clone(),
+                on_behalf_of: .None,
+                actor_role: "editor",
+                auth_context: "oidc:jwt:mfa",
+                channel: "cms-ui",
+                correlation_id: "corr-cms-1",
+                ticket_ref: .Some("ZGL-3001"),
+                reason: "Nowy cennik zimowy",
+                at: 1010,
+            },
+            action_label: "publish.live",
+            entry_kind: EntryKind.Initial,
+        })?
+        assert v1 == 1
+
+        // 3. Editor saves named draft.
+        let p_dr: Map<str, Val> = Map.new()
+        p_dr.insert("badge", Val.Text("Szkic"))
+        let _ = save_draft_audited("offer:table", "PL", "draft/kamil", .Some(r1), false, move p_dr, AuditContext {
             actor: editor_p.clone(),
             on_behalf_of: .None,
-            actor_role: role_label(Role.Editor),
+            actor_role: "editor",
             auth_context: "oidc:jwt:mfa",
             channel: "cms-ui",
             correlation_id: "corr-cms-1",
             ticket_ref: .Some("ZGL-3001"),
-            reason: "Schedule winter promo",
-            at: 1040,
+            reason: "Draft badge",
+            at: 1020,
         })?
 
-        publish_live_cas_audited("offer:table", "PL", .None, r1, Role.Editor, AuditContext {
-            actor: editor_p.clone(),
-            on_behalf_of: .None,
-            actor_role: role_label(Role.Editor),
-            auth_context: "oidc:jwt:mfa",
-            channel: "cms-ui",
-            correlation_id: "corr-cms-1",
-            ticket_ref: .Some("ZGL-3001"),
-            reason: "Go live early",
-            at: 1050,
-        })?
-
+        // 4. Ops publishes emergency hotfix.
         let p_hf: Map<str, Val> = Map.new()
         p_hf.insert("headline", Val.Text("Oferta Zima (FIX)"))
-        let r_hf = commit_rev_audited("offer:table", "PL", .Some(r1), move p_hf, AuditContext {
-            actor: ops_p.clone(),
-            on_behalf_of: .None,
-            actor_role: role_label(Role.HotfixPublisher),
-            auth_context: "oidc:jwt:mfa",
-            channel: "ops-cli",
-            correlation_id: "corr-hf-1",
-            ticket_ref: .Some("INC-505"),
-            reason: "Fix typo in headline",
-            at: 1060,
+        let next_hf: Map<str, Val> = Map.new()
+        next_hf.insert("headline", Val.Text("Oferta Zima (FIX)"))
+        next_hf.insert("price", audit_test_money("99.00")?)
+        let (_, v2, _) = publish_entity_live_audited(LivePublishInput {
+            entity_id: "offer:table",
+            scope_key: "PL",
+            collection: "offer",
+            expected_version: .Some(1),
+            delta: move p_hf,
+            next_fields: move next_hf,
+            idx_update: .None,
+            rules: [],
+            validators: [],
+            caller: ops_id,
+            ctx: AuditContext {
+                actor: ops_p.clone(),
+                on_behalf_of: .None,
+                actor_role: "hotfix",
+                auth_context: "oidc:jwt:mfa",
+                channel: "ops-cli",
+                correlation_id: "corr-hf-1",
+                ticket_ref: .Some("INC-505"),
+                reason: "Emergency headline publish",
+                at: 1061,
+            },
+            action_label: "publish.hotfix",
+            entry_kind: EntryKind.Hotfix,
         })?
-        publish_hotfix_audited("offer:table", "PL", r_hf, Role.HotfixPublisher, AuditContext {
-            actor: ops_p.clone(),
-            on_behalf_of: .None,
-            actor_role: role_label(Role.HotfixPublisher),
-            auth_context: "oidc:jwt:mfa",
-            channel: "ops-cli",
-            correlation_id: "corr-hf-1",
-            ticket_ref: .Some("INC-505"),
-            reason: "Emergency headline publish",
-            at: 1061,
-        })?
+        assert v2 == 2
 
-        // 6. ReleaseChain audited persistence.
-        let ch_base: Map<str, Val> = Map.new()
-        ch_base.insert("headline", Val.Text("Oferta Zima"))
-        let ch = ReleaseChain.create("offer:table", "offer", [], [], [], "v1", 1000, move ch_base)?
-        save_chain_audited(ch, "PL", AuditContext {
-            actor: editor_p.clone(),
-            on_behalf_of: .None,
-            actor_role: role_label(Role.Editor),
-            auth_context: "oidc:jwt:mfa",
-            channel: "cms-ui",
-            correlation_id: "corr-cms-1",
-            ticket_ref: .Some("ZGL-3001"),
-            reason: "Persist release chain",
-            at: 1070,
-        })?
-
-        // 7. MutableFast per-collection `CollectionSchema.audit` policy:
-        //    - `live_prices`: `AuditPolicy.AllWrites` (every write audited)
-        //    - `stock`: `AuditPolicy.Default` (silent high-frequency counters)
-        //    - `mixed_catalog`: `AuditPolicy.OnlyFields(["desc:*", "channel:*"])` (ERP `qty` ticks silent, description/channel edits audited!)
+        // 5. MutableFast per-collection `CollectionSchema.audit` policy:
+        //    - `live_prices`: `AuditPolicy.AllWrites`
+        //    - `stock`: `AuditPolicy.Default`
+        //    - `mixed_catalog`: `AuditPolicy.OnlyFields(["desc:*", "channel:*"])`
         let reg = SchemaRegistry.new()
         reg.register(CollectionSchema {
             name: "live_prices",
@@ -234,7 +181,7 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
         schema_put_fast_audited(reg, "price:sku1", "PL", move fm1, AuditContext {
             actor: ops_p.clone(),
             on_behalf_of: .None,
-            actor_role: role_label(Role.Admin),
+            actor_role: "admin",
             auth_context: "service:erp",
             channel: "erp-sync",
             correlation_id: "corr-erp-1",
@@ -247,7 +194,7 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
         schema_put_fast_audited(reg, "stock:sku1", "PL", move fm2, AuditContext {
             actor: ops_p.clone(),
             on_behalf_of: .None,
-            actor_role: role_label(Role.Admin),
+            actor_role: "admin",
             auth_context: "service:erp",
             channel: "erp-sync",
             correlation_id: "corr-erp-1",
@@ -256,7 +203,6 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
             at: 1081,
         })?
 
-        // Mixed collection: initial write with `desc:pl-PL` + `channel:b2b` -> AUDITED (1 event).
         let mx1: Map<str, Val> = Map.new()
         mx1.insert("qty", Val.Int(100))
         mx1.insert("desc:pl-PL", Val.Text("Router 5G"))
@@ -264,7 +210,7 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
         schema_put_fast_audited(reg, "mix:sku1", "PL", move mx1, AuditContext {
             actor: ops_p.clone(),
             on_behalf_of: .None,
-            actor_role: role_label(Role.Editor),
+            actor_role: "editor",
             auth_context: "oidc:jwt",
             channel: "pim-ui",
             correlation_id: "corr-mix-1",
@@ -272,7 +218,7 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
             reason: "Initial mixed item",
             at: 1082,
         })?
-        // ERP stock sync updates `qty` (100 -> 97) while repeating UNCHANGED `desc:pl-PL` & `channel:b2b` -> SILENT (0 events)!
+        // ERP stock sync updates `qty` (100 -> 97) with UNCHANGED descriptions -> SILENT (0 events)!
         let mx2: Map<str, Val> = Map.new()
         mx2.insert("qty", Val.Int(97))
         mx2.insert("desc:pl-PL", Val.Text("Router 5G"))
@@ -280,7 +226,7 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
         schema_put_fast_audited(reg, "mix:sku1", "PL", move mx2, AuditContext {
             actor: ops_p.clone(),
             on_behalf_of: .None,
-            actor_role: role_label(Role.Admin),
+            actor_role: "admin",
             auth_context: "service:erp",
             channel: "erp-sync",
             correlation_id: "corr-mix-erp",
@@ -296,7 +242,7 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
         schema_put_fast_audited(reg, "mix:sku1", "PL", move mx3, AuditContext {
             actor: ops_p.clone(),
             on_behalf_of: .None,
-            actor_role: role_label(Role.Editor),
+            actor_role: "editor",
             auth_context: "oidc:jwt",
             channel: "pim-ui",
             correlation_id: "corr-mix-edit",
@@ -307,40 +253,43 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
 
         let q_mix = AuditQuery.empty()
         q_mix.target_id = .Some("mix:sku1")
-        let mix_evs = query_audit(q_mix)?
+        let mix_evs = query_audit_page(q_mix, .None)?.events
         assert mix_evs.len() == 2
+        assert mix_evs[0].event_hash.starts_with("sha256:")
+        assert mix_evs[0].prev_hash == "genesis"
+        assert mix_evs[1].prev_hash == mix_evs[0].event_hash
         assert mix_evs[0].detail.contains("channel:b2b,desc:pl-PL")
         assert mix_evs[1].detail.contains("changed=desc:pl-PL")
 
-        // Verify entire tamper-evident chain! (13 previous + 2 audited mixed_catalog events = 15)
+        // Verify entire per-stream SHA-256 chain! (4 offer:table + 1 price:sku1 + 2 mix:sku1 = 7)
         let ver = verify_audit_chain()?
-        assert ver.valid && ver.event_count == 15 && ver.head_seq == 15
+        assert ver.valid && ver.event_count == 7 && ver.head_seq == 7
 
         let q_corr = AuditQuery.empty()
         q_corr.correlation_id = .Some("corr-cms-1")
-        assert query_audit(q_corr)?.len() == 10
+        assert query_audit_page(q_corr, .None)?.events.len() == 3
 
         let q_den = AuditQuery.empty()
         q_den.outcome = .Some("denied")
-        assert query_audit(q_den)?.len() == 1
+        assert query_audit_page(q_den, .None)?.events.len() == 1
 
         let q_fast = AuditQuery.empty()
         q_fast.action = .Some("fast.put")
-        let fast_evs = query_audit(q_fast)?
+        let fast_evs = query_audit_page(q_fast, .None)?.events
         assert fast_evs.len() == 3 && fast_evs[0].target_id == "price:sku1" && fast_evs[1].target_id == "mix:sku1" && fast_evs[2].target_id == "mix:sku1"
     }
 }
 
 test "audit: dual-identity GDPR/consent timeline — Day 1 customer self-service grant, Day 2 call-center consultant revocation on behalf of customer" {
-    provide { Storage.Memory, BdApi(ApiConfig.strict(1500)) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.strict(1500)) } {
         // Legal team publishes immutable terms text v3 (cited by both consent events!).
         let legal_p: Map<str, Val> = Map.new()
         legal_p.insert("title", Val.Text("Zgoda marketingowa SMS v3 (2026)"))
         legal_p.insert("body", Val.Text("Wyrazam zgode na otrzymywanie ofert SMS..."))
-        let legal_rev = commit_rev_audited("legal:marketing-sms", "PL", .None, move legal_p, AuditContext {
+        let legal_rev = commit_rev_audited("legal:marketing-sms", "PL", .None, true, move legal_p, AuditContext {
             actor: PrincipalRef { idp: "corp-oidc", subject: "emp-legal-3", display: "Katarzyna Legal", kind: "human" },
             on_behalf_of: .None,
-            actor_role: role_label(Role.Admin),
+            actor_role: "admin",
             auth_context: "oidc:jwt:mfa",
             channel: "cms-ui",
             correlation_id: "corr-legal-v3",
@@ -349,7 +298,7 @@ test "audit: dual-identity GDPR/consent timeline — Day 1 customer self-service
             at: 900,
         })?
 
-        // Day 1: Customer grants consent directly via self-service web (`actor = ciam:cust-7781`, `on_behalf_of = None`).
+        // Day 1: Customer grants consent directly via self-service web.
         let h_day1 = "X-Role: Editor\r\n"
         h_day1.push("X-Actor-Idp: ciam\r\n")
         h_day1.push("X-Actor-Sub: cust-7781\r\n")
@@ -382,18 +331,30 @@ test "audit: dual-identity GDPR/consent timeline — Day 1 customer self-service
         let r_day2 = http.call(http.Method.Post, "/v1/ledger/consent:cust-7781", h_day2, body_day2)
         assert r_day2.status == 201
 
-        // Ledger history has 2 immutable entries; latest is `marketing_sms = false` citing exact `legal_rev`.
         let entries = list_ledger("consent:cust-7781")?
         assert entries.len() == 2
         assert entries[0].actor == "ciam:cust-7781" && entries[0].content_rev_ref == .Some(legal_rev)
         assert entries[1].actor == "corp-oidc:emp-402" && entries[1].payload.lookup("marketing_sms") == .Some(Val.Bool(false))
 
-        // RBAC: Editor cannot read global audit log (403 + security denial logged!).
-        let r_forbid = http.call(http.Method.Get, "/v1/audit?principal_sub=cust-7781", "X-Role: Editor\r\nX-Actor-Sub: snooper\r\n", "")
+        // RBAC + Strict mode: missing IdP headers on GET /v1/audit -> 401; verified Editor -> 403!
+        let r_unauth = http.call(http.Method.Get, "/v1/audit?principal_sub=cust-7781", "X-Role: Admin\r\n", "")
+        assert r_unauth.status == 401
+
+        let r_forbid = http.call(
+            http.Method.Get,
+            "/v1/audit?principal_sub=cust-7781",
+            "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: snooper\r\n",
+            "",
+        )
         assert r_forbid.status == 403
 
-        // DSAR / Security Query as Admin: `?principal_sub=cust-7781&verify=true` returns BOTH Day 1 AND Day 2!
-        let r_dsar = http.call(http.Method.Get, "/v1/audit?principal_sub=cust-7781&verify=true", "X-Role: Admin\r\n", "")
+        // DSAR / Security Query as verified Admin: returns BOTH Day 1 AND Day 2 + SHA-256 chain verification!
+        let r_dsar = http.call(
+            http.Method.Get,
+            "/v1/audit?principal_sub=cust-7781&verify=true",
+            "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: sec-admin\r\n",
+            "",
+        )
         assert r_dsar.status == 200
         assert r_dsar.header("Cache-Control") == .Some("private, no-store")
         let dsar_raw = audit_body_str(r_dsar)?
@@ -409,8 +370,12 @@ test "audit: dual-identity GDPR/consent timeline — Day 1 customer self-service
         assert dsar_dto.events[1].content_rev_ref == .Some(legal_rev)
         assert dsar_dto.verification is .Some(v) && v.valid && v.event_count == 4
 
-        // Consultant investigation: `?actor_sub=emp-402` finds the delegated call-center action.
-        let r_emp = http.call(http.Method.Get, "/v1/audit?actor_sub=emp-402", "X-Role: Reviewer\r\n", "")
+        let r_emp = http.call(
+            http.Method.Get,
+            "/v1/audit?actor_sub=emp-402",
+            "X-Role: Reviewer\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: sec-rev\r\n",
+            "",
+        )
         assert r_emp.status == 200
         let emp_raw = audit_body_str(r_emp)?
         let emp_dto = std.json.decode<AuditQueryResponseDto>(emp_raw) catch {
@@ -423,13 +388,12 @@ test "audit: dual-identity GDPR/consent timeline — Day 1 customer self-service
 test "audit: BdApi strict mode rejects anonymous writes (401), archives raw Batch TSV, and serves GET /v1/audit/payload/{id}" {
     let cfg = ApiConfig.strict(1500)
     cfg.batch_registry = demo_offer_batch_registry()
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         let p0: Map<str, Val> = Map.new()
         p0.insert("name", Val.Text("Love 24"))
         p0.insert("price", audit_test_money("100.00")?)
         p0.insert("contract_months", Val.Int(24))
-        let r0 = commit_rev("offer:love-24", "PL", .None, move p0, "seed", 100, "init")?
-        publish_live("offer:love-24", "PL", r0, Role.Editor)?
+        let _ = publish_live_fields("offer:love-24", "PL", move p0, "seed", 100, "init")?
 
         let tsv = "Zmiana\tZGL-9001 Korekta zimowa\nOferty\tzmień\nKod oferty\tCena\nlove-24\t= -10%\n"
 
@@ -462,11 +426,21 @@ test "audit: BdApi strict mode rejects anonymous writes (401), archives raw Batc
         let r_ok = http.call(http.Method.Post, "/v1/batch/apply?format=tsv&scope=PL&collection=offers", h_ok, tsv)
         assert r_ok.status == 200
 
-        // 4. Editor cannot fetch archived payload (403); Admin retrieves exact byte-for-byte TSV (200)!
-        let r_pay_forbid = http.call(http.Method.Get, "/v1/audit/payload/batch:ZGL-9001", "X-Role: Editor\r\n", "")
+        // 4. Editor cannot fetch archived payload (403); verified Admin retrieves exact byte-for-byte TSV (200)!
+        let r_pay_forbid = http.call(
+            http.Method.Get,
+            "/v1/audit/payload/batch:ZGL-9001",
+            "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: emp-101\r\n",
+            "",
+        )
         assert r_pay_forbid.status == 403
 
-        let r_pay_ok = http.call(http.Method.Get, "/v1/audit/payload/batch:ZGL-9001", "X-Role: Admin\r\n", "")
+        let r_pay_ok = http.call(
+            http.Method.Get,
+            "/v1/audit/payload/batch:ZGL-9001",
+            "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: sec-admin\r\n",
+            "",
+        )
         assert r_pay_ok.status == 200
         assert audit_body_str(r_pay_ok)? == tsv
 
@@ -475,92 +449,91 @@ test "audit: BdApi strict mode rejects anonymous writes (401), archives raw Batc
     }
 }
 
-test "audit: Storage.Kv + SimFs power-loss crash preserves hash chain and detects single-byte disk tampering" {
+test "audit: Storage.Kv + SimFs power-loss crash preserves per-stream SHA-256 chain and detects single-byte disk tampering" {
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         let dir = "/audit_kv_tamper"
 
-            // Phase 1: Run audited ledger + Batch apply with archived source on real Storage.Kv, then CRASH!
-            provide { Storage.Kv(dir) } {
-                let p0: Map<str, Val> = Map.new()
-                p0.insert("name", Val.Text("Plan A"))
-                p0.insert("price", audit_test_money("100.00")?)
-                let r0 = commit_rev_audited("offer:a", "PL", .None, move p0, AuditContext {
-                    actor: PrincipalRef { idp: "corp-oidc", subject: "emp-1", display: "Emp 1", kind: "human" },
+        provide { Storage.Kv(dir) } {
+            let p0: Map<str, Val> = Map.new()
+            p0.insert("name", Val.Text("Plan A"))
+            p0.insert("price", audit_test_money("100.00")?)
+            let emp1 = PrincipalRef { idp: "corp-oidc", subject: "emp-1", display: "Emp 1", kind: "human" }
+            let (_, _, _) = publish_entity_live_audited(LivePublishInput {
+                entity_id: "offer:a",
+                scope_key: "PL",
+                collection: "offer",
+                expected_version: .None,
+                delta: p0.clone(),
+                next_fields: move p0,
+                idx_update: .None,
+                rules: [],
+                validators: [],
+                caller: CallerIdentity { actor: emp1.clone(), on_behalf_of: .None, roles: ["editor"], claims: Map.new() },
+                ctx: AuditContext {
+                    actor: emp1,
                     on_behalf_of: .None,
-                    actor_role: "Editor",
-                    auth_context: "oidc:jwt:mfa",
-                    channel: "cms-ui",
-                    correlation_id: "kv-c1",
-                    ticket_ref: .Some("ZGL-77"),
-                    reason: "Initial seed",
-                    at: 1000,
-                })?
-                publish_live_audited("offer:a", "PL", r0, Role.Editor, AuditContext {
-                    actor: PrincipalRef { idp: "corp-oidc", subject: "emp-1", display: "Emp 1", kind: "human" },
-                    on_behalf_of: .None,
-                    actor_role: "Editor",
+                    actor_role: "editor",
                     auth_context: "oidc:jwt:mfa",
                     channel: "cms-ui",
                     correlation_id: "kv-c1",
                     ticket_ref: .Some("ZGL-77"),
                     reason: "Publish seed",
                     at: 1001,
-                })?
+                },
+                action_label: "publish.live",
+                entry_kind: EntryKind.Initial,
+            })?
 
-                let dict = demo_offer_batch_dictionary()
-                let tsv = "Zmiana\tZGL-78 Disk Audit\nOferty\tzmień\nKod oferty\tCena\na\t90\n"
-                let prog = parse_tsv_batch(tsv, dict)
-                let bctx = BatchContext.simple("PL", "offer", 1010, "emp-2")
-                let plan = plan_batch_program(prog, bctx)?
-                let runner = CommandRunner.new()
-                let req = BatchApplyRequest {
-                    idempotency_key: "kv-aud-1",
-                    expected_plan_hash: .Some(plan.dto.plan_hash.clone()),
-                    author: "corp-oidc:emp-2",
-                    now: 1010,
-                    require_zero_approvals: true,
-                }
-                let actx = AuditContext {
-                    actor: PrincipalRef { idp: "corp-oidc", subject: "emp-2", display: "Emp 2", kind: "human" },
-                    on_behalf_of: .None,
-                    actor_role: "Editor",
-                    auth_context: "oidc:jwt:mfa",
-                    channel: "batch-tsv",
-                    correlation_id: "kv-c2",
-                    ticket_ref: .Some("ZGL-78"),
-                    reason: "Batch price update",
-                    at: 1010,
-                }
-                let _ = apply_batch_plan_audited(plan, req, plan.dto.plan_hash, actx, .Some(tsv), mut runner)?
+            let dict = demo_offer_batch_dictionary()
+            let tsv = "Zmiana\tZGL-78 Disk Audit\nOferty\tzmień\nKod oferty\tCena\na\t90\n"
+            let prog = parse_tsv_batch(tsv, dict)
+            let bctx = BatchContext.simple("PL", "offer", 1010, "emp-2")
+            let plan = plan_batch_program(prog, bctx)?
+            let emp2 = PrincipalRef { idp: "corp-oidc", subject: "emp-2", display: "Emp 2", kind: "human" }
+            let req = BatchApplyRequest {
+                idempotency_key: "kv-aud-1",
+                expected_plan_hash: .Some(plan.dto.plan_hash.clone()),
+                caller: CallerIdentity { actor: emp2.clone(), on_behalf_of: .None, roles: ["editor"], claims: Map.new() },
+                now: 1010,
             }
-
-            // Simulate sudden power loss!
-            std.sim.Disk.crash(42)
-
-            // Phase 2: Reopen Storage.Kv and verify WAL recovery preserved hash chain & raw TSV payload!
-            provide { Storage.Kv(dir) } {
-                let ver = verify_audit_chain()?
-                assert ver.valid && ver.event_count == 3 && ver.head_seq == 3
-                let raw_opt = Storage.get_audit_payload("batch:kv-aud-1")?
-                assert raw_opt is .Some(raw) && raw.contains("ZGL-78 Disk Audit")
+            let actx = AuditContext {
+                actor: emp2,
+                on_behalf_of: .None,
+                actor_role: "editor",
+                auth_context: "oidc:jwt:mfa",
+                channel: "batch-tsv",
+                correlation_id: "kv-c2",
+                ticket_ref: .Some("ZGL-78"),
+                reason: "Batch price update",
+                at: 1010,
             }
+            let _ = apply_batch_plan_audited(plan, req, plan.dto.plan_hash, actx, .Some(tsv))?
+        }
 
-            // Phase 3: Simulate rogue DBA tampering with audit event #2 directly on disk!
-            {
-                let db = kv.KvDb.open(dir) catch { e => fail KernelError.StorageError { detail: "tamper open: ${e}" } }
-                defer kv.KvDb.close_quiet(move db)
-                let k2 = std.bytes.of_str("audit:00000000000000000002")
-                let raw2 = (db.get(k2.view_of()) catch { e => fail KernelError.StorageError { detail: "tamper get: ${e}" } }) ?? []
-                let s2 = std.text.from_utf8_slice(raw2.view_of())?
-                let forged = s2.replace("Publish seed", "TAMPERED_REASON")
-                let fv = std.bytes.of_str(forged)
-                db.put(k2.view_of(), fv.view_of()) catch { e => fail KernelError.StorageError { detail: "tamper put: ${e}" } }
-            }
+        std.sim.Disk.crash(42)
 
-            // Phase 4: Reopen Storage.Kv -> verify_audit_chain MUST catch tampering at exact seq=2!
-            provide { Storage.Kv(dir) } {
-                let ver_bad = verify_audit_chain()?
-                assert !ver_bad.valid && ver_bad.broken_at_seq == .Some(2)
-            }
+        provide { Storage.Kv(dir) } {
+            let ver = verify_audit_chain()?
+            assert ver.valid && ver.event_count == 2 && ver.head_seq == 2
+            let raw_opt = Storage.get_audit_payload("batch:kv-aud-1")?
+            assert raw_opt is .Some(raw) && raw.contains("ZGL-78 Disk Audit")
+        }
+
+        // Simulate rogue DBA tampering with audit event #1 directly on disk!
+        {
+            let db = kv.KvDb.open(dir) catch { e => fail KernelError.StorageError { detail: "tamper open: ${e}" } }
+            defer kv.KvDb.close_quiet(move db)
+            let k1 = std.bytes.of_str("audit:00000000000000000001")
+            let raw1 = (db.get(k1.view_of()) catch { e => fail KernelError.StorageError { detail: "tamper get: ${e}" } }) ?? []
+            let s1 = std.text.from_utf8_slice(raw1.view_of())?
+            let forged = s1.replace("Publish seed", "TAMPERED_REASON")
+            let fv = std.bytes.of_str(forged)
+            db.put(k1.view_of(), fv.view_of()) catch { e => fail KernelError.StorageError { detail: "tamper put: ${e}" } }
+        }
+
+        provide { Storage.Kv(dir) } {
+            let ver_bad = verify_audit_chain()?
+            assert !ver_bad.valid && ver_bad.broken_at_seq == .Some(1)
+        }
     }
 }

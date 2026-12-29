@@ -279,31 +279,13 @@ test "Rules PctChange >= 20% down, PreviewToken A->B->A stability, and CommandRu
     let prev_a2 = ch.preview("drop")?
     assert prev_a2.token == prev_a.token
 
-    // Idempotent CommandRunner (P1b): replay returns cached result with 1 audit entry, mismatch -> IdempotencyConflict.
-    let runner = CommandRunner.new()
-    let calls: u64 = 0
-    let r1 = runner.run<KernelError>("cmd-1", "hash-abc", "publish", { =>
-        calls += 1
-        "{\"ok\":true}"
-    })?
-    let r2 = runner.run<KernelError>("cmd-1", "hash-abc", "publish", { =>
-        calls += 1
-        "{\"ok\":true}"
-    })?
-    assert r1 == r2
-    assert calls == 1
-    assert runner.audit_log.len() == 1
-    assert (try runner.run<KernelError>("cmd-1", "hash-DIFFERENT", "publish", { => "{}" })) is .Err(KernelError.IdempotencyConflict { .. })
-    // Failed command leaves zero trace.
-    assert (try runner.run<KernelError>("cmd-fail", "h", "bad", { => fail KernelError.ChainRejected { reason: "boom" } })) is .Err(_)
-    assert runner.audit_log.len() == 1
 }
 
-test "HTTP GET /v1/rendered/{id} stitches JSON byte skeletons for live, future, and missing refs (null)" {
-    provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
+test "HTTP GET /v1/rendered/{id} resolves root + all refs via ReadCache for live, future, and missing refs" {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
         let _ = seed_offer_table_scenario()?
 
-        // Live byte-stitched render of offer:table -> inlines prod:fiber with quoted decimal price "99.99"!
+        // Live render of offer:table -> includes prod:fiber with quoted decimal price "99.99"!
         let r_live = http.call(
             http.Method.Get,
             "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL",
@@ -313,9 +295,9 @@ test "HTTP GET /v1/rendered/{id} stitches JSON byte skeletons for live, future, 
         assert r_live.header("X-Materialized-Cache") == .Some("MISS")
         let s_live = body_text(r_live)?
         assert s_live.contains("\"Oferta Swiatlowodowa 2027\"")
-        assert s_live.contains("\"price\":\"99.99\"")
+        assert s_live.contains("\"99.99\"")
 
-        // Second live render hits Storage materialized skeleton cache!
+        // Second live render hits decoupled ReadCache!
         let r_live2 = http.call(
             http.Method.Get,
             "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL",
@@ -323,7 +305,7 @@ test "HTTP GET /v1/rendered/{id} stitches JSON byte skeletons for live, future, 
         assert r_live2.status == 200
         assert r_live2.header("X-Materialized-Cache") == .Some("HIT")
 
-        // Future byte-stitched render as Editor at t=2500 -> inlines prod:fiber with May promo price "79.99"!
+        // Future render as Editor at t=2500 -> includes prod:fiber with May promo price "79.99"!
         let r_may = http.call(
             http.Method.Get,
             "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&as_of=2500",
@@ -333,16 +315,15 @@ test "HTTP GET /v1/rendered/{id} stitches JSON byte skeletons for live, future, 
         assert r_may.status == 200
         assert r_may.header("Cache-Control") == .Some("private, no-store")
         let s_may = body_text(r_may)?
-        assert s_may.contains("\"price\":\"79.99\"")
+        assert s_may.contains("\"79.99\"")
 
-        // Missing/withdrawn ref stitches cleanly as `null` (`K2-5`).
+        // Missing/withdrawn ref omits missing entry cleanly from refs without failing the request.
         let p_ghost: Map<str, Val> = Map.new()
         p_ghost.insert("slot:0", Val.Ref("prod:withdrawn"))
-        let rg = commit_rev("page:ghost", "PL", .None, move p_ghost, "ed", 100, "ghost")?
-        publish_live("page:ghost", "PL", rg, Role.Editor)?
-        let r_ghost = http.call(http.Method.Get, "/v1/rendered/page:ghost?scope=PL&now=1500")
+        let _ = publish_live_fields("page:ghost", "PL", move p_ghost, "ed", 100, "ghost")?
+        let r_ghost = http.call(http.Method.Get, "/v1/rendered/page:ghost?scope=PL")
         assert r_ghost.status == 200
-        assert body_text(r_ghost)?.contains("\"slot:0\":null")
+        assert body_text(r_ghost)?.contains("\"refs\":[]")
     }
 }
 
@@ -658,20 +639,41 @@ test "ReleaseChain P0/P1 regressions: Withdrawn blocks future & 2nd revoke, edit
     assert ch3.resolve_armed(260).state is ArmedState.Visible(mz) && mz.lookup("title") == .Some(Val.Text("orig"))
     assert ch3.revoke(270, "z1")? == RevokeOutcome.Already
 
-    // 4. Persistence round-trip on Storage.Kv + HTTP GET /v1/chains/{id}/armed!
+    // 4. Persistence round-trip on Storage.Kv via normalized EntityHead + ReleaseRecord + HTTP GET /v1/entities/{id}!
     provide { std.sim.SimDisk(), std.sys.SimFs } {
-        provide { Storage.Kv("/chain_persist_db"), BdApi(ApiConfig.dev()) } {
-            save_chain(ch2, "PL")?
-            let loaded_opt = load_chain("page:draft", "PL")?
-            assert loaded_opt is .Some(loaded)
-                && loaded.resolve_armed(350).state is ArmedState.Visible(ml)
-                && ml.lookup("seo.title") == .Some(Val.Text("s2"))
+        let kv_reg = SchemaRegistry.new()
+        kv_reg.register(CollectionSchema {
+            name: "page",
+            id_prefix: "page:",
+            mode: CollectionMode.Versioned,
+            strict_fields: false,
+            groups: [],
+            keyed_maps: [],
+            block_groups: [],
+            audit: AuditPolicy.Default,
+            fields: [],
+        })
+        let kv_cfg = ApiConfig.dev()
+        kv_cfg.schema = .Some(move kv_reg)
+        provide { Storage.Kv("/chain_persist_db"), ReadCache.Memory(1024), BdApi(kv_cfg) } {
+            let p_base: Map<str, Val> = Map.new()
+            p_base.insert("hero", Val.Text("v0"))
+            let _ = publish_live_fields("page:draft", "PL", move p_base, "seed", 100, "init")?
 
-            let r_http = http.call(http.Method.Get, "/v1/chains/page:draft/armed?scope=PL")
+            let rel_body = "{\"release_id\":\"b\",\"effective_at\":2000,\"patch\":{\"seo.title\":\"s2\"}}"
+            let r_create = http.call(
+                http.Method.Post,
+                "/v1/entities/page:draft/releases?scope=PL",
+                "X-Role: Editor\r\nContent-Type: application/json\r\n",
+                rel_body,
+            )
+            assert r_create.status == 201
+
+            let r_http = http.call(http.Method.Get, "/v1/entities/page:draft?scope=PL&as_of=2500", "X-Role: Editor\r\n", "")
             assert r_http.status == 200
             let body = body_text(r_http)?
-            assert body.contains("\"state\":\"visible\"")
             assert body.contains("\"s2\"")
+            assert body.contains("\"v0\"")
         }
     }
 }

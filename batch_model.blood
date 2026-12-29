@@ -801,14 +801,19 @@ pub struct BatchPlanDto {
     pub problems: Vec<BatchProblem>,
 }
 
-/// Full compiled plan returned by `plan_batch_program` (holds both UI DTO and ready-to-apply patches).
+/// Full compiled plan returned by `plan_batch_program` (holds UI DTO, deltas, CAS versions, and K2-2 metadata).
 pub struct BatchPlan {
     pub dto: BatchPlanDto,
+    pub collection_name: str,
     pub entity_patches: Map<str, Map<str, Val>>,
+    pub final_docs: Map<str, Map<str, Val>>,
     pub entity_seen_hashes: Map<str, str>,
-    pub expected_refs: Map<str, Option<u64>>,
+    pub expected_versions: Map<str, Option<u64>>,
+    pub existing_heads: Map<str, EntityHead>,
     pub deleted_ids: Vec<str>,
     pub index_updates: Vec<EntityIndexUpdate>,
+    pub rules: Vec<ApprovalRule>,
+    pub validators: Vec<ContentValidator>,
 }
 
 @derive(Eq, std.Json)

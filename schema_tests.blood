@@ -97,8 +97,8 @@ test "Schema-as-Code validates Offer Table row patterns, rejects typos, negative
         let p_prod: Map<str, Val> = Map.new()
         p_prod.insert("name", Val.Text("Fiber 1Gb"))
         p_prod.insert("price", Val.Money(decimal.Decimal.parse("99.99")?))
-        let rp = schema_commit_rev(reg, "prod:fiber", "PL", .None, move p_prod, "alice", 10, "init", strict_refs)?
-        publish_live("prod:fiber", "PL", rp, Role.Editor)?
+        let _ = schema_commit_rev(reg, "prod:fiber", "PL", .None, p_prod.clone(), "alice", 10, "init", strict_refs)?
+        let _ = publish_live_fields("prod:fiber", "PL", move p_prod, "alice", 10, "init")?
 
         // Reject negative price.
         let bad_price: Map<str, Val> = Map.new()
@@ -174,8 +174,7 @@ test "3 generic collection modes enforce strict mode isolation and persist acros
             // 2. Versioned policy text (so AppendOnly ledger can cite exact immutable revision ID!).
             let leg: Map<str, Val> = Map.new()
             leg.insert("body", Val.Text("Marketing policy v1.0 (RODO)"))
-            legal_v1_rev = schema_commit_rev(reg, "legal:mkt", "PL", .None, move leg, "legal", 100, "v1", no_ref_check)?
-            publish_live("legal:mkt", "PL", legal_v1_rev, Role.Editor)?
+            legal_v1_rev = publish_live_fields("legal:mkt", "PL", move leg, "legal", 100, "v1")?
 
             // 3. AppendOnly ledger: grant then withdraw — full immutable history kept!
             let ev1: Map<str, Val> = Map.new()

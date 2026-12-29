@@ -147,7 +147,7 @@ test "M1 Nested JSON 1:1 with TS/Zod: PUT, GET (+ ?meta=origins), sparse PATCH, 
     let editor_hdrs = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ed-1\r\nX-Actor-Display: Ewa\r\n"
     let admin_hdrs = "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: adm-1\r\nX-Actor-Display: Adam\r\n"
 
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         let put_body = "{\"title\":\"Fiber Plans\",\"path\":\"/fiber\",\"description\":\"Fast home internet\",\"seo\":{\"title\":\"Fiber SEO\",\"noindex\":false},\"layout\":[{\"id\":\"hero\",\"type\":\"banner\",\"title\":\"Fiber 1Gb\",\"cta\":\"Check\"},{\"id\":\"slides\",\"type\":\"carousel\",\"items\":[\"Unlimited\",\"Wi-Fi 7\"]},{\"id\":\"offer_pro\",\"type\":\"offer\",\"name\":\"Pro 1Gb\",\"price\":\"99.99\"}]}"
 
         // Editor creating page with price is blocked by ApprovalRule (`409`), Admin publishes (`201`)!
@@ -253,7 +253,7 @@ test "M1 Editorial Draft Mode (publish_blockers) vs Strict Mode with cross-field
 
     let ed_hdrs = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ed-1\r\n"
 
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         // 1. Half-finished draft: missing `path`, missing `offer.price`, AND `seo.noindex=true` without `description`!
         let incomplete_draft = "{\"title\":\"Work in progress\",\"seo\":{\"title\":\"Draft SEO\",\"noindex\":true},\"layout\":[{\"id\":\"o1\",\"type\":\"offer\",\"name\":\"Draft Offer\"}]}"
 
@@ -320,7 +320,7 @@ test "M1 Large 600 KB+ Document (120 components): tiny 64 B PATCH, 1-key Storage
     }
     assert huge_put.len() > 550_000
 
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         // 1. Seed the ~600 KB document once via PUT.
         let r_seed = http.call(http.Method.Put, "/v1/entities/page:mega?scope=PL", admin_hdrs, huge_put)
         assert r_seed.status == 201
@@ -363,12 +363,12 @@ test "M1 MutableFast (/v1/fast GET/PUT/PATCH + OnlyFields audit), AppendOnly (/v
     let ed_hdrs = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: erp-bot\r\nX-Actor-Display: ERP Sync\r\n"
     let adm_hdrs = "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: adm-1\r\n"
 
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         // 1. MutableFast PUT + GET + sparse PATCH with OnlyFields(["name", "tier:*.price"])
         let fast_put = "{\"sku\":\"RTR-7\",\"name\":\"Router Wi-Fi 7\",\"currency\":\"PLN\",\"stock\":50,\"tiers\":{\"retail\":{\"price\":\"299.00\"},\"b2b\":{\"price\":\"249.00\",\"min_qty\":10}}}"
         let r_fp = http.call(http.Method.Put, "/v1/fast/prod:r1?scope=PL", ed_hdrs, fast_put)
         assert r_fp.status == 200
-        let events_after_put = query_audit(AuditQuery.empty())?.len()
+        let events_after_put = query_audit_page(AuditQuery.empty(), .None)?.events.len()
         assert events_after_put == 1
 
         let r_fg = http.call(http.Method.Get, "/v1/fast/prod:r1?scope=PL")
@@ -379,12 +379,12 @@ test "M1 MutableFast (/v1/fast GET/PUT/PATCH + OnlyFields audit), AppendOnly (/v
         // Noisy ERP stock update (NOT in OnlyFields) -> 200 OK, ZERO new audit events!
         let r_stock = http.call(http.Method.Patch, "/v1/fast/prod:r1?scope=PL", ed_hdrs, "{\"stock\":49}")
         assert r_stock.status == 200
-        assert query_audit(AuditQuery.empty())?.len() == 1
+        assert query_audit_page(AuditQuery.empty(), .None)?.events.len() == 1
 
         // Price tier update (IN OnlyFields) -> 200 OK AND emits new audit event!
         let r_tier = http.call(http.Method.Patch, "/v1/fast/prod:r1?scope=PL", ed_hdrs, "{\"tiers\":{\"retail\":{\"price\":\"279.00\"}}}")
         assert r_tier.status == 200
-        assert query_audit(AuditQuery.empty())?.len() == 2
+        assert query_audit_page(AuditQuery.empty(), .None)?.events.len() == 2
 
         let r_fg2 = http.call(http.Method.Get, "/v1/fast/prod:r1?scope=PL")
         assert m1_body(r_fg2)?.contains("\"stock\":49") && m1_body(r_fg2)?.contains("\"price\":\"279.00\"")
@@ -395,12 +395,16 @@ test "M1 MutableFast (/v1/fast GET/PUT/PATCH + OnlyFields audit), AppendOnly (/v
         let r_l2 = http.call(http.Method.Post, "/v1/ledger/consent:u99", adm_hdrs, "{\"data\":{\"channel\":\"call_center\",\"granted\":false}}")
         assert r_l2.status == 201
 
-        let r_lg_all = http.call(http.Method.Get, "/v1/ledger/consent:u99")
+        // Anonymous GET /v1/ledger is blocked (401 in strict mode)!
+        let r_lg_anon = http.call(http.Method.Get, "/v1/ledger/consent:u99")
+        assert r_lg_anon.status == 401
+
+        let r_lg_all = http.call(http.Method.Get, "/v1/ledger/consent:u99", adm_hdrs, "")
         assert r_lg_all.status == 200
         let lg_all = m1_body(r_lg_all)?
         assert lg_all.contains("\"count\":2") && lg_all.contains("\"channel\":\"web\"") && lg_all.contains("\"channel\":\"call_center\"")
 
-        let r_lg_latest = http.call(http.Method.Get, "/v1/ledger/consent:u99?latest=true")
+        let r_lg_latest = http.call(http.Method.Get, "/v1/ledger/consent:u99?latest=true", adm_hdrs, "")
         assert r_lg_latest.status == 200
         let lg_lat = m1_body(r_lg_latest)?
         assert lg_lat.contains("\"count\":1") && lg_lat.contains("\"granted\":false") && !lg_lat.contains("\"channel\":\"web\"")
@@ -409,7 +413,7 @@ test "M1 MutableFast (/v1/fast GET/PUT/PATCH + OnlyFields audit), AppendOnly (/v
     // 3. Live wall-clock `BdApiLive(ApiConfig.production())` reads real Unix timestamp from `std.sys.Clock.Live`!
     let prod_cfg = ApiConfig.production()
     prod_cfg.schema = .Some(build_m1_schema())
-    provide { std.sys.Clock.Live, Storage.Memory, BdApiLive(prod_cfg) } {
+    provide { std.sys.Clock.Live, Storage.Memory, ReadCache.Memory(1024), BdApiLive(prod_cfg) } {
         let r_live = http.call(http.Method.Post, "/v1/ledger/consent:live1", ed_hdrs, "{\"data\":{\"channel\":\"mobile\",\"granted\":true}}")
         assert r_live.status == 201
         let live_s = m1_body(r_live)?

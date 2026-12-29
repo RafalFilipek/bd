@@ -81,7 +81,7 @@ Post-entry revoke(r_may) surgical rollback: true, persisted=true (CommandRunner 
 - Scenariusz: [`example_07_release_chain_and_rules`](../../examples.blood#L435-L571)
 - Agregat `ReleaseChain` i walidatory: [`chain.blood`](../../chain.blood)
 - Reguły `ApprovalRule` i `PreviewToken`: [`rules.blood`](../../rules.blood)
-- Idempotentność `CommandRunner`: [`command.blood`](../../command.blood)
+- Znormalizowany silnik czasowy Wzorca C i atomowa idempotentność: [`temporal.blood`](../../temporal.blood), [`storage.blood`](../../storage.blood)
 - Formalny model checking `K2-1`..`K3-3`: [`chain_verify_tests.blood`](../../chain_verify_tests.blood)
 
 ---

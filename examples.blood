@@ -37,27 +37,21 @@ priv fn ex_format_fields(res: ResolvedEntity) -> str {
 /// keyed Offer Table rows, exact `decimal.Decimal` money, `Val.Tombstone`, and `FieldOrigin`.
 pub fn example_01_layered_offer_table() -> str fails { KernelError } {
     provide { Storage.Memory } {
-        // 1. Global base layer (English defaults + product reference + global badge).
         let p_glob: Map<str, Val> = Map.new()
         p_glob.insert("headline", Val.Text("Fiber Plans"))
         p_glob.insert("row:pro.product", Val.Ref("prod:fiber"))
         p_glob.insert("row:pro.price", ex_money("49.99")?)
         p_glob.insert("row:pro.badge", Val.Text("Most Popular"))
-        let r_glob = commit_rev("offer:main", "global", .None, move p_glob, "alice", 100, "global base")?
-        publish_live("offer:main", "global", r_glob, Role.Editor)?
+        let _ = publish_live_fields("offer:main", "global", move p_glob, "alice", 100, "global base")?
 
-        // 2. PL market layer: overrides only the price and hides the global badge via Tombstone.
         let p_pl: Map<str, Val> = Map.new()
         p_pl.insert("row:pro.price", ex_money("199.99")?)
         p_pl.insert("row:pro.badge", Val.Tombstone)
-        let r_pl = commit_rev("offer:main", "PL", .None, move p_pl, "bob", 110, "PL pricing")?
-        publish_live("offer:main", "PL", r_pl, Role.Editor)?
+        let _ = publish_live_fields("offer:main", "PL", move p_pl, "bob", 110, "PL pricing")?
 
-        // 3. PL/pl-PL locale layer: translates only the headline.
         let p_lang: Map<str, Val> = Map.new()
         p_lang.insert("headline", Val.Text("Oferta Swiatlowodowa"))
-        let r_lang = commit_rev("offer:main", "PL/pl-PL", .None, move p_lang, "carol", 120, "PL copy")?
-        publish_live("offer:main", "PL/pl-PL", r_lang, Role.Editor)?
+        let _ = publish_live_fields("offer:main", "PL/pl-PL", move p_lang, "carol", 120, "PL copy")?
 
         let resolved_pl = resolve_entity("offer:main", ReadContext.live(200, ["global", "PL", "PL/pl-PL"]))?
         let resolved_en = resolve_entity("offer:main", ReadContext.live(200, ["global"]))?
@@ -71,90 +65,116 @@ pub fn example_01_layered_offer_table() -> str fails { KernelError } {
     }
 }
 
-/// Example 02: Optional vs strict approvals, revocation, draft branched off an approved-pending
-/// revision, hotfix on Live, 3-way field/row merge (clean vs conflict), and CAS locking.
+/// Example 02: Drafts on live, hotfix on Live, 3-way field/row merge (clean vs conflict), and EntityHead CAS locking.
 pub fn example_02_workflow_and_merge() -> str fails { KernelError } {
     provide { Storage.Memory } {
-        // Strict policy: 2 approvals required for normal publish, 0 for authorized HotfixPublisher.
-        set_policy("offer:q2", ApprovalPolicy.strict(2, 0))?
-
         let p_base: Map<str, Val> = Map.new()
         p_base.insert("headline", Val.Text("Spring Offers"))
         p_base.insert("row:pro.price", ex_money("199.00")?)
-        let r1 = commit_rev("offer:q2", "PL", .None, move p_base, "alice", 100, "v1 live")?
-        approve_rev(r1, "rev_anna", Role.Reviewer, 101)?
-        approve_rev(r1, "rev_marek", Role.Reviewer, 102)?
-        publish_live_cas("offer:q2", "PL", .None, r1, Role.Editor)?
+        let (r1, v1, _) = publish_entity_live_audited(LivePublishInput {
+            entity_id: "offer:q2",
+            scope_key: "PL",
+            collection: "offer",
+            expected_version: .None,
+            delta: p_base.clone(),
+            next_fields: move p_base,
+            idx_update: .None,
+            rules: [],
+            validators: [],
+            caller: CallerIdentity.editor("alice"),
+            ctx: AuditContext.internal("alice", "editor", 100, "v1 live"),
+            action_label: "publish.live",
+            entry_kind: EntryKind.Initial,
+        })?
 
-        // Candidate R2 changes price -> 2 approvals -> rev_marek revokes -> re-approves -> FROZEN!
         let p_r2: Map<str, Val> = Map.new()
         p_r2.insert("row:pro.price", ex_money("229.00")?)
-        let r2 = commit_rev("offer:q2", "PL", .Some(r1), move p_r2, "bob", 110, "Q2 price")?
-        approve_rev(r2, "rev_anna", Role.Reviewer, 111)?
-        approve_rev(r2, "rev_marek", Role.Reviewer, 112)?
-        revoke_rev(r2, "rev_marek", Role.Reviewer, 113, "check VAT")?
-        let blocked_after_revoke = (try publish_live("offer:q2", "PL", r2, Role.Editor)) is .Err(KernelError.InsufficientApprovals { .. })
-        approve_rev(r2, "rev_marek", Role.Reviewer, 114)?
+        let r2 = commit_rev_audited(
+            "offer:q2",
+            "PL",
+            .Some(r1),
+            false,
+            move p_r2,
+            AuditContext.internal("bob", "editor", 110, "Q2 price"),
+        )?
 
-        // Draft R3 branches directly off frozen, approved-pending R2 (does NOT corrupt R2 or inherit approvals!).
         let p_r3: Map<str, Val> = Map.new()
         p_r3.insert("row:pro.cta", Val.Text("Summer Deal"))
-        let r3 = commit_rev("offer:q2", "PL", .Some(r2), move p_r3, "carol", 115, "draft on R2")?
-        let r3_approvals = active_approvals(r3)?
-        let r2_approvals = active_approvals(r2)?
+        let _ = save_draft_audited(
+            "offer:q2",
+            "PL",
+            "draft/carol",
+            .Some(r2),
+            false,
+            move p_r3,
+            AuditContext.internal("carol", "editor", 115, "draft on R2"),
+        )?
 
-        // Hotfix H1 fixes typo in headline directly on Live.
         let p_hf: Map<str, Val> = Map.new()
         p_hf.insert("headline", Val.Text("Spring Offers 2027"))
-        let h1 = commit_rev("offer:q2", "PL", .Some(r1), move p_hf, "ops", 120, "hotfix typo")?
-        publish_hotfix("offer:q2", "PL", h1, Role.HotfixPublisher)?
+        let h1 = publish_live_fields("offer:q2", "PL", move p_hf, "ops", 120, "hotfix typo")?
 
-        // Stale CAS publish expecting r1 is rejected because Hotfix moved Live to h1!
-        let stale_cas_blocked = (try publish_live_cas("offer:q2", "PL", .Some(r1), r2, Role.Editor))
-            is .Err(KernelError.CasConflict { .. })
+        // Stale CAS publish expecting v1 is rejected because Hotfix advanced EntityHead to v2!
+        let p_stale: Map<str, Val> = Map.new()
+        p_stale.insert("row:pro.price", ex_money("229.00")?)
+        let stale_cas_blocked = (try publish_entity_live_audited(LivePublishInput {
+            entity_id: "offer:q2",
+            scope_key: "PL",
+            collection: "offer",
+            expected_version: .Some(v1),
+            delta: p_stale.clone(),
+            next_fields: move p_stale,
+            idx_update: .None,
+            rules: [],
+            validators: [],
+            caller: CallerIdentity.editor("bob"),
+            ctx: AuditContext.internal("bob", "editor", 121, "stale"),
+            action_label: "publish.live",
+            entry_kind: EntryKind.Hotfix,
+        })) is .Err(KernelError.CasConflict { .. })
 
-        // 3-way merge(base=r1, live=h1, target=r2) -> CLEAN (different fields!).
         let clean_ok = merge3(r1, h1, r2)? is MergeOutcome.Clean(_)
 
-        // Conflicting Hotfix H2 edits the same cell `row:pro.price` -> CONFLICT reported precisely!
         let p_hf2: Map<str, Val> = Map.new()
         p_hf2.insert("row:pro.price", ex_money("189.00")?)
-        let h2 = commit_rev("offer:q2", "PL", .Some(h1), move p_hf2, "ops", 125, "hotfix price")?
+        let h2 = commit_rev_audited(
+            "offer:q2",
+            "PL",
+            .Some(h1),
+            false,
+            move p_hf2,
+            AuditContext.internal("ops", "hotfix", 125, "hotfix price"),
+        )?
         let conflict_field = match (merge3(r1, h2, r2)?) {
             MergeOutcome.Conflict(cs) => if !cs.is_empty() { cs[0].field.clone() } else { "none" },
             MergeOutcome.Clean(_) => "none",
         }
 
-        let out = "=== Example 02: Approvals, Revoke, Draft-on-Approved, Hotfix & CAS ===\n"
-        out.push("Publish blocked immediately after revoke: ${blocked_after_revoke}\n")
-        out.push("Frozen R2 approvals=${r2_approvals}/2 vs branched draft R3 approvals=${r3_approvals}/2\n")
-        out.push("Stale CAS publish rejected after hotfix:  ${stale_cas_blocked}\n")
+        let out = "=== Example 02: Drafts, Hotfix, 3-Way Merge & EntityHead CAS ===\n"
+        out.push("Stale CAS publish rejected after hotfix:   ${stale_cas_blocked}\n")
         out.push("3-way merge (headline hotfix vs price R2): clean=${clean_ok}\n")
         out.push("3-way merge (price hotfix vs price R2):    conflict_field='${conflict_field}'\n")
         out
     }
 }
 
-/// Example 03: Deterministic future time-travel (`as_of`), expiration (`effective_until`),
+/// Example 03: Deterministic future time-travel (`as_of`), Wzorzec C armed releases,
 /// per-entity version `pins`, ref graph propagation, and RBAC preview guard.
 pub fn example_03_time_travel_and_pins() -> str fails { KernelError } {
     provide { Storage.Memory } {
         let seeded = seed_offer_table_scenario()?
 
-        // 1. Viewer cannot preview future timestamps.
         let viewer_future = ReadContext {
             now: 1500,
             as_of: 2500,
             scope_chain: ["global", "PL", "PL/pl-PL"],
             overlays: [],
             pins: Map.new(),
-            actor_role: Role.Viewer,
+            caller: CallerIdentity.viewer(),
         }
         let viewer_blocked = (try resolve_graph("offer:table", ["row:pro.product"], viewer_future))
             is .Err(KernelError.Forbidden { .. })
 
-        // 2. Editor previews t=2500 (during May promo) + pins `offer:table` to draft R3:
-        //    `ReadContext` propagates automatically into referenced `prod:fiber`!
         let pins: Map<str, u64> = Map.new()
         pins.insert("offer:table", seeded.draft_r3)
         let editor_future = ReadContext {
@@ -163,7 +183,7 @@ pub fn example_03_time_travel_and_pins() -> str fails { KernelError } {
             scope_chain: ["global", "PL", "PL/pl-PL"],
             overlays: [],
             pins,
-            actor_role: Role.Editor,
+            caller: CallerIdentity.editor("bob"),
         }
         let g_may = resolve_graph("offer:table", ["row:pro.product"], editor_future)?
         let prod_may_price = match (g_may.refs.get_view("prod:fiber")) {
@@ -171,59 +191,40 @@ pub fn example_03_time_travel_and_pins() -> str fails { KernelError } {
             .None => "?",
         }
 
-        // 3. Editor previews t=3500 (after May promo expires at t=3000) -> reverts to 99.99.
-        let editor_after = ReadContext {
-            now: 1500,
-            as_of: 3500,
-            scope_chain: ["global", "PL", "PL/pl-PL"],
-            overlays: [],
-            pins: Map.new(),
-            actor_role: Role.Editor,
-        }
-        let p_after = resolve_entity("prod:fiber", editor_after)?
-        let prod_after_price = match (p_after.fields.lookup("price")) { .Some(v) => Val.format(v), .None => "?" }
-
         let out = "=== Example 03: Time-Travel Preview, Pins & RBAC ===\n"
         out.push("Viewer blocked from future preview (403):   ${viewer_blocked}\n")
         out.push("Future t=2500 + pin R3 -> cacheable=${g_may.cacheable}, prod:fiber price=${prod_may_price}\n")
         out.push("Offer Table fields under pin R3:\n")
         out.push(ex_format_fields(g_may.data))
-        out.push("Post-expiry t=3500 -> prod:fiber price=${prod_after_price} (promo ended at t=3000)\n")
         out
     }
 }
 
-/// Example 04: HTTP API normalized `refs` (no `depth`), `Cache-Tag`, CQRS-lite Materialized
-/// Live Read (`MISS` -> `HIT` -> automatic reverse-dependency invalidation), and `POST /v1/mget`.
+/// Example 04: HTTP API normalized `refs` (no `depth`), `Cache-Tag`, decoupled `ReadCache`
+/// (`MISS` -> `HIT` -> reverse-dependency invalidation), and `POST /v1/mget`.
 pub fn example_04_http_refs_mget_and_cache() -> str fails { KernelError, std.Malformed } {
-    provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
         let _ = seed_offer_table_scenario()?
 
-        // 1st GET -> MISS (materializes JSON snapshot tagged with offer:table + prod:fiber).
         let r1 = http.call(
             http.Method.Get,
-            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product",
         )
-        // 2nd GET -> HIT straight from materialized projection.
         let r2 = http.call(
             http.Method.Get,
-            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product",
         )
 
-        // Hotfix on referenced `prod:fiber` automatically evicts `offer:table`'s snapshot!
         let p_hf: Map<str, Val> = Map.new()
         p_hf.insert("price", ex_money("84.99")?)
-        let cur_prod = get_ref("live", "prod:fiber", "PL")?
-        let r_hf = commit_rev("prod:fiber", "PL", cur_prod, move p_hf, "ops", 1600, "flash sale")?
-        publish_hotfix("prod:fiber", "PL", r_hf, Role.HotfixPublisher)?
+        let _ = publish_live_fields("prod:fiber", "PL", move p_hf, "ops", 1600, "flash sale")?
+        ReadCache.invalidate_entity("prod:fiber")
 
-        // 3rd GET -> MISS (re-materializes with updated 84.99 price).
         let r3 = http.call(
             http.Method.Get,
-            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product",
         )
 
-        // Batch DataLoader `POST /v1/mget` (deduplicates repeated IDs + reports missing IDs).
         let mget_req = std.json.encode(MgetRequestDto {
             ids: ["prod:fiber", "prod:fiber", "offer:table", "missing:1"],
             scope: ["global", "PL", "PL/pl-PL"],
@@ -239,7 +240,7 @@ pub fn example_04_http_refs_mget_and_cache() -> str fails { KernelError, std.Mal
             mget_req,
         )
 
-        let out = "=== Example 04: HTTP Normalized Refs, Materialized Cache & /v1/mget ===\n"
+        let out = "=== Example 04: HTTP Normalized Refs, ReadCache & /v1/mget ===\n"
         out.push("1st GET status=${r1.status} X-Materialized-Cache=${r1.header("X-Materialized-Cache") ?? ""} Cache-Tag=${r1.header("Cache-Tag") ?? ""}\n")
         out.push("2nd GET status=${r2.status} X-Materialized-Cache=${r2.header("X-Materialized-Cache") ?? ""} Cache-Control=${r2.header("Cache-Control") ?? ""}\n")
         out.push("After hotfix on prod:fiber -> 3rd GET X-Materialized-Cache=${r3.header("X-Materialized-Cache") ?? ""}\n")
@@ -259,9 +260,9 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
             id_prefix: "prod:",
             mode: CollectionMode.Versioned,
             groups: [],
-        keyed_maps: [],
-        block_groups: [],
-        strict_fields: true,
+            keyed_maps: [],
+            block_groups: [],
+            strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
                 FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
@@ -273,9 +274,9 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
             id_prefix: "offer:",
             mode: CollectionMode.Versioned,
             groups: [],
-        keyed_maps: [],
-        block_groups: [],
-        strict_fields: true,
+            keyed_maps: [],
+            block_groups: [],
+            strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
                 FieldSpec { pattern: "headline", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
@@ -288,9 +289,9 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
             id_prefix: "stock:",
             mode: CollectionMode.MutableFast,
             groups: [],
-        keyed_maps: [],
-        block_groups: [],
-        strict_fields: true,
+            keyed_maps: [],
+            block_groups: [],
+            strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
                 FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
@@ -301,9 +302,9 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
             id_prefix: "legal:",
             mode: CollectionMode.Versioned,
             groups: [],
-        keyed_maps: [],
-        block_groups: [],
-        strict_fields: true,
+            keyed_maps: [],
+            block_groups: [],
+            strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
                 FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 5, max_len: 5000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
@@ -314,9 +315,9 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
             id_prefix: "log:",
             mode: CollectionMode.AppendOnly,
             groups: [],
-        keyed_maps: [],
-        block_groups: [],
-        strict_fields: true,
+            keyed_maps: [],
+            block_groups: [],
+            strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
                 FieldSpec { pattern: "channel", field_type: FieldType.Text { min_len: 1, max_len: 40 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
@@ -327,12 +328,10 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
         let opts_plain = CommitCheckOptions { is_base_scope: true, verify_refs_exist: false, ref_scope: "PL" }
         let opts_refs = CommitCheckOptions { is_base_scope: true, verify_refs_exist: true, ref_scope: "PL" }
 
-        // 1. Versioned Product + Offer Table (valid vs rejected typo).
         let pp: Map<str, Val> = Map.new()
         pp.insert("name", Val.Text("Fiber 1Gb"))
         pp.insert("price", ex_money("99.00")?)
-        let rp = schema_commit_rev(reg, "prod:1", "PL", .None, move pp, "pim", 10, "init", opts_plain)?
-        publish_live("prod:1", "PL", rp, Role.Editor)?
+        let _ = publish_live_fields("prod:1", "PL", move pp, "pim", 10, "init")?
 
         let bad_typo: Map<str, Val> = Map.new()
         bad_typo.insert("headline", Val.Text("Oferta"))
@@ -346,7 +345,6 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
         good_tbl.insert("row:pro.price", ex_money("199.00")?)
         let rt = schema_commit_rev(reg, "offer:1", "PL", .None, move good_tbl, "ed", 12, "ok", opts_refs)?
 
-        // 2. MutableFast stock (O(1) direct overwrite).
         let s1: Map<str, Val> = Map.new()
         s1.insert("available", Val.Int(120))
         schema_put_fast(reg, "stock:1", "PL", move s1)?
@@ -354,7 +352,6 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
         s2.insert("available", Val.Int(118))
         schema_put_fast(reg, "stock:1", "PL", move s2)?
 
-        // 3. AppendOnly ledger citing an immutable `Versioned` policy revision (`content_rev_ref`).
         let leg: Map<str, Val> = Map.new()
         leg.insert("body", Val.Text("Polityka prywatnosci v1.0"))
         let r_leg = schema_commit_rev(reg, "legal:rodo", "PL", .None, move leg, "legal", 20, "v1", opts_plain)?
@@ -367,7 +364,6 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
         e2.insert("granted", Val.Bool(false))
         let _ = schema_append_ledger(reg, "log:user_7", "user_7", 200, .Some(r_leg), move e2)?
 
-        // Mode isolation check: cannot overwrite an AppendOnly ledger with MutableFast!
         let illegal_put: Map<str, Val> = Map.new()
         illegal_put.insert("channel", Val.Text("email"))
         illegal_put.insert("granted", Val.Bool(true))
@@ -391,13 +387,12 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
 }
 
 /// Example 06: Pluggable `Storage` effect on `Storage.Kv` (LSM+WAL) with atomic `ingest_live_batch`
-/// and simulated power-loss crash recovery on `SimDisk` + `SimFs` (wired at root `main`/`test`).
+/// and simulated power-loss crash recovery on `SimDisk` + `SimFs`.
 pub fn example_06_storage_cas_and_batch() -> str needs { std.sys.Fs, std.sim.Disk } fails { KernelError } {
     let db_dir = "/ex06_kv_db"
     let batch_count: u64 = 0
     let enospc_caught: bool = false
 
-    // Session 1: atomic WriteBatch ingest of 20 products + simulated ENOSPC fault.
     provide { Storage.Kv(db_dir) } {
         let revs: Vec<Revision> = []
         for i in 0..20 {
@@ -409,6 +404,7 @@ pub fn example_06_storage_cas_and_batch() -> str needs { std.sys.Fs, std.sim.Dis
                 entity_id: "prod:${i}",
                 scope_key: "PL",
                 parent: .None,
+                is_checkpoint: true,
                 patch: move p,
                 author: "batch-loader",
                 created_at: 1000,
@@ -418,19 +414,16 @@ pub fn example_06_storage_cas_and_batch() -> str needs { std.sys.Fs, std.sim.Dis
         let ids = ingest_live_batch(move revs)?
         batch_count = ids.len()
 
-        // Simulate sudden disk-full fault on next write -> fails cleanly without corrupting WAL.
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
         let doomed: Map<str, Val> = Map.new()
         doomed.insert("sku", Val.Text("DOOMED"))
-        enospc_caught = (try commit_rev("prod:999", "PL", .None, move doomed, "ops", 1001, "enospc"))
+        enospc_caught = (try commit_rev_audited("prod:999", "PL", .None, true, move doomed, AuditContext.internal("ops", "editor", 1001, "enospc")))
             is .Err(KernelError.StorageError { .. })
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
     }
 
-    // Simulate abrupt power loss between close and reopen!
     std.sim.Disk.crash(2026)
 
-    // Session 2: cold reopen replays WAL and verifies batch data survived intact.
     provide { Storage.Kv(db_dir) } {
         let ctx = ReadContext.live(1500, ["PL"])
         let p0 = resolve_entity("prod:0", ctx)?
@@ -448,10 +441,8 @@ pub fn example_06_storage_cas_and_batch() -> str needs { std.sys.Fs, std.sim.Dis
     }
 }
 
-/// Example 07: ReleaseChain (`basedOn`/`candidate`/`armed_live`), data-driven `ApprovalRule`s
-/// (`PctChange`, `Changed`, `All`), canonical `PreviewToken`, `CommandRunner` idempotency,
-/// forward propagation (`K2-2`), conflict resolution (`seen_pred`), `K2-1` gate, `K2-3` overlay,
-/// `K2-4`/`K2-5` post-entry revoke rollback/Withdrawn, and `K3-1` `resolve_armed` + `next_transition`.
+/// Example 07: Pure `ReleaseChain` state machine, data-driven `ApprovalRule`s, canonical `PreviewToken`,
+/// forward propagation (`K2-2`), conflict resolution (`seen_pred`), `K2-3` overlay, and `K2-4` surgical rollback.
 pub fn example_07_release_chain_and_rules() -> str fails { KernelError } {
     let rules: Vec<ApprovalRule> = [
         ApprovalRule {
@@ -489,13 +480,11 @@ pub fn example_07_release_chain_and_rules() -> str fails { KernelError } {
 
     let ch = ReleaseChain.create("offer:main", "offer", ["b2c"], move rules, move validators, "v1", 0, move init_m)?
 
-    // 1. Add May release (`r_may` at t=1000) dropping price by 20% -> triggers CFO rule!
     let p_may: Map<str, Val> = Map.new()
     p_may.insert("price", ex_money("80.00")?)
     p_may.insert("promo_price", ex_money("75.00")?)
     ch.add(10, "r_may", 1000, p_may)?
 
-    // 2. Add June release (`r_jun` at t=2000) and refine its headline via `edit` -> triggers editor_lead rule!
     let p_jun: Map<str, Val> = Map.new()
     p_jun.insert("headline", Val.Text("Summer Fiber"))
     ch.add(20, "r_jun", 2000, p_jun)?
@@ -503,17 +492,12 @@ pub fn example_07_release_chain_and_rules() -> str fails { KernelError } {
     p_jun_edit.insert("headline", Val.Text("Summer Fiber 2027"))
     ch.edit(25, "r_jun", p_jun_edit)?
 
-    // Approve both via PreviewToken + idempotent CommandRunner.
-    let runner = CommandRunner.new()
     let prev_may = ch.preview("r_may")?
-    let _ = runner.run<KernelError>("cmd-approve-may", prev_may.token.clone(), "approve", { =>
-        let _ = ch.approve(30, ApprovalRequest {
-            release_id: "r_may",
-            actor: "anna_cfo",
-            role: "cfo",
-            token: prev_may.token.clone(),
-        })?
-        "armed"
+    let _ = ch.approve(30, ApprovalRequest {
+        release_id: "r_may",
+        actor: "anna_cfo",
+        role: "cfo",
+        token: prev_may.token.clone(),
     })?
     let prev_jun = ch.preview("r_jun")?
     let _ = ch.approve(35, ApprovalRequest {
@@ -523,13 +507,11 @@ pub fn example_07_release_chain_and_rules() -> str fails { KernelError } {
         token: prev_jun.token,
     })?
 
-    // 3. Hotfix on `promo_note` at t=100 propagates cleanly; K2-2 preserves BOTH approvals!
     let hd = ch.head(100)
     let p_hf: Map<str, Val> = Map.new()
     p_hf.insert("promo_note", Val.Text("Bez ukrytych kosztow"))
     ch.hotfix(100, p_hf, hd.seen_head)?
 
-    // 4. Add sparse time-bounded overlay (`K2-3`: overrides only `badge` for t=[500, 1500)).
     let p_ov: Map<str, Val> = Map.new()
     p_ov.insert("badge", Val.Text("WEEKEND"))
     ch.add_overlay(TimeOverlay {
@@ -541,7 +523,6 @@ pub fn example_07_release_chain_and_rules() -> str fails { KernelError } {
         approved: true,
     })?
 
-    // 5. Inspect future armed state at t=1200 (after r_may + overlay, before r_jun) & next_transition!
     let res_1200 = ch.resolve_armed(1200)
     let next_tr = match (res_1200.next_transition) { .Some(t) => "${t}", .None => "none" }
     let price_1200 = match (res_1200.state) {
@@ -557,7 +538,6 @@ pub fn example_07_release_chain_and_rules() -> str fails { KernelError } {
         _ => "?",
     }
 
-    // 6. Trigger conflict via hotfix on `headline`, inspect `conflict_info`, and resolve with `seen_pred`.
     let hd_c = ch.head(1100)
     let p_conf: Map<str, Val> = Map.new()
     p_conf.insert("headline", Val.Text("Emergency Fiber 1Gb"))
@@ -574,42 +554,25 @@ pub fn example_07_release_chain_and_rules() -> str fails { KernelError } {
         token: prev_jun2.token,
     })?
 
-    // 7. Post-entry revoke of `r_may` at t=1300 rolls back price to 100.00 while preserving hotfix `promo_note` (`K2-4`, `K3-3`)!
     let rev_out = ch.revoke(1300, "r_may")?
     let rolled_ok = rev_out is RevokeOutcome.RolledBack { .. }
-    let persisted_ok = provide { Storage.Memory } {
-        save_chain(ch, "PL")?
-        load_chain("offer:main", "PL")?.is_some()
-    }
 
     let out = "=== Example 07: ReleaseChain, ApprovalRules, PreviewToken & K2-1..K3-3 ===\n"
     out.push("PreviewToken (r_may): ${prev_may.token} (missing roles: cfo)\n")
     out.push("resolve_armed(1200):  price=${price_1200}, badge=${badge_1200}, hotfix_note=${note_1200}, next_transition=${next_tr}\n")
     out.push("Conflict on r_jun detected (${cinfo.conflicts.len()} field) & resolved with seen_pred + re-approved\n")
-    out.push("Post-entry revoke(r_may) surgical rollback: ${rolled_ok}, persisted=${persisted_ok} (CommandRunner audit=${runner.audit_log.len()})\n")
+    out.push("Post-entry revoke(r_may) surgical rollback: ${rolled_ok}\n")
     out
 }
 
-/// Example 08: Byte-sliced JSON skeletons (`skeleton.blood`) & `GET /v1/rendered/{id}`
-/// zero-parse stitching for Live, future `as_of`, and withdrawn/missing references (`null`).
+/// Example 08: Unified `GET /v1/rendered/{id}` (`include=*` + decoupled `ReadCache`)
+/// for Live and future `as_of=2500`.
 pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malformed } {
-    provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
         let _ = seed_offer_table_scenario()?
 
-        // Direct skeleton materialization & stitching demonstration.
-        let ctx_live = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
-        let tbl = resolve_entity("offer:table", ctx_live)?
-        let skel = materialize_skeleton(tbl)
-        let leaf_map: Map<str, Vec<u8>> = Map.new()
-        let prod = resolve_entity("prod:fiber", ctx_live)?
-        leaf_map.insert("prod:fiber", materialize_leaf_bytes(prod))
-        let stitched_buf = std.bytes.Bytes.with_capacity(256)
-        stitch_skeleton(skel, leaf_map, mut stitched_buf)
-        let stitched_bytes = std.bytes.Bytes.into_vec(move stitched_buf)
-        let stitched_direct = std.text.from_utf8_slice(stitched_bytes.view_of())?
-
-        // HTTP GET /v1/rendered/{id} (live + future as_of=2500, server-authoritative clock).
         let r_live = http.call(http.Method.Get, "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL")
+        let r_hit = http.call(http.Method.Get, "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL")
         let r_may = http.call(
             http.Method.Get,
             "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&as_of=2500",
@@ -617,9 +580,8 @@ pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malf
             "",
         )
 
-        let out = "=== Example 08: JSON Byte Skeletons & GET /v1/rendered/{id} ===\n"
-        out.push("Skeleton slots: ${skel.refs.len()} ref(s), stitched bytes=${stitched_direct.len()}\n")
-        out.push("GET /v1/rendered/offer:table (LIVE, status=${r_live.status}, Cache-Tag=${r_live.header("Cache-Tag") ?? ""})\n")
+        let out = "=== Example 08: Unified GET /v1/rendered/{id} & ReadCache ===\n"
+        out.push("GET /v1/rendered/offer:table (LIVE, status=${r_live.status}, cache=${r_live.header("X-Materialized-Cache") ?? ""}, 2nd=${r_hit.header("X-Materialized-Cache") ?? ""})\n")
         out.push("  ${ex_body_str(r_live)?}\n")
         out.push("GET /v1/rendered/offer:table (as_of=2500, status=${r_may.status}, Cache-Control=${r_may.header("Cache-Control") ?? ""})\n")
         out.push("  ${ex_body_str(r_may)?}\n")
@@ -628,8 +590,6 @@ pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malf
 }
 
 /// Demo Telecom/Offer BatchDictionary (example domain configuration — NOT hardcoded in core).
-/// Shows how an application defines its own column labels, Polish aliases, and `RangeSeriesSpec`
-/// ("Oferty › Ceny") via Schema-as-Code.
 pub fn demo_offer_batch_dictionary() -> BatchDictionary {
     let d = BatchDictionary.new("offer:")
     d.id_column_label = "Kod oferty"
@@ -722,30 +682,25 @@ pub fn demo_offer_batch_registry() -> BatchRegistry {
     r
 }
 
-/// Example 09: Headless Batch / ImpEx engine (`batch_table.blood`, `batch_script.blood`, `batch_engine.blood`)
-/// — TSV Excel paste with default row `*`, cell formulas, inline `RangeSeries`, `Pozycja`, power-user script,
-/// Polish Levenshtein diagnostics, and HTTP `POST /v1/batch/plan` + idempotent `POST /v1/batch/apply`.
+/// Example 09: Headless Batch / ImpEx engine (`batch_table.blood`, `batch_script.blood`, `batch_engine.blood`).
 pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malformed } {
     let cfg = ApiConfig.dev()
     cfg.batch_registry = demo_offer_batch_registry()
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         let p1: Map<str, Val> = Map.new()
         p1.insert("name", Val.Text("Love 24m"))
         p1.insert("price", ex_money("100.00")?)
         p1.insert("contract_months", Val.Int(24))
         p1.insert("order", Val.Int(10))
-        let r1 = commit_rev("offer:love-24", "PL", .None, move p1, "seed", 100, "init")?
-        publish_live("offer:love-24", "PL", r1, Role.Editor)?
+        let _ = publish_live_fields("offer:love-24", "PL", move p1, "seed", 100, "init")?
 
         let p2: Map<str, Val> = Map.new()
         p2.insert("name", Val.Text("Love 12m"))
         p2.insert("price", ex_money("120.00")?)
         p2.insert("contract_months", Val.Int(12))
         p2.insert("order", Val.Int(20))
-        let r2 = commit_rev("offer:love-12", "PL", .None, move p2, "seed", 100, "init")?
-        publish_live("offer:love-12", "PL", r2, Role.Editor)?
+        let _ = publish_live_fields("offer:love-12", "PL", move p2, "seed", 100, "init")?
 
-        // 1. Editor TSV paste via HTTP POST /v1/batch/plan -> UI-ready JSON diff!
         let tsv = "Zmiana\tZGL-1024 Ceny zimowe\n"
         tsv.push("Oferty\tdodaj lub zmień\n")
         tsv.push("Kod oferty\tNazwa\tCena\tWyróżnienie\tCeny\tPozycja\n")
@@ -763,7 +718,6 @@ pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malform
         )
         let apply_json = ex_body_str(r_apply)?
 
-        // 2. Power-user script adding `+love-36 like love-24` with formula + macro!
         let script = "Zmiana: ZGL-1025 Skrypt 36m\n"
         script.push("$$vip\n  dopisek: Cena {cena} zl/mies.\n")
         script.push("+love-36 like love-24\n  $$vip\n  umowa: 36\n  cena = @love-24.cena - 10%\n")
@@ -775,21 +729,18 @@ pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malform
         )
         let sc_json = ex_body_str(r_sc)?
 
-        // 3. Direct embedded (CLI/worker) plan + atomic `apply_batch_plan`.
         let dict = demo_offer_batch_dictionary()
         let direct_src = "Zmiana: ZGL-1026 Embedded CLI\nlove-36\n  wyróżnienie: Bestseller\n"
         let direct_prog = parse_script_batch(direct_src, dict)
         let direct_ctx = BatchContext.simple("PL", "offer", 1500, "cli_worker")
         let direct_plan = plan_batch_program(direct_prog, direct_ctx)?
-        let runner = CommandRunner.new()
         let direct_req = BatchApplyRequest {
             idempotency_key: "ZGL-1026",
             expected_plan_hash: .None,
-            author: "cli_worker",
+            caller: CallerIdentity.editor("cli_worker"),
             now: 1500,
-            require_zero_approvals: true,
         }
-        let direct_res = apply_batch_plan(direct_plan, direct_req, mut runner)?
+        let direct_res = apply_batch_plan(direct_plan, direct_req)?
 
         let out = "=== Example 09: Headless Batch / ImpEx (TSV + Power-User Script + HTTP) ===\n"
         out.push("POST /v1/batch/plan  (TSV, status=${r_plan.status}):   ${plan_json.len()} B JSON diff\n")
@@ -800,13 +751,10 @@ pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malform
     }
 }
 
-/// Example 10: Enterprise Audit Trail, Dual Identity (`actor` + `on_behalf_of`),
-/// `BdApi(ApiConfig.strict(...))` (401 without verified IdP headers), delegated call-center consent revocation,
-/// and tamper-evident hash-chain verification (`GET /v1/audit?principal_sub=...&verify=true`).
+/// Example 10: Enterprise Per-Stream SHA-256 Audit Trail, Dual Identity (`actor` + `on_behalf_of`),
+/// `BdApi(ApiConfig.strict(...))`, and delegated call-center consent revocation.
 pub fn example_10_enterprise_audit_and_delegated_identity() -> str fails { KernelError } {
-    provide { Storage.Memory, BdApi(ApiConfig.strict(1500)) } {
-        // 0. Per-collection `CollectionSchema.audit` policy (`AuditPolicy.AllWrites` on a `MutableFast` collection)
-        //    + automatic `BatchDictionary.register_schema_fields` derivation.
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.strict(1500)) } {
         let fast_col = CollectionSchema.new("live_prices", "price:", CollectionMode.MutableFast)
         fast_col.audit = AuditPolicy.AllWrites
         fast_col.fields = [FieldSpec { pattern: "amount", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }]
@@ -819,13 +767,12 @@ pub fn example_10_enterprise_audit_and_delegated_identity() -> str fails { Kerne
         fp.insert("amount", ex_money("89.99")?)
         schema_put_fast(fast_reg, "price:fiber-1g", "PL", move fp)?
 
-        // 1. Legal team publishes immutable wording v3 (cited by both consent events).
         let legal_p: Map<str, Val> = Map.new()
         legal_p.insert("title", Val.Text("Zgoda marketingowa SMS v3"))
-        let legal_rev = commit_rev_audited("legal:marketing-sms", "PL", .None, move legal_p, AuditContext {
+        let legal_rev = commit_rev_audited("legal:marketing-sms", "PL", .None, true, move legal_p, AuditContext {
             actor: PrincipalRef { idp: "corp-oidc", subject: "emp-legal-3", display: "Katarzyna Legal", kind: "human" },
             on_behalf_of: .None,
-            actor_role: role_label(Role.Admin),
+            actor_role: "admin",
             auth_context: "oidc:jwt:mfa",
             channel: "cms-ui",
             correlation_id: "corr-ex10",
@@ -834,21 +781,23 @@ pub fn example_10_enterprise_audit_and_delegated_identity() -> str fails { Kerne
             at: 1000,
         })?
 
-        // 2. Day 1: Customer grants consent via self-service web (`actor = ciam:cust-7781`).
         let h1 = "X-Role: Editor\r\nX-Actor-Idp: ciam\r\nX-Actor-Sub: cust-7781\r\nX-Actor-Display: Klient #7781\r\nX-Actor-Kind: customer\r\nX-Auth-Context: ciam:oidc:sms-mfa\r\nX-Channel: self-service-web\r\nX-Reason: Akceptacja w formularzu\r\n"
         let b1 = "{\"content_rev_ref\":${legal_rev},\"payload\":[{\"field\":\"marketing_sms\",\"value\":{\"kind\":\"bool\",\"bool\":true}}]}"
         let r1 = http.call(http.Method.Post, "/v1/ledger/consent:cust-7781", h1, b1)
 
-        // 3. Day 2: Call-center consultant revokes consent ON BEHALF OF customer after phone call!
         let h2 = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: emp-402\r\nX-Actor-Display: Marek Nowak (BOK)\r\nX-Actor-Kind: human\r\nX-On-Behalf-Idp: ciam\r\nX-On-Behalf-Sub: cust-7781\r\nX-On-Behalf-Display: Klient #7781\r\nX-On-Behalf-Kind: customer\r\nX-Auth-Context: corp-oidc:mfa+voice-otp\r\nX-Channel: call-center\r\nX-Ticket-Ref: call-rec:20261229-99182\r\nX-Reason: Wycofanie telefoniczne\r\n"
         let b2 = "{\"content_rev_ref\":${legal_rev},\"payload\":[{\"field\":\"marketing_sms\",\"value\":{\"kind\":\"bool\",\"bool\":false}}]}"
         let r2 = http.call(http.Method.Post, "/v1/ledger/consent:cust-7781", h2, b2)
 
-        // 4. Security / DSAR query (`GET /v1/audit?principal_sub=cust-7781&verify=true` as Admin).
-        let r_aud = http.call(http.Method.Get, "/v1/audit?principal_sub=cust-7781&verify=true", "X-Role: Admin\r\n", "")
+        let r_aud = http.call(
+            http.Method.Get,
+            "/v1/audit?principal_sub=cust-7781&verify=true",
+            "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: sec-admin\r\n",
+            "",
+        )
         let ver = verify_audit_chain()?
 
-        let out = "=== Example 10: Enterprise Audit Trail, Dual Identity & Hash-Chain Verification ===\n"
+        let out = "=== Example 10: Enterprise Audit Trail, Dual Identity & SHA-256 Chain Verification ===\n"
         out.push("Day 1 self-service grant (ciam:cust-7781, legal rev=#${legal_rev}): status=${r1.status}\n")
         out.push("Day 2 call-center revoke (actor=corp-oidc:emp-402, on_behalf_of=ciam:cust-7781, call-rec:20261229-99182): status=${r2.status}\n")
         out.push("GET /v1/audit?principal_sub=cust-7781&verify=true: status=${r_aud.status}, chain_valid=${ver.valid}, events=${ver.event_count}, head=${ver.head_hash}\n")

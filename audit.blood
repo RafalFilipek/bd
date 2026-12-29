@@ -2,11 +2,15 @@ namespace cms_poc
 
 // ---------------------------------------------------------------------------
 // Enterprise Audit Trail & External Identity Binding (`PrincipalRef`, `AuditContext`,
-// Tamper-Evident Hash-Chained `AuditEvent`).
+// Cryptographic SHA-256 Per-Stream Hash-Chained `AuditEvent`, Cursor-Paginated Queries).
 //
 // 100% generic — zero domain-specific types (works identically for CMS edits,
 // publication/approval trails, Batch/ImpEx imports, CRM events, and delegated
 // call-center actions such as revoking a customer's consent on their behalf).
+//
+// Hash chaining is scoped per `target_id` stream (using FIPS 180-4 `std.crypto.sha256`),
+// eliminating the single global `meta:audit_head` write bottleneck in PostgreSQL & MongoDB
+// while preserving strict cryptographic tamper-evidence for every entity & compliance stream.
 // ---------------------------------------------------------------------------
 
 /// External identity reference binding an event to an immutable subject in a
@@ -44,22 +48,20 @@ pub fn validate_principal(p: PrincipalRef, label: str) fails { KernelError } {
     validate_ident("${label}.kind", p.kind)?
 }
 
-pub fn role_label(r: Role) -> str {
-    match (r) {
-        Role.Viewer => "Viewer",
-        Role.Editor => "Editor",
-        Role.Reviewer => "Reviewer",
-        Role.HotfixPublisher => "HotfixPublisher",
-        Role.Admin => "Admin",
+/// Cryptographic SHA-256 hex digest (`std.crypto.sha256` — 64 lowercase hex chars).
+pub fn sha256_hex(input: str) -> str {
+    let bs = std.bytes.of_str(input)
+    let digest = std.crypto.sha256(bs.view_of())
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..32 {
+        let b = digest[i]
+        let hi = (b / 16u8).to_u64()
+        let lo = (b % 16u8).to_u64()
+        out.push(digits[hi..(hi + 1)])
+        out.push(digits[lo..(lo + 1)])
     }
-}
-
-pub fn role_can_audit(r: Role) -> bool {
-    match (r) {
-        Role.Reviewer => true,
-        Role.Admin => true,
-        _ => false,
-    }
+    out
 }
 
 /// Full execution context carried into every audited mutation:
@@ -86,11 +88,11 @@ pub struct AuditContext {
     pub at: u64,
 }
 
-pub fn AuditContext.internal(actor: str, role: Role, at: u64, reason: str) -> AuditContext {
+pub fn AuditContext.internal(actor: str, roles_label: str, at: u64, reason: str) -> AuditContext {
     AuditContext {
         actor: PrincipalRef.internal(actor),
         on_behalf_of: .None,
-        actor_role: role_label(role),
+        actor_role: roles_label.clone(),
         auth_context: "internal",
         channel: "internal",
         correlation_id: "",
@@ -100,7 +102,22 @@ pub fn AuditContext.internal(actor: str, role: Role, at: u64, reason: str) -> Au
     }
 }
 
-/// Immutable, tamper-evident audit ledger entry chained via `prev_hash -> event_hash`.
+pub fn AuditContext.from_caller(caller: CallerIdentity, at: u64, channel: str, reason: str) -> AuditContext {
+    AuditContext {
+        actor: caller.actor.clone(),
+        on_behalf_of: caller.on_behalf_of.clone(),
+        actor_role: caller.roles_csv(),
+        auth_context: "internal",
+        channel: channel.clone(),
+        correlation_id: "",
+        ticket_ref: .None,
+        reason: reason.clone(),
+        at,
+    }
+}
+
+/// Immutable, cryptographically tamper-evident audit ledger entry chained per `target_id` stream
+/// via SHA-256 (`prev_hash -> event_hash`).
 @derive(std.Json, Eq)
 pub struct AuditEvent {
     pub seq: u64,
@@ -133,13 +150,13 @@ pub struct AuditEvent {
     pub detail: str,
 }
 
-/// Optional archived immutable payload (e.g. raw Batch TSV/script source) stored atomically in `Storage.commit_batch`.
+/// Optional archived immutable payload (e.g. raw Batch TSV/script source) stored atomically in `Storage.commit`.
 pub struct AuditPayloadPut {
     pub payload_id: str,
     pub body: str,
 }
 
-/// Event-specific details passed into `build_audit_event` (avoids long positional `str` lists).
+/// Event-specific details passed into `build_audit_event`.
 pub struct AuditEventMeta {
     pub action: str,
     pub outcome: str,
@@ -184,9 +201,7 @@ priv fn push_lp(mut buf: str, s: str) {
 
 priv fn push_lp_opt(mut buf: str, opt: Option<str>) {
     match (opt) {
-        .Some(s) => {
-            buf.push("|1:${s.len()}:${s}")
-        },
+        .Some(s) => buf.push("|1:${s.len()}:${s}"),
         .None => buf.push("|0"),
     }
 }
@@ -198,10 +213,10 @@ priv fn push_lp_principal(mut buf: str, p: PrincipalRef) {
     push_lp(mut buf, p.kind)
 }
 
-/// Computes the deterministic, length-prefixed canonical hash of `ev` covering EVERY field
-/// (including `seq` and `prev_hash`) so any tampering, reordering, or deletion breaks the chain.
+/// Computes the deterministic, length-prefixed cryptographic SHA-256 digest of `ev` covering EVERY field
+/// (including `seq` and `prev_hash`) so any tampering, reordering, or deletion breaks the stream chain.
 pub fn compute_audit_event_hash(ev: AuditEvent) -> str {
-    let buf = "audit:v1|${ev.seq}"
+    let buf = "audit:v2|${ev.seq}"
     push_lp(mut buf, ev.prev_hash)
     buf.push("|${ev.at}")
     push_lp(mut buf, ev.action)
@@ -230,10 +245,10 @@ pub fn compute_audit_event_hash(ev: AuditEvent) -> str {
     }
     push_lp_opt(mut buf, ev.payload_ref)
     push_lp(mut buf, ev.detail)
-    "ae1:${canonical_str_hash(buf)}"
+    "sha256:${sha256_hex(buf)}"
 }
 
-/// Seals `ev` with monotonic `seq`, `prev_hash`, and computed `event_hash`.
+/// Seals `ev` with monotonic `seq`, per-stream `prev_hash`, and computed SHA-256 `event_hash`.
 pub fn seal_audit_event(move ev: AuditEvent, seq: u64, prev_hash: str) -> AuditEvent {
     let staged = AuditEvent {
         seq,
@@ -284,7 +299,7 @@ pub fn seal_audit_event(move ev: AuditEvent, seq: u64, prev_hash: str) -> AuditE
     }
 }
 
-/// Filter criteria for `query_audit` / `GET /v1/audit`.
+/// Filter criteria for cursor-paginated `Storage.query_audit` / `GET /v1/audit`.
 pub struct AuditQuery {
     pub target_id: Option<str>,
     pub actor_sub: Option<str>,
@@ -314,7 +329,7 @@ pub fn AuditQuery.empty() -> AuditQuery {
     }
 }
 
-priv fn audit_event_matches(ev: AuditEvent, q: AuditQuery) -> bool {
+pub fn audit_event_matches(ev: AuditEvent, q: AuditQuery) -> bool {
     if q.target_id is .Some(tid) && ev.target_id != tid {
         return false
     }
@@ -355,11 +370,20 @@ priv fn audit_event_matches(ev: AuditEvent, q: AuditQuery) -> bool {
     true
 }
 
-/// Result of verifying the tamper-evident audit hash chain from genesis to head.
+/// One cursor-paginated page returned by `Storage.query_audit`.
+@derive(std.Json)
+pub struct AuditPage {
+    pub events: Vec<AuditEvent>,
+    @std.Json(omit_empty: true)
+    pub next_cursor_seq: Option<u64>,
+}
+
+/// Result of verifying the SHA-256 per-stream audit chains.
 @derive(std.Json, Eq)
 pub struct AuditChainVerification {
     pub valid: bool,
     pub event_count: u64,
+    pub stream_count: u64,
     pub head_seq: u64,
     pub head_hash: str,
     @std.Json(omit_empty: true)
@@ -368,32 +392,35 @@ pub struct AuditChainVerification {
     pub error: Option<str>,
 }
 
-/// Pure verifier for an ordered slice of `AuditEvent`s: detects missing sequences,
-/// broken `prev_hash` links, or any modified field.
+/// Pure verifier for an ordered slice of `AuditEvent`s: verifies SHA-256 digest AND per-stream
+/// `prev_hash -> event_hash` continuity for every `target_id` stream independently.
 pub fn verify_audit_events(events: [AuditEvent]) -> AuditChainVerification {
-    let expected_seq: u64 = 1
-    let expected_prev = "genesis"
+    let prev_by_stream: Map<str, str> = Map.new()
     let last_seq: u64 = 0
+    let last_hash = "genesis"
     for i in 0..events.len() {
         let ev = events[i]
-        if ev.seq != expected_seq {
+        if ev.seq <= last_seq {
             return AuditChainVerification {
                 valid: false,
                 event_count: events.len(),
+                stream_count: prev_by_stream.len(),
                 head_seq: last_seq,
-                head_hash: expected_prev,
-                broken_at_seq: .Some(expected_seq),
-                error: .Some("sequence gap or reorder: expected seq=${expected_seq}, got seq=${ev.seq}"),
+                head_hash: last_hash,
+                broken_at_seq: .Some(ev.seq),
+                error: .Some("non-monotonic sequence: got seq=${ev.seq} after seq=${last_seq}"),
             }
         }
+        let expected_prev = prev_by_stream.lookup(ev.target_id) ?? "genesis"
         if ev.prev_hash != expected_prev {
             return AuditChainVerification {
                 valid: false,
                 event_count: events.len(),
+                stream_count: prev_by_stream.len(),
                 head_seq: last_seq,
-                head_hash: expected_prev,
+                head_hash: last_hash,
                 broken_at_seq: .Some(ev.seq),
-                error: .Some("broken prev_hash link at seq=${ev.seq}"),
+                error: .Some("broken prev_hash link on stream '${ev.target_id}' at seq=${ev.seq}"),
             }
         }
         let recomputed = compute_audit_event_hash(ev)
@@ -401,48 +428,110 @@ pub fn verify_audit_events(events: [AuditEvent]) -> AuditChainVerification {
             return AuditChainVerification {
                 valid: false,
                 event_count: events.len(),
+                stream_count: prev_by_stream.len(),
                 head_seq: last_seq,
-                head_hash: expected_prev,
+                head_hash: last_hash,
                 broken_at_seq: .Some(ev.seq),
-                error: .Some("tampered event_hash at seq=${ev.seq}"),
+                error: .Some("tampered sha256 event_hash on stream '${ev.target_id}' at seq=${ev.seq}"),
             }
         }
-        expected_prev = ev.event_hash.clone()
+        prev_by_stream.insert(ev.target_id.clone(), ev.event_hash.clone())
         last_seq = ev.seq
-        expected_seq += 1
+        last_hash = ev.event_hash.clone()
     }
     AuditChainVerification {
         valid: true,
         event_count: events.len(),
+        stream_count: prev_by_stream.len(),
         head_seq: last_seq,
-        head_hash: expected_prev,
+        head_hash: last_hash,
         broken_at_seq: .None,
         error: .None,
     }
 }
 
-/// Verifies the entire persisted audit log in `Storage`.
-pub fn verify_audit_chain() -> AuditChainVerification needs { Storage } fails { KernelError } {
-    let events = Storage.list_audit()?
-    verify_audit_events(events.view_of())
-}
+/// Streams persisted audit events in bounded pages of 500 to verify every SHA-256 stream chain
+/// without loading an unbounded audit history in a single storage lock.
+pub fn verify_audit_chain_for(target_id: Option<str>) -> AuditChainVerification needs { Storage } fails { KernelError } {
+    let prev_by_stream: Map<str, str> = Map.new()
+    let total: u64 = 0
+    let last_seq: u64 = 0
+    let last_hash = "genesis"
+    let cursor: Option<u64> = .None
 
-/// Filters persisted audit events by `AuditQuery`.
-pub fn query_audit(q: AuditQuery) -> Vec<AuditEvent> needs { Storage } fails { KernelError } {
-    let all = Storage.list_audit()?
-    let cap = if q.limit == 0 || q.limit > 2000 { 2000 } else { q.limit }
-    let out: Vec<AuditEvent> = []
-    for i in 0..all.len() {
-        if out.len() >= cap {
-            break
-        }
-        if all.get_view(i) is .Some(ev) {
-            if audit_event_matches(ev, q) {
-                out.push(ev.to_owned())
+    let guard: u64 = 0
+    while guard < 10_000 {
+        guard += 1
+        let q = AuditQuery.empty()
+        q.target_id = target_id.clone()
+        q.limit = 500
+        let page = Storage.query_audit(q, cursor)?
+        for i in 0..page.events.len() {
+            if page.events.get_view(i) is .Some(ev) {
+                total += 1
+                if ev.seq <= last_seq {
+                    return AuditChainVerification {
+                        valid: false,
+                        event_count: total,
+                        stream_count: prev_by_stream.len(),
+                        head_seq: last_seq,
+                        head_hash: last_hash,
+                        broken_at_seq: .Some(ev.seq),
+                        error: .Some("non-monotonic sequence: got seq=${ev.seq} after seq=${last_seq}"),
+                    }
+                }
+                let expected_prev = prev_by_stream.lookup(ev.target_id) ?? "genesis"
+                if ev.prev_hash != expected_prev {
+                    return AuditChainVerification {
+                        valid: false,
+                        event_count: total,
+                        stream_count: prev_by_stream.len(),
+                        head_seq: last_seq,
+                        head_hash: last_hash,
+                        broken_at_seq: .Some(ev.seq),
+                        error: .Some("broken prev_hash link on stream '${ev.target_id}' at seq=${ev.seq}"),
+                    }
+                }
+                let recomputed = compute_audit_event_hash(ev)
+                if ev.event_hash != recomputed {
+                    return AuditChainVerification {
+                        valid: false,
+                        event_count: total,
+                        stream_count: prev_by_stream.len(),
+                        head_seq: last_seq,
+                        head_hash: last_hash,
+                        broken_at_seq: .Some(ev.seq),
+                        error: .Some("tampered sha256 event_hash on stream '${ev.target_id}' at seq=${ev.seq}"),
+                    }
+                }
+                prev_by_stream.insert(ev.target_id.clone(), ev.event_hash.clone())
+                last_seq = ev.seq
+                last_hash = ev.event_hash.clone()
             }
         }
+        cursor = page.next_cursor_seq
+        if cursor.is_none() {
+            break
+        }
     }
-    out
+    AuditChainVerification {
+        valid: true,
+        event_count: total,
+        stream_count: prev_by_stream.len(),
+        head_seq: last_seq,
+        head_hash: last_hash,
+        broken_at_seq: .None,
+        error: .None,
+    }
+}
+
+pub fn verify_audit_chain() -> AuditChainVerification needs { Storage } fails { KernelError } {
+    verify_audit_chain_for(.None)?
+}
+
+/// Cursor-paginated audit query (`Storage.query_audit` — never loads full history into RAM).
+pub fn query_audit_page(q: AuditQuery, cursor_seq: Option<u64>) -> AuditPage needs { Storage } fails { KernelError } {
+    Storage.query_audit(q, cursor_seq)?
 }
 
 /// JSON response DTO for `GET /v1/audit`.
@@ -450,6 +539,8 @@ pub fn query_audit(q: AuditQuery) -> Vec<AuditEvent> needs { Storage } fails { K
 pub struct AuditQueryResponseDto {
     pub events: Vec<AuditEvent>,
     pub total: u64,
+    @std.Json(omit_empty: true)
+    pub next_cursor_seq: Option<u64>,
     @std.Json(omit_empty: true)
     pub verification: Option<AuditChainVerification>,
 }

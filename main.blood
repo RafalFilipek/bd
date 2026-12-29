@@ -14,74 +14,134 @@ pub struct SeededScenario {
     pub scheduled_r2: u64,
     pub draft_r3: u64,
     pub hotfix_rev: u64,
-    pub after_revoke_approvals: u64,
 }
 
-/// Seeds the Offer Table + Fiber Product scenario into whichever `Storage` layer is active.
-pub fn seed_offer_table_scenario() -> SeededScenario needs { Storage } fails { KernelError } {
-    set_policy("offer:table", ApprovalPolicy.strict(2, 0))?
-    set_policy("prod:fiber", ApprovalPolicy.strict(1, 0))?
+/// Seeds a scheduled `TimeOverlayRecord` or `ReleaseRecord` on an existing `EntityHead`.
+priv fn seed_armed_release(
+    entity_id: str,
+    scope_key: str,
+    release_id: str,
+    effective_at: u64,
+    move patch: Map<str, Val>,
+    now: u64,
+) needs { Storage } fails { KernelError } {
+    let .Some(head) = Storage.get_head(entity_id, scope_key)? else {
+        fail KernelError.NotFound { what: "head '${entity_id}@${scope_key}'" }
+    }
+    let releases = Storage.list_releases(entity_id, scope_key)?
+    let overlays = Storage.list_overlays(entity_id, scope_key)?
+    let rec = ReleaseRecord {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        release_id: release_id.clone(),
+        effective_at,
+        based_on_rev_id: head.live_rev_id,
+        candidate_patch: patch.clone(),
+        armed_patch: .Some(move patch),
+        armed_at: now,
+        conflicts: [],
+        approvals: [],
+        epoch: 1,
+        status: ReleaseStatus.Armed,
+        author_sub: "seed",
+        entered_base_rev_id: .None,
+        entered_rev_id: .None,
+        campaign_id: .None,
+    }
+    let all_rels = releases.clone()
+    all_rels.push(rec.clone())
+    let next_t = compute_next_transition(now, all_rels.view_of(), overlays.view_of())
 
-    // 1. Referenced Product (live + scheduled May promo).
+    let tx = StorageCommit.empty()
+    tx.head_cas.push(HeadCasCheck {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        expected_version: .Some(head.version),
+    })
+    tx.head_puts.push(HeadPut {
+        head: EntityHead {
+            entity_id: head.entity_id,
+            scope_key: head.scope_key,
+            collection: head.collection,
+            mode: head.mode,
+            version: head.version + 1,
+            state: head.state,
+            withdrawal: head.withdrawal,
+            live_rev_id: head.live_rev_id,
+            last_checkpoint_rev_id: head.last_checkpoint_rev_id,
+            delta_depth: head.delta_depth,
+            fields: head.fields,
+            next_transition_at: next_t,
+            updated_at: now,
+            source_release_id: head.source_release_id,
+        },
+        live_rev_index: .None,
+        checkpoint_rev_index: .None,
+    })
+    tx.release_puts.push(move rec)
+    let _ = Storage.commit(move tx)?
+}
+
+/// Seeds the Offer Table + Fiber Product scenario using the unified R1 normalized model
+/// (`EntityHead`, `ReleaseRecord`, `DraftRecord`, checkpointed `Revision`s).
+pub fn seed_offer_table_scenario() -> SeededScenario needs { Storage } fails { KernelError } {
+    // 1. Referenced Product (live + armed May promo release at t=2000).
     let p_prod1: Map<str, Val> = Map.new()
     p_prod1.insert("name", Val.Text("Swiatlowod 1 Gb/s"))
     p_prod1.insert("price", dec("99.99"))
-    let rp1 = commit_rev("prod:fiber", "PL", .None, move p_prod1, "pim-sync", 1000, "live product")?
-    approve_rev(rp1, "pm_anna", Role.Reviewer, 1001)?
-    publish_live("prod:fiber", "PL", rp1, Role.Editor)?
+    let _ = publish_live_fields("prod:fiber", "PL", move p_prod1, "pim-sync", 1000, "live product")?
 
     let p_prod2: Map<str, Val> = Map.new()
     p_prod2.insert("price", dec("79.99"))
-    let rp2 = commit_rev("prod:fiber", "PL", .Some(rp1), move p_prod2, "pim-sync", 1050, "majowka promo")?
-    approve_rev(rp2, "pm_anna", Role.Reviewer, 1051)?
-    schedule_release("majowka-2027", "prod:fiber", "PL", rp2, 2000, .Some(3000), Role.Editor)?
+    seed_armed_release("prod:fiber", "PL", "majowka-2027", 2000, move p_prod2, 1050)?
 
-    // 2. Offer Table: Global base -> PL/pl-PL copy.
+    // 2. Offer Table: Global base -> PL/pl-PL localized scope.
     let g_base: Map<str, Val> = Map.new()
     g_base.insert("headline", Val.Text("Fiber Plans"))
     g_base.insert("row:pro.product", Val.Ref("prod:fiber"))
     g_base.insert("row:pro.cta", Val.Text("Order now"))
-    let rg = commit_rev("offer:table", "global", .None, move g_base, "alice", 1000, "global base")?
-    approve_rev(rg, "rev_1", Role.Reviewer, 1001)?
-    approve_rev(rg, "rev_2", Role.Reviewer, 1002)?
-    publish_live("offer:table", "global", rg, Role.Editor)?
+    let _ = publish_live_fields("offer:table", "global", move g_base, "alice", 1000, "global base")?
 
     let pl_base: Map<str, Val> = Map.new()
     pl_base.insert("headline", Val.Text("Oferta Swiatlowodowa"))
     pl_base.insert("row:pro.cta", Val.Text("Zamow teraz"))
-    let r_pl = commit_rev("offer:table", "PL/pl-PL", .None, move pl_base, "bob", 1010, "pl copy")?
-    approve_rev(r_pl, "rev_1", Role.Reviewer, 1011)?
-    approve_rev(r_pl, "rev_2", Role.Reviewer, 1012)?
-    publish_live("offer:table", "PL/pl-PL", r_pl, Role.Editor)?
+    let r_pl = publish_live_fields("offer:table", "PL/pl-PL", move pl_base, "bob", 1010, "pl copy")?
 
-    // 3. Scheduled May campaign (R2) with revocation + re-approval, plus Draft branched off approved R2 (R3).
+    // 3. Scheduled May campaign (R2) + Draft branched off R2 (`draft/carol`).
     let r2_patch: Map<str, Val> = Map.new()
     r2_patch.insert("row:pro.cta", Val.Text("Zgarnij Majowke!"))
-    let r2 = commit_rev("offer:table", "PL/pl-PL", .Some(r_pl), move r2_patch, "bob", 1100, "may campaign")?
-    approve_rev(r2, "rev_1", Role.Reviewer, 1101)?
-    approve_rev(r2, "rev_2", Role.Reviewer, 1102)?
-    revoke_rev(r2, "rev_2", Role.Reviewer, 1103, "verify legal footer")?
-    let after_revoke = active_approvals(r2)?
-    approve_rev(r2, "rev_2", Role.Reviewer, 1104)?
-    schedule_release("majowka-2027", "offer:table", "PL/pl-PL", r2, 2000, .Some(3000), Role.Editor)?
+    let r2 = commit_rev_audited(
+        "offer:table",
+        "PL/pl-PL",
+        .Some(r_pl),
+        false,
+        r2_patch.clone(),
+        AuditContext.internal("bob", "editor", 1100, "may campaign"),
+    )?
+    seed_armed_release("offer:table", "PL/pl-PL", "majowka-2027", 2000, move r2_patch, 1100)?
 
     let r3_patch: Map<str, Val> = Map.new()
     r3_patch.insert("row:pro.badge", Val.Text("HIT LATA (Draft)"))
-    let r3 = commit_rev("offer:table", "PL/pl-PL", .Some(r2), move r3_patch, "carol", 1120, "summer draft on R2")?
-    set_ref("draft/carol", "offer:table", "PL/pl-PL", r3)?
+    let r3 = save_draft_audited(
+        "offer:table",
+        "PL/pl-PL",
+        "draft/carol",
+        .Some(r2),
+        false,
+        move r3_patch,
+        AuditContext.internal("carol", "editor", 1120, "summer draft on R2"),
+    )?
 
-    // 4. Hotfix lands directly on Live (`headline`) without breaking R2 (`row:pro.cta`).
+    // 4. Hotfix lands directly on Live (`headline`) and cleanly propagates (`K2-2`) onto scheduled R2 (`row:pro.cta`).
     let hf_patch: Map<str, Val> = Map.new()
     hf_patch.insert("headline", Val.Text("Oferta Swiatlowodowa 2027"))
-    let r_hf = commit_rev("offer:table", "PL/pl-PL", .Some(r_pl), move hf_patch, "ops", 1200, "hotfix typo")?
-    publish_hotfix("offer:table", "PL/pl-PL", r_hf, Role.HotfixPublisher)?
+    let r_hf = publish_live_fields("offer:table", "PL/pl-PL", move hf_patch, "ops", 1200, "hotfix typo")?
 
     SeededScenario {
         live_pl: r_pl,
         scheduled_r2: r2,
         draft_r3: r3,
         hotfix_rev: r_hf,
-        after_revoke_approvals: after_revoke,
     }
 }
 
@@ -102,14 +162,13 @@ pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Ma
         MergeOutcome.Conflict(cs) => "CONFLICT (${cs.len()} fields)",
     }
 
-    let out = "=== Blood CMS Core PoC (Storage Effect + HTTP API) ===\n\n"
-    out.push("R2 approvals after revoke: ${seeded.after_revoke_approvals}/2 (publish blocked until re-approved)\n")
+    let out = "=== Blood Data Core (Unified R1 Storage + ReadCache + HTTP API) ===\n\n"
     out.push("Hotfix vs Scheduled R2 3-way merge: ${merge_status}\n\n")
 
     // 1. Live HTTP GET with normalized `refs` & CDN `Cache-Tag`.
     let r_live = http.call(
         http.Method.Get,
-        "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500",
+        "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product",
     )
     out.push("--- 1) GET /v1/entities/offer:table (LIVE, status=${r_live.status}) ---\n")
     out.push("Cache-Control: ${r_live.header("Cache-Control") ?? ""}\n")
@@ -119,7 +178,7 @@ pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Ma
     // 2. Viewer future preview denied by RBAC.
     let r_denied = http.call(
         http.Method.Get,
-        "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&now=1500&as_of=2500",
+        "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&as_of=2500",
     )
     out.push("--- 2) GET future preview as Viewer (status=${r_denied.status}) ---\n")
     out.push("${resp_body_str(r_denied)?}\n\n")
@@ -127,7 +186,7 @@ pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Ma
     // 3. Editor future preview + overlay `draft/carol` (propagating as_of=2500 into `refs`).
     let r_future = http.call(
         http.Method.Get,
-        "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=1500&as_of=2500&overlay=draft/carol",
+        "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&as_of=2500&overlay=draft/carol",
         "X-Role: Editor\r\n",
         "",
     )
@@ -193,18 +252,7 @@ pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Ma
 
     let leg_p: Map<str, Val> = Map.new()
     leg_p.insert("body", Val.Text("Terms v1"))
-    let leg_rev = schema_commit_rev(
-        reg,
-        "legal:terms",
-        "PL",
-        .None,
-        move leg_p,
-        "legal",
-        1500,
-        "v1",
-        CommitCheckOptions { is_base_scope: true, verify_refs_exist: false, ref_scope: "PL" },
-    )?
-    publish_live_cas("legal:terms", "PL", .None, leg_rev, Role.Editor)?
+    let leg_rev = publish_live_fields("legal:terms", "PL", move leg_p, "legal", 1500, "v1")?
 
     let st_p: Map<str, Val> = Map.new()
     st_p.insert("available", Val.Int(42))
@@ -221,15 +269,15 @@ pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Ma
     let last_seq = match (latest_ledger_entry("log:u1")?) { .Some(e) => e.seq, .None => 0 }
 
     out.push("--- 5) Schema-as-Code & 3 Collection Modes ---\n")
-    out.push("Versioned (CAS live):  legal:terms -> rev=#${leg_rev}\n")
-    out.push("MutableFast (O(1)):    stock:fiber available=${st_val}\n")
-    out.push("AppendOnly (ledger):   log:u1 entries=${log_count}, latest_seq=${last_seq} (cited rev=#${leg_rev})\n")
+    out.push("Versioned (EntityHead): legal:terms -> rev=#${leg_rev}\n")
+    out.push("MutableFast (O(1)):     stock:fiber available=${st_val}\n")
+    out.push("AppendOnly (ledger):    log:u1 entries=${log_count}, latest_seq=${last_seq} (cited rev=#${leg_rev})\n")
 
     out
 }
 
 priv fn run_kv_bench(db_dir: str) -> str needs { std.sys.Fs } fails { KernelError } {
-    provide { Storage.Kv(db_dir) } {
+    provide { Storage.Kv(db_dir), ReadCache.Memory(1024) } {
         let total: u64 = 10_000
         let chunk: u64 = 1_000
         let t0 = std.perf.now_ns()
@@ -249,6 +297,7 @@ priv fn run_kv_bench(db_dir: str) -> str needs { std.sys.Fs } fails { KernelErro
                     entity_id: "prod:${idx}",
                     scope_key: "PL",
                     parent: .None,
+                    is_checkpoint: true,
                     patch: move p,
                     author: "impex",
                     created_at: 1000,
@@ -272,7 +321,7 @@ priv fn run_kv_bench(db_dir: str) -> str needs { std.sys.Fs } fails { KernelErro
         }
         let t3 = std.perf.now_ns()
 
-        // Compare 200-row Offer Table on-the-fly vs materialized allocs.
+        // Compare 200-row Offer Table on-the-fly vs decoupled ReadCache allocs.
         seed_big_offer_table(200)?
         let ctx_big = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
         let a_otf_0 = std.perf.heap_allocs()
@@ -280,10 +329,9 @@ priv fn run_kv_bench(db_dir: str) -> str needs { std.sys.Fs } fails { KernelErro
         let j_otf = std.json.encode(GraphResponse.to_dto(g_otf))
         let a_otf_1 = std.perf.heap_allocs()
 
-        // Warm materialized snapshot in Storage.Kv, then measure hit allocs.
-        let _ = resolve_graph_json("offer:big", [], ctx_big)?
+        let _ = resolve_graph_cached("offer:big", [], ctx_big, .None, false, true)?
         let a_mat_0 = std.perf.heap_allocs()
-        let r_mat = resolve_graph_json("offer:big", [], ctx_big)?
+        let r_mat = resolve_graph_cached("offer:big", [], ctx_big, .None, false, true)?
         let a_mat_1 = std.perf.heap_allocs()
 
         let ingest_ms = (t1 - t0) / 1_000_000
@@ -291,11 +339,11 @@ priv fn run_kv_bench(db_dir: str) -> str needs { std.sys.Fs } fails { KernelErro
         let reads_us = (t3 - t2) / 1_000
         let ops_per_s = if ingest_us > 0 { (ingested * 1_000_000) / ingest_us } else { 0 }
 
-        let out = "=== Storage.Kv (LSM+WAL on disk) Benchmark ===\n"
+        let out = "=== Storage.Kv (LSM+WAL on disk) + ReadCache Benchmark ===\n"
         out.push("Batch ingest: ${ingested} revs (10x1000 WriteBatch) in ${ingest_ms} ms (~${ops_per_s} rev/s, allocs=${allocs1 - allocs0})\n")
         out.push("Cold point reads: ${read_ok} entities in ${reads_us} us (${reads_us / 1000} us/read)\n")
-        out.push("200-row Offer Table on-the-fly:   json=${j_otf.len()} B, heap_allocs=${a_otf_1 - a_otf_0}\n")
-        out.push("200-row Offer Table materialized: json=${r_mat.json_body.len()} B, heap_allocs=${a_mat_1 - a_mat_0} (hit=${r_mat.hit_materialized})\n")
+        out.push("200-row Offer Table on-the-fly: json=${j_otf.len()} B, heap_allocs=${a_otf_1 - a_otf_0}\n")
+        out.push("200-row Offer Table ReadCache:  json=${r_mat.json_body.len()} B, heap_allocs=${a_mat_1 - a_mat_0} (hit=${r_mat.hit_cache})\n")
         out
     }
 }
@@ -312,7 +360,7 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
             } else {
                 8080
             }
-            let db_dir = if args.len() > 2 && args[2] != "--seed-demo" { args[2].clone() } else { "./cms_data" }
+            let db_dir = if args.len() > 2 && !args[2].starts_with("--") { args[2].clone() } else { "./cms_data" }
             let seed_demo = for i in 1..args.len() {
                 if args[i] == "--seed-demo" { break true }
             } else { false }
@@ -326,12 +374,20 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
                 api_cfg.add_validators("offer", [ContentValidator.NonNegativeMoney { field: "price" }])
                 api_cfg.add_rules("offer", [])
             }
-            provide { Storage.Kv(db_dir), BdApiLive(api_cfg) } {
-                if seed_demo && get_ref("live", "offer:table", "global")?.is_none() {
+            let schema_for_promote = api_cfg.schema.clone()
+            provide { Storage.Kv(db_dir), ReadCache.Memory(4096), BdApiLive(api_cfg) } {
+                if seed_demo && Storage.get_head("offer:table", "global")?.is_none() {
                     let _ = seed_offer_table_scenario()?
                 }
-                std.sys.Stdio.eprintln("Serving bd on http://127.0.0.1:${port} (kv=${db_dir}, seed_demo=${seed_demo}, strict=${strict_mode})")
+                let boot_promoted = promote_due_transitions(wall_unix_secs(), 1000, schema_for_promote)?
+                std.sys.Stdio.eprintln("Serving bd on http://127.0.0.1:${port} (kv=${db_dir}, seed_demo=${seed_demo}, strict=${strict_mode}, boot_promoted=${boot_promoted})")
                 http.serve(port)?
+            }
+        } else if args.len() > 0 && args[0] == "promote-due" {
+            let db_dir = if args.len() > 1 { args[1].clone() } else { "./cms_data" }
+            provide { Storage.Kv(db_dir) } {
+                let n = promote_due_transitions(wall_unix_secs(), 1000, .None)?
+                std.sys.Stdio.write_out("promoted=${n}\n")?
             }
         } else if args.len() > 0 && args[0] == "bench-kv" {
             let db_dir = if args.len() > 1 { args[1].clone() } else { "/tmp/cms_bench_kv" }
@@ -344,7 +400,7 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
             }
             std.sys.Stdio.write_out(report)?
         } else {
-            provide { Storage.Memory, BdApi(ApiConfig.dev()) } {
+            provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
                 let report = run_demo()?
                 std.sys.Stdio.write_out(report)?
             }

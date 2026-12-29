@@ -85,8 +85,25 @@ pub fn encode_i64_sortable(n: i64) -> str {
     idx_pad_u64(u)
 }
 
-/// Order-preserving `Decimal` key normalized to micro-units (6 fractional digits):
-/// `-10.75 < -10.25 < 0 == 0.00 < 9.99 < 99.99 < 100 == 100.00`.
+priv fn idx_pad_u64_4(n: u64) -> str {
+    let raw = "${n}"
+    let out = ""
+    let len = raw.len()
+    if len < 4 {
+        for _ in 0..(4 - len) {
+            out.push("0")
+        }
+    }
+    out.push(raw)
+    out
+}
+
+/// Exact arbitrary-precision order-preserving `Decimal` sort key (zero clamping, zero truncation!):
+/// - Zero (`0`, `-0.00`, `0.000`) -> `"m:1"`
+/// - Positive -> `"m:2:<4-digit-int-len>:<stripped-int><stripped-frac>"`
+/// - Negative -> `"m:0:<inverted-4-digit-int-len>:<9s-complement-digits>~"`
+/// Guarantees exact total order across all negative, zero, and positive decimals of any scale:
+/// `-100 < -10.75 < -10.25 < -9.1 < -9 < -0.05 < -0.005 < 0 == 0.00 < 0.0000001 < 0.0000002 < 9.99 < 99.99 < 100 == 100.00`.
 pub fn encode_money_sortable(d: decimal.Decimal) -> str {
     let s = d.to_str().trim()
     let neg = s.starts_with("-")
@@ -96,40 +113,49 @@ pub fn encode_money_sortable(d: decimal.Decimal) -> str {
         s
     }
     let dot_pos = body.find(".") catch { NotFound { .. } => body.len() }
-    let int_s = if dot_pos == 0 { "0" } else { body[0..dot_pos].clone() }
+    let int_raw = body[0..dot_pos]
     let frac_raw = if dot_pos + 1 < body.len() {
-        body[(dot_pos + 1)..body.len()].clone()
+        body[(dot_pos + 1)..body.len()]
     } else {
         ""
     }
-    let frac_6 = ""
-    for i in 0..6 {
-        if i < frac_raw.len() {
-            let b = frac_raw.byte(i)
-            if b >= '0' && b <= '9' {
-                frac_6.push(frac_raw[i..(i + 1)])
-            } else {
-                frac_6.push("0")
-            }
-        } else {
-            frac_6.push("0")
-        }
+    // Strip leading zeros from integer part.
+    let int_start: u64 = 0
+    while int_start < int_raw.len() && int_raw.byte(int_start) == '0' {
+        int_start += 1
     }
-    let int_n = std.num.parse_u64(int_s) catch {
-        std.Malformed { .. } | std.Overflow { .. } => 0,
+    let int_digits = int_raw[int_start..int_raw.len()]
+    // Strip trailing zeros from fractional part.
+    let frac_end = frac_raw.len()
+    while frac_end > 0 && frac_raw.byte(frac_end - 1) == '0' {
+        frac_end -= 1
     }
-    let frac_n = std.num.parse_u64(frac_6) catch {
-        std.Malformed { .. } | std.Overflow { .. } => 0,
+    let frac_digits = frac_raw[0..frac_end]
+
+    // Normalize +0, -0, 0.00 to canonical zero key `"m:1"`.
+    if int_digits.is_empty() && frac_digits.is_empty() {
+        return "m:1"
     }
-    let mag_u = int_n * 1_000_000 + frac_n
-    let max_pos: u64 = 9223372036854775807
-    let clamped: i64 = if mag_u > max_pos {
-        9223372036854775807
+
+    let int_len = int_digits.len()
+    if !neg {
+        let exp = idx_pad_u64_4(int_len)
+        "m:2:${exp}:${int_digits}${frac_digits}"
     } else {
-        mag_u.to_i64()
+        let inv_exp: u64 = if int_len >= 9999 { 0 } else { 9999 - int_len }
+        let exp = idx_pad_u64_4(inv_exp)
+        let digits = "${int_digits}${frac_digits}"
+        let comp = ""
+        let table = "9876543210"
+        for i in 0..digits.len() {
+            let b = digits.byte(i)
+            if b >= '0' && b <= '9' {
+                let idx = (b - '0').to_u64()
+                comp.push(table[idx..(idx + 1)])
+            }
+        }
+        "m:0:${exp}:${comp}~"
     }
-    let signed: i64 = if neg && clamped > 0 { 0 - clamped } else { clamped }
-    "m:${encode_i64_sortable(signed)}"
 }
 
 /// Encodes any non-tombstone `Val` into a type-tagged, lexicographically order-preserving index key.

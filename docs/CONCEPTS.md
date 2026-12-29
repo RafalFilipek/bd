@@ -186,20 +186,20 @@ Najważniejsze niezmienniki wymuszane przez jądro i formalnie dowiedzione przez
 
 ## 8. Deklaratywne reguły akceptacji, `PreviewToken`, walidatory i idempotentność (`CommandRunner`)
 
-Pliki: [`rules.blood`](../rules.blood), [`command.blood`](../command.blood), [`chain.blood`](../chain.blood)
+Pliki: [`rules.blood`](../rules.blood), [`temporal.blood`](../temporal.blood), [`chain.blood`](../chain.blood)
 
 - **Reguły akceptacji napędzane danymi (`ApprovalRule`):** zero reguł pasujących do delty = zero wymaganych zgód. Selektor wspiera `types`, `elements`, `tags` oraz wzorce ścieżek z wieloma wildcardami (`seo.*`, `row:*.price`). Warunki: `Changed`, dokładny `PctChange` (arytmetyka krzyżowa na `decimal.Decimal` bez zaokrągleń, ścisłe kierunki `Up`/`Down`/`Any`, fail-closed przy przepełnieniu), `AfterEquals`, `All` (`All([]) == false`), `Any`.
 - **Kanoniczny `PreviewToken` (`pt1:...`):** jedna funkcja `compute_preview_token` (z prefiksowaniem długości pól — brak kolizji sklejania!) wiąże `item_id`, `delta_hash`, `base_hash`, `epoch` oraz pełny `config_hash` wszystkich reguł i walidatorów. Powrót treści `A -> B -> A` na tej samej bazie i epoce daje ten sam token; zmiana bazy, epoki lub reguł unieważnia nieaktualne okna UI (`ApprovalRejected` / `StaleToken`).
 - **Deklaratywne walidatory treści (`ContentValidator`):** `RequiredField`, `RequiredIf`, `TextMinLen` / `TextMaxLen` (liczone po znakach UTF-8), `NonNegativeMoney`, `PriceAtMost` (cross-field), `IntRange`, `AllowedValues`. Walidacja uruchamia się na każdym zapisie **oraz atomowo na wszystkich downstreamowych wydaniach po propagacji**.
-- **Obowiązkowa idempotentność komend (`CommandRunner` + `Storage.get_idempotency`):** wymaga niepustego `idempotency_key` oraz `request_hash`, weryfikuje `audit_label` przy replayu, zgłasza `IdempotencyConflict` dla innego payloadu pod tym samym kluczem, a przy błędzie nie zostawia żadnego śladu (`P1b`). Dla zapisów wsadowych rekord idempotentności zapisuje się **trwale i atomowo** w tej samej transakcji `Storage.commit_batch`.
+- **Obowiązkowa idempotentność (`Storage.get_idempotency` + `Storage.commit`):** wymaga niepustego `idempotency_key` oraz `request_hash`, zgłasza `IdempotencyConflict` dla innego payloadu pod tym samym kluczem, a przy błędzie nie zostawia żadnego śladu (`P1b`). Dla zapisów wsadowych rekord idempotentności zapisuje się **trwale i atomowo** w tej samej transakcji `Storage.commit`.
 
 > Zobacz przykład: `blood run -- example 07` ([`example_07_release_chain_and_rules`](../examples.blood)).
 
 ---
 
-## 9. Bajtowe szkielety JSON (`JsonSkeleton`) i `GET /v1/rendered/{id}`
+## 9. Renderowanie grafu (`GET /v1/rendered/{id}`) i odseparowany `service ReadCache`
 
-Pliki: [`skeleton.blood`](../skeleton.blood), [`api_http.blood`](../api_http.blood), [`bench.blood`](../bench.blood)
+Pliki: [`read_cache.blood`](../read_cache.blood), [`projection.blood`](../projection.blood), [`api_http.blood`](../api_http.blood), [`bench.blood`](../bench.blood)
 
 Dla stron składających się z wielu kart/ofert (np. strona z 30 ofertami) pełne `JSON.parse` + obiektowy populate + `JSON.stringify` na ścieżce odczytu nie jest potrzebne:
 

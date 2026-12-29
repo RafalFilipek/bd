@@ -114,18 +114,18 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 ## ADR-010: Bajtowe szkielety JSON (`JsonSkeleton`) i `Storage`-keszowane `render_entity_stitched`
 
 - **Kontekst:** Renderowanie strony z 30 ofertami przez klasyczny populate (odczyt 31 encji + mapy + serializacja JSON na każdy request) niepotrzebnie powtarza parsowanie i kodowanie JSON dla niezmiennych szablonów i liści.
-- **Decyzja:** W [`skeleton.blood`](../skeleton.blood) i endpointcie `GET /v1/rendered/{id}` ([`api_http.blood`](../api_http.blood)) tniemy dokument nadrzędny na gotowe fragmenty bajtowe (`parts: Vec<Vec<u8>>`) i sloty referencji (`refs: Vec<str>`) z pełnym escapowaniem RFC 8259 (`0x00..0x1F`), cytowaniem `Val.Money` jako JSON string oraz ochroną przed cyklami (`{"$ref":"..."}`). `render_entity_stitched` zszywa surowe bajty (`null` dla brakujących/wycofanych encji zgodnie z `K2-5`) i keszuje wynik jako `LiveSnapshot` w `Storage` z `valid_until` i `expected_epoch`.
+- **Decyzja (zaktualizowana w Resecie R1):** W [`read_cache.blood`](../read_cache.blood), [`projection.blood`](../projection.blood) i endpointcie `GET /v1/rendered/{id}` ([`api_http.blood`](../api_http.blood)) odseparowaliśmy warstwę cache (`service ReadCache`: `ReadCache.Memory` / `ReadCache.Noop`) od warstwy trwałości `service Storage`, zachowując pełne escapowanie RFC 8259, cytowanie `Val.Money` jako JSON string, ochronę przed cyklami, `valid_until` oraz odwrotną inwalidację per encja.
 - **Konsekwencje:**
-  - `+` W uczciwym benchmarku `-O3` (`render_entity_stitched` przez `Storage.Memory`) dla strony 30-ofertowej: **`472.9 ns` mediany** vs `65.27 µs` dla naiwnego populate (**138× szybciej**, `1.8 MiB` RSS).
+  - `+` `service Storage` nie przechowuje już zserializowanych snapshotów ani `publish_epoch` (100% przenośny na PostgreSQL i MongoDB).
   - `+` Spójność referencyjna z `ReadContext` (działa identycznie dla Live, `pins` i podglądu przyszłości `as_of`).
   - `−` Wymaga zachowania kanonicznej listy `Cache-Tag` dla unieważniania CDN/cache po zmianie dowolnego liścia.
 
 ---
 
-## ADR-011: Obowiązkowa idempotentność komend (`CommandRunner`, właściwość `P1b`)
+## ADR-011: Obowiązkowa trwała idempotentność (`Storage.get_idempotency` + `Storage.commit`, właściwość `P1b`)
 
 - **Kontekst:** Ponawianie żądań sieciowych (retry po timeoutach, podwójne kliknięcia w UI) w systemach z akceptacjami i hotfixami bez idempotentności prowadzi do duplikatów zdarzeń i niespójnych błędów.
-- **Decyzja:** [`CommandRunner`](../command.blood) oraz trwały store `Storage.get_idempotency` / `commit_batch` wymuszają niepusty `idempotency_key`, `request_hash` i `audit_label`. Powtórzone wywołanie z tym samym kluczem i hashem zwraca zapisany wynik bez ponownego wykonania; inny hash zwraca `IdempotencyConflict`; błąd wykonania nie zostawia żadnego śladu (`P1b`).
+- **Decyzja (zaktualizowana w Resecie R1):** Trwały store [`Storage.get_idempotency` / `Storage.commit`](../storage.blood) wymusza niepusty `idempotency_key` i `request_hash` atomowo w tej samej transakcji zapisu (usunęliśmy redundantny in-memory `CommandRunner`). Powtórzone wywołanie z tym samym kluczem i hashem zwraca zapisany wynik bez ponownego wykonania; inny hash zwraca `IdempotencyConflict`; błąd wykonania nie zostawia żadnego śladu (`P1b`).
 
 ---
 

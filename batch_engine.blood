@@ -2,8 +2,9 @@ namespace cms_poc
 
 // ---------------------------------------------------------------------------
 // Headless Spreadsheet Batch Engine (Order-Independent Planner + Atomic Apply)
-// Integrates directly with Storage, SchemaRegistry, ContentValidator,
-// ApprovalRule, ApprovalPolicy, PreviewToken, and persistent Idempotency.
+// Integrates directly with unified `EntityHead`, Wzorzec C `compute_effective_scope`,
+// `SchemaRegistry`, `ContentValidator`, `ApprovalRule`, `CallerIdentity`,
+// `K2-2` release propagation, and atomic `Storage.commit`.
 // ---------------------------------------------------------------------------
 
 /// Configuration context for planning & applying a batch change against `Storage`.
@@ -34,73 +35,103 @@ pub fn BatchContext.simple(scope_key: str, entity_type: str, now: u64, author: s
     }
 }
 
-/// Loads all currently live entities in `scope_key` whose ID starts with `coll_prefix`
-/// (ensuring `*` and `Pozycja` NEVER touch unrelated collections!).
-priv fn load_live_scope_docs_filtered(
-    scope_key: str,
-    coll_prefix: str,
-) -> (Map<str, Map<str, Val>>, Map<str, u64>) needs { Storage } fails { KernelError } {
-    let docs: Map<str, Map<str, Val>> = Map.new()
-    let rev_ids: Map<str, u64> = Map.new()
-    let suffix = "|${scope_key}"
-    let list_prefix = "live|${coll_prefix}"
-    let keys = Storage.list_ref_keys(list_prefix)?
-    for i in 0..keys.len() {
-        let rk = keys[i]
-        if rk.starts_with(list_prefix) && rk.ends_with(suffix) {
-            let start: u64 = 5
-            let end = rk.len() - suffix.len()
-            if end > start {
-                let eid = rk[start..end].clone()
-                if Storage.get_ref(rk)? is .Some(rid) {
-                    let fields = materialize_lineage(rid)?
-                    docs.insert(eid.clone(), move fields)
-                    rev_ids.insert(move eid, rid)
+priv fn resolve_batch_collection(ctx: BatchContext, coll_pfx: str) -> str {
+    if ctx.schema is .Some(sreg) {
+        for i in 0..sreg.collections.len() {
+            if sreg.collections.get_view(i) is .Some(c) {
+                if (!coll_pfx.is_empty() && c.id_prefix == coll_pfx) || c.name == ctx.entity_type {
+                    return c.name.clone()
                 }
             }
         }
     }
-    (docs, rev_ids)
+    let colon = coll_pfx.find(":") catch { NotFound { .. } => coll_pfx.len() }
+    if colon > 0 && colon < coll_pfx.len() {
+        return coll_pfx[0..colon].clone()
+    }
+    if !ctx.entity_type.is_empty() {
+        return ctx.entity_type.clone()
+    }
+    "entity"
 }
 
-/// Lists only live entity IDs in `scope_key` matching `coll_prefix` (for typo hints without materializing docs).
-priv fn list_live_entity_ids(scope_key: str, coll_prefix: str) -> Vec<str> needs { Storage } fails { KernelError } {
+/// Lists all currently live entity IDs in `(collection, scope_key)` via portable `Storage.query_collection`
+/// (ensuring `*`, `Pozycja`, and typo hints NEVER touch unrelated collections or raw LSM prefix scans!).
+priv fn list_live_entity_ids(
+    col_name: str,
+    scope_key: str,
+    coll_prefix: str,
+) -> Vec<str> needs { Storage } fails { KernelError } {
     let out: Vec<str> = []
-    let suffix = "|${scope_key}"
-    let list_prefix = "live|${coll_prefix}"
-    let keys = Storage.list_ref_keys(list_prefix)?
-    for i in 0..keys.len() {
-        let rk = keys[i]
-        if rk.starts_with(list_prefix) && rk.ends_with(suffix) {
-            let start: u64 = 5
-            let end = rk.len() - suffix.len()
-            if end > start {
-                out.push(rk[start..end].clone())
+    let cursor: Option<str> = .None
+    while true {
+        let page = Storage.query_collection(IndexQuery {
+            collection: col_name.clone(),
+            scope_key: scope_key.clone(),
+            filters: [],
+            sort_field: .None,
+            sort_desc: false,
+            cursor: cursor.clone(),
+            limit: 500,
+        })?
+        for i in 0..page.entity_ids.len() {
+            let eid = page.entity_ids[i]
+            if coll_prefix.is_empty() || eid.starts_with(coll_prefix) {
+                out.push(eid.clone())
             }
+        }
+        match (page.next_cursor) {
+            .Some(nc) => { cursor = .Some(move nc) },
+            .None => break,
         }
     }
     out.sort()
     out
 }
 
-/// Loads ONLY the specifically referenced entity IDs from `Storage` (O(|touched|) instead of O(catalog)!).
+/// Loads effective live docs AND current `EntityHead`s for `ids` via `Storage.mget_heads` +
+/// Wzorzec C `compute_effective_scope(eid, scope_key, now, now)` so Batch ALWAYS sees
+/// due/active `ReleaseRecord`s and never suffers split-brain!
 priv fn load_live_docs_by_ids(
     scope_key: str,
     ids: [str],
-) -> (Map<str, Map<str, Val>>, Map<str, u64>) needs { Storage } fails { KernelError } {
+    now: u64,
+) -> (Map<str, Map<str, Val>>, Map<str, EntityHead>) needs { Storage } fails { KernelError } {
     let docs: Map<str, Map<str, Val>> = Map.new()
-    let rev_ids: Map<str, u64> = Map.new()
+    let heads_map: Map<str, EntityHead> = Map.new()
+    let req_keys: Vec<ScopeEntityKey> = []
+    let seen: Set<str> = Set.new()
     for i in 0..ids.len() {
         let eid = ids[i]
-        if docs.contains(eid) { continue }
-        let rk = ref_key("live", eid, scope_key)
-        if Storage.get_ref(rk)? is .Some(rid) {
-            let fields = materialize_lineage(rid)?
-            docs.insert(eid.clone(), move fields)
-            rev_ids.insert(eid.clone(), rid)
+        if !seen.contains(eid) {
+            let _ = seen.insert(eid.clone())
+            req_keys.push(ScopeEntityKey { entity_id: eid.clone(), scope_key: scope_key.clone() })
         }
     }
-    (docs, rev_ids)
+    let heads = Storage.mget_heads(req_keys.view_of())?
+    for i in 0..heads.len() {
+        if heads.get_view(i) is .Some(h) {
+            let eid = h.entity_id.clone()
+            heads_map.insert(eid.clone(), h.to_owned())
+            if compute_effective_scope(eid, scope_key, now, now)? is .Some(eff) {
+                if eff.state == HeadState.Visible {
+                    docs.insert(move eid, eff.fields)
+                }
+            }
+        }
+    }
+    (docs, heads_map)
+}
+
+/// Loads all currently live entities in `(col_name, scope_key)` matching `coll_prefix`.
+priv fn load_live_scope_docs_filtered(
+    col_name: str,
+    scope_key: str,
+    coll_prefix: str,
+    now: u64,
+) -> (Map<str, Map<str, Val>>, Map<str, EntityHead>) needs { Storage } fails { KernelError } {
+    let ids = list_live_entity_ids(col_name, scope_key, coll_prefix)?
+    load_live_docs_by_ids(scope_key, ids.view_of(), now)?
 }
 
 priv fn collect_calc_other_ids(calc: CalcExpr, mut out: Set<str>) {
@@ -1051,17 +1082,18 @@ pub fn plan_batch_program(
     } else {
         prog.collection_prefix.clone()
     }
+    let col_name = resolve_batch_collection(ctx, coll_pfx)
     let (needs_full, direct_refs) = program_needs_full_scope_and_refs(prog)
-    let (initial_docs, initial_revs) = if needs_full {
-        load_live_scope_docs_filtered(ctx.scope_key, coll_pfx)?
+    let (initial_docs, initial_heads) = if needs_full {
+        load_live_scope_docs_filtered(col_name, ctx.scope_key, coll_pfx, ctx.now)?
     } else {
-        load_live_docs_by_ids(ctx.scope_key, direct_refs.view_of())?
+        load_live_docs_by_ids(ctx.scope_key, direct_refs.view_of(), ctx.now)?
     }
 
     let problems: Vec<BatchProblem> = prog.problems.clone()
     let warnings: Vec<BatchWarning> = []
 
-    // Lazy hint IDs: only scan Storage ref keys if a missing-entity error actually happens!
+    // Lazy hint IDs: only scan Storage collection index if a missing-entity error actually happens!
     let hint_ids_loaded = needs_full
     let existing_ids: Vec<str> = []
     if needs_full {
@@ -1119,7 +1151,7 @@ pub fn plan_batch_program(
                     BatchWho.One { id, create_if_missing, .. } => {
                         if !create_if_missing && !initial_docs.contains(id) && !created_ids.contains(id) {
                             if !hint_ids_loaded {
-                                existing_ids = list_live_entity_ids(ctx.scope_key, coll_pfx)?
+                                existing_ids = list_live_entity_ids(col_name, ctx.scope_key, coll_pfx)?
                                 hint_ids_loaded = true
                             }
                             let hint = suggest_closest(id, existing_ids.view_of())
@@ -1138,7 +1170,7 @@ pub fn plan_batch_program(
                         }
                         if !initial_docs.contains(id) {
                             if !hint_ids_loaded {
-                                existing_ids = list_live_entity_ids(ctx.scope_key, coll_pfx)?
+                                existing_ids = list_live_entity_ids(col_name, ctx.scope_key, coll_pfx)?
                                 hint_ids_loaded = true
                             }
                             let hint = suggest_closest(id, existing_ids.view_of())
@@ -1167,7 +1199,7 @@ pub fn plan_batch_program(
             }
         } else { false }
         if has_missing_like && !hint_ids_loaded {
-            existing_ids = list_live_entity_ids(ctx.scope_key, coll_pfx)?
+            existing_ids = list_live_entity_ids(col_name, ctx.scope_key, coll_pfx)?
             hint_ids_loaded = true
         }
         let topo_created = topo_order_like_entities(
@@ -1359,12 +1391,13 @@ pub fn plan_batch_program(
     //   1. Storage range-series non-overlap (for every registered `RangeSeriesSpec`),
     //   2. ContentValidators,
     //   3. SchemaRegistry + Ref target existence (excluding deleted_set, supporting all 3 CollectionModes!),
-    //   4. ApprovalRules + PreviewTokens + Optimistic Concurrency (`seen_hash` & `expected_refs`).
+    //   4. ApprovalRules + PreviewTokens + Optimistic Concurrency (`seen_hash` & `expected_versions`).
     let cfg_hash = compute_config_hash(ctx.rules.view_of(), "batch-v1")
     let entity_plans: Vec<BatchEntityPlanDto> = []
     let entity_patches: Map<str, Map<str, Val>> = Map.new()
+    let planned_final_docs: Map<str, Map<str, Val>> = Map.new()
     let entity_seen_hashes: Map<str, str> = Map.new()
-    let expected_refs: Map<str, Option<u64>> = Map.new()
+    let expected_versions: Map<str, Option<u64>> = Map.new()
     let summary_create: u64 = 0
     let summary_update: u64 = 0
     let summary_delete: u64 = 0
@@ -1434,12 +1467,10 @@ pub fn plan_batch_program(
                         false
                     } else if final_docs.contains(target_id) {
                         true
-                    } else if Storage.get_ref(ref_key("live", target_id, ctx.scope_key))?.is_some() {
-                        true
-                    } else if Storage.get_fast_doc(target_id, ctx.scope_key)?.is_some() {
+                    } else if Storage.get_head(target_id, ctx.scope_key)?.is_some() {
                         true
                     } else {
-                        !Storage.list_ledger(target_id)?.is_empty()
+                        !Storage.query_ledger(target_id, .None, true, 1)?.entries.is_empty()
                     }
                     if !exists {
                         env.problems.push(make_problem(
@@ -1512,9 +1543,14 @@ pub fn plan_batch_program(
             summary_update += 1
             BatchEntityAction.Update
         }
+        let exp_ver: Option<u64> = match (initial_heads.get_view(eid)) {
+            .Some(h) => .Some(h.version),
+            .None => .None,
+        }
         entity_patches.insert(eid.clone(), move patch_m)
+        planned_final_docs.insert(eid.clone(), final_m)
         entity_seen_hashes.insert(eid.clone(), b_hash.clone())
-        expected_refs.insert(eid.clone(), initial_revs.lookup(eid))
+        expected_versions.insert(eid.clone(), exp_ver)
         entity_plans.push(BatchEntityPlanDto {
             entity_id: eid.clone(),
             action: action.as_str(),
@@ -1567,9 +1603,13 @@ pub fn plan_batch_program(
             }
         }
 
+        let exp_ver: Option<u64> = match (initial_heads.get_view(did)) {
+            .Some(h) => .Some(h.version),
+            .None => .None,
+        }
         summary_delete += 1
         entity_seen_hashes.insert(did.clone(), b_hash.clone())
-        expected_refs.insert(did.clone(), initial_revs.lookup(did))
+        expected_versions.insert(did.clone(), exp_ver)
         entity_plans.push(BatchEntityPlanDto {
             entity_id: did.clone(),
             action: BatchEntityAction.Delete.as_str(),
@@ -1586,7 +1626,7 @@ pub fn plan_batch_program(
         })
     }
 
-    // Track read-only `@other` and `like` dependencies in `entity_seen_hashes` + `expected_refs`
+    // Track read-only `@other` and `like` dependencies in `entity_seen_hashes` + `expected_versions`
     // so concurrent edits to referenced entities invalidate a stale batch plan!
     let dep_items = env.read_deps.items_view()
     for i in 0..dep_items.len() {
@@ -1595,8 +1635,12 @@ pub fn plan_batch_program(
             if !entity_seen_hashes.contains(dep) {
                 entity_seen_hashes.insert(dep.clone(), canonical_map_hash(dm))
             }
-            if !expected_refs.contains(dep) {
-                expected_refs.insert(dep.clone(), initial_revs.lookup(dep))
+            if !expected_versions.contains(dep) {
+                let exp_ver: Option<u64> = match (initial_heads.get_view(dep)) {
+                    .Some(h) => .Some(h.version),
+                    .None => .None,
+                }
+                expected_versions.insert(dep.clone(), exp_ver)
             }
         }
     }
@@ -1624,7 +1668,7 @@ pub fn plan_batch_program(
         for i in 0..ep_sorted.len() {
             let eid = ep_sorted[i]
             if (try sreg.resolve_collection(eid)) is .Ok(col) {
-                if final_docs.lookup(eid) is .Some(fdoc) {
+                if planned_final_docs.lookup(eid) is .Some(fdoc) {
                     index_updates.push(extract_entity_index_update(col, eid, ctx.scope_key, fdoc))
                 }
             }
@@ -1658,11 +1702,16 @@ pub fn plan_batch_program(
 
     BatchPlan {
         dto,
+        collection_name: col_name,
         entity_patches,
+        final_docs: move planned_final_docs,
         entity_seen_hashes,
-        expected_refs,
+        expected_versions,
+        existing_heads: initial_heads,
         deleted_ids,
         index_updates,
+        rules: ctx.rules.clone(),
+        validators: ctx.validators.clone(),
     }
 }
 
@@ -1872,52 +1921,74 @@ priv fn emit_order_subtree(
 pub struct BatchApplyRequest {
     pub idempotency_key: str,
     pub expected_plan_hash: Option<str>,
-    pub author: str,
+    pub caller: CallerIdentity,
     pub now: u64,
-    pub require_zero_approvals: bool,
 }
 
-/// Atomically applies a validated `BatchPlan` to `Storage` in ONE `Storage.commit_batch`!
+priv fn batch_record_denial(
+    audit_ctx: AuditContext,
+    target_id: str,
+    scope_key: str,
+    detail: str,
+) needs { Storage } fails { KernelError } {
+    let tx = StorageCommit.empty()
+    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+        action: "batch.apply",
+        outcome: "denied",
+        target_id: target_id.clone(),
+        scope_key: scope_key.clone(),
+        before_ref: .None,
+        after_ref: .None,
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: detail.clone(),
+    }))
+    let _ = Storage.commit(move tx)?
+}
+
+/// Atomically applies a validated `BatchPlan` to `Storage` in ONE `Storage.commit(tx)`!
 /// - Refuses plans with any problems (`all-or-nothing`)
 /// - Refuses empty/whitespace `idempotency_key`
 /// - Refuses if `expected_plan_hash` mismatches
-/// - Enforces BOTH `ApprovalRule` requirements AND `Storage.get_policy(eid)` when `require_zero_approvals: true`
-/// - Enforces persistent crash-safe idempotency via `Storage.get_idempotency` + atomic `commit_batch`
-/// - Enforces atomic CAS checks on ALL mutated, created, deleted, AND read-only (`@other`/`like`) refs!
+/// - Enforces exact `CallerIdentity.can_satisfy_rule_role(role)` for EVERY required approval role!
+/// - Enforces persistent crash-safe idempotency via `Storage.get_idempotency` + atomic `Storage.commit`
+/// - Enforces atomic `EntityHead` version CAS on ALL mutated, created, deleted, AND read-only (`@other`/`like`) entities!
+/// - Propagates deltas (`K2-2`) forward across pending/armed `ReleaseRecord`s and writes 32-delta checkpoints!
 pub fn apply_batch_plan(
     plan: BatchPlan,
     req: BatchApplyRequest,
-    mut runner: CommandRunner,
 ) -> BatchApplyResultDto needs { Storage } fails { KernelError } {
-    apply_batch_plan_with_hash(plan, req, plan.dto.plan_hash, mut runner)?
+    apply_batch_plan_with_hash(plan, req, plan.dto.plan_hash)?
 }
 
-/// Applies `plan` atomically via `Storage.commit_batch`, binding `idempotency_key` to `idem_request_hash`
+/// Applies `plan` atomically via `Storage.commit`, binding `idempotency_key` to `idem_request_hash`
 /// (equals `plan.dto.plan_hash` for direct API calls, or canonical raw HTTP request hash for HTTP retries).
 pub fn apply_batch_plan_with_hash(
     plan: BatchPlan,
     req: BatchApplyRequest,
     idem_request_hash: str,
-    mut runner: CommandRunner,
 ) -> BatchApplyResultDto needs { Storage } fails { KernelError } {
-    let default_ctx = AuditContext.internal(req.author, Role.Editor, req.now, "batch:${plan.dto.change_name}")
-    apply_batch_plan_audited(plan, req, idem_request_hash, default_ctx, .None, mut runner)?
+    let default_ctx = AuditContext.from_caller(req.caller, req.now, "batch", "batch:${plan.dto.change_name}")
+    apply_batch_plan_audited(plan, req, idem_request_hash, default_ctx, .None)?
 }
 
 /// Fully audited atomic batch apply: archives optional `raw_source` (TSV/script) AND records
-/// tamper-evident hash-chained `batch.apply` + `entity.delete` `AuditEvent`s inside the SAME
-/// `Storage.commit_batch` transaction (zero partial state on crash or failure).
+/// tamper-evident per-stream SHA-256 `batch.apply` + `entity.delete` `AuditEvent`s + `OutboxEvent`s
+/// inside ONE `Storage.commit(tx)` transaction (zero partial state on crash or failure).
 pub fn apply_batch_plan_audited(
     plan: BatchPlan,
     req: BatchApplyRequest,
     idem_request_hash: str,
     audit_ctx: AuditContext,
     raw_source: Option<str>,
-    mut runner: CommandRunner,
 ) -> BatchApplyResultDto needs { Storage } fails { KernelError } {
     validate_principal(audit_ctx.actor, "actor")?
     if audit_ctx.on_behalf_of is .Some(obo) {
         validate_principal(obo, "on_behalf_of")?
+    }
+    if !req.caller.can_write() {
+        batch_record_denial(audit_ctx, "batch:${req.idempotency_key}", plan.dto.scope_key, "caller lacks write role")?
+        fail KernelError.Forbidden { reason: "batch apply requires Editor or higher role" }
     }
     if !plan.dto.ok {
         fail KernelError.ChainRejected {
@@ -1934,42 +2005,21 @@ pub fn apply_batch_plan_audited(
             }
         }
     }
-    if req.require_zero_approvals {
-        for i in 0..plan.dto.entities.len() {
-            if plan.dto.entities.get_view(i) is .Some(ep) {
-                if !ep.required_roles.is_empty() {
-                    let den = build_audit_event(audit_ctx, AuditEventMeta {
-                        action: "batch.apply",
-                        outcome: "denied",
-                        target_id: ep.entity_id.clone(),
-                        scope_key: plan.dto.scope_key.clone(),
-                        before_ref: .None,
-                        after_ref: .None,
-                        content_rev_ref: .None,
-                        payload_ref: .None,
-                        detail: "requires approval role '${ep.required_roles[0]}'",
-                    })
-                    let _ = Storage.append_audit(move den)?
+
+    // Enforce exact multi-role `ApprovalRule` check for EVERY planned entity (generic `reviewer` cannot forge `admin`/`cfo`!).
+    for i in 0..plan.dto.entities.len() {
+        if plan.dto.entities.get_view(i) is .Some(ep) {
+            for ri in 0..ep.required_roles.len() {
+                let req_role = ep.required_roles[ri]
+                if !req.caller.can_satisfy_rule_role(req_role) {
+                    batch_record_denial(
+                        audit_ctx,
+                        ep.entity_id,
+                        plan.dto.scope_key,
+                        "requires approval role '${req_role}'",
+                    )?
                     fail KernelError.ApprovalRejected {
-                        reason: "entity '${ep.entity_id}' requires approval role '${ep.required_roles[0]}' before applying",
-                    }
-                }
-                let pol = policy_for(ep.entity_id)?
-                if pol.required_approvals > 0 {
-                    let den = build_audit_event(audit_ctx, AuditEventMeta {
-                        action: "batch.apply",
-                        outcome: "denied",
-                        target_id: ep.entity_id.clone(),
-                        scope_key: plan.dto.scope_key.clone(),
-                        before_ref: .None,
-                        after_ref: .None,
-                        content_rev_ref: .None,
-                        payload_ref: .None,
-                        detail: "Storage policy requires ${pol.required_approvals} approval(s)",
-                    })
-                    let _ = Storage.append_audit(move den)?
-                    fail KernelError.ApprovalRejected {
-                        reason: "entity '${ep.entity_id}' has Storage policy requiring ${pol.required_approvals} approval(s)",
+                        reason: "entity '${ep.entity_id}' requires approval role '${req_role}' before applying",
                     }
                 }
             }
@@ -1979,18 +2029,12 @@ pub fn apply_batch_plan_audited(
     // 1. Check durable Storage idempotency record FIRST (survives restarts & concurrent retries!).
     if Storage.get_idempotency(req.idempotency_key)? is .Some(existing) {
         if existing.request_hash != idem_request_hash || existing.audit_label != "batch.apply" {
-            let den = build_audit_event(audit_ctx, AuditEventMeta {
-                action: "batch.apply",
-                outcome: "denied",
-                target_id: "batch:${req.idempotency_key}",
-                scope_key: plan.dto.scope_key.clone(),
-                before_ref: .None,
-                after_ref: .None,
-                content_rev_ref: .None,
-                payload_ref: .None,
-                detail: "idempotency conflict on key '${req.idempotency_key}'",
-            })
-            let _ = Storage.append_audit(move den)?
+            batch_record_denial(
+                audit_ctx,
+                "batch:${req.idempotency_key}",
+                plan.dto.scope_key,
+                "idempotency conflict on key '${req.idempotency_key}'",
+            )?
             fail KernelError.IdempotencyConflict { key: req.idempotency_key.clone() }
         }
         let decoded = std.json.decode<BatchApplyResultDto>(existing.result_json) catch {
@@ -2006,40 +2050,27 @@ pub fn apply_batch_plan_audited(
         }
     }
 
-    // Also reject if caller's in-memory `runner` already holds a conflicting request hash.
-    if runner.records.lookup(req.idempotency_key) is .Some(rec) {
-        if rec.request_hash != idem_request_hash || rec.audit_label != "batch.apply" {
-            fail KernelError.IdempotencyConflict { key: req.idempotency_key.clone() }
-        }
-    }
-
-    // 2. Build ONE atomic `AtomicCommitBatch` with CAS checks for EVERY mutated, deleted, AND read-only entity!
-    let cas_checks: Vec<BatchCasCheck> = []
+    // 2. Build ONE atomic `StorageCommit` with EntityHead CAS, 32-delta checkpoints, K2-2 propagation, indexes, audit & outbox!
+    let tx = StorageCommit.empty()
     let exp_keys: Vec<str> = []
-    let raw_ek = plan.expected_refs.keys_view()
+    let raw_ek = plan.expected_versions.keys_view()
     for i in 0..raw_ek.len() { exp_keys.push(raw_ek[i].clone()) }
     exp_keys.sort()
 
     for i in 0..exp_keys.len() {
         let eid = exp_keys[i]
-        let expected_rev = plan.expected_refs.lookup(eid) ?? .None
-        cas_checks.push(BatchCasCheck {
-            ref_key: ref_key("live", eid, plan.dto.scope_key),
-            expected: expected_rev,
+        let exp_ver = plan.expected_versions.lookup(eid) ?? .None
+        tx.head_cas.push(HeadCasCheck {
+            entity_id: eid.clone(),
+            scope_key: plan.dto.scope_key.clone(),
+            expected_version: exp_ver,
         })
     }
-
-    let revs: Vec<Revision> = []
-    let ref_puts: Vec<BatchRefUpdate> = []
-    let ref_deletes: Vec<str> = []
-    let invalidate_entities: Vec<str> = []
-    let audit_events: Vec<AuditEvent> = []
-    let audit_payloads: Vec<AuditPayloadPut> = []
 
     let payload_ref: Option<str> = match (raw_source) {
         .Some(src) => {
             let pid = "batch:${req.idempotency_key}"
-            audit_payloads.push(AuditPayloadPut {
+            tx.audit_payloads.push(AuditPayloadPut {
                 payload_id: pid.clone(),
                 body: src.clone(),
             })
@@ -2053,55 +2084,174 @@ pub fn apply_batch_plan_audited(
     for i in 0..raw_pk.len() { pkeys.push(raw_pk[i].clone()) }
     pkeys.sort()
 
+    let author_canon = PrincipalRef.canonical_id(audit_ctx.actor)
     for i in 0..pkeys.len() {
         let eid = pkeys[i]
         validate_ident("entity_id", eid)?
         if plan.entity_patches.lookup(eid) is .Some(patch) {
-            let parent_rev = plan.expected_refs.lookup(eid) ?? .None
-            let rev_idx = revs.len()
-            revs.push(Revision {
+            let prev_head_opt = plan.existing_heads.get_view(eid)
+            let prev_ver: u64 = match (prev_head_opt) { .Some(h) => h.version, .None => 0 }
+            let parent_rev: Option<u64> = match (prev_head_opt) { .Some(h) => h.live_rev_id, .None => .None }
+            let prev_ckpt: Option<u64> = match (prev_head_opt) { .Some(h) => h.last_checkpoint_rev_id, .None => .None }
+            let prev_depth: u64 = match (prev_head_opt) { .Some(h) => h.delta_depth, .None => 0 }
+            let old_live: Map<str, Val> = match (prev_head_opt) { .Some(h) => h.fields.clone(), .None => Map.new() }
+            let ent_col: str = match (prev_head_opt) {
+                .Some(h) => if !h.collection.is_empty() { h.collection.clone() } else { plan.collection_name.clone() },
+                .None => plan.collection_name.clone(),
+            }
+            let next_fields: Map<str, Val> = match (plan.final_docs.lookup(eid)) {
+                .Some(fm) => fm,
+                .None => apply_scope_patch(old_live, patch),
+            }
+
+            let make_ckpt = prev_head_opt.is_none() || (prev_depth + 1 >= CHECKPOINT_INTERVAL)
+            let next_depth: u64 = if make_ckpt { 0 } else { prev_depth + 1 }
+            let rev_patch = if make_ckpt { next_fields.clone() } else { patch }
+            let rev_idx = tx.revs.len()
+            tx.revs.push(Revision {
                 id: 0,
                 entity_id: eid.clone(),
                 scope_key: plan.dto.scope_key.clone(),
                 parent: parent_rev,
-                patch: move patch,
-                author: PrincipalRef.canonical_id(audit_ctx.actor),
+                is_checkpoint: make_ckpt,
+                patch: move rev_patch,
+                author: author_canon.clone(),
                 created_at: req.now,
                 note: "batch:${plan.dto.change_name}",
             })
-            ref_puts.push(BatchRefUpdate {
-                ref_key: ref_key("live", eid, plan.dto.scope_key),
-                rev_index: rev_idx,
+
+            // Propagate batch delta (`K2-2`) forward across any pending/armed `ReleaseRecord`s!
+            let releases = Storage.list_releases(eid, plan.dto.scope_key)?
+            let overlays = Storage.list_overlays(eid, plan.dto.scope_key)?
+            let propagated = propagate_delta_to_releases(
+                ent_col,
+                eid,
+                old_live,
+                next_fields,
+                parent_rev,
+                releases.view_of(),
+                plan.rules.view_of(),
+                plan.validators.view_of(),
+                req.now,
+            )
+            let merged_rels: Vec<ReleaseRecord> = []
+            for ri in 0..releases.len() {
+                if releases.get_view(ri) is .Some(orig) {
+                    let replaced = for pj in 0..propagated.len() {
+                        if propagated.get_view(pj) is .Some(pr) {
+                            if pr.release_id == orig.release_id {
+                                merged_rels.push(pr.to_owned())
+                                tx.release_puts.push(pr.to_owned())
+                                break true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                    if !replaced {
+                        merged_rels.push(orig.to_owned())
+                    }
+                }
+            }
+            let next_t = compute_next_transition(req.now, merged_rels.view_of(), overlays.view_of())
+
+            let tl = Storage.list_timeline(eid, plan.dto.scope_key, .None, 0)?
+            let next_seq: u64 = if tl.is_empty() { 1 } else { tl[tl.len() - 1].seq + 1 }
+            tx.timeline_puts.push(TimelinePut {
+                event: TimelineEventRecord {
+                    entity_id: eid.clone(),
+                    scope_key: plan.dto.scope_key.clone(),
+                    seq: next_seq,
+                    at: req.now,
+                    kind: if prev_head_opt.is_none() { EntryKind.Initial } else { EntryKind.Hotfix },
+                    rev_id: .None,
+                    withdrawal: .None,
+                    source_release_id: .None,
+                },
+                rev_index: .Some(rev_idx),
             })
-            invalidate_entities.push(eid.clone())
+
+            tx.head_puts.push(HeadPut {
+                head: EntityHead {
+                    entity_id: eid.clone(),
+                    scope_key: plan.dto.scope_key.clone(),
+                    collection: ent_col.clone(),
+                    mode: CollectionMode.Versioned,
+                    version: prev_ver + 1,
+                    state: HeadState.Visible,
+                    withdrawal: .None,
+                    live_rev_id: .None,
+                    last_checkpoint_rev_id: prev_ckpt,
+                    delta_depth: next_depth,
+                    fields: move next_fields,
+                    next_transition_at: next_t,
+                    updated_at: req.now,
+                    source_release_id: .None,
+                },
+                live_rev_index: .Some(rev_idx),
+                checkpoint_rev_index: if make_ckpt { .Some(rev_idx) } else { .None },
+            })
+            tx.outbox_events.push(OutboxEvent {
+                seq: 0,
+                event_type: "entity.published",
+                collection: move ent_col,
+                entity_id: eid.clone(),
+                scope_key: plan.dto.scope_key.clone(),
+                rev_id: .None,
+                occurred_at: req.now,
+            })
         }
     }
 
     for i in 0..plan.deleted_ids.len() {
         let did = plan.deleted_ids[i]
         validate_ident("entity_id", did)?
-        let prev_del = plan.expected_refs.lookup(did) ?? .None
-        let before_s: Option<str> = match (prev_del) {
-            .Some(r) => .Some("rev:${r}"),
+        let prev_del_rev: Option<u64> = match (plan.existing_heads.get_view(did)) {
+            .Some(h) => h.live_rev_id,
             .None => .None,
         }
-        ref_deletes.push(ref_key("live", did, plan.dto.scope_key))
-        invalidate_entities.push(did.clone())
-        audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+        let prev_del_ver: Option<u64> = match (plan.existing_heads.get_view(did)) {
+            .Some(h) => .Some(h.version),
+            .None => .None,
+        }
+        let before_s: Option<str> = match (prev_del_ver) {
+            .Some(v) => .Some("v:${v}"),
+            .None => .None,
+        }
+        tx.head_deletes.push(ScopeEntityKey {
+            entity_id: did.clone(),
+            scope_key: plan.dto.scope_key.clone(),
+        })
+        tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
             action: "entity.delete",
             outcome: "ok",
             target_id: did.clone(),
             scope_key: plan.dto.scope_key.clone(),
             before_ref: move before_s,
             after_ref: .None,
-            content_rev_ref: prev_del,
+            content_rev_ref: prev_del_rev,
             payload_ref: payload_ref.clone(),
             detail: "deleted by batch '${plan.dto.change_name}'",
         }))
+        tx.outbox_events.push(OutboxEvent {
+            seq: 0,
+            event_type: "entity.deleted",
+            collection: plan.collection_name.clone(),
+            entity_id: did.clone(),
+            scope_key: plan.dto.scope_key.clone(),
+            rev_id: prev_del_rev,
+            occurred_at: req.now,
+        })
     }
 
-    let applied_count = revs.len() + plan.deleted_ids.len()
-    audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+    for i in 0..plan.index_updates.len() {
+        if plan.index_updates.get_view(i) is .Some(iu) {
+            tx.index_updates.push(iu.to_owned())
+        }
+    }
+
+    let applied_count = tx.revs.len() + plan.deleted_ids.len()
+    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
         action: "batch.apply",
         outcome: "ok",
         target_id: "batch:${req.idempotency_key}",
@@ -2110,36 +2260,25 @@ pub fn apply_batch_plan_audited(
         after_ref: .Some("revs:__REV_IDS__"),
         content_rev_ref: .None,
         payload_ref: move payload_ref,
-        detail: "change=${plan.dto.change_name},mutated=${revs.len()},deleted=${plan.deleted_ids.len()}",
+        detail: "change=${plan.dto.change_name},mutated=${tx.revs.len()},deleted=${plan.deleted_ids.len()}",
     }))
 
     let tmpl_json = "{\"change_name\":${std.json.encode(plan.dto.change_name)},\"idempotency_key\":${std.json.encode(req.idempotency_key)},\"plan_hash\":${std.json.encode(plan.dto.plan_hash)},\"applied_count\":${applied_count},\"replayed\":false,\"rev_ids\":\"__REV_IDS__\"}"
+    tx.idempotency_key = .Some(req.idempotency_key.clone())
+    tx.idempotency_record = .Some(IdempotencyRecord {
+        request_hash: idem_request_hash.clone(),
+        audit_label: "batch.apply",
+        result_json: move tmpl_json,
+    })
 
-    let batch_req = AtomicCommitBatch {
-        cas_checks: move cas_checks,
-        revs: move revs,
-        ref_puts: move ref_puts,
-        ref_deletes: move ref_deletes,
-        invalidate_entities: move invalidate_entities,
-        idempotency_key: .Some(req.idempotency_key.clone()),
-        idempotency_record: .Some(IdempotencyRecord {
-            request_hash: idem_request_hash.clone(),
-            audit_label: "batch.apply",
-            result_json: move tmpl_json,
-        }),
-        audit_events: move audit_events,
-        audit_payloads: move audit_payloads,
-        index_updates: plan.index_updates.clone(),
-    }
-
-    let rev_ids = Storage.commit_batch(move batch_req) catch {
+    let commit_res = Storage.commit(move tx) catch {
         KernelError.CasConflict { key, .. } => fail KernelError.StaleToken {
             reason: "concurrent modification detected on '${key}' since plan was generated",
         },
         other => fail other,
     }
 
-    if rev_ids.is_empty() && applied_count > 0 && plan.deleted_ids.len() < applied_count {
+    if commit_res.replayed {
         if Storage.get_idempotency(req.idempotency_key)? is .Some(existing) {
             let decoded = std.json.decode<BatchApplyResultDto>(existing.result_json) catch {
                 std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt batch idempotency cache" },
@@ -2155,22 +2294,14 @@ pub fn apply_batch_plan_audited(
         }
     }
 
-    let res_dto = BatchApplyResultDto {
+    BatchApplyResultDto {
         change_name: plan.dto.change_name.clone(),
         idempotency_key: req.idempotency_key.clone(),
         plan_hash: plan.dto.plan_hash.clone(),
         applied_count,
         replayed: false,
-        rev_ids,
+        rev_ids: commit_res.rev_ids,
     }
-    let encoded_res = std.json.encode(res_dto)
-    runner.records.insert(req.idempotency_key.clone(), IdempotencyRecord {
-        request_hash: idem_request_hash.clone(),
-        audit_label: "batch.apply",
-        result_json: move encoded_res,
-    })
-    runner.audit_log.push("batch.apply:${req.idempotency_key}")
-    res_dto
 }
 
 /// Builds a `BatchContext` from a generic registered `BatchProfile` (zero domain hardcoding).

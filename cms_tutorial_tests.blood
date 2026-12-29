@@ -153,11 +153,12 @@ test "Tutorial 05 CMS end-to-end: Editor/Admin, components, price-only approval,
     let cfg = ApiConfig.strict(1500)
     cfg.schema = .Some(move full_schema)
     cfg.batch_registry = move reg
+    cfg.add_rules("page", cms_tut_price_approval_rules())
 
     let editor_hdrs = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ed-1\r\nX-Actor-Display: Ewa Edytor\r\n"
     let admin_hdrs = "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: adm-1\r\nX-Actor-Display: Adam Admin\r\n"
 
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         // 1. Global site settings (SEO + robots.txt) published by Admin via `?collection=settings`.
         let settings_sc = "Zmiana: Init Global SEO & robots.txt\n+global\n  site_name: FiberNet\n  seo_title_suffix:  | FiberNet PL\n  default_og_image: https://cdn.example/og.png\n  robots_txt: User-agent: * / Disallow: /admin\n"
         let r_set = http.call(
@@ -284,46 +285,58 @@ test "Tutorial 05 CMS end-to-end: Editor/Admin, components, price-only approval,
         )
         assert r_adm_price.status == 200
 
-        // 5. Future scheduled publication via `ReleaseChain`:
+        // 5. Future scheduled publication via unified `/v1/entities/page:fiber/releases`:
         //    - Banner update at t=2000 needs NO Admin approval (auto-armed).
         //    - Promo price 69.99 at t=3000 requires Admin `PreviewToken` approval!
-        let live_page = resolve_entity("page:fiber", ReadContext.live(1500, ["PL"]))?
-        let ch = ReleaseChain.create(
-            "page:fiber",
-            "page",
-            [],
-            cms_tut_price_approval_rules(),
-            [],
-            "live-base",
-            1500,
-            live_page.fields,
-        )?
-        let fut_banner: Map<str, Val> = Map.new()
-        fut_banner.insert("comp:hero.title", Val.Text("Wiosenna Promocja 1 Gb/s"))
-        ch.add(1510, "rel-spring-banner", 2000, fut_banner)?
+        let r_sched_banner = http.call(
+            http.Method.Post,
+            "/v1/entities/page:fiber/releases?scope=PL",
+            editor_hdrs,
+            "{\"release_id\":\"rel-spring-banner\",\"effective_at\":2000,\"patch\":{\"layout\":{\"upsert\":[{\"id\":\"hero\",\"title\":\"Wiosenna Promocja 1 Gb/s\"}]}}}",
+        )
+        assert r_sched_banner.status == 201
+        let sb_raw = cms_tut_body(r_sched_banner)?
+        let sb_dto = std.json.decode<ReleasePreviewResponseDto>(sb_raw) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad release json" },
+        }
+        assert sb_dto.armed && sb_dto.missing_roles.is_empty()
 
-        let fut_price: Map<str, Val> = Map.new()
-        fut_price.insert("comp:offer_pro.price", cms_tut_money("69.99")?)
-        ch.add(1515, "rel-may-price", 3000, fut_price)?
-        let prev_may = ch.preview("rel-may-price")?
-        assert prev_may.missing.len() == 1 && prev_may.missing[0].role == "admin"
-        let _ = ch.approve(1520, ApprovalRequest {
-            release_id: "rel-may-price",
-            actor: "adm-1",
-            role: "admin",
-            token: prev_may.token,
-        })?
-        save_chain(ch, "PL")?
+        let r_sched_price = http.call(
+            http.Method.Post,
+            "/v1/entities/page:fiber/releases?scope=PL",
+            editor_hdrs,
+            "{\"release_id\":\"rel-may-price\",\"effective_at\":3000,\"patch\":{\"layout\":{\"upsert\":[{\"id\":\"offer_pro\",\"price\":\"69.99\"}]}}}",
+        )
+        assert r_sched_price.status == 201
+        let sp_raw = cms_tut_body(r_sched_price)?
+        let sp_dto = std.json.decode<ReleasePreviewResponseDto>(sp_raw) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad release json" },
+        }
+        assert !sp_dto.armed && sp_dto.missing_roles == ["admin"]
 
-        // Preview future states over HTTP: t=2500 shows spring banner (89.99), t=3500 shows approved 69.99!
-        let r_ch_2500 = http.call(http.Method.Get, "/v1/chains/page:fiber/armed?scope=PL&as_of=2500", editor_hdrs, "")
-        assert r_ch_2500.status == 200
-        let body_2500 = cms_tut_body(r_ch_2500)?
+        let r_approve = http.call(
+            http.Method.Post,
+            "/v1/entities/page:fiber/releases/rel-may-price/approve?scope=PL",
+            admin_hdrs,
+            "{\"role\":\"admin\",\"token\":\"${sp_dto.token}\"}",
+        )
+        assert r_approve.status == 200
+        let ap_raw = cms_tut_body(r_approve)?
+        let ap_dto = std.json.decode<ReleasePreviewResponseDto>(ap_raw) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad approve json" },
+        }
+        assert ap_dto.armed && ap_dto.missing_roles.is_empty()
+
+        // Preview future states directly on `/v1/entities/page:fiber?scope=PL&as_of=...`:
+        // t=2500 shows spring banner (89.99), t=3500 shows approved 69.99!
+        let r_2500 = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=PL&as_of=2500", editor_hdrs, "")
+        assert r_2500.status == 200
+        let body_2500 = cms_tut_body(r_2500)?
         assert body_2500.contains("Wiosenna Promocja 1 Gb/s") && body_2500.contains("89.99")
 
-        let r_ch_3500 = http.call(http.Method.Get, "/v1/chains/page:fiber/armed?scope=PL&as_of=3500", editor_hdrs, "")
-        assert r_ch_3500.status == 200
-        assert cms_tut_body(r_ch_3500)?.contains("69.99")
+        let r_3500 = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=PL&as_of=3500", editor_hdrs, "")
+        assert r_3500.status == 200
+        assert cms_tut_body(r_3500)?.contains("69.99")
 
         // 6. Frontend renders page directly by native unique `path` (clean nested JSON 1:1 with TS/Zod, zero `route:*` entities!) + reads global SEO / robots.txt!
         let r_front = http.call(http.Method.Get, "/v1/collections/page/entities?scope=PL&filter[path]=/oferty/swiatlowod")
@@ -334,7 +347,7 @@ test "Tutorial 05 CMS end-to-end: Editor/Admin, components, price-only approval,
         assert front_json.contains("\"layout\":[")
         assert front_json.contains("89.99")
 
-        // Unified M2+M3: even future time-travel preview works directly by `path` (`&as_of=3500` -> 69.99)!
+        // Unified M2+M3+R1: even future time-travel preview works directly by `path` (`&as_of=3500` -> 69.99)!
         let r_front_fut = http.call(
             http.Method.Get,
             "/v1/collections/page/entities?scope=PL&filter[path]=/oferty/swiatlowod&as_of=3500",

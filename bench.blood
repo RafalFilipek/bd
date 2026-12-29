@@ -8,20 +8,17 @@ priv fn seed_big_offer_table(rows: u64) needs { Storage } fails { KernelError } 
         g_patch.insert("row:${i}.price", Val.Int(100 + i.to_i64()))
         g_patch.insert("row:${i}.cta", Val.Text("Select"))
     }
-    let rg = commit_rev("offer:big", "global", .None, move g_patch, "seed", 1, "global")?
-    publish_live("offer:big", "global", rg, Role.Editor)?
+    let _ = publish_live_fields("offer:big", "global", move g_patch, "seed", 1, "global")?
 
     let pl_patch: Map<str, Val> = Map.new()
     for i in 0..(rows / 2) {
         pl_patch.insert("row:${i}.price", Val.Int(400 + i.to_i64() * 4))
     }
-    let rpl = commit_rev("offer:big", "PL", .None, move pl_patch, "seed", 2, "pl")?
-    publish_live("offer:big", "PL", rpl, Role.Editor)?
+    let _ = publish_live_fields("offer:big", "PL", move pl_patch, "seed", 2, "pl")?
 
     let lang_patch: Map<str, Val> = Map.new()
     lang_patch.insert("headline", Val.Text("Tabela Ofertowa 200 Wierszy"))
-    let rlang = commit_rev("offer:big", "PL/pl-PL", .None, move lang_patch, "seed", 3, "pl-PL")?
-    publish_live("offer:big", "PL/pl-PL", rlang, Role.Editor)?
+    let _ = publish_live_fields("offer:big", "PL/pl-PL", move lang_patch, "seed", 3, "pl-PL")?
 }
 
 /// Benchmark 1: On-the-fly layered resolution + JSON encode for a 200-row Offer Table (3 scopes).
@@ -40,15 +37,15 @@ pub fn bench_offer_200_rows_on_the_fly(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-/// Benchmark 2: Materialized Live Read (CQRS-lite HIT) for the 200-row Offer Table (`Storage.Memory`).
+/// Benchmark 2: Materialized Live Read (decoupled `ReadCache` HIT) for the 200-row Offer Table.
 pub fn bench_offer_200_rows_materialized(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
-    provide { Storage.Memory } {
+    provide { Storage.Memory, ReadCache.Memory(1024) } {
         assert (try seed_big_offer_table(200)) is .Ok(())
         let ctx = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
-        assert (try resolve_graph_json("offer:big", [], ctx)) is .Ok(_)
+        assert (try resolve_graph_cached("offer:big", [], ctx, .None, false, true)) is .Ok(_)
         while b.step() {
-            if (try resolve_graph_json("offer:big", [], ctx)) is .Ok(res) {
+            if (try resolve_graph_cached("offer:big", [], ctx, .None, false, true)) is .Ok(res) {
                 acc = acc.wrapping_add(res.json_body.len())
             }
         }
@@ -73,6 +70,7 @@ pub fn bench_mget_100_entities(mut b: std.perf.Bencher) -> u64 {
                 entity_id: move eid,
                 scope_key: "PL",
                 parent: .None,
+                is_checkpoint: true,
                 patch: move p,
                 author: "seed",
                 created_at: 1,
@@ -98,7 +96,8 @@ pub fn bench_merge3_200_rows(mut b: std.perf.Bencher) -> u64 {
         for i in 0..200 {
             base_p.insert("row:${i}.price", Val.Int(100 + i.to_i64()))
         }
-        if (try commit_rev("offer:m3", "PL", .None, move base_p, "a", 1, "base")) is .Ok(r_base) {
+        let ctx_a = AuditContext.internal("a", "editor", 1, "base")
+        if (try commit_rev_audited("offer:m3", "PL", .None, true, move base_p, ctx_a)) is .Ok(r_base) {
             let hf_p: Map<str, Val> = Map.new()
             hf_p.insert("row:0.price", Val.Int(99))
             hf_p.insert("headline", Val.Text("Hotfix"))
@@ -106,8 +105,10 @@ pub fn bench_merge3_200_rows(mut b: std.perf.Bencher) -> u64 {
             for i in 100..150 {
                 rel_p.insert("row:${i}.price", Val.Int(200 + i.to_i64()))
             }
-            if (try commit_rev("offer:m3", "PL", .Some(r_base), move hf_p, "ops", 2, "hf")) is .Ok(r_hf) {
-                if (try commit_rev("offer:m3", "PL", .Some(r_base), move rel_p, "ed", 3, "rel")) is .Ok(r_rel) {
+            let ctx_hf = AuditContext.internal("ops", "hotfix", 2, "hf")
+            let ctx_rel = AuditContext.internal("ed", "editor", 3, "rel")
+            if (try commit_rev_audited("offer:m3", "PL", .Some(r_base), false, move hf_p, ctx_hf)) is .Ok(r_hf) {
+                if (try commit_rev_audited("offer:m3", "PL", .Some(r_base), false, move rel_p, ctx_rel)) is .Ok(r_rel) {
                     while b.step() {
                         if (try merge3(r_base, r_hf, r_rel)) is .Ok(MergeOutcome.Clean(m)) {
                             acc = acc.wrapping_add(m.len())
@@ -141,6 +142,7 @@ priv fn seed_30_offer_page() -> Vec<str> needs { Storage } fails { KernelError }
             entity_id: move oid,
             scope_key: "PL",
             parent: .None,
+            is_checkpoint: true,
             patch: move op,
             author: "seed",
             created_at: 1,
@@ -148,8 +150,7 @@ priv fn seed_30_offer_page() -> Vec<str> needs { Storage } fails { KernelError }
         })
     }
     let _ = ingest_live_batch(move batch)?
-    let rp = commit_rev("page:promos", "PL", .None, move page_p, "seed", 2, "page")?
-    publish_live("page:promos", "PL", rp, Role.Editor)?
+    let _ = publish_live_fields("page:promos", "PL", move page_p, "seed", 2, "page")?
     inc_fields
 }
 
@@ -170,17 +171,17 @@ pub fn bench_page_30_offers_naive_populate(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-/// Benchmark 7 (honest apples-to-apples): Full `render_entity_stitched` Storage-cached HIT
-/// (real Storage lookup + valid_until check + stitched JSON bytes!) for the 30-offer page.
-pub fn bench_page_30_offers_skeleton_cached(mut b: std.perf.Bencher) -> u64 {
+/// Benchmark 7: Decoupled `ReadCache` HIT for a 30-offer rendered page (`include=*`).
+pub fn bench_page_30_offers_read_cache_hit(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
-    provide { Storage.Memory } {
+    provide { Storage.Memory, ReadCache.Memory(1024) } {
         assert (try seed_30_offer_page()) is .Ok(_)
         let ctx = ReadContext.live(1500, ["PL"])
-        assert (try render_entity_stitched("page:promos", ctx)) is .Ok(_)
+        let inc: Vec<str> = ["*"]
+        assert (try resolve_graph_cached("page:promos", inc.view_of(), ctx, .None, false, true)) is .Ok(_)
         while b.step() {
-            if (try render_entity_stitched("page:promos", ctx)) is .Ok(res) {
-                acc = acc.wrapping_add(res.bytes.len())
+            if (try resolve_graph_cached("page:promos", inc.view_of(), ctx, .None, false, true)) is .Ok(res) {
+                acc = acc.wrapping_add(res.json_body.len())
             }
         }
     }
@@ -202,6 +203,7 @@ priv fn seed_offer_catalog(count: u64) needs { Storage } fails { KernelError } {
             entity_id: "offer:o${i}",
             scope_key: "PL",
             parent: .None,
+            is_checkpoint: true,
             patch: move p,
             author: "seed",
             created_at: 1,
@@ -315,7 +317,7 @@ pub fn bench_600kb_page_surgical_patch(mut b: std.perf.Bencher) -> u64 {
     let tiny_patch = "{\"layout\":{\"upsert\":[{\"id\":\"b60\",\"title\":\"Updated Section 60\"}]}}"
     let hdrs = "X-Role: Editor\r\n"
 
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         let r0 = http.call(http.Method.Put, "/v1/entities/page:mega?scope=PL", hdrs, huge_put)
         assert r0.status == 201
         while b.step() {
@@ -334,7 +336,7 @@ pub fn bench_600kb_page_full_put(mut b: std.perf.Bencher) -> u64 {
     let huge_put = bench_build_600kb_page_json()
     let hdrs = "X-Role: Editor\r\n"
 
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         let r0 = http.call(http.Method.Put, "/v1/entities/page:mega?scope=PL", hdrs, huge_put)
         assert r0.status == 201
         while b.step() {

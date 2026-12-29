@@ -306,9 +306,12 @@ priv fn validate_val(
                 }
                 if verify_refs_exist {
                     let exists = match (target_col.mode) {
-                        CollectionMode.Versioned => get_ref("live", target_id, ref_scope)?.is_some(),
-                        CollectionMode.MutableFast => Storage.get_fast_doc(target_id, ref_scope)?.is_some(),
-                        CollectionMode.AppendOnly => !Storage.list_ledger(target_id)?.is_empty(),
+                        CollectionMode.Versioned => match (Storage.get_head(target_id, ref_scope)?) {
+                            .Some(h) => h.state == HeadState.Visible,
+                            .None => false,
+                        },
+                        CollectionMode.MutableFast => Storage.get_head(target_id, ref_scope)?.is_some(),
+                        CollectionMode.AppendOnly => !Storage.query_ledger(target_id, .None, true, 1)?.entries.is_empty(),
                     }
                     if !exists {
                         fail KernelError.SchemaViolation {
@@ -917,7 +920,14 @@ pub fn schema_commit_rev(
     }
     let check_req = opts.is_base_scope && parent.is_none()
     validate_fields(reg, col, patch, check_req, opts.verify_refs_exist, opts.ref_scope)?
-    commit_rev(entity_id, scope_key, parent, move patch, author, created_at, note)?
+    commit_rev_audited(
+        entity_id,
+        scope_key,
+        parent,
+        parent.is_none(),
+        move patch,
+        AuditContext.internal(author, "editor", created_at, note),
+    )?
 }
 
 priv fn field_matches_any_pattern(field: str, patterns: [str]) -> bool {
@@ -970,7 +980,8 @@ priv fn changed_audited_fast_fields(
 }
 
 /// Schema-validated direct O(1) write for `CollectionMode.MutableFast` collections
-/// enforcing `CollectionSchema.audit` (`Default`, `AllWrites`, or field-delta `OnlyFields`).
+/// enforcing `CollectionSchema.audit` (`Default`, `AllWrites`, or field-delta `OnlyFields`)
+/// via unified `EntityHead` + per-entity CAS + `Storage.commit`.
 pub fn schema_put_fast_audited(
     reg: SchemaRegistry,
     entity_id: str,
@@ -978,6 +989,8 @@ pub fn schema_put_fast_audited(
     move fields: Map<str, Val>,
     ctx: AuditContext,
 ) needs { Storage } fails { KernelError } {
+    validate_ident("entity_id", entity_id)?
+    validate_ident("scope_key", scope_key)?
     validate_principal(ctx.actor, "actor")?
     if ctx.on_behalf_of is .Some(obo) {
         validate_principal(obo, "on_behalf_of")?
@@ -993,12 +1006,25 @@ pub fn schema_put_fast_audited(
     validate_fields(reg, col, fields, true, false, scope_key)?
     let field_count = fields.len()
 
+    let prev_head_opt = Storage.get_head(entity_id, scope_key)?
+    let prev_version: Option<u64> = match (prev_head_opt) {
+        .Some(h) => .Some(h.version),
+        .None => .None,
+    }
+    let next_version: u64 = match (prev_version) {
+        .Some(v) => v + 1,
+        .None => 1,
+    }
+    let prev_fields_opt: Option<Map<str, Val>> = match (prev_head_opt) {
+        .Some(h) => .Some(h.fields),
+        .None => .None,
+    }
+
     let audit_detail: Option<str> = match (col.audit) {
         AuditPolicy.Default => .None,
         AuditPolicy.AllWrites => .Some("collection=${col.name}"),
         AuditPolicy.OnlyFields(patterns) => {
-            let prev_opt = Storage.get_fast_doc(entity_id, scope_key)?
-            let changed = changed_audited_fast_fields(prev_opt, fields, patterns.view_of())
+            let changed = changed_audited_fast_fields(prev_fields_opt, fields, patterns.view_of())
             if changed.is_empty() {
                 .None
             } else {
@@ -1008,22 +1034,56 @@ pub fn schema_put_fast_audited(
         },
     }
 
-    let idx_update = extract_entity_index_update(col, entity_id, scope_key, fields)
-    let audit_ev: Option<AuditEvent> = match (audit_detail) {
-        .Some(detail) => .Some(build_audit_event(ctx, AuditEventMeta {
+    let tx = StorageCommit.empty()
+    tx.head_cas.push(HeadCasCheck {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        expected_version: prev_version,
+    })
+    tx.index_updates.push(extract_entity_index_update(col, entity_id, scope_key, fields))
+    tx.head_puts.push(HeadPut {
+        head: EntityHead {
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            collection: col.name.clone(),
+            mode: CollectionMode.MutableFast,
+            version: next_version,
+            state: HeadState.Visible,
+            withdrawal: .None,
+            live_rev_id: .None,
+            last_checkpoint_rev_id: .None,
+            delta_depth: 0,
+            fields: move fields,
+            next_transition_at: .None,
+            updated_at: ctx.at,
+            source_release_id: .None,
+        },
+        live_rev_index: .None,
+        checkpoint_rev_index: .None,
+    })
+    if audit_detail is .Some(detail) {
+        tx.audit_events.push(build_audit_event(ctx, AuditEventMeta {
             action: "fast.put",
             outcome: "ok",
             target_id: entity_id.clone(),
             scope_key: scope_key.clone(),
-            before_ref: .None,
-            after_ref: .Some("fields:${field_count}"),
+            before_ref: match (prev_version) { .Some(v) => .Some("v:${v}"), .None => .None },
+            after_ref: .Some("v:${next_version},fields:${field_count}"),
             content_rev_ref: .None,
             payload_ref: .None,
             detail,
-        })),
-        .None => .None,
+        }))
     }
-    Storage.put_fast_doc_indexed(entity_id, scope_key, move fields, move idx_update, move audit_ev)?
+    tx.outbox_events.push(OutboxEvent {
+        seq: 0,
+        event_type: "fast.put",
+        collection: col.name,
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        rev_id: .None,
+        occurred_at: ctx.at,
+    })
+    let _ = Storage.commit(move tx)?
 }
 
 /// Schema-validated direct O(1) write for `CollectionMode.MutableFast` collections
@@ -1034,17 +1094,18 @@ pub fn schema_put_fast(
     scope_key: str,
     move fields: Map<str, Val>,
 ) needs { Storage } fails { KernelError } {
-    schema_put_fast_audited(reg, entity_id, scope_key, move fields, AuditContext.internal("system", Role.Editor, 0, "put_fast"))?
+    schema_put_fast_audited(reg, entity_id, scope_key, move fields, AuditContext.internal("system", "editor", 0, "put_fast"))?
 }
 
 pub fn get_fast(entity_id: str, scope_key: str) -> Option<Map<str, Val>> needs { Storage } fails { KernelError } {
-    Storage.get_fast_doc(entity_id, scope_key)?
+    match (Storage.get_head(entity_id, scope_key)?) {
+        .Some(h) => .Some(h.fields),
+        .None => .None,
+    }
 }
 
 /// Schema-validated immutable append for `CollectionMode.AppendOnly` collections that atomically
-/// commits BOTH the `LedgerEntry` AND its tamper-evident hash-chained `AuditEvent` (supporting
-/// dual identity: `actor` = call-center consultant + `on_behalf_of` = customer, `channel`, `ticket_ref`,
-/// `auth_context`, `reason`, and `content_rev_ref` citing the exact immutable legal revision).
+/// commits BOTH the `LedgerEntry` AND its tamper-evident per-stream SHA-256 `AuditEvent` + `OutboxEvent`.
 pub fn schema_append_ledger_audited(
     reg: SchemaRegistry,
     entity_id: str,
@@ -1091,7 +1152,20 @@ pub fn schema_append_ledger_audited(
         payload_ref: .None,
         detail: "collection=${col.name},payload_hash=${payload_summary}",
     })
-    Storage.append_ledger_audited(move entry, move ev)?
+    let outbox = OutboxEvent {
+        seq: 0,
+        event_type: "ledger.appended",
+        collection: col.name,
+        entity_id: entity_id.clone(),
+        scope_key: "global",
+        rev_id: content_rev_ref,
+        occurred_at: ctx.at,
+    }
+    Storage.append_ledger(LedgerCommit {
+        entry: move entry,
+        audit_event: move ev,
+        outbox_event: .Some(move outbox),
+    })?
 }
 
 /// Schema-validated immutable append for `CollectionMode.AppendOnly` collections
@@ -1104,19 +1178,15 @@ pub fn schema_append_ledger(
     content_rev_ref: Option<u64>,
     move payload: Map<str, Val>,
 ) -> u64 needs { Storage } fails { KernelError } {
-    let ctx = AuditContext.internal(actor, Role.Editor, at, "ledger.append")
+    let ctx = AuditContext.internal(actor, "editor", at, "ledger.append")
     schema_append_ledger_audited(reg, entity_id, content_rev_ref, move payload, ctx)?
 }
 
 pub fn list_ledger(entity_id: str) -> Vec<LedgerEntry> needs { Storage } fails { KernelError } {
-    Storage.list_ledger(entity_id)?
+    Storage.query_ledger(entity_id, .None, false, 10000)?.entries
 }
 
 pub fn latest_ledger_entry(entity_id: str) -> Option<LedgerEntry> needs { Storage } fails { KernelError } {
-    let all = Storage.list_ledger(entity_id)?
-    if all.is_empty() {
-        .None
-    } else {
-        all.get_cloned(all.len() - 1)
-    }
+    let page = Storage.query_ledger(entity_id, .None, true, 1)?
+    page.entries.get_cloned(0)
 }

@@ -144,7 +144,7 @@ test "M3 order-preserving Int/Money index keys and Schema JSON introspection" {
     assert encode_money_sortable(d_100) == encode_money_sortable(d_100_00)
 
     let cfg = idx_test_cfg()
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         let r = http.call(http.Method.Get, "/v1/schema?format=json")
         assert r.status == 200
         let body = idx_test_body(r)?
@@ -158,7 +158,7 @@ test "M3 atomic unique constraints (global, per-scope, update/release, fast, and
     let cfg = idx_test_cfg()
     let ed = "X-Role: Editor\r\nX-Actor-Sub: ed-1\r\n"
 
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         // 1. Create prod:a in PL with global unique sku="SKU-1" and per-scope unique slug="/fiber"
         let r1 = http.call(
             http.Method.Put,
@@ -289,7 +289,7 @@ test "M3 cursor-paginated GET /v1/collections/{col}/entities: multi-filter, type
     let cfg = idx_test_cfg()
     let ed = "X-Role: Editor\r\nX-Actor-Sub: ed-1\r\n"
 
-    provide { Storage.Memory, BdApi(cfg) } {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
         // Seed 6 CRM deals with mixed stages, booleans, Money amounts (9.99..250.00), signed Int priorities, and nested meta.region
         let r1 = http.call(http.Method.Put, "/v1/entities/deal:d1?scope=PL", ed, "{\"stage\":\"qualified\",\"active\":true,\"amount\":\"99.99\",\"priority\":10,\"notes\":\"n1\",\"meta\":{\"region\":\"EU\"}}")
         let r2 = http.call(http.Method.Put, "/v1/entities/deal:d2?scope=PL", ed, "{\"stage\":\"qualified\",\"active\":true,\"amount\":\"9.99\",\"priority\":-5,\"notes\":\"n2\",\"meta\":{\"region\":\"EU\"}}")
@@ -359,7 +359,7 @@ test "M3 Storage.Kv + SimFs durability: unique constraints and secondary indexes
 
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         // Session 1: write products and verify unique constraint on Kv
-        provide { Storage.Kv(db_dir), BdApi(cfg.clone()) } {
+        provide { Storage.Kv(db_dir), ReadCache.Memory(1024), BdApi(cfg.clone()) } {
             let r1 = http.call(http.Method.Put, "/v1/entities/prod:p1?scope=PL", ed, "{\"sku\":\"KV-1\",\"slug\":\"/kv-one\",\"title\":\"One\",\"price\":\"120.00\"}")
             let r2 = http.call(http.Method.Put, "/v1/entities/prod:p2?scope=PL", ed, "{\"sku\":\"KV-2\",\"slug\":\"/kv-two\",\"title\":\"Two\",\"price\":\"30.00\"}")
             let r3 = http.call(http.Method.Put, "/v1/entities/prod:p3?scope=PL", ed, "{\"sku\":\"KV-3\",\"slug\":\"/kv-three\",\"title\":\"Three\",\"price\":\"75.50\"}")
@@ -367,7 +367,7 @@ test "M3 Storage.Kv + SimFs durability: unique constraints and secondary indexes
         }
 
         // Session 2: reopen fresh Storage.Kv from SimFs — unique & secondary indexes MUST survive restart!
-        provide { Storage.Kv(db_dir), BdApi(cfg.clone()) } {
+        provide { Storage.Kv(db_dir), ReadCache.Memory(1024), BdApi(cfg.clone()) } {
             // Unique collision still rejected after restart!
             let r_dup = http.call(http.Method.Put, "/v1/entities/prod:p4?scope=PL", ed, "{\"sku\":\"KV-1\",\"slug\":\"/kv-four\",\"title\":\"Four\"}")
             assert r_dup.status == 409
@@ -391,7 +391,7 @@ test "M3 Storage.Kv + SimFs durability: unique constraints and secondary indexes
         }
 
         // Session 3: verify released slug is claimable and old index entry is gone!
-        provide { Storage.Kv(db_dir), BdApi(cfg) } {
+        provide { Storage.Kv(db_dir), ReadCache.Memory(1024), BdApi(cfg) } {
             let r_old = http.call(http.Method.Get, "/v1/collections/product/entities?scope=PL&filter[slug]=/kv-one")
             assert r_old.status == 200
             let (old_ids, _) = parse_list_ids_and_cursor(idx_test_body(r_old)?)?

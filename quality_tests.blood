@@ -50,9 +50,9 @@ priv fn check_merge3_laws_inner(mut t: std.Tape) -> bool fails { KernelError } {
     let disj_b = draw_patch(mut t, "row_b:", 4)
 
     provide { Storage.Memory } {
-        let r_base = commit_rev("pbt:ent", "PL", .None, move base_p, "pbt", 1, "base")?
-        let r_a = commit_rev("pbt:ent", "PL", .Some(r_base), move a_p, "pbt", 2, "a")?
-        let r_b = commit_rev("pbt:ent", "PL", .Some(r_base), move b_p, "pbt", 3, "b")?
+        let r_base = commit_rev_audited("pbt:ent", "PL", .None, true, move base_p, AuditContext.internal("pbt", "editor", 1, "base"))?
+        let r_a = commit_rev_audited("pbt:ent", "PL", .Some(r_base), false, move a_p, AuditContext.internal("pbt", "editor", 2, "a"))?
+        let r_b = commit_rev_audited("pbt:ent", "PL", .Some(r_base), false, move b_p, AuditContext.internal("pbt", "editor", 3, "b"))?
         let mat_a = materialize_lineage(r_a)?
 
         // Law 1: Identity — merging with unchanged base always cleanly returns the other branch.
@@ -94,8 +94,8 @@ priv fn check_merge3_laws_inner(mut t: std.Tape) -> bool fails { KernelError } {
         }
 
         // Law 4: Disjoint row edits (Offer Table row_a:* vs row_b:*) ALWAYS merge cleanly.
-        let r_da = commit_rev("pbt:ent", "PL", .Some(r_base), move disj_a, "pbt", 4, "da")?
-        let r_db = commit_rev("pbt:ent", "PL", .Some(r_base), move disj_b, "pbt", 5, "db")?
+        let r_da = commit_rev_audited("pbt:ent", "PL", .Some(r_base), false, move disj_a, AuditContext.internal("pbt", "editor", 4, "da"))?
+        let r_db = commit_rev_audited("pbt:ent", "PL", .Some(r_base), false, move disj_b, AuditContext.internal("pbt", "editor", 5, "db"))?
         match (merge3(r_base, r_da, r_db)?) {
             MergeOutcome.Clean(_) => true,
             MergeOutcome.Conflict(_) => false,
@@ -116,30 +116,87 @@ test "PBT: merge3 satisfies identity, convergence, symmetry, and disjoint-row la
     }
 }
 
-test "CAS optimistic locking blocks stale publish after concurrent hotfix" {
+test "EntityHead CAS optimistic locking blocks stale publish after concurrent hotfix" {
     provide { Storage.Memory } {
         let p0: Map<str, Val> = Map.new()
         p0.insert("title", Val.Text("v0"))
-        let r0 = commit_rev("offer:cas", "PL", .None, move p0, "a", 1, "init")?
-        publish_live_cas("offer:cas", "PL", .None, r0, Role.Editor)?
+        let (_, v1, _) = publish_entity_live_audited(LivePublishInput {
+            entity_id: "offer:cas",
+            scope_key: "PL",
+            collection: "offer",
+            expected_version: .None,
+            delta: p0.clone(),
+            next_fields: move p0,
+            idx_update: .None,
+            rules: [],
+            validators: [],
+            caller: CallerIdentity.editor("a"),
+            ctx: AuditContext.internal("a", "editor", 1, "init"),
+            action_label: "publish.live",
+            entry_kind: EntryKind.Initial,
+        })?
+        assert v1 == 1
 
-        let p_rel: Map<str, Val> = Map.new()
-        p_rel.insert("price", Val.Int(200))
-        let r_rel = commit_rev("offer:cas", "PL", .Some(r0), move p_rel, "a", 2, "rel")?
-
-        // Hotfix lands concurrently, advancing live from r0 -> r_hf.
+        // Hotfix lands concurrently, advancing EntityHead version 1 -> 2.
         let p_hf: Map<str, Val> = Map.new()
         p_hf.insert("title", Val.Text("v0 hotfix"))
-        let r_hf = commit_rev("offer:cas", "PL", .Some(r0), move p_hf, "ops", 3, "hf")?
-        publish_hotfix("offer:cas", "PL", r_hf, Role.HotfixPublisher)?
+        let (_, v2, _) = publish_entity_live_audited(LivePublishInput {
+            entity_id: "offer:cas",
+            scope_key: "PL",
+            collection: "offer",
+            expected_version: .Some(1),
+            delta: p_hf.clone(),
+            next_fields: move p_hf,
+            idx_update: .None,
+            rules: [],
+            validators: [],
+            caller: CallerIdentity.with_roles(PrincipalRef.internal("ops"), ["hotfix"]),
+            ctx: AuditContext.internal("ops", "hotfix", 2, "hf"),
+            action_label: "publish.hotfix",
+            entry_kind: EntryKind.Hotfix,
+        })?
+        assert v2 == 2
 
-        // Stale publish expecting r0 MUST fail with CasConflict!
-        let stale = try publish_live_cas("offer:cas", "PL", .Some(r0), r_rel, Role.Editor)
-        assert stale is .Err(KernelError.CasConflict { expected: .Some(_), actual: .Some(_), .. })
+        // Stale publish expecting version 1 MUST fail with CasConflict!
+        let p_stale: Map<str, Val> = Map.new()
+        p_stale.insert("price", Val.Int(200))
+        let stale = try publish_entity_live_audited(LivePublishInput {
+            entity_id: "offer:cas",
+            scope_key: "PL",
+            collection: "offer",
+            expected_version: .Some(1),
+            delta: p_stale.clone(),
+            next_fields: move p_stale,
+            idx_update: .None,
+            rules: [],
+            validators: [],
+            caller: CallerIdentity.editor("a"),
+            ctx: AuditContext.internal("a", "editor", 3, "stale"),
+            action_label: "publish.live",
+            entry_kind: EntryKind.Hotfix,
+        })
+        assert stale is .Err(KernelError.CasConflict { expected: .Some(1), actual: .Some(2), .. })
 
-        // Re-publishing with observed live pointer r_hf succeeds cleanly.
-        publish_live_cas("offer:cas", "PL", .Some(r_hf), r_rel, Role.Editor)?
-        assert get_ref("live", "offer:cas", "PL")? == .Some(r_rel)
+        // Re-publishing with observed version 2 succeeds cleanly -> version 3!
+        let p_ok: Map<str, Val> = Map.new()
+        p_ok.insert("title", Val.Text("v0 hotfix"))
+        p_ok.insert("price", Val.Int(200))
+        let (_, v3, _) = publish_entity_live_audited(LivePublishInput {
+            entity_id: "offer:cas",
+            scope_key: "PL",
+            collection: "offer",
+            expected_version: .Some(2),
+            delta: p_ok.clone(),
+            next_fields: move p_ok,
+            idx_update: .None,
+            rules: [],
+            validators: [],
+            caller: CallerIdentity.editor("a"),
+            ctx: AuditContext.internal("a", "editor", 4, "retry"),
+            action_label: "publish.live",
+            entry_kind: EntryKind.Hotfix,
+        })?
+        assert v3 == 3
     }
 }
 
@@ -160,6 +217,7 @@ test "Storage.Kv atomic ingest_live_batch survives cold reopen" {
                     entity_id: "prod:${i}",
                     scope_key: "PL",
                     parent: .None,
+                    is_checkpoint: true,
                     patch: move p,
                     author: "batch",
                     created_at: 1000,
@@ -180,25 +238,35 @@ test "Storage.Kv atomic ingest_live_batch survives cold reopen" {
     }
 }
 
-test "Chaos SimFs: randomized disk faults + power-loss crashes preserve every acknowledged live revision" {
-    // Run 8 independent deterministic chaos seeds with EIO/ENOSPC injection + power-loss crashes.
+test "Chaos SimFs: randomized disk faults + power-loss crashes preserve every acknowledged live EntityHead" {
     for seed_idx in 0..8 {
         let seed: u64 = 9001 + seed_idx
         provide { std.sim.SimDisk(), std.sys.SimFs } {
             let db_dir = "/chaos_db_${seed_idx}"
-            let acked_live_rev: Option<u64> = .None
+            let acked_ver: u64 = 0
             let acked_title: str = ""
 
-            // Phase 1: commit + publish valid baseline cleanly.
             provide { Storage.Kv(db_dir) } {
                 let p0: Map<str, Val> = Map.new()
                 p0.insert("title", Val.Text("baseline-${seed}"))
-                let r0 = commit_rev("doc:chaos", "global", .None, move p0, "alice", 10, "base")?
-                publish_live_cas("doc:chaos", "global", .None, r0, Role.Editor)?
-                acked_live_rev = .Some(r0)
+                let (_, v0, _) = publish_entity_live_audited(LivePublishInput {
+                    entity_id: "doc:chaos",
+                    scope_key: "global",
+                    collection: "doc",
+                    expected_version: .None,
+                    delta: p0.clone(),
+                    next_fields: move p0,
+                    idx_update: .None,
+                    rules: [],
+                    validators: [],
+                    caller: CallerIdentity.editor("alice"),
+                    ctx: AuditContext.internal("alice", "editor", 10, "base"),
+                    action_label: "publish.live",
+                    entry_kind: EntryKind.Initial,
+                })?
+                acked_ver = v0
                 acked_title = "baseline-${seed}"
 
-                // Phase 2: inject faults mid-stream (tight space or early EIO) and attempt updates.
                 let fault = if (seed_idx % 2) == 0 {
                     std.sim.SimFsFaults { eio_at: 0, space: 1 }
                 } else {
@@ -210,24 +278,34 @@ test "Chaos SimFs: randomized disk faults + power-loss crashes preserve every ac
                     let p: Map<str, Val> = Map.new()
                     let next_title = "v${step + 1}-${seed}"
                     p.insert("title", Val.Text(next_title.clone()))
-                    let c_res = try commit_rev("doc:chaos", "global", acked_live_rev, move p, "alice", 20 + step, "step")
-                    if c_res is .Ok(new_id) {
-                        let pub_res = try publish_live_cas("doc:chaos", "global", acked_live_rev, new_id, Role.Editor)
-                        if pub_res is .Ok(()) {
-                            acked_live_rev = .Some(new_id)
-                            acked_title = move next_title
-                        }
+                    let pub_res = try publish_entity_live_audited(LivePublishInput {
+                        entity_id: "doc:chaos",
+                        scope_key: "global",
+                        collection: "doc",
+                        expected_version: .Some(acked_ver),
+                        delta: p.clone(),
+                        next_fields: move p,
+                        idx_update: .None,
+                        rules: [],
+                        validators: [],
+                        caller: CallerIdentity.editor("alice"),
+                        ctx: AuditContext.internal("alice", "editor", 20 + step, "step"),
+                        action_label: "publish.live",
+                        entry_kind: EntryKind.Hotfix,
+                    })
+                    if pub_res is .Ok((_, new_v, _)) {
+                        acked_ver = new_v
+                        acked_title = move next_title
                     }
                 }
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
             }
 
-            // Phase 3: sudden power-loss crash on the simulated disk!
             std.sim.Disk.crash(seed)
 
-            // Phase 4: reopen KV store and prove the last acknowledged live state survived intact!
             provide { Storage.Kv(db_dir) } {
-                assert get_ref("live", "doc:chaos", "global")? == acked_live_rev
+                let h = Storage.get_head("doc:chaos", "global")?
+                assert h is .Some(hd) && hd.version == acked_ver
                 let res = resolve_entity("doc:chaos", ReadContext.live(500, ["global"]))?
                 assert res.fields.lookup("title") == .Some(Val.Text(acked_title.clone()))
             }
@@ -235,33 +313,29 @@ test "Chaos SimFs: randomized disk faults + power-loss crashes preserve every ac
     }
 }
 
-test "Storage.Kv + SimFs crash chaos: atomic commit_batch (create+update+delete+idempotency+invalidation)" {
+test "Storage.Kv + SimFs crash chaos: atomic Storage.commit batch (create+update+delete+idempotency)" {
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         let db_dir = "/chaos_commit_batch"
         let saved_rev_ids: Vec<u64> = []
         let saved_plan_hash = ""
 
-        // Phase 1: Seed offers + warm materialized LiveSnapshot + apply batch atomically in Storage.Kv!
-        provide { Storage.Kv(db_dir) } {
+        provide { Storage.Kv(db_dir), ReadCache.Memory(1024) } {
             let o1: Map<str, Val> = Map.new()
             o1.insert("name", Val.Text("Love 24"))
             o1.insert("price", Val.Money(decimal.Decimal.parse("100.00") catch { std.Malformed { .. } | std.Overflow { .. } => decimal.Decimal.ZERO }))
-            let r1 = commit_rev("offer:love-24", "PL", .None, move o1, "seed", 100, "init")?
-            publish_live("offer:love-24", "PL", r1, Role.Editor)?
+            let _ = publish_live_fields("offer:love-24", "PL", move o1, "seed", 100, "init")?
 
             let o2: Map<str, Val> = Map.new()
             o2.insert("name", Val.Text("Old Offer"))
-            let r2 = commit_rev("offer:old", "PL", .None, move o2, "seed", 100, "init")?
-            publish_live("offer:old", "PL", r2, Role.Editor)?
+            let _ = publish_live_fields("offer:old", "PL", move o2, "seed", 100, "init")?
 
-            // Warm snapshot before batch commit.
-            let snap_before = resolve_graph_json("offer:love-24", [], ReadContext.live(500, ["PL"]))?
-            assert !snap_before.hit_materialized
+            // Warm ReadCache before batch commit.
+            let snap_before = resolve_graph_cached("offer:love-24", [], ReadContext.live(500, ["PL"]), .None, false, true)?
+            assert !snap_before.hit_cache
             assert snap_before.json_body.contains("100.00")
-            let snap_hit = resolve_graph_json("offer:love-24", [], ReadContext.live(500, ["PL"]))?
-            assert snap_hit.hit_materialized
+            let snap_hit = resolve_graph_cached("offer:love-24", [], ReadContext.live(500, ["PL"]), .None, false, true)?
+            assert snap_hit.hit_cache
 
-            // Plan & apply create + update + delete in ONE atomic commit_batch!
             let dict = demo_offer_batch_dictionary()
             let script = "Zmiana: KV-ATOMIC-1\nlove-24\n  cena: 89,99\n+love-new\n  nazwa: Nowa\n  cena: 59,99\n-old\n"
             let prog = parse_script_batch(script, dict)
@@ -269,42 +343,41 @@ test "Storage.Kv + SimFs crash chaos: atomic commit_batch (create+update+delete+
             assert plan.dto.ok
             saved_plan_hash = plan.dto.plan_hash.clone()
 
-            let runner = CommandRunner.new()
             let res = apply_batch_plan(plan, BatchApplyRequest {
                 idempotency_key: "kv-idem-1",
                 expected_plan_hash: .Some(plan.dto.plan_hash.clone()),
-                author: "ops",
+                caller: CallerIdentity.editor("ops"),
                 now: 600,
-                require_zero_approvals: true,
-            }, mut runner)?
+            })?
             assert !res.replayed
             assert res.applied_count == 3
             saved_rev_ids = res.rev_ids.clone()
         }
 
-        // Phase 2: Sudden simulated power-loss crash!
         std.sim.Disk.crash(4242)
 
-        // Phase 3: Reopen Storage.Kv and verify:
-        // - updated love-24 has 89.99 AND old materialized snapshot was invalidated (MISS -> fresh 89.99)
-        // - created love-new exists
-        // - deleted offer:old is gone (`get_ref == None` and omitted from `list_ref_keys`)
-        // - durable IdempotencyRecord survived crash and replays identical `rev_ids`!
-        provide { Storage.Kv(db_dir) } {
-            let fresh = resolve_graph_json("offer:love-24", [], ReadContext.live(700, ["PL"]))?
-            assert !fresh.hit_materialized
+        provide { Storage.Kv(db_dir), ReadCache.Memory(1024) } {
+            let fresh = resolve_graph_cached("offer:love-24", [], ReadContext.live(700, ["PL"]), .None, false, true)?
+            assert !fresh.hit_cache
             assert fresh.json_body.contains("89.99")
 
             let new_ent = resolve_entity("offer:love-new", ReadContext.live(700, ["PL"]))?
             assert new_ent.fields.lookup("name") == .Some(Val.Text("Nowa"))
 
-            assert get_ref("live", "offer:old", "PL")?.is_none()
-            let keys = Storage.list_ref_keys("live|offer:")?
-            assert !keys.contains("live|offer:old|PL")
-            assert keys.contains("live|offer:love-24|PL")
-            assert keys.contains("live|offer:love-new|PL")
+            assert Storage.get_head("offer:old", "PL")?.is_none()
+            let listed = Storage.query_collection(IndexQuery {
+                collection: "offer",
+                scope_key: "PL",
+                filters: [],
+                sort_field: .None,
+                sort_desc: false,
+                cursor: .None,
+                limit: 50,
+            })?
+            assert !listed.entity_ids.contains("offer:old")
+            assert listed.entity_ids.contains("offer:love-24")
+            assert listed.entity_ids.contains("offer:love-new")
 
-            // Durable replay after cold restart!
             let rec_opt = Storage.get_idempotency("kv-idem-1")?
             assert rec_opt is .Some(rec) && rec.request_hash == saved_plan_hash && rec.audit_label == "batch.apply"
             if rec_opt is .Some(rec) {
@@ -317,48 +390,33 @@ test "Storage.Kv + SimFs crash chaos: atomic commit_batch (create+update+delete+
     }
 }
 
-test "Storage security & integrity: delimiter validation, valid_until expiry, Attestation fail-closed, post-schedule revoke" {
+test "Storage security & integrity: delimiter validation and ReadCache valid_until expiry on armed release" {
     provide { std.sim.SimDisk(), std.sys.SimFs } {
-        provide { Storage.Kv("/sec_kv_db") } {
+        provide { Storage.Kv("/sec_kv_db"), ReadCache.Memory(1024) } {
             // 1. Delimiter injection (`|`, `,`, `\n`) rejected by validate_ident!
             let p0: Map<str, Val> = Map.new()
             p0.insert("title", Val.Text("ok"))
-            assert (try commit_rev("bad|id", "PL", .None, p0.clone(), "a", 1, "n")) is .Err(KernelError.ChainRejected { .. })
-            assert (try commit_rev("good:id", "PL,EU", .None, p0.clone(), "a", 1, "n")) is .Err(KernelError.ChainRejected { .. })
-            assert (try commit_rev("good:id", "PL\nX", .None, p0.clone(), "a", 1, "n")) is .Err(KernelError.ChainRejected { .. })
+            assert (try commit_rev_audited("bad|id", "PL", .None, true, p0.clone(), AuditContext.internal("a", "editor", 1, "n"))) is .Err(KernelError.ChainRejected { .. })
+            assert (try commit_rev_audited("good:id", "PL,EU", .None, true, p0.clone(), AuditContext.internal("a", "editor", 1, "n"))) is .Err(KernelError.ChainRejected { .. })
+            assert (try commit_rev_audited("good:id", "PL\nX", .None, true, p0.clone(), AuditContext.internal("a", "editor", 1, "n"))) is .Err(KernelError.ChainRejected { .. })
 
-            // 2. Corrupt AttestationDto kind fails closed with StorageError (never silently defaults to Approve!).
-            let bad_dto = AttestationDto { rev_id: 1, actor: "rev", at: 10, kind: "corrupt_kind", reason: .None }
-            assert (try Attestation.from_dto(bad_dto)) is .Err(KernelError.StorageError { .. })
-
-            // 3. Scheduled release valid_until bounds LiveSnapshot freshness AND post-schedule revoke blocks due release!
-            set_policy("offer:sched", ApprovalPolicy.strict(1, 0))?
+            // 2. Armed ReleaseRecord sets `next_transition_at = Some(2000)`, bounding ReadCache freshness!
             let base_p: Map<str, Val> = Map.new()
             base_p.insert("title", Val.Text("v1"))
-            let r1 = commit_rev("offer:sched", "PL", .None, move base_p, "ed", 100, "v1")?
-            approve_rev(r1, "rev1", Role.Reviewer, 101)?
-            publish_live("offer:sched", "PL", r1, Role.Editor)?
+            let _ = publish_live_fields("offer:sched", "PL", move base_p, "ed", 100, "v1")?
 
             let fut_p: Map<str, Val> = Map.new()
             fut_p.insert("title", Val.Text("v2 scheduled"))
-            let r2 = commit_rev("offer:sched", "PL", .Some(r1), move fut_p, "ed", 110, "v2")?
-            approve_rev(r2, "rev1", Role.Reviewer, 111)?
-            schedule_release("rel-2", "offer:sched", "PL", r2, 2000, .None, Role.Editor)?
+            seed_armed_release("offer:sched", "PL", "rel-2", 2000, move fut_p, 110)?
 
-            // Read at t=1500 warms snapshot with valid_until=Some(2000)!
-            let g1500 = resolve_graph_json("offer:sched", [], ReadContext.live(1500, ["PL"]))?
+            let g1500 = resolve_graph_cached("offer:sched", [], ReadContext.live(1500, ["PL"]), .None, false, true)?
             assert g1500.valid_until == .Some(2000)
             assert g1500.json_body.contains("\"v1\"")
-            // Read at t=2001 bypasses expired snapshot and sees v2!
-            let g2001 = resolve_graph_json("offer:sched", [], ReadContext.live(2001, ["PL"]))?
-            assert !g2001.hit_materialized
-            assert g2001.json_body.contains("v2 scheduled")
 
-            // Revoke r2 AFTER scheduling -> live read at t=2001 MUST immediately drop back to v1!
-            revoke_rev(r2, "rev1", Role.Reviewer, 2002, "recalled")?
-            let g_after_rev = resolve_graph_json("offer:sched", [], ReadContext.live(2005, ["PL"]))?
-            assert g_after_rev.json_body.contains("\"v1\"")
-            assert !g_after_rev.json_body.contains("v2 scheduled")
+            // At t=2001 ReadCache entry expired AND Wzorzec C Read-Catch-Up immediately serves v2!
+            let g2001 = resolve_graph_cached("offer:sched", [], ReadContext.live(2001, ["PL"]), .None, false, true)?
+            assert !g2001.hit_cache
+            assert g2001.json_body.contains("v2 scheduled")
         }
     }
 }
