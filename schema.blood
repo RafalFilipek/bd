@@ -35,11 +35,16 @@ pub enum FieldType {
 
 /// Declarative field specification.
 /// Supports exact keys (`"headline"`) and single-wildcard patterns (`"row:*.price"`).
+/// Set `indexed: true` to enable O(log N + K) filtering/sorting on `GET /v1/collections/{col}/entities`.
+/// Set `unique: true` to enforce atomic uniqueness (`409 Conflict`) globally or per scope (`unique_per_scope: true`).
 pub struct FieldSpec {
     pub pattern: str,
     pub field_type: FieldType,
     pub required: bool,
     pub allow_tombstone: bool,
+    pub indexed: bool,
+    pub unique: bool,
+    pub unique_per_scope: bool,
 }
 
 /// Strongly-typed nested object group stored under `<name>.<sub_field>`
@@ -1003,9 +1008,9 @@ pub fn schema_put_fast_audited(
         },
     }
 
-    Storage.put_fast_doc(entity_id, scope_key, move fields)?
-    if audit_detail is .Some(detail) {
-        let ev = build_audit_event(ctx, AuditEventMeta {
+    let idx_update = extract_entity_index_update(col, entity_id, scope_key, fields)
+    let audit_ev: Option<AuditEvent> = match (audit_detail) {
+        .Some(detail) => .Some(build_audit_event(ctx, AuditEventMeta {
             action: "fast.put",
             outcome: "ok",
             target_id: entity_id.clone(),
@@ -1015,9 +1020,10 @@ pub fn schema_put_fast_audited(
             content_rev_ref: .None,
             payload_ref: .None,
             detail,
-        })
-        let _ = Storage.append_audit(move ev)?
+        })),
+        .None => .None,
     }
+    Storage.put_fast_doc_indexed(entity_id, scope_key, move fields, move idx_update, move audit_ev)?
 }
 
 /// Schema-validated direct O(1) write for `CollectionMode.MutableFast` collections

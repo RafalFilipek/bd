@@ -246,6 +246,7 @@ pub enum KernelError {
     IdempotencyConflict { key: str },
     RestoreNeedsApproval { reason: str },
     ChainRejected { reason: str },
+    UniqueViolation { collection: str, field: str, value: str, owner_entity_id: str },
     StorageError { detail: str },
 }
 

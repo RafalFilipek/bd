@@ -166,7 +166,7 @@ pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Ma
         keyed_maps: [],
         block_groups: [],
         audit: AuditPolicy.Default,
-        fields: [FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false }],
+        fields: [FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }],
     })
     reg.register(CollectionSchema {
         name: "audit_log",
@@ -177,7 +177,7 @@ pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Ma
         keyed_maps: [],
         block_groups: [],
         audit: AuditPolicy.Default,
-        fields: [FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false }],
+        fields: [FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }],
     })
     reg.register(CollectionSchema {
         name: "legal",
@@ -188,7 +188,7 @@ pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Ma
         keyed_maps: [],
         block_groups: [],
         audit: AuditPolicy.Default,
-        fields: [FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: true, allow_tombstone: false }],
+        fields: [FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }],
     })
 
     let leg_p: Map<str, Val> = Map.new()

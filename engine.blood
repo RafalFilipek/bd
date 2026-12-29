@@ -125,9 +125,107 @@ pub fn commit_rev_audited(
         idempotency_record: .None,
         audit_events: [move ev],
         audit_payloads: [],
+        index_updates: [],
     })?
     if ids.is_empty() {
         fail KernelError.StorageError { detail: "commit_rev_audited returned empty rev id" }
+    }
+    ids[0]
+}
+
+/// Atomically commits a new revision, advances `live` with CAS (`expected_live`), enforces unique
+/// constraints & updates declared secondary indexes, invalidates snapshots, and appends hash-chained
+/// `AuditEvent`s in ONE `Storage.commit_batch` transaction (zero partial state on CAS or unique conflict!).
+pub fn commit_and_publish_live_indexed_audited(
+    entity_id: str,
+    scope_key: str,
+    expected_live: Option<u64>,
+    move patch: Map<str, Val>,
+    move idx_update: EntityIndexUpdate,
+    role: Role,
+    ctx: AuditContext,
+) -> u64 needs { Storage } fails { KernelError } {
+    validate_ident("entity_id", entity_id)?
+    validate_ident("scope_key", scope_key)?
+    validate_principal(ctx.actor, "actor")?
+    if ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
+    }
+    if !Role.can_publish(role) {
+        let den = build_audit_event(ctx, AuditEventMeta {
+            action: "publish.live",
+            outcome: "denied",
+            target_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            before_ref: opt_rev_ref(expected_live),
+            after_ref: .None,
+            content_rev_ref: .None,
+            payload_ref: .None,
+            detail: "role cannot publish live",
+        })
+        let _ = Storage.append_audit(move den)?
+        fail KernelError.Forbidden { reason: "role cannot publish live" }
+    }
+    let policy = Storage.get_policy(entity_id)? ?? ApprovalPolicy.open()
+    if policy.required_approvals > 0 {
+        let den = build_audit_event(ctx, AuditEventMeta {
+            action: "publish.live",
+            outcome: "denied",
+            target_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            before_ref: opt_rev_ref(expected_live),
+            after_ref: .None,
+            content_rev_ref: .None,
+            payload_ref: .None,
+            detail: "direct publish blocked: policy requires ${policy.required_approvals} approvals",
+        })
+        let _ = Storage.append_audit(move den)?
+        fail KernelError.InsufficientApprovals {
+            rev_id: 0,
+            have: 0,
+            need: policy.required_approvals,
+        }
+    }
+    if expected_live is .Some(pid) {
+        verify_rev_target(pid, entity_id, scope_key)?
+    }
+    let field_count = patch.len()
+    let rev = Revision {
+        id: 0,
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        parent: expected_live,
+        patch,
+        author: PrincipalRef.canonical_id(ctx.actor),
+        created_at: ctx.at,
+        note: ctx.reason.clone(),
+    }
+    let rk = ref_key("live", entity_id, scope_key)
+    let ev = build_audit_event(ctx, AuditEventMeta {
+        action: "publish.live",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        before_ref: opt_rev_ref(expected_live),
+        after_ref: .Some("revs:__REV_IDS__"),
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: "fields=${field_count}",
+    })
+    let ids = Storage.commit_batch(AtomicCommitBatch {
+        revs: [move rev],
+        ref_puts: [BatchRefUpdate { ref_key: rk.clone(), rev_index: 0 }],
+        ref_deletes: [],
+        cas_checks: [BatchCasCheck { ref_key: move rk, expected: expected_live }],
+        invalidate_entities: [entity_id.clone()],
+        idempotency_key: .None,
+        idempotency_record: .None,
+        audit_events: [move ev],
+        audit_payloads: [],
+        index_updates: [move idx_update],
+    })?
+    if ids.is_empty() {
+        fail KernelError.StorageError { detail: "commit_and_publish_live_indexed_audited returned empty rev id" }
     }
     ids[0]
 }
@@ -212,6 +310,7 @@ pub fn ingest_live_batch(move revs: Vec<Revision>) -> Vec<u64> needs { Storage }
         idempotency_record: .None,
         audit_events: move audit_evs,
         audit_payloads: [],
+        index_updates: [],
     })?
 }
 

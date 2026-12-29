@@ -27,6 +27,9 @@ pub struct FieldSpecDto {
     pub field_type: FieldTypeDto,
     pub required: bool,
     pub allow_tombstone: bool,
+    pub indexed: bool,
+    pub unique: bool,
+    pub unique_per_scope: bool,
 }
 
 @derive(std.Json)
@@ -187,6 +190,9 @@ priv fn field_specs_to_dto(fields: [FieldSpec]) -> Vec<FieldSpecDto> {
             field_type: field_type_to_dto(fields[i].field_type),
             required: fields[i].required,
             allow_tombstone: fields[i].allow_tombstone,
+            indexed: fields[i].indexed,
+            unique: fields[i].unique,
+            unique_per_scope: fields[i].unique_per_scope,
         })
     }
     out

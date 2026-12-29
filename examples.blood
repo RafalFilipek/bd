@@ -264,8 +264,8 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
         strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
-                FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false },
-                FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false },
+                FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
             ],
         })
         reg.register(CollectionSchema {
@@ -278,9 +278,9 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
         strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
-                FieldSpec { pattern: "headline", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false },
-                FieldSpec { pattern: "row:*.product", field_type: FieldType.Ref { target_collection: "product" }, required: false, allow_tombstone: true },
-                FieldSpec { pattern: "row:*.price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
+                FieldSpec { pattern: "headline", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                FieldSpec { pattern: "row:*.product", field_type: FieldType.Ref { target_collection: "product" }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+                FieldSpec { pattern: "row:*.price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
             ],
         })
         reg.register(CollectionSchema {
@@ -293,7 +293,7 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
         strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
-                FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false },
+                FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
             ],
         })
         reg.register(CollectionSchema {
@@ -306,7 +306,7 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
         strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
-                FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 5, max_len: 5000 }, required: true, allow_tombstone: false },
+                FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 5, max_len: 5000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
             ],
         })
         reg.register(CollectionSchema {
@@ -319,8 +319,8 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
         strict_fields: true,
             audit: AuditPolicy.Default,
             fields: [
-                FieldSpec { pattern: "channel", field_type: FieldType.Text { min_len: 1, max_len: 40 }, required: true, allow_tombstone: false },
-                FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false },
+                FieldSpec { pattern: "channel", field_type: FieldType.Text { min_len: 1, max_len: 40 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
             ],
         })
 
@@ -680,15 +680,15 @@ pub fn demo_offer_batch_profile() -> BatchProfile {
         strict_fields: false,
         audit: AuditPolicy.Default,
         fields: [
-            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "hero", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "notice", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "base_price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "price:*.amount", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "contract_months", field_type: FieldType.Int { min: 0, max: 120 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "tv", field_type: FieldType.Bool, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "order", field_type: FieldType.Int { min: 0, max: 10_000_000 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "hero", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "notice", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "base_price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "price:*.amount", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "contract_months", field_type: FieldType.Int { min: 0, max: 120 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "tv", field_type: FieldType.Bool, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "order", field_type: FieldType.Int { min: 0, max: 10_000_000 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
         ],
     })
     BatchProfile {
@@ -809,7 +809,7 @@ pub fn example_10_enterprise_audit_and_delegated_identity() -> str fails { Kerne
         //    + automatic `BatchDictionary.register_schema_fields` derivation.
         let fast_col = CollectionSchema.new("live_prices", "price:", CollectionMode.MutableFast)
         fast_col.audit = AuditPolicy.AllWrites
-        fast_col.fields = [FieldSpec { pattern: "amount", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false }]
+        fast_col.fields = [FieldSpec { pattern: "amount", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }]
         let fast_dict = BatchDictionary.new("price:")
         fast_dict.register_schema_fields(fast_col)
         let _ = fast_dict.is_known_field("amount")

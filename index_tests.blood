@@ -1,0 +1,404 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Milestone M3 End-to-End Tests:
+// - Declarative `indexed: true`, `unique: true`, `unique_per_scope: true|false` on `FieldSpec`
+// - Order-preserving Int & Money index keys + `GET /v1/schema?format=json` introspection
+// - Atomic unique constraint enforcement (`409 Conflict`, zero partial writes, clean swaps & releases)
+//   across `PUT/PATCH /v1/entities`, `PUT/PATCH /v1/fast`, and `POST /v1/batch/apply`
+// - Cursor-paginated `GET /v1/collections/{col}/entities` (multi-filter, typed asc/desc sort,
+//   nested GroupSchema indexes, percent-encoded queries, strict 400 on unindexed filter/sort)
+// - Crash-safe persistence across `Storage.Kv` restart (`SimFs`)
+// ---------------------------------------------------------------------------
+
+priv fn idx_test_body(resp: http.Response) -> str fails { KernelError } {
+    match (resp.body) {
+        http.Body.Text(s) => s.clone(),
+        http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of()) catch {
+            std.Malformed { .. } => fail KernelError.StorageError { detail: "bad utf8" },
+        },
+        _ => "",
+    }
+}
+
+priv fn idx_test_jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = v.get(key) catch { NotFound { .. } => return .None }
+    .Some(move found)
+}
+
+priv fn idx_test_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new()
+
+    // 1. Versioned collection with global unique `sku` + per-scope unique `slug` + indexed `price`
+    let prod = CollectionSchema.new("product", "prod:", CollectionMode.Versioned)
+    prod.fields = [
+        FieldSpec { pattern: "sku", field_type: FieldType.Text { min_len: 1, max_len: 64 }, required: true, allow_tombstone: false, indexed: true, unique: true, unique_per_scope: false },
+        FieldSpec { pattern: "slug", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: true, unique: true, unique_per_scope: true },
+        FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 160 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+        FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: true, unique: false, unique_per_scope: false },
+    ]
+    reg.register(move prod)
+
+    // 2. Versioned CRM collection with Enum, Bool, Money, signed Int, nested GroupSchema index, and unindexed `notes`
+    let deal = CollectionSchema.new("deal", "deal:", CollectionMode.Versioned)
+    deal.fields = [
+        FieldSpec { pattern: "stage", field_type: FieldType.Enum { values: ["lead", "qualified", "won"] }, required: true, allow_tombstone: false, indexed: true, unique: false, unique_per_scope: false },
+        FieldSpec { pattern: "active", field_type: FieldType.Bool, required: true, allow_tombstone: false, indexed: true, unique: false, unique_per_scope: false },
+        FieldSpec { pattern: "amount", field_type: FieldType.Money { allow_negative: true }, required: true, allow_tombstone: false, indexed: true, unique: false, unique_per_scope: false },
+        FieldSpec { pattern: "priority", field_type: FieldType.Int { min: -100, max: 1000 }, required: true, allow_tombstone: false, indexed: true, unique: false, unique_per_scope: false },
+        FieldSpec { pattern: "notes", field_type: FieldType.Text { min_len: 0, max_len: 500 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+    ]
+    deal.groups = [
+        GroupSchema {
+            name: "meta",
+            required: false,
+            strict_fields: true,
+            fields: [
+                FieldSpec { pattern: "region", field_type: FieldType.Text { min_len: 1, max_len: 32 }, required: false, allow_tombstone: true, indexed: true, unique: false, unique_per_scope: false },
+            ],
+        },
+    ]
+    reg.register(move deal)
+
+    // 3. MutableFast collection with unique `barcode` + indexed `warehouse` & `qty`
+    let stock = CollectionSchema.new("fast_stock", "stock:", CollectionMode.MutableFast)
+    stock.fields = [
+        FieldSpec { pattern: "barcode", field_type: FieldType.Text { min_len: 1, max_len: 64 }, required: true, allow_tombstone: false, indexed: true, unique: true, unique_per_scope: false },
+        FieldSpec { pattern: "warehouse", field_type: FieldType.Text { min_len: 1, max_len: 32 }, required: true, allow_tombstone: false, indexed: true, unique: false, unique_per_scope: false },
+        FieldSpec { pattern: "qty", field_type: FieldType.Int { min: 0, max: 1000000 }, required: true, allow_tombstone: false, indexed: true, unique: false, unique_per_scope: false },
+    ]
+    reg.register(move stock)
+
+    reg
+}
+
+priv fn idx_test_cfg() -> ApiConfig {
+    let schema = idx_test_schema()
+    let cfg = ApiConfig.dev()
+    cfg.server_now = 1500
+    cfg.schema = .Some(schema.clone())
+
+    // Register a BatchProfile for `product` using the exact same schema!
+    let prod_col = schema.find_by_name("product") ?? CollectionSchema.new("product", "prod:", CollectionMode.Versioned)
+    let d = BatchDictionary.new("prod:")
+    d.register_schema_fields(prod_col)
+    let breg = BatchRegistry.new()
+    breg.register(BatchProfile {
+        name: "product",
+        entity_type: "product",
+        dict: move d,
+        schema: .Some(move schema),
+        validators: [],
+        rules: [],
+    })
+    cfg.batch_registry = move breg
+    cfg
+}
+
+priv fn parse_list_ids_and_cursor(body: str) -> (Vec<str>, Option<str>) fails { KernelError } {
+    let jv = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad list json" },
+    }
+    let ids: Vec<str> = []
+    if idx_test_jget(jv, "items") is .Some(std.json.Value.List { items }) {
+        for i in 0..items.len() {
+            let it = items.get(i)
+            if idx_test_jget(it, "entity_id") is .Some(ev) {
+                if ev.as_str() is .Some(eid) {
+                    ids.push(eid.clone())
+                }
+            }
+        }
+    }
+    let cur: Option<str> = match (idx_test_jget(jv, "next_cursor")) {
+        .Some(cv) => match (cv.as_str()) {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    (move ids, move cur)
+}
+
+test "M3 order-preserving Int/Money index keys and Schema JSON introspection" {
+    assert encode_i64_sortable(-1000) < encode_i64_sortable(-1)
+    assert encode_i64_sortable(-1) < encode_i64_sortable(0)
+    assert encode_i64_sortable(0) < encode_i64_sortable(1)
+    assert encode_i64_sortable(1) < encode_i64_sortable(1000)
+
+    let d_neg_big = decimal.Decimal.parse("-10.75") catch { _ => fail KernelError.StorageError { detail: "dec" } }
+    let d_neg_sm = decimal.Decimal.parse("-10.25") catch { _ => fail KernelError.StorageError { detail: "dec" } }
+    let d_zero = decimal.Decimal.parse("0") catch { _ => fail KernelError.StorageError { detail: "dec" } }
+    let d_zero2 = decimal.Decimal.parse("0.00") catch { _ => fail KernelError.StorageError { detail: "dec" } }
+    let d_9 = decimal.Decimal.parse("9.99") catch { _ => fail KernelError.StorageError { detail: "dec" } }
+    let d_99 = decimal.Decimal.parse("99.99") catch { _ => fail KernelError.StorageError { detail: "dec" } }
+    let d_100 = decimal.Decimal.parse("100") catch { _ => fail KernelError.StorageError { detail: "dec" } }
+    let d_100_00 = decimal.Decimal.parse("100.00") catch { _ => fail KernelError.StorageError { detail: "dec" } }
+
+    assert encode_money_sortable(d_neg_big) < encode_money_sortable(d_neg_sm)
+    assert encode_money_sortable(d_neg_sm) < encode_money_sortable(d_zero)
+    assert encode_money_sortable(d_zero) == encode_money_sortable(d_zero2)
+    assert encode_money_sortable(d_zero) < encode_money_sortable(d_9)
+    assert encode_money_sortable(d_9) < encode_money_sortable(d_99)
+    assert encode_money_sortable(d_99) < encode_money_sortable(d_100)
+    assert encode_money_sortable(d_100) == encode_money_sortable(d_100_00)
+
+    let cfg = idx_test_cfg()
+    provide { Storage.Memory, BdApi(cfg) } {
+        let r = http.call(http.Method.Get, "/v1/schema?format=json")
+        assert r.status == 200
+        let body = idx_test_body(r)?
+        assert body.contains("\"unique\":true")
+        assert body.contains("\"unique_per_scope\":true")
+        assert body.contains("\"indexed\":true")
+    }
+}
+
+test "M3 atomic unique constraints (global, per-scope, update/release, fast, and Batch swap/delete)" {
+    let cfg = idx_test_cfg()
+    let ed = "X-Role: Editor\r\nX-Actor-Sub: ed-1\r\n"
+
+    provide { Storage.Memory, BdApi(cfg) } {
+        // 1. Create prod:a in PL with global unique sku="SKU-1" and per-scope unique slug="/fiber"
+        let r1 = http.call(
+            http.Method.Put,
+            "/v1/entities/prod:a?scope=PL",
+            ed,
+            "{\"sku\":\"SKU-1\",\"slug\":\"/fiber\",\"title\":\"Fiber PL\",\"price\":\"99.99\"}",
+        )
+        assert r1.status == 201
+
+        // 2. Global unique collision across DIFFERENT scope (DE) -> 409 Conflict + ZERO leaked entity!
+        let r_dup_global = http.call(
+            http.Method.Put,
+            "/v1/entities/prod:b?scope=DE",
+            ed,
+            "{\"sku\":\"SKU-1\",\"slug\":\"/fiber-de\",\"title\":\"Fiber DE\"}",
+        )
+        assert r_dup_global.status == 409
+        assert idx_test_body(r_dup_global)?.contains("unique_violation")
+        let r_check_b = http.call(http.Method.Get, "/v1/entities/prod:b?scope=DE")
+        assert r_check_b.status == 404
+
+        // 3. Per-scope unique `slug="/fiber"` IS allowed in scope DE for a different entity (different sku)!
+        let r_de_ok = http.call(
+            http.Method.Put,
+            "/v1/entities/prod:b?scope=DE",
+            ed,
+            "{\"sku\":\"SKU-2\",\"slug\":\"/fiber\",\"title\":\"Fiber DE\"}",
+        )
+        assert r_de_ok.status == 201
+
+        // 4. Per-scope unique `slug="/fiber"` in SAME scope PL -> 409 Conflict!
+        let r_dup_scope = http.call(
+            http.Method.Put,
+            "/v1/entities/prod:c?scope=PL",
+            ed,
+            "{\"sku\":\"SKU-3\",\"slug\":\"/fiber\",\"title\":\"Clash PL\"}",
+        )
+        assert r_dup_scope.status == 409
+
+        // 5. Updating prod:a's own title (keeping SKU-1) succeeds; changing sku SKU-1 -> SKU-10 releases SKU-1!
+        let r_patch_same = http.call(
+            http.Method.Patch,
+            "/v1/entities/prod:a?scope=PL",
+            ed,
+            "{\"title\":\"Fiber PL v2\"}",
+        )
+        assert r_patch_same.status == 200
+
+        let r_patch_new_sku = http.call(
+            http.Method.Patch,
+            "/v1/entities/prod:a?scope=PL",
+            ed,
+            "{\"sku\":\"SKU-10\"}",
+        )
+        assert r_patch_new_sku.status == 200
+
+        // Now prod:c CAN claim the released SKU-1!
+        let r_c_ok = http.call(
+            http.Method.Put,
+            "/v1/entities/prod:c?scope=PL",
+            ed,
+            "{\"sku\":\"SKU-1\",\"slug\":\"/promo\",\"title\":\"Promo PL\",\"price\":\"49.99\"}",
+        )
+        assert r_c_ok.status == 201
+
+        // 6. MutableFast unique constraint + indexed collection listing
+        let rf1 = http.call(http.Method.Put, "/v1/fast/stock:s1?scope=PL", ed, "{\"barcode\":\"BC-1\",\"warehouse\":\"WAW\",\"qty\":50}")
+        assert rf1.status == 200
+        let rf2 = http.call(http.Method.Put, "/v1/fast/stock:s2?scope=PL", ed, "{\"barcode\":\"BC-2\",\"warehouse\":\"WAW\",\"qty\":200}")
+        assert rf2.status == 200
+        let rf_dup = http.call(http.Method.Put, "/v1/fast/stock:s3?scope=PL", ed, "{\"barcode\":\"BC-1\",\"warehouse\":\"KRK\",\"qty\":10}")
+        assert rf_dup.status == 409
+        assert idx_test_body(rf_dup)?.contains("unique_violation")
+
+        let rf_list = http.call(http.Method.Get, "/v1/collections/fast_stock/entities?scope=PL&filter[warehouse]=WAW&sort=qty:desc")
+        assert rf_list.status == 200
+        let (f_ids, f_cur) = parse_list_ids_and_cursor(idx_test_body(rf_list)?)?
+        assert f_ids == ["stock:s2", "stock:s1"]
+        assert f_cur.is_none()
+
+        // 7. Batch atomic unique enforcement: intra-batch collision -> 409; atomic SWAP of slugs -> 200; delete releases slug!
+        let dup_batch = "Zmiana: Batch dup\n+x1\n  sku: SKU-X1\n  slug: /dup-batch\n  title: X1\n+x2\n  sku: SKU-X2\n  slug: /dup-batch\n  title: X2\n"
+        let r_bdup = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=script&scope=PL&collection=product",
+            "${ed}X-Idempotency-Key: b-dup-1\r\n",
+            dup_batch,
+        )
+        assert r_bdup.status == 409
+
+        // Atomic swap: prod:a (/fiber -> /promo) AND prod:c (/promo -> /fiber) in ONE transaction!
+        let swap_batch = "Zmiana: Swap slugs\na\n  slug: /promo\nc\n  slug: /fiber\n"
+        let r_bswap = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=script&scope=PL&collection=product",
+            "${ed}X-Idempotency-Key: b-swap-1\r\n",
+            swap_batch,
+        )
+        assert r_bswap.status == 200
+
+        // Query by swapped unique slug -> finds prod:c!
+        let r_find_fiber = http.call(http.Method.Get, "/v1/collections/product/entities?scope=PL&filter%5Bslug%5D=%2Ffiber")
+        assert r_find_fiber.status == 200
+        let (swapped_ids, _) = parse_list_ids_and_cursor(idx_test_body(r_find_fiber)?)?
+        assert swapped_ids == ["prod:c"]
+
+        // Batch delete prod:c -> releases /fiber and SKU-1!
+        let del_batch = "Zmiana: Delete prod:c\n-c\n"
+        let r_bdel = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=script&scope=PL&collection=product",
+            "${ed}X-Idempotency-Key: b-del-1\r\n",
+            del_batch,
+        )
+        assert r_bdel.status == 200
+
+        let r_reclaim = http.call(
+            http.Method.Put,
+            "/v1/entities/prod:d?scope=PL",
+            ed,
+            "{\"sku\":\"SKU-1\",\"slug\":\"/fiber\",\"title\":\"Reclaimed\"}",
+        )
+        assert r_reclaim.status == 201
+    }
+}
+
+test "M3 cursor-paginated GET /v1/collections/{col}/entities: multi-filter, typed Money/Int/Group sort, and 400 on unindexed" {
+    let cfg = idx_test_cfg()
+    let ed = "X-Role: Editor\r\nX-Actor-Sub: ed-1\r\n"
+
+    provide { Storage.Memory, BdApi(cfg) } {
+        // Seed 6 CRM deals with mixed stages, booleans, Money amounts (9.99..250.00), signed Int priorities, and nested meta.region
+        let r1 = http.call(http.Method.Put, "/v1/entities/deal:d1?scope=PL", ed, "{\"stage\":\"qualified\",\"active\":true,\"amount\":\"99.99\",\"priority\":10,\"notes\":\"n1\",\"meta\":{\"region\":\"EU\"}}")
+        let r2 = http.call(http.Method.Put, "/v1/entities/deal:d2?scope=PL", ed, "{\"stage\":\"qualified\",\"active\":true,\"amount\":\"9.99\",\"priority\":-5,\"notes\":\"n2\",\"meta\":{\"region\":\"EU\"}}")
+        let r3 = http.call(http.Method.Put, "/v1/entities/deal:d3?scope=PL", ed, "{\"stage\":\"qualified\",\"active\":true,\"amount\":\"250.00\",\"priority\":100,\"notes\":\"n3\",\"meta\":{\"region\":\"EU\"}}")
+        let r4 = http.call(http.Method.Put, "/v1/entities/deal:d4?scope=PL", ed, "{\"stage\":\"qualified\",\"active\":true,\"amount\":\"49.50\",\"priority\":0,\"notes\":\"n4\",\"meta\":{\"region\":\"EU\"}}")
+        let r5 = http.call(http.Method.Put, "/v1/entities/deal:d5?scope=PL", ed, "{\"stage\":\"qualified\",\"active\":false,\"amount\":\"500.00\",\"priority\":50,\"notes\":\"n5\",\"meta\":{\"region\":\"EU\"}}")
+        let r6 = http.call(http.Method.Put, "/v1/entities/deal:d6?scope=PL", ed, "{\"stage\":\"won\",\"active\":true,\"amount\":\"1000.00\",\"priority\":99,\"notes\":\"n6\",\"meta\":{\"region\":\"US\"}}")
+        assert r1.status == 201 && r2.status == 201 && r3.status == 201 && r4.status == 201 && r5.status == 201 && r6.status == 201
+
+        // 1. Strictly reject unindexed filter & unindexed sort with 400!
+        let r_unidx_f = http.call(http.Method.Get, "/v1/collections/deal/entities?scope=PL&filter[notes]=n1")
+        assert r_unidx_f.status == 400
+        assert idx_test_body(r_unidx_f)?.contains("unindexed_filter")
+
+        let r_unidx_s = http.call(http.Method.Get, "/v1/collections/deal/entities?scope=PL&sort=notes:asc")
+        assert r_unidx_s.status == 400
+        assert idx_test_body(r_unidx_s)?.contains("unindexed_sort")
+
+        // 2. Multi-filter intersection (Enum + Bool + nested GroupSchema `meta.region`) sorted by Money ASC (numeric: 9.99, 49.50, 99.99, 250.00)!
+        let r_p1 = http.call(
+            http.Method.Get,
+            "/v1/collections/deal/entities?scope=PL&filter[stage]=qualified&filter[active]=true&filter[meta.region]=EU&sort=amount:asc&limit=2",
+        )
+        assert r_p1.status == 200
+        let body_p1 = idx_test_body(r_p1)?
+        assert body_p1.contains("\"meta\":{\"region\":\"EU\"}")
+        let (p1_ids, p1_cur) = parse_list_ids_and_cursor(body_p1)?
+        assert p1_ids == ["deal:d2", "deal:d4"]
+        let .Some(c1) = p1_cur else { fail KernelError.StorageError { detail: "expected next_cursor after page 1" } }
+
+        // Page 2 using opaque cursor -> remaining 2 items, NO next_cursor!
+        let r_p2 = http.call(
+            http.Method.Get,
+            "/v1/collections/deal/entities?scope=PL&filter[stage]=qualified&filter[active]=true&filter[meta.region]=EU&sort=amount:asc&limit=2&cursor=${c1}",
+        )
+        assert r_p2.status == 200
+        let (p2_ids, p2_cur) = parse_list_ids_and_cursor(idx_test_body(r_p2)?)?
+        assert p2_ids == ["deal:d1", "deal:d3"]
+        assert p2_cur.is_none()
+
+        // 3. Signed Int sorting DESC with cursor pagination across ALL 6 deals: 100 (d3), 99 (d6), 50 (d5), 10 (d1), 0 (d4), -5 (d2)!
+        let collected: Vec<str> = []
+        let cur: Option<str> = .None
+        let pages: u64 = 0
+        while pages < 10 {
+            pages += 1
+            let url = match (cur) {
+                .None => "/v1/collections/deal/entities?scope=PL&sort=priority:desc&limit=2",
+                .Some(c) => "/v1/collections/deal/entities?scope=PL&sort=priority:desc&limit=2&cursor=${c}",
+            }
+            let r = http.call(http.Method.Get, url)
+            assert r.status == 200
+            let (ids, nc) = parse_list_ids_and_cursor(idx_test_body(r)?)?
+            for i in 0..ids.len() { collected.push(ids[i].clone()) }
+            cur = nc
+            if cur.is_none() { break }
+        }
+        assert pages == 3
+        assert collected == ["deal:d3", "deal:d6", "deal:d5", "deal:d1", "deal:d4", "deal:d2"]
+    }
+}
+
+test "M3 Storage.Kv + SimFs durability: unique constraints and secondary indexes survive DB restart" {
+    let cfg = idx_test_cfg()
+    let ed = "X-Role: Editor\r\nX-Actor-Sub: ed-1\r\n"
+    let db_dir = "/m3_kv_index_durability"
+
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        // Session 1: write products and verify unique constraint on Kv
+        provide { Storage.Kv(db_dir), BdApi(cfg.clone()) } {
+            let r1 = http.call(http.Method.Put, "/v1/entities/prod:p1?scope=PL", ed, "{\"sku\":\"KV-1\",\"slug\":\"/kv-one\",\"title\":\"One\",\"price\":\"120.00\"}")
+            let r2 = http.call(http.Method.Put, "/v1/entities/prod:p2?scope=PL", ed, "{\"sku\":\"KV-2\",\"slug\":\"/kv-two\",\"title\":\"Two\",\"price\":\"30.00\"}")
+            let r3 = http.call(http.Method.Put, "/v1/entities/prod:p3?scope=PL", ed, "{\"sku\":\"KV-3\",\"slug\":\"/kv-three\",\"title\":\"Three\",\"price\":\"75.50\"}")
+            assert r1.status == 201 && r2.status == 201 && r3.status == 201
+        }
+
+        // Session 2: reopen fresh Storage.Kv from SimFs — unique & secondary indexes MUST survive restart!
+        provide { Storage.Kv(db_dir), BdApi(cfg.clone()) } {
+            // Unique collision still rejected after restart!
+            let r_dup = http.call(http.Method.Put, "/v1/entities/prod:p4?scope=PL", ed, "{\"sku\":\"KV-1\",\"slug\":\"/kv-four\",\"title\":\"Four\"}")
+            assert r_dup.status == 409
+
+            // Money-sorted cursor pagination survives restart!
+            let r_p1 = http.call(http.Method.Get, "/v1/collections/product/entities?scope=PL&sort=price:asc&limit=2")
+            assert r_p1.status == 200
+            let (ids1, cur1) = parse_list_ids_and_cursor(idx_test_body(r_p1)?)?
+            assert ids1 == ["prod:p2", "prod:p3"]
+            let .Some(c1) = cur1 else { fail KernelError.StorageError { detail: "missing cursor on Kv" } }
+
+            let r_p2 = http.call(http.Method.Get, "/v1/collections/product/entities?scope=PL&sort=price:asc&limit=2&cursor=${c1}")
+            assert r_p2.status == 200
+            let (ids2, cur2) = parse_list_ids_and_cursor(idx_test_body(r_p2)?)?
+            assert ids2 == ["prod:p1"]
+            assert cur2.is_none()
+
+            // Update prod:p1 slug and verify old slug is released persistently
+            let r_upd = http.call(http.Method.Patch, "/v1/entities/prod:p1?scope=PL", ed, "{\"slug\":\"/kv-one-new\"}")
+            assert r_upd.status == 200
+        }
+
+        // Session 3: verify released slug is claimable and old index entry is gone!
+        provide { Storage.Kv(db_dir), BdApi(cfg) } {
+            let r_old = http.call(http.Method.Get, "/v1/collections/product/entities?scope=PL&filter[slug]=/kv-one")
+            assert r_old.status == 200
+            let (old_ids, _) = parse_list_ids_and_cursor(idx_test_body(r_old)?)?
+            assert old_ids.is_empty()
+
+            let r_new_claim = http.call(http.Method.Put, "/v1/entities/prod:p4?scope=PL", ed, "{\"sku\":\"KV-4\",\"slug\":\"/kv-one\",\"title\":\"Claimed\"}")
+            assert r_new_claim.status == 201
+        }
+    }
+}

@@ -25,9 +25,9 @@ priv fn build_m2_schema() -> SchemaRegistry {
         strict_fields: true,
         audit: AuditPolicy.Default,
         fields: [
-            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
-            FieldSpec { pattern: "path", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
-            FieldSpec { pattern: "components_order", field_type: FieldType.Text { min_len: 0, max_len: 2000 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "path", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "components_order", field_type: FieldType.Text { min_len: 0, max_len: 2000 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
         ],
         groups: [],
         keyed_maps: [],
@@ -41,16 +41,16 @@ priv fn build_m2_schema() -> SchemaRegistry {
                         block_type: "banner",
                         strict_fields: true,
                         fields: [
-                            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
-                            FieldSpec { pattern: "cta", field_type: FieldType.Text { min_len: 0, max_len: 80 }, required: false, allow_tombstone: true },
+                            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                            FieldSpec { pattern: "cta", field_type: FieldType.Text { min_len: 0, max_len: 80 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
                         ],
                     },
                     BlockSchema {
                         block_type: "offer",
                         strict_fields: true,
                         fields: [
-                            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false },
-                            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false },
+                            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
                         ],
                     },
                 ],

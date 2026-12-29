@@ -297,7 +297,7 @@ test "Batch Diagnostics: Levenshtein hints, overlapping tiers, dependency cycles
         keyed_maps: [],
         block_groups: [],
         audit: AuditPolicy.Default,
-            fields: [FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false }],
+            fields: [FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }],
         })
         reg.register(CollectionSchema {
             name: "offer",
@@ -309,7 +309,7 @@ test "Batch Diagnostics: Levenshtein hints, overlapping tiers, dependency cycles
         block_groups: [],
         audit: AuditPolicy.Default,
             fields: [
-                FieldSpec { pattern: "product", field_type: FieldType.Ref { target_collection: "product" }, required: false, allow_tombstone: true },
+                FieldSpec { pattern: "product", field_type: FieldType.Ref { target_collection: "product" }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
             ],
         })
         let bad_ref_tsv = "Oferty\tzmień\nKod oferty\tProdukt\nlove-24\tprod:missing-99\n"
@@ -644,10 +644,10 @@ priv fn logistics_shipping_zones_profile() -> BatchProfile {
         block_groups: [],
         audit: AuditPolicy.Default,
         fields: [
-            FieldSpec { pattern: "label", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "max_kg", field_type: FieldType.Int { min: 1, max: 50000 }, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "express", field_type: FieldType.Bool, required: false, allow_tombstone: true },
-            FieldSpec { pattern: "rate:*.cost", field_type: FieldType.Int { min: 0, max: 100000 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "label", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "max_kg", field_type: FieldType.Int { min: 1, max: 50000 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "express", field_type: FieldType.Bool, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "rate:*.cost", field_type: FieldType.Int { min: 0, max: 100000 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
         ],
     })
     BatchProfile {

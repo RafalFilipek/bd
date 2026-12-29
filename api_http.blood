@@ -25,9 +25,11 @@ priv const ROUTE_POST_RELEASE_REVOKE: u32 = 22
 priv const ROUTE_POST_RELEASE_RESOLVE: u32 = 23
 priv const ROUTE_POST_HOTFIX: u32 = 24
 priv const ROUTE_POST_OVERLAY: u32 = 25
+priv const ROUTE_GET_COLLECTION_ENTITIES: u32 = 26
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
+priv const MAX_LIST_LIMIT: u64 = 200
 priv const MAX_SCOPES: u64 = 16
 priv const MAX_INCLUDES: u64 = 64
 priv const MAX_OVERLAYS: u64 = 16
@@ -129,11 +131,11 @@ priv fn parse_query_map(raw_bytes: [u8]) -> Map<str, str> {
         let pair = pairs[i]
         let eq_pos = pair.find("=") catch { NotFound { .. } => pair.len() }
         if eq_pos < pair.len() {
-            let k = pair[0..eq_pos].clone()
-            let v = pair[(eq_pos + 1)..pair.len()].clone()
+            let k = url_decode_query_part(pair[0..eq_pos].clone())
+            let v = url_decode_query_part(pair[(eq_pos + 1)..pair.len()].clone())
             out.insert(move k, move v)
         } else if !pair.is_empty() {
-            out.insert(pair.clone(), "")
+            out.insert(url_decode_query_part(pair), "")
         }
     }
     out
@@ -225,6 +227,11 @@ priv fn kernel_error_response(err: KernelError) -> http.Response {
             http.Response.json(409, ApiErrorDto { error: "restore_needs_approval", message: reason.clone() }),
         KernelError.ChainRejected { reason } =>
             http.Response.json(400, ApiErrorDto { error: "chain_rejected", message: reason.clone() }),
+        KernelError.UniqueViolation { collection, field, value, owner_entity_id } =>
+            http.Response.json(409, ApiErrorDto {
+                error: "unique_violation",
+                message: "${collection}.${field} value '${value}' already belongs to '${owner_entity_id}'",
+            }),
         // Redact internal filesystem/kv details in HTTP 500 responses.
         KernelError.StorageError { .. } =>
             http.Response.json(500, ApiErrorDto { error: "storage_error", message: "internal storage error" }),
@@ -1595,25 +1602,23 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
     }
 
     let changed_count = delta.len()
-    let sync_delta: Option<Map<str, Val>> = if do_publish && overlay_opt.is_none() {
+    let rev_id: u64 = 0
+    let published = false
+    if do_publish && overlay_opt.is_none() {
         let has_chain = (load_chain(entity_id, scope_key) catch {
             err => return kernel_error_response(err),
         }).is_some()
-        if has_chain { .Some(delta.clone()) } else { .None }
-    } else {
-        .None
-    }
-    let rev_id = commit_rev_audited(entity_id, scope_key, base_rev_opt, move delta, audit_ctx) catch {
-        err => return kernel_error_response(err),
-    }
-
-    let published = false
-    if overlay_opt is .Some(ov) {
-        set_ref(ov, entity_id, scope_key, rev_id) catch {
-            err => return kernel_error_response(err),
-        }
-    } else if do_publish {
-        publish_live_cas_audited(entity_id, scope_key, live_rev_opt, rev_id, role, audit_ctx) catch {
+        let sync_delta: Option<Map<str, Val>> = if has_chain { .Some(delta.clone()) } else { .None }
+        let idx_upd = extract_entity_index_update(col, entity_id, scope_key, materialized)
+        rev_id = commit_and_publish_live_indexed_audited(
+            entity_id,
+            scope_key,
+            live_rev_opt,
+            move delta,
+            move idx_upd,
+            role,
+            audit_ctx,
+        ) catch {
             err => return kernel_error_response(err),
         }
         if sync_delta is .Some(sd) {
@@ -1630,6 +1635,15 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
             }
         }
         published = true
+    } else {
+        rev_id = commit_rev_audited(entity_id, scope_key, base_rev_opt, move delta, audit_ctx) catch {
+            err => return kernel_error_response(err),
+        }
+        if overlay_opt is .Some(ov) {
+            set_ref(ov, entity_id, scope_key, rev_id) catch {
+                err => return kernel_error_response(err),
+            }
+        }
     }
 
     let status: u16 = if base_rev_opt.is_none() { 201 } else { 200 }
@@ -1880,6 +1894,236 @@ priv fn handle_get_ledger(req: http.Request, cfg: ApiConfig) -> http.Response ne
         .with_added_header("Cache-Control", "private, no-store")
 }
 
+/// `GET /v1/collections/{col}/entities?scope=PL&filter[stage]=qualified&sort=updated_at:desc&limit=50&cursor=...`
+/// Portable O(log N + K) secondary-index listing returning nested JSON 1:1 with TS/Zod and opaque cursor pagination.
+/// Strictly rejects filtering or sorting on undeclared/unindexed fields with HTTP 400.
+priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    let col_name = match (req.param(0)) {
+        .Some(c) => c,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing collection name" }),
+    }
+    let .Some(reg) = cfg.schema else {
+        return http.Response.json(404, ApiErrorDto {
+            error: "no_schema",
+            message: "GET /v1/collections/{col}/entities requires ApiConfig.schema",
+        })
+    }
+    let .Some(col) = reg.find_by_name(col_name) else {
+        return http.Response.json(404, ApiErrorDto {
+            error: "not_found",
+            message: "collection '${col_name}' not found in schema",
+        })
+    }
+    if col.mode == CollectionMode.AppendOnly {
+        return kernel_error_response(KernelError.ModeMismatch {
+            collection: col.name,
+            expected: "Versioned or MutableFast",
+            actual: "AppendOnly",
+        })
+    }
+
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    validate_ident("scope_key", scope_key) catch {
+        err => return kernel_error_response(err),
+    }
+    let scope_chain: Vec<str> = match (q.lookup("scope_chain")) {
+        .Some(sc) => parse_csv(sc),
+        .None => [scope_key.clone()],
+    }
+    if scope_chain.is_empty() || scope_chain.len() > MAX_SCOPES {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "scope_chain count must be 1..${MAX_SCOPES}" })
+    }
+
+    let as_of_ts: u64 = match (q.lookup("as_of")) {
+        .Some(s) => std.num.parse_u64(s) catch {
+            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'as_of' timestamp" }),
+            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'as_of' timestamp overflow" }),
+        },
+        .None => server_now,
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    let is_preview = as_of_ts != server_now
+    if is_preview && !role.can_preview() {
+        return http.Response.json(403, ApiErrorDto {
+            error: "forbidden",
+            message: "preview with as_of requires Editor or higher role",
+        })
+    }
+
+    let limit: u64 = match (q.lookup("limit")) {
+        .Some(s) => std.num.parse_u64(s) catch {
+            std.Malformed { .. } | std.Overflow { .. } =>
+                return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'limit'" }),
+        },
+        .None => 50,
+    }
+    if limit == 0 || limit > MAX_LIST_LIMIT {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'limit' must be between 1 and ${MAX_LIST_LIMIT}" })
+    }
+
+    // Parse & validate `filter[<field>]=<val>` parameters — strictly indexed/unique fields only!
+    let filters: Vec<IndexFilter> = []
+    let qks = q.keys_view()
+    let sorted_qks: Vec<str> = []
+    for i in 0..qks.len() { sorted_qks.push(qks[i].clone()) }
+    sorted_qks.sort()
+    for i in 0..sorted_qks.len() {
+        let k = sorted_qks[i]
+        if k.starts_with("filter[") && k.ends_with("]") && k.len() > 8 {
+            let fld = k[7..(k.len() - 1)].clone()
+            let .Some(ft) = find_indexed_field_type(col, fld) else {
+                return http.Response.json(400, ApiErrorDto {
+                    error: "unindexed_filter",
+                    message: "field '${fld}' on collection '${col.name}' is not declared indexed or unique",
+                })
+            }
+            let raw_val = q.lookup(k) ?? ""
+            let sv = parse_filter_sort_val(ft, raw_val) catch {
+                err => return kernel_error_response(err),
+            }
+            filters.push(IndexFilter { field: move fld, sort_val: move sv })
+        }
+    }
+
+    // Parse & validate `sort=<field>[:asc|desc]` — strictly entity_id or declared indexed/unique field!
+    let sort_field: Option<str> = .None
+    let sort_desc = false
+    if q.lookup("sort") is .Some(raw_sort) {
+        let s_trim = raw_sort.trim()
+        if !s_trim.is_empty() {
+            let colon = s_trim.find(":") catch { NotFound { .. } => s_trim.len() }
+            let sf = s_trim[0..colon].clone()
+            if colon < s_trim.len() {
+                let dir = std.text.lower(s_trim[(colon + 1)..s_trim.len()])
+                if dir == "desc" {
+                    sort_desc = true
+                } else if dir == "asc" {
+                    sort_desc = false
+                } else {
+                    return http.Response.json(400, ApiErrorDto {
+                        error: "bad_query",
+                        message: "invalid sort direction '${dir}'; use 'asc' or 'desc'",
+                    })
+                }
+            }
+            if sf != "entity_id" && sf != "_id" {
+                if find_indexed_field_type(col, sf).is_none() {
+                    return http.Response.json(400, ApiErrorDto {
+                        error: "unindexed_sort",
+                        message: "sort field '${sf}' on collection '${col.name}' is not declared indexed or unique",
+                    })
+                }
+                sort_field = .Some(move sf)
+            }
+        }
+    }
+
+    let cursor_opt: Option<str> = match (q.lookup("cursor")) {
+        .Some(c) => if c.is_empty() { .None } else { .Some(c) },
+        .None => .None,
+    }
+
+    let page = Storage.query_index(IndexQuery {
+        collection: col.name.clone(),
+        scope_key: scope_key.clone(),
+        filters: move filters,
+        sort_field: move sort_field,
+        sort_desc,
+        cursor: move cursor_opt,
+        limit,
+    }) catch {
+        err => return kernel_error_response(err),
+    }
+
+    // Materialize matching entities into nested JSON 1:1 with TS/Zod.
+    let items_buf = std.bytes.Bytes.new()
+    let returned_count: u64 = 0
+    let returned_ids: Vec<str> = []
+    for i in 0..page.entity_ids.len() {
+        let eid = page.entity_ids[i]
+        if col.mode == CollectionMode.MutableFast {
+            let doc_opt = Storage.get_fast_doc(eid, scope_key) catch {
+                err => return kernel_error_response(err),
+            }
+            if doc_opt is .Some(doc) {
+                if returned_count > 0 { items_buf.push_byte(44u8) }
+                items_buf.push_str("{\"entity_id\":")
+                push_json_str_val(mut items_buf, eid)
+                items_buf.push_str(",\"scope_chain\":[")
+                push_json_str_val(mut items_buf, scope_key)
+                items_buf.push_str("],\"data\":")
+                push_projected_fields_json(mut items_buf, col, doc)
+                items_buf.push_str(",\"active_revs\":[]}")
+                returned_count += 1
+                returned_ids.push(eid.clone())
+            }
+        } else {
+            let ctx = ReadContext.live(server_now, scope_chain.clone())
+            ctx.as_of = as_of_ts
+            ctx.actor_role = role
+            if (try resolve_entity(eid, ctx)) is .Ok(resolved) {
+                if returned_count > 0 { items_buf.push_byte(44u8) }
+                items_buf.push_str("{\"entity_id\":")
+                push_json_str_val(mut items_buf, resolved.entity_id)
+                items_buf.push_str(",\"scope_chain\":[")
+                for si in 0..scope_chain.len() {
+                    if si > 0 { items_buf.push_byte(44u8) }
+                    push_json_str_val(mut items_buf, scope_chain[si])
+                }
+                items_buf.push_str("],\"data\":")
+                push_projected_fields_json(mut items_buf, col, resolved.fields)
+                items_buf.push_str(",\"active_revs\":[")
+                for ri in 0..resolved.active_revs.len() {
+                    if ri > 0 { items_buf.push_byte(44u8) }
+                    items_buf.push_u64(resolved.active_revs[ri])
+                }
+                items_buf.push_str("]}")
+                returned_count += 1
+                returned_ids.push(eid.clone())
+            }
+        }
+    }
+
+    let items_json = items_buf.to_str() catch {
+        std.Malformed { .. } => return kernel_error_response(KernelError.StorageError { detail: "utf8 error encoding items" }),
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"collection\":")
+    push_json_str_val(mut out, col.name)
+    out.push_str(",\"scope_key\":")
+    push_json_str_val(mut out, scope_key)
+    out.push_str(",\"count\":")
+    out.push_u64(returned_count)
+    if page.next_cursor is .Some(nc) {
+        out.push_str(",\"next_cursor\":")
+        push_json_str_val(mut out, nc)
+    }
+    out.push_str(",\"items\":[")
+    out.push_str(items_json)
+    out.push_str("]}")
+    let body = out.to_str() catch {
+        std.Malformed { .. } => return kernel_error_response(KernelError.StorageError { detail: "utf8 error encoding list response" }),
+    }
+
+    let cc = if col.mode == CollectionMode.MutableFast {
+        "no-cache"
+    } else if is_preview {
+        "private, no-store"
+    } else {
+        let valid_until = next_scheduled_transition(returned_ids.view_of(), scope_chain.view_of(), server_now) catch {
+            err => return kernel_error_response(err),
+        }
+        cache_control_header(true, server_now, valid_until)
+    }
+    http.Response.text(200, move body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_added_header("Cache-Control", cc)
+}
+
 priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> http.Response needs { Storage } {
     let eff = cfg.clone()
     eff.server_now = now
@@ -1909,12 +2153,14 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_POST_RELEASE_RESOLVE => handle_post_release_resolve_conflict(req, eff),
         ROUTE_POST_HOTFIX => handle_post_hotfix(req, eff),
         ROUTE_POST_OVERLAY => handle_post_overlay(req, eff),
+        ROUTE_GET_COLLECTION_ENTITIES => handle_get_collection_entities(req, eff, eff.server_now),
         _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
     }
 }
 
 priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
+    b.add(http.Method.Get, "/v1/collections/{col}/entities", ROUTE_GET_COLLECTION_ENTITIES)?
     b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
     b.add(http.Method.Put, "/v1/entities/{id}", ROUTE_PUT_ENTITY)?
     b.add(http.Method.Patch, "/v1/entities/{id}", ROUTE_PATCH_ENTITY)?

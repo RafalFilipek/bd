@@ -516,6 +516,7 @@ impl verify.Sut<ChainTlaState, ChainTlaAct> for ChainRealSut {
             | KernelError.IdempotencyConflict { .. }
             | KernelError.RestoreNeedsApproval { .. }
             | KernelError.ChainRejected { .. }
+            | KernelError.UniqueViolation { .. }
             | KernelError.StorageError { .. } => {
                 let _ = try sut.history.pop()
                 fail verify.Refused {}

@@ -727,6 +727,11 @@ priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig) -> http.Response n
     ch.hotfix(cfg.server_now, delta, seen_head) catch {
         err => return kernel_error_response(err),
     }
+    let idx_upd = extract_entity_index_update(col, entity_id, scope_key, next_mat)
+    let idx_list: Vec<EntityIndexUpdate> = [move idx_upd]
+    Storage.apply_index_updates(idx_list.view_of()) catch {
+        err => return kernel_error_response(err),
+    }
     save_chain_audited(ch, scope_key, audit_ctx) catch {
         err => return kernel_error_response(err),
     }

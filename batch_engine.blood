@@ -1615,6 +1615,34 @@ pub fn plan_batch_program(
     }
     let plan_hash = "bp1:${canonical_str_hash(plan_sig)}"
 
+    let index_updates: Vec<EntityIndexUpdate> = []
+    if ctx.schema is .Some(sreg) {
+        let ep_ks = entity_patches.keys_view()
+        let ep_sorted: Vec<str> = []
+        for i in 0..ep_ks.len() { ep_sorted.push(ep_ks[i].clone()) }
+        ep_sorted.sort()
+        for i in 0..ep_sorted.len() {
+            let eid = ep_sorted[i]
+            if (try sreg.resolve_collection(eid)) is .Ok(col) {
+                if final_docs.lookup(eid) is .Some(fdoc) {
+                    index_updates.push(extract_entity_index_update(col, eid, ctx.scope_key, fdoc))
+                }
+            }
+        }
+        for i in 0..deleted_ids.len() {
+            let did = deleted_ids[i]
+            if (try sreg.resolve_collection(did)) is .Ok(col) {
+                index_updates.push(EntityIndexUpdate {
+                    collection: col.name.clone(),
+                    entity_id: did.clone(),
+                    scope_key: ctx.scope_key.clone(),
+                    deleted: true,
+                    entries: [],
+                })
+            }
+        }
+    }
+
     let dto = BatchPlanDto {
         change_name: prog.change_name.clone(),
         scope_key: ctx.scope_key.clone(),
@@ -1634,6 +1662,7 @@ pub fn plan_batch_program(
         entity_seen_hashes,
         expected_refs,
         deleted_ids,
+        index_updates,
     }
 }
 
@@ -2100,6 +2129,7 @@ pub fn apply_batch_plan_audited(
         }),
         audit_events: move audit_events,
         audit_payloads: move audit_payloads,
+        index_updates: plan.index_updates.clone(),
     }
 
     let rev_ids = Storage.commit_batch(move batch_req) catch {

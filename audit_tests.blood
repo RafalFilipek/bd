@@ -200,7 +200,7 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
             block_groups: [],
             strict_fields: true,
             audit: AuditPolicy.AllWrites,
-            fields: [FieldSpec { pattern: "amount", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false }],
+            fields: [FieldSpec { pattern: "amount", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }],
         })
         reg.register(CollectionSchema {
             name: "stock",
@@ -211,7 +211,7 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
             block_groups: [],
             strict_fields: true,
             audit: AuditPolicy.Default,
-            fields: [FieldSpec { pattern: "qty", field_type: FieldType.Int { min: 0, max: 100000 }, required: true, allow_tombstone: false }],
+            fields: [FieldSpec { pattern: "qty", field_type: FieldType.Int { min: 0, max: 100000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }],
         })
         reg.register(CollectionSchema {
             name: "mixed_catalog",
@@ -223,9 +223,9 @@ test "audit: CMS end-to-end who/what/when/why trail across policy, commit, appro
             strict_fields: true,
             audit: AuditPolicy.OnlyFields(["desc:*", "channel:*"]),
             fields: [
-                FieldSpec { pattern: "qty", field_type: FieldType.Int { min: 0, max: 100000 }, required: true, allow_tombstone: false },
-                FieldSpec { pattern: "desc:*", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: false },
-                FieldSpec { pattern: "channel:*", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: false },
+                FieldSpec { pattern: "qty", field_type: FieldType.Int { min: 0, max: 100000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                FieldSpec { pattern: "desc:*", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                FieldSpec { pattern: "channel:*", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
             ],
         })
 

@@ -1,0 +1,352 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Portable Secondary Index & Unique Constraint Model (`index.blood`)
+// ---------------------------------------------------------------------------
+// Shared by `Storage.Memory`, `Storage.Kv` (LSM+WAL), and future PostgreSQL / MongoDB adapters.
+// All index sort keys are fixed-width / lexicographically order-preserving across `Text`,
+// signed `Int`, `Money` (Decimal), `Bool`, and `Ref`.
+
+/// One declared indexed/unique field value extracted from an entity document.
+@derive(Eq, std.Json)
+pub struct IndexFieldEntry {
+    pub field: str,
+    /// Lexicographically order-preserving canonical value (e.g. `s:/home`, `i:09223372036854775908`, `m:...`, `b:1`).
+    pub sort_val: str,
+    /// Human-readable display value used in `UniqueViolation` diagnostics.
+    pub raw_val: str,
+    pub indexed: bool,
+    pub unique: bool,
+    pub unique_per_scope: bool,
+}
+
+/// Atomic per-entity index & unique update applied inside `Storage.commit_batch` or `Storage.put_fast_doc_indexed`.
+@derive(Eq, std.Json)
+pub struct EntityIndexUpdate {
+    pub collection: str,
+    pub entity_id: str,
+    pub scope_key: str,
+    /// When true, removes the entity from collection listing, secondary indexes, and unique claims in `scope_key`.
+    pub deleted: bool,
+    pub entries: Vec<IndexFieldEntry>,
+}
+
+/// Equality filter predicate on a declared indexed or unique field.
+@derive(Eq)
+pub struct IndexFilter {
+    pub field: str,
+    pub sort_val: str,
+}
+
+/// Portable query request against declared collection & secondary indexes (zero full-collection scans!).
+pub struct IndexQuery {
+    pub collection: str,
+    pub scope_key: str,
+    pub filters: Vec<IndexFilter>,
+    /// Optional declared indexed field to sort by (`None` = sort by `entity_id`).
+    pub sort_field: Option<str>,
+    pub sort_desc: bool,
+    /// Opaque hex-encoded cursor returned by the previous page (`None` = first page).
+    pub cursor: Option<str>,
+    pub limit: u64,
+}
+
+/// One cursor-paginated page of matching entity IDs.
+@derive(Eq)
+pub struct IndexPage {
+    pub entity_ids: Vec<str>,
+    pub next_cursor: Option<str>,
+}
+
+/// 20-digit zero-padded u64 for exact lexicographical ordering.
+priv fn idx_pad_u64(n: u64) -> str {
+    let raw = "${n}"
+    let out = ""
+    let len = raw.len()
+    if len < 20 {
+        for _ in 0..(20 - len) {
+            out.push("0")
+        }
+    }
+    out.push(raw)
+    out
+}
+
+/// Order-preserving signed 64-bit integer key (`i64::MIN` -> `00000000000000000000`, `0` -> `09223372036854775808`).
+pub fn encode_i64_sortable(n: i64) -> str {
+    let bias: u64 = 9223372036854775808
+    let u: u64 = if n >= 0 {
+        bias + n.to_u64()
+    } else if n == (-9223372036854775807 - 1) {
+        0
+    } else {
+        bias - (0 - n).to_u64()
+    }
+    idx_pad_u64(u)
+}
+
+/// Order-preserving `Decimal` key normalized to micro-units (6 fractional digits):
+/// `-10.75 < -10.25 < 0 == 0.00 < 9.99 < 99.99 < 100 == 100.00`.
+pub fn encode_money_sortable(d: decimal.Decimal) -> str {
+    let s = d.to_str().trim()
+    let neg = s.starts_with("-")
+    let body = if neg || s.starts_with("+") {
+        s[1..s.len()].clone()
+    } else {
+        s
+    }
+    let dot_pos = body.find(".") catch { NotFound { .. } => body.len() }
+    let int_s = if dot_pos == 0 { "0" } else { body[0..dot_pos].clone() }
+    let frac_raw = if dot_pos + 1 < body.len() {
+        body[(dot_pos + 1)..body.len()].clone()
+    } else {
+        ""
+    }
+    let frac_6 = ""
+    for i in 0..6 {
+        if i < frac_raw.len() {
+            let b = frac_raw.byte(i)
+            if b >= '0' && b <= '9' {
+                frac_6.push(frac_raw[i..(i + 1)])
+            } else {
+                frac_6.push("0")
+            }
+        } else {
+            frac_6.push("0")
+        }
+    }
+    let int_n = std.num.parse_u64(int_s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0,
+    }
+    let frac_n = std.num.parse_u64(frac_6) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0,
+    }
+    let mag_u = int_n * 1_000_000 + frac_n
+    let max_pos: u64 = 9223372036854775807
+    let clamped: i64 = if mag_u > max_pos {
+        9223372036854775807
+    } else {
+        mag_u.to_i64()
+    }
+    let signed: i64 = if neg && clamped > 0 { 0 - clamped } else { clamped }
+    "m:${encode_i64_sortable(signed)}"
+}
+
+/// Encodes any non-tombstone `Val` into a type-tagged, lexicographically order-preserving index key.
+pub fn encode_index_sort_key(v: Val) -> Option<str> {
+    match (v) {
+        Val.Text(s) => .Some("s:${s}"),
+        Val.Int(n) => .Some("i:${encode_i64_sortable(n)}"),
+        Val.Money(d) => .Some(encode_money_sortable(d)),
+        Val.Bool(b) => .Some(if b { "b:1" } else { "b:0" }),
+        Val.Ref(id) => .Some("r:${id}"),
+        Val.Tombstone => .None,
+    }
+}
+
+priv fn display_index_val(v: Val) -> str {
+    match (v) {
+        Val.Text(s) => s.clone(),
+        Val.Int(n) => "${n}",
+        Val.Money(d) => d.to_str(),
+        Val.Bool(b) => if b { "true" } else { "false" },
+        Val.Ref(id) => id.clone(),
+        Val.Tombstone => "<deleted>",
+    }
+}
+
+/// Extracts all declared `indexed` and `unique` fields (top-level + `GroupSchema`) from `fields`.
+pub fn extract_entity_index_update(
+    col: CollectionSchema,
+    entity_id: str,
+    scope_key: str,
+    fields: Map<str, Val>,
+) -> EntityIndexUpdate {
+    let entries: Vec<IndexFieldEntry> = []
+    for i in 0..col.fields.len() {
+        if col.fields.get_view(i) is .Some(f) {
+            if (f.indexed || f.unique) && !f.pattern.contains("*") {
+                if fields.lookup(f.pattern) is .Some(v) {
+                    if encode_index_sort_key(v) is .Some(sv) {
+                        entries.push(IndexFieldEntry {
+                            field: f.pattern.clone(),
+                            sort_val: move sv,
+                            raw_val: display_index_val(v),
+                            indexed: f.indexed || f.unique,
+                            unique: f.unique,
+                            unique_per_scope: f.unique_per_scope,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    for gi in 0..col.groups.len() {
+        if col.groups.get_view(gi) is .Some(g) {
+            for fi in 0..g.fields.len() {
+                if g.fields.get_view(fi) is .Some(f) {
+                    if (f.indexed || f.unique) && !f.pattern.contains("*") {
+                        let fpath = "${g.name}.${f.pattern}"
+                        if fields.lookup(fpath) is .Some(v) {
+                            if encode_index_sort_key(v) is .Some(sv) {
+                                entries.push(IndexFieldEntry {
+                                    field: move fpath,
+                                    sort_val: move sv,
+                                    raw_val: display_index_val(v),
+                                    indexed: f.indexed || f.unique,
+                                    unique: f.unique,
+                                    unique_per_scope: f.unique_per_scope,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    EntityIndexUpdate {
+        collection: col.name.clone(),
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        deleted: false,
+        entries: move entries,
+    }
+}
+
+/// Returns the `FieldType` of `field_path` ONLY if it is declared `indexed: true` or `unique: true`
+/// on `col` (top-level or `group.sub`). Returns `None` for undeclared or unindexed fields.
+pub fn find_indexed_field_type(col: CollectionSchema, field_path: str) -> Option<FieldType> {
+    for i in 0..col.fields.len() {
+        if col.fields.get_view(i) is .Some(f) {
+            if (f.indexed || f.unique) && !f.pattern.contains("*") && f.pattern == field_path {
+                return .Some(f.field_type.clone())
+            }
+        }
+    }
+    for gi in 0..col.groups.len() {
+        if col.groups.get_view(gi) is .Some(g) {
+            for fi in 0..g.fields.len() {
+                if g.fields.get_view(fi) is .Some(f) {
+                    if (f.indexed || f.unique) && !f.pattern.contains("*") {
+                        let fpath = "${g.name}.${f.pattern}"
+                        if fpath == field_path {
+                            return .Some(f.field_type.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Parses an HTTP query string filter value according to the indexed field's `FieldType`
+/// into the exact canonical `sort_val` stored in the secondary index.
+pub fn parse_filter_sort_val(ft: FieldType, raw: str) -> str fails { KernelError } {
+    match (ft) {
+        FieldType.Text { .. } | FieldType.Enum { .. } | FieldType.StringList { .. } => "s:${raw}",
+        FieldType.Int { .. } => {
+            let n = std.num.parse_i64(raw.trim()) catch {
+                std.Malformed { .. } | std.Overflow { .. } =>
+                    fail KernelError.ChainRejected { reason: "invalid integer filter value '${raw}'" },
+            }
+            "i:${encode_i64_sortable(n)}"
+        },
+        FieldType.Money { .. } => {
+            let d = decimal.Decimal.parse(raw.trim()) catch {
+                std.Malformed { .. } | std.Overflow { .. } =>
+                    fail KernelError.ChainRejected { reason: "invalid decimal filter value '${raw}'" },
+            }
+            encode_money_sortable(d)
+        },
+        FieldType.Bool => {
+            let low = std.text.lower(raw.trim())
+            if low == "true" || low == "1" {
+                "b:1"
+            } else if low == "false" || low == "0" {
+                "b:0"
+            } else {
+                fail KernelError.ChainRejected { reason: "invalid bool filter value '${raw}'" }
+            }
+        },
+        FieldType.Ref { .. } => "r:${raw}",
+    }
+}
+
+priv fn hex_nibble_str(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let idx = v.to_u64()
+    if idx < 16 { digits[idx..(idx + 1)].clone() } else { "0" }
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else {
+        .None
+    }
+}
+
+/// Encodes an opaque pagination cursor key as URL-safe lowercase hex.
+pub fn encode_cursor(raw: str) -> str {
+    let bs = std.bytes.of_str(raw)
+    let out = ""
+    for i in 0..bs.len() {
+        let b = bs[i]
+        out.push(hex_nibble_str(b / 16u8))
+        out.push(hex_nibble_str(b % 16u8))
+    }
+    out
+}
+
+/// Decodes an opaque URL-safe hex pagination cursor key.
+pub fn decode_cursor(hex: str) -> str fails { KernelError } {
+    if hex.is_empty() || (hex.len() % 2) != 0 {
+        fail KernelError.ChainRejected { reason: "malformed cursor" }
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < hex.len() {
+        let .Some(hi) = parse_hex_nibble(hex.byte(i)) else {
+            fail KernelError.ChainRejected { reason: "malformed cursor hex" }
+        }
+        let .Some(lo) = parse_hex_nibble(hex.byte(i + 1)) else {
+            fail KernelError.ChainRejected { reason: "malformed cursor hex" }
+        }
+        out.push_byte(hi * 16u8 + lo)
+        i += 2
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail KernelError.ChainRejected { reason: "cursor is not valid utf8" },
+    }
+}
+
+/// Percent-decodes `%XX` sequences in HTTP query keys/values (e.g. `filter%5Bpath%5D=%2Fhome`).
+pub fn url_decode_query_part(raw: str) -> str {
+    if !raw.contains("%") {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 37u8 && i + 2 < raw.len() {
+            if parse_hex_nibble(raw.byte(i + 1)) is .Some(hi) {
+                if parse_hex_nibble(raw.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(hi * 16u8 + lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => raw.clone(),
+    }
+}

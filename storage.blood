@@ -25,6 +25,7 @@ pub struct AtomicCommitBatch {
     pub idempotency_record: Option<IdempotencyRecord>,
     pub audit_events: Vec<AuditEvent>,
     pub audit_payloads: Vec<AuditPayloadPut>,
+    pub index_updates: Vec<EntityIndexUpdate>,
 }
 
 /// Pre-materialized live response payload + tags + optional expiry boundary stored in the CQRS-lite read projection.
@@ -76,7 +77,7 @@ pub service Storage {
     fn alloc_and_put_revision(move rev: Revision) -> u64 fails { KernelError }
     /// Atomically allocates IDs and persists a batch of revisions plus optional ref updates.
     fn put_batch(move revs: Vec<Revision>, refs: [BatchRefUpdate]) -> Vec<u64> fails { KernelError }
-    /// Full atomic commit: CAS checks + revisions + ref puts/deletes + snapshot invalidation + idempotency + audit events/payloads.
+    /// Full atomic commit: CAS checks + unique/index checks & updates + revisions + ref puts/deletes + snapshot invalidation + idempotency + audit events/payloads.
     fn commit_batch(move req: AtomicCommitBatch) -> Vec<u64> fails { KernelError }
     fn get_revision(rev_id: u64) -> Option<Revision> fails { KernelError }
 
@@ -111,7 +112,20 @@ pub service Storage {
 
     /// Direct O(1) hot storage for `MutableFast` collections (no revision graph overhead).
     fn put_fast_doc(entity_id: str, scope_key: str, move fields: Map<str, Val>) fails { KernelError }
+    /// Atomic `MutableFast` write + unique/secondary index update + optional hash-chained audit event in ONE transaction.
+    fn put_fast_doc_indexed(
+        entity_id: str,
+        scope_key: str,
+        move fields: Map<str, Val>,
+        move idx_update: EntityIndexUpdate,
+        move audit_ev: Option<AuditEvent>,
+    ) fails { KernelError }
     fn get_fast_doc(entity_id: str, scope_key: str) -> Option<Map<str, Val>> fails { KernelError }
+
+    /// Portable secondary index & unique maintenance (e.g. when `ReleaseChain` hotfix mutates Live).
+    fn apply_index_updates(updates: [EntityIndexUpdate]) fails { KernelError }
+    /// Portable cursor-paginated query against declared secondary indexes and collection membership.
+    fn query_index(q: IndexQuery) -> IndexPage fails { KernelError }
 
     /// Immutable monotonic ledger storage for `AppendOnly` collections (audit, CRM, consents).
     fn append_ledger(move entry: LedgerEntry) -> u64 fails { KernelError }
@@ -123,6 +137,125 @@ pub service Storage {
     fn append_audit(move ev: AuditEvent) -> u64 fails { KernelError }
     fn list_audit() -> Vec<AuditEvent> fails { KernelError }
     fn get_audit_payload(payload_id: str) -> Option<str> fails { KernelError }
+}
+
+// ---------------------------------------------------------------------------
+// Portable Secondary Index & Unique Constraint Helpers (shared by Memory & Kv)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct StoredEntIdx {
+    pub idx_keys: Vec<str>,
+    pub uniq_keys: Vec<str>,
+}
+
+priv struct SortPair {
+    pub sort_key: str,
+    pub entity_id: str,
+}
+
+priv fn make_entidx_key(col: str, scope: str, eid: str) -> str {
+    "${col}|${scope}|${eid}"
+}
+
+priv fn make_colent_prefix(col: str, scope: str) -> str {
+    "${col}|${scope}|"
+}
+
+priv fn make_uniq_key(u: EntityIndexUpdate, e: IndexFieldEntry) -> str {
+    let us = if e.unique_per_scope { u.scope_key } else { "*" }
+    "${u.collection}|${us}|${e.field}|${e.sort_val}"
+}
+
+priv fn make_idx_key(u: EntityIndexUpdate, e: IndexFieldEntry) -> str {
+    "${u.collection}|${u.scope_key}|${e.field}|${e.sort_val}\x1f${u.entity_id}"
+}
+
+priv fn make_idx_eq_prefix(q: IndexQuery, f: IndexFilter) -> str {
+    "${q.collection}|${q.scope_key}|${f.field}|${f.sort_val}\x1f"
+}
+
+priv fn make_idx_field_prefix(col: str, scope: str, field: str) -> str {
+    "${col}|${scope}|${field}|"
+}
+
+/// Splits `<sort_val>\x1f<entity_id>` on the LAST `\x1f` byte (safe because `entity_id` has no control bytes).
+priv fn split_idx_tail(tail: str) -> Option<(str, str)> {
+    let last_sep: Option<u64> = .None
+    for i in 0..tail.len() {
+        if tail.byte(i) == 31u8 {
+            last_sep = .Some(i)
+        }
+    }
+    match (last_sep) {
+        .None => .None,
+        .Some(pos) => {
+            if pos + 1 >= tail.len() {
+                .None
+            } else {
+                .Some((tail[0..pos].clone(), tail[(pos + 1)..tail.len()].clone()))
+            }
+        },
+    }
+}
+
+/// Sorts `(sort_key, entity_id)` pairs deterministically and applies opaque hex cursor + limit.
+priv fn paginate_index_pairs(
+    mut pairs: Vec<SortPair>,
+    sort_desc: bool,
+    cursor: Option<str>,
+    limit: u64,
+) -> IndexPage fails { KernelError } {
+    let eff_limit: u64 = if limit == 0 { 50 } else { limit }
+    pairs.sort_by { a, b =>
+        if a.sort_key < b.sort_key {
+            if sort_desc { Ordering.Greater } else { Ordering.Less }
+        } else if a.sort_key > b.sort_key {
+            if sort_desc { Ordering.Less } else { Ordering.Greater }
+        } else {
+            Ordering.Equal
+        }
+    }
+    let cur_key_opt: Option<str> = match (cursor) {
+        .Some(hex) => {
+            if hex.is_empty() {
+                .None
+            } else {
+                .Some(decode_cursor(hex)?)
+            }
+        },
+        .None => .None,
+    }
+
+    let out_ids: Vec<str> = []
+    let last_included_key = ""
+    let has_more = for i in 0..pairs.len() {
+        if pairs.get_view(i) is .Some(p) {
+            let pass = match (cur_key_opt) {
+                .None => true,
+                .Some(ck) => if sort_desc { p.sort_key < ck } else { p.sort_key > ck },
+            }
+            if pass {
+                if out_ids.len() < eff_limit {
+                    out_ids.push(p.entity_id.clone())
+                    last_included_key = p.sort_key.clone()
+                } else {
+                    break true
+                }
+            }
+        }
+    } else {
+        false
+    }
+    let next_cursor: Option<str> = if has_more && !out_ids.is_empty() {
+        .Some(encode_cursor(last_included_key))
+    } else {
+        .None
+    }
+    IndexPage {
+        entity_ids: move out_ids,
+        next_cursor: move next_cursor,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +282,10 @@ pub struct MemStore {
     pub ledger_by_entity: Map<str, Vec<LedgerEntry>>,
     pub audit_events: Vec<AuditEvent>,
     pub audit_payloads: Map<str, str>,
+    pub col_entities: Map<str, bool>,
+    pub idx_entries: Map<str, str>,
+    pub uniq_owners: Map<str, str>,
+    pub ent_idx_state: Map<str, StoredEntIdx>,
 }
 
 pub fn MemStore.new() -> MemStore {
@@ -172,7 +309,191 @@ pub fn MemStore.new() -> MemStore {
         ledger_by_entity: Map.new(),
         audit_events: [],
         audit_payloads: Map.new(),
+        col_entities: Map.new(),
+        idx_entries: Map.new(),
+        uniq_owners: Map.new(),
+        ent_idx_state: Map.new(),
     }
+}
+
+/// Phase 1 (atomic pre-check): verifies zero unique collisions against both existing DB state
+/// and sibling updates in the same batch (supporting clean unique swaps!).
+priv fn mem_verify_unique_updates(s: MemStore, updates: [EntityIndexUpdate]) fails { KernelError } {
+    if updates.is_empty() {
+        return
+    }
+    let released_pairs: Set<str> = Set.new()
+    for i in 0..updates.len() {
+        let u = updates[i]
+        let ek = make_entidx_key(u.collection, u.scope_key, u.entity_id)
+        if s.ent_idx_state.get_view(ek) is .Some(prev) {
+            for j in 0..prev.uniq_keys.len() {
+                let _ = released_pairs.insert("${prev.uniq_keys[j]}\x1f${u.entity_id}")
+            }
+        }
+    }
+    let claimed_in_batch: Map<str, str> = Map.new()
+    for i in 0..updates.len() {
+        let u = updates[i]
+        if u.deleted { continue }
+        for j in 0..u.entries.len() {
+            if u.entries.get_view(j) is .Some(e) {
+                if !e.unique { continue }
+                let uk = make_uniq_key(u, e)
+                if claimed_in_batch.lookup(uk) is .Some(other) {
+                    if other != u.entity_id {
+                        fail KernelError.UniqueViolation {
+                            collection: u.collection.clone(),
+                            field: e.field.clone(),
+                            value: e.raw_val.clone(),
+                            owner_entity_id: other,
+                        }
+                    }
+                }
+                if s.uniq_owners.lookup(uk) is .Some(owner) {
+                    if owner != u.entity_id {
+                        let rel_k = "${uk}\x1f${owner}"
+                        if !released_pairs.contains(rel_k) {
+                            fail KernelError.UniqueViolation {
+                                collection: u.collection.clone(),
+                                field: e.field.clone(),
+                                value: e.raw_val.clone(),
+                                owner_entity_id: owner,
+                            }
+                        }
+                    }
+                }
+                claimed_in_batch.insert(move uk, u.entity_id.clone())
+            }
+        }
+    }
+}
+
+/// Phase 2 (atomic mutation): removes old keys first, then writes new `colent`, `idx`, `uniq`, and `entidx` keys.
+priv fn mem_apply_index_updates_unchecked(mut s: MemStore, updates: [EntityIndexUpdate]) {
+    if updates.is_empty() {
+        return
+    }
+    // Pass 1: delete all stale keys for every updated/deleted entity.
+    for i in 0..updates.len() {
+        let u = updates[i]
+        let ek = make_entidx_key(u.collection, u.scope_key, u.entity_id)
+        if s.ent_idx_state.remove(ek) is .Some(prev) {
+            for j in 0..prev.idx_keys.len() {
+                let _ = s.idx_entries.remove(prev.idx_keys[j])
+            }
+            for j in 0..prev.uniq_keys.len() {
+                let old_uk = prev.uniq_keys[j]
+                if s.uniq_owners.lookup(old_uk) == .Some(u.entity_id.clone()) {
+                    let _ = s.uniq_owners.remove(old_uk)
+                }
+            }
+        }
+        if u.deleted {
+            let _ = s.col_entities.remove(ek)
+        }
+    }
+    // Pass 2: insert all new keys for non-deleted entities.
+    for i in 0..updates.len() {
+        let u = updates[i]
+        if u.deleted { continue }
+        let ek = make_entidx_key(u.collection, u.scope_key, u.entity_id)
+        s.col_entities.insert(ek.clone(), true)
+        let new_idx: Vec<str> = []
+        let new_uniq: Vec<str> = []
+        for j in 0..u.entries.len() {
+            if u.entries.get_view(j) is .Some(e) {
+                if e.indexed || e.unique {
+                    let ik = make_idx_key(u, e)
+                    s.idx_entries.insert(ik.clone(), u.entity_id.clone())
+                    new_idx.push(move ik)
+                }
+                if e.unique {
+                    let uk = make_uniq_key(u, e)
+                    s.uniq_owners.insert(uk.clone(), u.entity_id.clone())
+                    new_uniq.push(move uk)
+                }
+            }
+        }
+        s.ent_idx_state.insert(move ek, StoredEntIdx {
+            idx_keys: move new_idx,
+            uniq_keys: move new_uniq,
+        })
+    }
+}
+
+priv fn mem_query_index(s: MemStore, q: IndexQuery) -> IndexPage fails { KernelError } {
+    let pairs: Vec<SortPair> = []
+    if q.filters.is_empty() {
+        match (q.sort_field) {
+            .None => {
+                let pfx = make_colent_prefix(q.collection, q.scope_key)
+                let ks = s.col_entities.keys_view()
+                for i in 0..ks.len() {
+                    if ks[i].starts_with(pfx) {
+                        let eid = ks[i][pfx.len()..ks[i].len()].clone()
+                        pairs.push(SortPair { sort_key: eid.clone(), entity_id: move eid })
+                    }
+                }
+            },
+            .Some(sf) => {
+                let pfx = make_idx_field_prefix(q.collection, q.scope_key, sf)
+                let ks = s.idx_entries.keys_view()
+                for i in 0..ks.len() {
+                    if ks[i].starts_with(pfx) {
+                        let tail = ks[i][pfx.len()..ks[i].len()]
+                        if split_idx_tail(tail) is .Some((_, eid)) {
+                            pairs.push(SortPair { sort_key: tail.clone(), entity_id: move eid })
+                        }
+                    }
+                }
+            },
+        }
+    } else {
+        // Intersect declared secondary-index equality scans for all filters.
+        let matched: Set<str> = Set.new()
+        let ks = s.idx_entries.keys_view()
+        for fi in 0..q.filters.len() {
+            if q.filters.get_view(fi) is .Some(f) {
+                let pfx = make_idx_eq_prefix(q, f)
+                let cur: Set<str> = Set.new()
+                for i in 0..ks.len() {
+                    if ks[i].starts_with(pfx) {
+                        let eid = ks[i][pfx.len()..ks[i].len()].clone()
+                        if fi == 0 || matched.contains(eid) {
+                            let _ = cur.insert(move eid)
+                        }
+                    }
+                }
+                matched = move cur
+                if matched.is_empty() {
+                    return IndexPage { entity_ids: [], next_cursor: .None }
+                }
+            }
+        }
+        match (q.sort_field) {
+            .None => {
+                let items = matched.items_view()
+                for i in 0..items.len() {
+                    pairs.push(SortPair { sort_key: items[i].clone(), entity_id: items[i].clone() })
+                }
+            },
+            .Some(sf) => {
+                let pfx = make_idx_field_prefix(q.collection, q.scope_key, sf)
+                for i in 0..ks.len() {
+                    if ks[i].starts_with(pfx) {
+                        let tail = ks[i][pfx.len()..ks[i].len()]
+                        if split_idx_tail(tail) is .Some((_, eid)) {
+                            if matched.contains(eid) {
+                                pairs.push(SortPair { sort_key: tail.clone(), entity_id: move eid })
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    paginate_index_pairs(mut pairs, q.sort_desc, q.cursor, q.limit)?
 }
 
 priv fn mem_append_audit(mut s: MemStore, move ev: AuditEvent) -> u64 {
@@ -292,12 +613,14 @@ priv fn mem_commit_batch(mut s: MemStore, move req: AtomicCommitBatch) -> Vec<u6
             }
         }
     }
+    mem_verify_unique_updates(s, req.index_updates.view_of())?
     // 2. Store revisions & ref updates.
     let ids = mem_put_batch(mut s, move req.revs, req.ref_puts.view_of())?
-    // 3. Apply ref deletes.
+    // 3. Apply ref deletes & secondary/unique index updates atomically.
     for i in 0..req.ref_deletes.len() {
         let _ = s.refs.remove(req.ref_deletes[i])
     }
+    mem_apply_index_updates_unchecked(mut s, req.index_updates.view_of())
     // 4. Invalidate snapshots & advance publish_epoch.
     for i in 0..req.invalidate_entities.len() {
         mem_invalidate_entity(mut s, req.invalidate_entities[i])
@@ -547,9 +870,39 @@ pub layer Storage.Memory: Storage {
         std.sync.Mutex.with(m, { mut s => s.fast_docs.insert(move key, move fields) })
     }
 
+    fn put_fast_doc_indexed(
+        entity_id: str,
+        scope_key: str,
+        move fields: Map<str, Val>,
+        move idx_update: EntityIndexUpdate,
+        move audit_ev: Option<AuditEvent>,
+    ) fails { KernelError } {
+        let key = "${entity_id}|${scope_key}"
+        let upds: Vec<EntityIndexUpdate> = [move idx_update]
+        std.sync.Mutex.with(m, { mut s =>
+            mem_verify_unique_updates(s, upds.view_of())?
+            s.fast_docs.insert(move key, move fields)
+            mem_apply_index_updates_unchecked(mut s, upds.view_of())
+            if audit_ev is .Some(ev) {
+                let _ = mem_append_audit(mut s, move ev)
+            }
+        })
+    }
+
     fn get_fast_doc(entity_id: str, scope_key: str) -> Option<Map<str, Val>> fails { KernelError } {
         let key = "${entity_id}|${scope_key}"
         std.sync.Mutex.with(m, { mut s => s.fast_docs.lookup(key) })
+    }
+
+    fn apply_index_updates(updates: [EntityIndexUpdate]) fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s =>
+            mem_verify_unique_updates(s, updates)?
+            mem_apply_index_updates_unchecked(mut s, updates)
+        })
+    }
+
+    fn query_index(q: IndexQuery) -> IndexPage fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s => mem_query_index(s, q)? })
     }
 
     fn append_ledger(move entry: LedgerEntry) -> u64 fails { KernelError } {
@@ -721,6 +1074,266 @@ priv fn kv_stage_invalidate_entity(
     }
 }
 
+priv fn kv_read_entidx(mut db: kv.KvDb, ek: str) -> Option<StoredEntIdx> needs { std.sys.Fs } fails { KernelError } {
+    let kb = std.bytes.of_str("entidx:${ek}")
+    match (db.get(kb.view_of()) catch { e => fail kv_err("get entidx", e) }) {
+        .None => .None,
+        .Some(bs) => {
+            let s = std.text.from_utf8_slice(bs.view_of()) catch {
+                std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 entidx" },
+            }
+            let decoded = std.json.decode<StoredEntIdx>(s) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json entidx" },
+            }
+            .Some(move decoded)
+        },
+    }
+}
+
+priv fn kv_get_uniq_owner(mut db: kv.KvDb, uk: str) -> Option<str> needs { std.sys.Fs } fails { KernelError } {
+    let kb = std.bytes.of_str("uniq:${uk}")
+    match (db.get(kb.view_of()) catch { e => fail kv_err("get uniq", e) }) {
+        .None => .None,
+        .Some(bs) => {
+            let s = std.text.from_utf8_slice(bs.view_of()) catch {
+                std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 uniq owner" },
+            }
+            .Some(move s)
+        },
+    }
+}
+
+/// Atomically validates all unique constraints (including intra-batch collisions & clean swaps)
+/// and stages `colent:`, `idx:`, `uniq:`, and `entidx:` updates into `batch`.
+priv fn kv_stage_index_updates(
+    mut db: kv.KvDb,
+    mut batch: kv.WriteBatch,
+    updates: [EntityIndexUpdate],
+) needs { std.sys.Fs } fails { KernelError } {
+    if updates.is_empty() {
+        return
+    }
+    let prev_by_ek: Map<str, StoredEntIdx> = Map.new()
+    let released_pairs: Set<str> = Set.new()
+    for i in 0..updates.len() {
+        let u = updates[i]
+        let ek = make_entidx_key(u.collection, u.scope_key, u.entity_id)
+        if kv_read_entidx(mut db, ek)? is .Some(prev) {
+            for j in 0..prev.uniq_keys.len() {
+                let _ = released_pairs.insert("${prev.uniq_keys[j]}\x1f${u.entity_id}")
+            }
+            prev_by_ek.insert(move ek, move prev)
+        }
+    }
+
+    // 1. Atomic unique pre-check BEFORE staging any writes!
+    let claimed_in_batch: Map<str, str> = Map.new()
+    let new_idx_set: Set<str> = Set.new()
+    for i in 0..updates.len() {
+        let u = updates[i]
+        if u.deleted { continue }
+        for j in 0..u.entries.len() {
+            if u.entries.get_view(j) is .Some(e) {
+                if e.indexed || e.unique {
+                    let ik = make_idx_key(u, e)
+                    let _ = new_idx_set.insert(move ik)
+                }
+                if !e.unique { continue }
+                let uk = make_uniq_key(u, e)
+                if claimed_in_batch.lookup(uk) is .Some(other) {
+                    if other != u.entity_id {
+                        fail KernelError.UniqueViolation {
+                            collection: u.collection.clone(),
+                            field: e.field.clone(),
+                            value: e.raw_val.clone(),
+                            owner_entity_id: other,
+                        }
+                    }
+                }
+                if kv_get_uniq_owner(mut db, uk)? is .Some(owner) {
+                    if owner != u.entity_id {
+                        let rel_k = "${uk}\x1f${owner}"
+                        if !released_pairs.contains(rel_k) {
+                            fail KernelError.UniqueViolation {
+                                collection: u.collection.clone(),
+                                field: e.field.clone(),
+                                value: e.raw_val.clone(),
+                                owner_entity_id: owner,
+                            }
+                        }
+                    }
+                }
+                claimed_in_batch.insert(move uk, u.entity_id.clone())
+            }
+        }
+    }
+
+    // 2. Stage deletions of stale index/unique keys (never deleting a key overwritten in pass 3).
+    for i in 0..updates.len() {
+        let u = updates[i]
+        let ek = make_entidx_key(u.collection, u.scope_key, u.entity_id)
+        if prev_by_ek.get_view(ek) is .Some(prev) {
+            for j in 0..prev.idx_keys.len() {
+                let old_ik = prev.idx_keys[j]
+                if !new_idx_set.contains(old_ik) {
+                    let kb = std.bytes.of_str("idx:${old_ik}")
+                    batch.delete(kb.view_of())
+                }
+            }
+            for j in 0..prev.uniq_keys.len() {
+                let old_uk = prev.uniq_keys[j]
+                if !claimed_in_batch.contains(old_uk) {
+                    if kv_get_uniq_owner(mut db, old_uk)? == .Some(u.entity_id.clone()) {
+                        let kb = std.bytes.of_str("uniq:${old_uk}")
+                        batch.delete(kb.view_of())
+                    }
+                }
+            }
+        }
+        if u.deleted {
+            let ck = std.bytes.of_str("colent:${ek}")
+            batch.delete(ck.view_of())
+            let etk = std.bytes.of_str("entidx:${ek}")
+            batch.delete(etk.view_of())
+        }
+    }
+
+    // 3. Stage new colent, idx, uniq, and entidx entries.
+    let empty_v = std.bytes.of_str("")
+    for i in 0..updates.len() {
+        let u = updates[i]
+        if u.deleted { continue }
+        let ek = make_entidx_key(u.collection, u.scope_key, u.entity_id)
+        let ck = std.bytes.of_str("colent:${ek}")
+        batch.put(ck.view_of(), empty_v.view_of())
+
+        let eid_vb = std.bytes.of_str(u.entity_id)
+        let new_idx: Vec<str> = []
+        let new_uniq: Vec<str> = []
+        for j in 0..u.entries.len() {
+            if u.entries.get_view(j) is .Some(e) {
+                if e.indexed || e.unique {
+                    let ik = make_idx_key(u, e)
+                    let kb = std.bytes.of_str("idx:${ik}")
+                    batch.put(kb.view_of(), eid_vb.view_of())
+                    new_idx.push(move ik)
+                }
+                if e.unique {
+                    let uk = make_uniq_key(u, e)
+                    let kb = std.bytes.of_str("uniq:${uk}")
+                    batch.put(kb.view_of(), eid_vb.view_of())
+                    new_uniq.push(move uk)
+                }
+            }
+        }
+        let ent_json = std.json.encode(StoredEntIdx {
+            idx_keys: move new_idx,
+            uniq_keys: move new_uniq,
+        })
+        let etk = std.bytes.of_str("entidx:${ek}")
+        let etv = std.bytes.of_str(ent_json)
+        batch.put(etk.view_of(), etv.view_of())
+    }
+}
+
+priv fn kv_query_index(mut db: kv.KvDb, q: IndexQuery) -> IndexPage needs { std.sys.Fs } fails { KernelError } {
+    let pairs: Vec<SortPair> = []
+    if q.filters.is_empty() {
+        match (q.sort_field) {
+            .None => {
+                let pfx = "colent:${make_colent_prefix(q.collection, q.scope_key)}"
+                let pb = std.bytes.of_str(pfx)
+                let entries = db.scan_prefix(pb.view_of()) catch { e => fail kv_err("query_index colent", e) }
+                for i in 0..entries.len() {
+                    if entries.get_view(i) is .Some(ent) {
+                        let ks = std.text.from_utf8_slice(ent.key.view_of()) catch {
+                            std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 colent key" },
+                        }
+                        if ks.len() > pfx.len() {
+                            let eid = ks[pfx.len()..ks.len()].clone()
+                            pairs.push(SortPair { sort_key: eid.clone(), entity_id: move eid })
+                        }
+                    }
+                }
+            },
+            .Some(sf) => {
+                let pfx = "idx:${make_idx_field_prefix(q.collection, q.scope_key, sf)}"
+                let pb = std.bytes.of_str(pfx)
+                let entries = db.scan_prefix(pb.view_of()) catch { e => fail kv_err("query_index sort", e) }
+                for i in 0..entries.len() {
+                    if entries.get_view(i) is .Some(ent) {
+                        let ks = std.text.from_utf8_slice(ent.key.view_of()) catch {
+                            std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 idx key" },
+                        }
+                        if ks.len() > pfx.len() {
+                            let tail = ks[pfx.len()..ks.len()]
+                            if split_idx_tail(tail) is .Some((_, eid)) {
+                                pairs.push(SortPair { sort_key: tail.clone(), entity_id: move eid })
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    } else {
+        let matched: Set<str> = Set.new()
+        for fi in 0..q.filters.len() {
+            if q.filters.get_view(fi) is .Some(f) {
+                let pfx = "idx:${make_idx_eq_prefix(q, f)}"
+                let pb = std.bytes.of_str(pfx)
+                let entries = db.scan_prefix(pb.view_of()) catch { e => fail kv_err("query_index filter", e) }
+                let cur: Set<str> = Set.new()
+                for i in 0..entries.len() {
+                    if entries.get_view(i) is .Some(ent) {
+                        let ks = std.text.from_utf8_slice(ent.key.view_of()) catch {
+                            std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 idx key" },
+                        }
+                        if ks.len() > pfx.len() {
+                            let eid = ks[pfx.len()..ks.len()].clone()
+                            if fi == 0 || matched.contains(eid) {
+                                let _ = cur.insert(move eid)
+                            }
+                        }
+                    }
+                }
+                matched = move cur
+                if matched.is_empty() {
+                    return IndexPage { entity_ids: [], next_cursor: .None }
+                }
+            }
+        }
+        match (q.sort_field) {
+            .None => {
+                let items = matched.items_view()
+                for i in 0..items.len() {
+                    pairs.push(SortPair { sort_key: items[i].clone(), entity_id: items[i].clone() })
+                }
+            },
+            .Some(sf) => {
+                let pfx = "idx:${make_idx_field_prefix(q.collection, q.scope_key, sf)}"
+                let pb = std.bytes.of_str(pfx)
+                let entries = db.scan_prefix(pb.view_of()) catch { e => fail kv_err("query_index filter sort", e) }
+                for i in 0..entries.len() {
+                    if entries.get_view(i) is .Some(ent) {
+                        let ks = std.text.from_utf8_slice(ent.key.view_of()) catch {
+                            std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 idx key" },
+                        }
+                        if ks.len() > pfx.len() {
+                            let tail = ks[pfx.len()..ks.len()]
+                            if split_idx_tail(tail) is .Some((_, eid)) {
+                                if matched.contains(eid) {
+                                    pairs.push(SortPair { sort_key: tail.clone(), entity_id: move eid })
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    paginate_index_pairs(mut pairs, q.sort_desc, q.cursor, q.limit)?
+}
+
 priv fn close_kv_mutex(move m: std.sync.Mutex<kv.KvDb>) needs { std.sys.Fs } {
     let db = std.sync.Mutex.into_inner(move m)
     kv.KvDb.close_quiet(move db)
@@ -858,6 +1471,9 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             let n = req.revs.len()
             let ids: Vec<u64> = Vec.with_capacity(n)
             let batch = kv.WriteBatch.new()
+
+            // 1b. Atomic unique constraint check & secondary index staging in the SAME WriteBatch!
+            kv_stage_index_updates(mut db, mut batch, req.index_updates.view_of())?
 
             // 2. Stage revisions.
             for i in 0..n {
@@ -1326,6 +1942,41 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
         })
     }
 
+    fn put_fast_doc_indexed(
+        entity_id: str,
+        scope_key: str,
+        move fields: Map<str, Val>,
+        move idx_update: EntityIndexUpdate,
+        move audit_ev: Option<AuditEvent>,
+    ) fails { KernelError } {
+        let key = "fast:${entity_id}|${scope_key}"
+        let json = std.json.encode(fast_doc_to_dto(fields))
+        let kb = std.bytes.of_str(key)
+        let vb = std.bytes.of_str(json)
+        let upds: Vec<EntityIndexUpdate> = [move idx_update]
+        std.sync.Mutex.with(m, { mut db =>
+            let batch = kv.WriteBatch.new()
+            kv_stage_index_updates(mut db, mut batch, upds.view_of())?
+            batch.put(kb.view_of(), vb.view_of())
+            if audit_ev is .Some(ev) {
+                let aseq = kv_read_counter(mut db, "meta:next_audit")?
+                let prev_h = kv_read_audit_head(mut db)?
+                let sealed = seal_audit_event(move ev, aseq, prev_h)
+                let new_head = sealed.event_hash.clone()
+                let ack = std.bytes.of_str("meta:next_audit")
+                let acv = std.bytes.of_str("${aseq + 1}")
+                batch.put(ack.view_of(), acv.view_of())
+                let ahk = std.bytes.of_str("meta:audit_head")
+                let ahv = std.bytes.of_str(new_head)
+                batch.put(ahk.view_of(), ahv.view_of())
+                let ak = std.bytes.of_str("audit:${pad_seq(aseq)}")
+                let av = std.bytes.of_str(std.json.encode(sealed))
+                batch.put(ak.view_of(), av.view_of())
+            }
+            db.write_batch(batch) catch { e => fail kv_err("put_fast_doc_indexed", e) }
+        })
+    }
+
     fn get_fast_doc(entity_id: str, scope_key: str) -> Option<Map<str, Val>> fails { KernelError } {
         let key = "fast:${entity_id}|${scope_key}"
         let kb = std.bytes.of_str(key)
@@ -1344,6 +1995,18 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                 .Some(fast_doc_from_dto(dto)?)
             },
         }
+    }
+
+    fn apply_index_updates(updates: [EntityIndexUpdate]) fails { KernelError } {
+        std.sync.Mutex.with(m, { mut db =>
+            let batch = kv.WriteBatch.new()
+            kv_stage_index_updates(mut db, mut batch, updates)?
+            db.write_batch(batch) catch { e => fail kv_err("apply_index_updates", e) }
+        })
+    }
+
+    fn query_index(q: IndexQuery) -> IndexPage fails { KernelError } {
+        std.sync.Mutex.with(m, { mut db => kv_query_index(mut db, q)? })
     }
 
     fn append_ledger(move entry: LedgerEntry) -> u64 fails { KernelError } {

@@ -808,6 +808,7 @@ pub struct BatchPlan {
     pub entity_seen_hashes: Map<str, str>,
     pub expected_refs: Map<str, Option<u64>>,
     pub deleted_ids: Vec<str>,
+    pub index_updates: Vec<EntityIndexUpdate>,
 }
 
 @derive(Eq, std.Json)
