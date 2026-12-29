@@ -36,6 +36,7 @@ flowchart LR
 | **02** | [Podpięcie frontendu CMS, CDN i podglądu w przyszłości](02-cms-frontend-cache-and-preview.md) | Wybór między `/v1/entities`, `/v1/mget` i `/v1/rendered`, konfiguracja CDN `Cache-Tag`, budowa podglądu `as_of` + `pins` + `FieldOrigin` w panelu UI | ~15 min |
 | **03** | [System zgód RODO + BOK za bramką OIDC (`ApiConfig.strict`)](03-consent-system-oidc-and-audit.md) | Integracja z firmowym IdP/CIAM, stripowanie nagłówków na bramce, `AppendOnly` ledger + `content_rev_ref`, delegacja `on_behalf_of` i zapytania DSAR `/v1/audit` | ~15 min |
 | **04** | [Migracje między środowiskami (`DEV → STAGE → PROD`), `ReleaseChain` i Ops](04-migrations-releases-and-ops.md) | GitOps na plikach TSV/skryptów (`plan` w CI, idempotentny `apply` na CD), harmonogramy wydań z `PreviewToken`, backup `Storage.Kv` i checklista bezpieczeństwa | ~15 min |
+| **05** | [Kompletny CMS od zera (Komponenty, Akceptacja cen, Proste UI i Frontend)](05-build-a-cms-with-ui.md) | Strony z unikalnym `path`, 3 komponenty (banner/karuzela/oferta z ceną), akceptacja Admina tylko przy zmianie ceny, publikacja teraz/w przyszłości, `site:global` SEO/`robots.txt` + klikalne UI [`examples/cms-ui/index.html`](../../examples/cms-ui/index.html) | ~20 min |
 
 ---
 

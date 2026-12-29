@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>bd CMS — Prosty Panel Redaktorski & Podgląd Frontendu</title>
+  <style>
+    :root {
+      --bg: #f6f7f9; --card: #ffffff; --border: #e2e6ee; --text: #161c2d; --muted: #5c667a;
+      --accent: #2563eb; --accent-soft: #eff6ff; --ok: #15803d; --ok-bg: #dcfce7;
+      --warn: #b45309; --warn-bg: #fef3c7; --err: #b91c1c; --err-bg: #fee2e2;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.45; }
+    header { background: var(--card); border-bottom: 1px solid var(--border); padding: 12px 20px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; position: sticky; top: 0; z-index: 10; }
+    .brand { font-weight: 700; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+    .brand span { background: var(--accent); color: #fff; padding: 2px 8px; border-radius: 6px; font-size: 12px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 13px; }
+    .controls select, .controls input { padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: #fff; font-size: 13px; }
+    nav { display: flex; gap: 6px; padding: 12px 20px 0; max-width: 1180px; margin: 0 auto; flex-wrap: wrap; }
+    nav button { border: 1px solid var(--border); background: var(--card); color: var(--muted); padding: 8px 14px; border-radius: 8px 8px 0 0; cursor: pointer; font-weight: 600; font-size: 13px; }
+    nav button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    main { max-width: 1180px; margin: 0 auto; padding: 16px 20px 48px; }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .grid { display: grid; grid-template-columns: 260px 1fr; gap: 16px; align-items: start; }
+    @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+    .card h2, .card h3 { margin: 0 0 12px; font-size: 16px; }
+    label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin: 10px 0 4px; }
+    input[type="text"], input[type="number"], input[type="datetime-local"], textarea, select {
+      width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; font: inherit; font-size: 14px;
+    }
+    textarea { min-height: 76px; resize: vertical; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .row > * { flex: 1; min-width: 160px; }
+    .btn { border: 1px solid var(--border); background: #fff; color: var(--text); padding: 8px 12px; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 13px; }
+    .btn:hover { background: #f1f5f9; }
+    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .btn.primary:hover { background: #1d4ed8; }
+    .btn.warn { background: var(--warn); color: #fff; border-color: var(--warn); }
+    .btn.ok { background: var(--ok); color: #fff; border-color: var(--ok); }
+    .btn.danger { color: var(--err); border-color: #fecaca; }
+    .btn.sm { padding: 4px 8px; font-size: 12px; }
+    .page-item { padding: 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; cursor: pointer; }
+    .page-item.active { border-color: var(--accent); background: var(--accent-soft); }
+    .page-item small { color: var(--muted); display: block; font-family: ui-monospace, monospace; }
+    .comp-card { border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 10px; background: #fafbfd; }
+    .comp-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+    .badge.ok { background: var(--ok-bg); color: var(--ok); }
+    .badge.warn { background: var(--warn-bg); color: var(--warn); }
+    .badge.err { background: var(--err-bg); color: var(--err); }
+    .badge.info { background: var(--accent-soft); color: var(--accent); }
+    .status-box { padding: 10px 12px; border-radius: 8px; font-size: 13px; margin: 12px 0; }
+    .status-box.ok { background: var(--ok-bg); color: var(--ok); }
+    .status-box.warn { background: var(--warn-bg); color: var(--warn); }
+    .status-box.err { background: var(--err-bg); color: var(--err); }
+    pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; margin: 8px 0 0; }
+    /* Frontend preview styles */
+    .browser-bar { display: flex; gap: 8px; align-items: center; padding: 10px; background: #e8edf5; border-radius: 8px 8px 0 0; border: 1px solid var(--border); border-bottom: 0; flex-wrap: wrap; }
+    .browser-view { border: 1px solid var(--border); border-radius: 0 0 8px 8px; background: #fff; padding: 24px; min-height: 360px; }
+    .fe-banner { background: linear-gradient(135deg, #1d4ed8, #3b82f6); color: #fff; padding: 28px; border-radius: 12px; margin-bottom: 18px; }
+    .fe-banner h1 { margin: 0 0 8px; font-size: 26px; }
+    .fe-banner p { margin: 0 0 14px; opacity: .92; }
+    .fe-cta { display: inline-block; background: #fff; color: #1d4ed8; padding: 8px 16px; border-radius: 8px; font-weight: 700; text-decoration: none; }
+    .fe-carousel { display: flex; gap: 10px; overflow-x: auto; padding: 10px 0 16px; margin-bottom: 14px; }
+    .fe-slide { min-width: 210px; flex: 1; background: #f8fafc; border: 1px solid var(--border); border-radius: 10px; padding: 16px; font-weight: 600; text-align: center; }
+    .fe-offer { border: 2px solid #dbeafe; border-radius: 12px; padding: 18px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
+    .fe-price { font-size: 24px; font-weight: 800; color: var(--accent); }
+    .seo-bar { font-size: 12px; color: var(--muted); background: #f8fafc; border: 1px dashed var(--border); padding: 8px 12px; border-radius: 6px; margin-bottom: 16px; font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+<header>
+  <div class="brand"><span>bd</span> Prosty CMS (Tutorial 05)</div>
+  <div class="controls">
+    <label style="margin:0;display:flex;align-items:center;gap:6px;">Rola:
+      <select id="roleSelect">
+        <option value="Editor">Edytor (Ewa)</option>
+        <option value="Admin">Admin (Adam)</option>
+      </select>
+    </label>
+    <label style="margin:0;display:flex;align-items:center;gap:6px;">Tryb:
+      <select id="modeSelect">
+        <option value="demo">Demo lokalne (w przeglądarce)</option>
+        <option value="live">Live API (serwer bd)</option>
+      </select>
+    </label>
+    <input id="apiUrl" type="text" value="http://127.0.0.1:8080" style="width:185px;" title="Adres serwera bd (za proxy CORS/BFF)" />
+  </div>
+</header>
+
+<nav>
+  <button class="active" data-tab="pages">1. Strony &amp; Komponenty</button>
+  <button data-tab="approvals">2. Kolejka akceptacji <span id="pendingBadge" class="badge warn" style="margin-left:4px;">0</span></button>
+  <button data-tab="settings">3. Ustawienia globalne (SEO &amp; robots.txt)</button>
+  <button data-tab="frontend">4. Podgląd Aplikacji Frontowej</button>
+</nav>
+
+<main>
+  <!-- TAB 1: PAGES & COMPONENTS -->
+  <section id="tab-pages" class="panel active">
+    <div class="grid">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <h3 style="margin:0;">Strony</h3>
+          <button class="btn sm primary" id="newPageBtn">+ Strona</button>
+        </div>
+        <div id="pageList"></div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+          <h2 id="editorHeading" style="margin:0;">Edycja strony</h2>
+          <span id="priceRuleBadge" class="badge ok">Brak zmian ceny — publikacja bez akceptacji</span>
+        </div>
+
+        <div class="row" style="margin-top:8px;">
+          <div>
+            <label>ID strony (page:&lt;id&gt;)</label>
+            <input type="text" id="fId" />
+          </div>
+          <div>
+            <label>Unikalny path (URL)</label>
+            <input type="text" id="fPath" placeholder="/oferty/swiatlowod" />
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label>Tytuł strony (title)</label>
+            <input type="text" id="fTitle" />
+          </div>
+          <div>
+            <label>Opis SEO (description)</label>
+            <input type="text" id="fDesc" />
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;margin:18px 0 8px;flex-wrap:wrap;gap:8px;">
+          <h3 style="margin:0;">Komponenty na stronie</h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn sm" onclick="addComponent('banner')">+ Banner</button>
+            <button class="btn sm" onclick="addComponent('carousel')">+ Karuzela</button>
+            <button class="btn sm" onclick="addComponent('offer')">+ Oferta z ceną</button>
+          </div>
+        </div>
+        <div id="componentsBox"></div>
+
+        <hr style="border:0;border-top:1px solid var(--border);margin:16px 0;" />
+        <h3>Publikacja (od razu lub w przyszłości)</h3>
+        <div class="row">
+          <div>
+            <label>Kiedy opublikować?</label>
+            <select id="publishWhen">
+              <option value="now">Od razu (Live)</option>
+              <option value="future">W przyszłości (ReleaseChain)</option>
+            </select>
+          </div>
+          <div id="futureTimeWrap" style="display:none;">
+            <label>Data i godzina publikacji (effective_at)</label>
+            <input type="datetime-local" id="publishAt" />
+          </div>
+        </div>
+
+        <div id="publishFeedback"></div>
+        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
+          <button class="btn primary" id="publishBtn">Zapisz i opublikuj</button>
+          <button class="btn" id="resetDraftBtn">Cofnij niezapisane zmiany</button>
+        </div>
+
+        <details style="margin-top:14px;">
+          <summary style="cursor:pointer;font-size:12px;color:var(--muted);font-weight:600;">Podgląd skryptu wysyłanego do bd (POST /v1/batch/plan &amp; /v1/batch/apply)</summary>
+          <pre id="scriptPreview"></pre>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: APPROVALS & SCHEDULED RELEASES -->
+  <section id="tab-approvals" class="panel">
+    <div class="card">
+      <h2>Kolejka akceptacji cenowych i zaplanowanych publikacji</h2>
+      <p style="font-size:13px;color:var(--muted);margin-top:0;">
+        Gdy <strong>Edytor</strong> doda lub zmieni dowolną cenę (<code>comp:*.price</code>), reguła <code>ApprovalRule</code> blokuje bezpośrednią publikację (<code>409 Conflict</code>) i przekazuje zmianę do akceptacji <strong>Admina</strong>.
+      </p>
+      <div id="approvalsList"></div>
+    </div>
+  </section>
+
+  <!-- TAB 3: GLOBAL SITE SETTINGS -->
+  <section id="tab-settings" class="panel">
+    <div class="card" style="max-width:720px;">
+      <h2>Ustawienia globalne serwisu (<code>site:global</code>)</h2>
+      <label>Nazwa serwisu (<code>site_name</code>)</label>
+      <input type="text" id="sSiteName" />
+      <label>Sufiks tytułu SEO (<code>seo_title_suffix</code>)</label>
+      <input type="text" id="sSeoSuffix" />
+      <label>Domyślny OG Image URL (<code>default_og_image</code>)</label>
+      <input type="text" id="sOgImage" />
+      <label>Plik <code>robots.txt</code> (<code>robots_txt</code>)</label>
+      <textarea id="sRobots" style="min-height:120px;font-family:ui-monospace,monospace;"></textarea>
+      <div id="settingsFeedback"></div>
+      <button class="btn primary" id="saveSettingsBtn" style="margin-top:10px;">Zapisz ustawienia globalne</button>
+    </div>
+  </section>
+
+  <!-- TAB 4: FRONTEND APP PREVIEW -->
+  <section id="tab-frontend" class="panel">
+    <div class="browser-bar">
+      <strong style="font-size:12px;">Aplikacja frontowa:</strong>
+      <select id="fePathSelect" style="width:auto;min-width:220px;"></select>
+      <label style="margin:0;display:flex;align-items:center;gap:6px;font-size:12px;">
+        Czas podglądu (<code>as_of</code>):
+        <input type="datetime-local" id="feAsOf" style="width:auto;" />
+      </label>
+      <button class="btn sm" id="feNowBtn">Teraz (Live)</button>
+    </div>
+    <div class="browser-view" id="feView"></div>
+  </section>
+</main>
+
+<script>
+// --- Initial Demo State (mirrors cms_tutorial_tests.blood 1:1) ---
+const state = {
+  settings: {
+    site_name: "FiberNet",
+    seo_title_suffix: " | FiberNet PL",
+    default_og_image: "https://cdn.example/og.png",
+    robots_txt: "User-agent: *\nDisallow: /admin\nSitemap: https://fibernet.example/sitemap.xml"
+  },
+  pages: [
+    {
+      id: "home",
+      path: "/",
+      title: "Strona główna",
+      description: "Szybki internet światłowodowy i pakiety TV",
+      components: [
+        { id: "hero", type: "banner", title: "Światłowód 1 Gb/s bez kompromisów", subtitle: "Stabilne łącze do domu i biura.", cta: "Zobacz oferty" },
+        { id: "slides", type: "carousel", items: "Bez limitu danych|Router Wi-Fi 6 w cenie|Montaż za 0 zł" },
+        { id: "offer_pro", type: "offer", name: "Pakiet Pro 1 Gb/s", price: "99.99" }
+      ]
+    },
+    {
+      id: "fiber",
+      path: "/oferty/swiatlowod",
+      title: "Internet Światłowodowy",
+      description: "Porównaj prędkości i ceny pakietów światłowodowych",
+      components: [
+        { id: "hero", type: "banner", title: "Światłowód 2 Gb/s", subtitle: "Promocja dla nowych klientów.", cta: "Zamów online" },
+        { id: "offer_2g", type: "offer", name: "Pakiet Ultra 2 Gb/s", price: "129.99" }
+      ]
+    }
+  ],
+  // Scheduled & pending releases (models ReleaseChain + ApprovalRule comp:*.price -> admin)
+  releases: []
+};
+
+let selectedPageId = "home";
+let draft = clone(state.pages[0]);
+
+function clone(x) { return JSON.parse(JSON.stringify(x)); }
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c])); }
+function normPrice(p) { return String(p ?? "").trim().replace(",", "."); }
+function currentRole() { return document.getElementById("roleSelect").value; }
+function currentMode() { return document.getElementById("modeSelect").value; }
+
+// Detect if draft adds or modifies ANY `comp:*.price` compared to live page
+function detectPriceChanges(livePage, nextPage) {
+  const diffs = [];
+  const oldPrices = {};
+  if (livePage) {
+    for (const c of livePage.components) {
+      if (c.type === "offer") oldPrices[c.id] = normPrice(c.price);
+    }
+  }
+  const seen = new Set();
+  for (const c of nextPage.components) {
+    if (c.type === "offer") {
+      seen.add(c.id);
+      const nextP = normPrice(c.price);
+      if (oldPrices[c.id] !== nextP) {
+        diffs.push({ field: `comp:${c.id}.price`, before: oldPrices[c.id] ?? "(nowa oferta)", after: nextP || "(brak)" });
+      }
+    }
+  }
+  for (const [cid, oldP] of Object.entries(oldPrices)) {
+    if (!seen.has(cid)) diffs.push({ field: `comp:${cid}.price`, before: oldP, after: "(usunięto)" });
+  }
+  return diffs;
+}
+
+// Generate exact `bd` Batch script accepted by `POST /v1/batch/plan?format=script&scope=PL&collection=pages`
+function buildBdScript(page, isNew) {
+  const prefix = isNew ? "+" : "";
+  const lines = [
+    `Zmiana: CMS UI (${page.id})`,
+    `${prefix}${page.id}`,
+    `  title: ${page.title}`,
+    `  path: ${page.path}`,
+    `  description: ${page.description}`,
+    `  components_order: ${page.components.map(c => c.id).join(",")}`
+  ];
+  for (const c of page.components) {
+    lines.push(`  comp:${c.id}.type: ${c.type}`);
+    if (c.type === "banner") {
+      lines.push(`  comp:${c.id}.title: ${c.title || ""}`);
+      lines.push(`  comp:${c.id}.subtitle: ${c.subtitle || ""}`);
+      lines.push(`  comp:${c.id}.cta: ${c.cta || ""}`);
+    } else if (c.type === "carousel") {
+      lines.push(`  comp:${c.id}.items: ${c.items || ""}`);
+    } else if (c.type === "offer") {
+      lines.push(`  comp:${c.id}.name: ${c.name || ""}`);
+      lines.push(`  comp:${c.id}.price: ${normPrice(c.price) || "0.00"}`);
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+function renderPageList() {
+  const el = document.getElementById("pageList");
+  el.innerHTML = state.pages.map(p => `
+    <div class="page-item ${p.id === selectedPageId ? "active" : ""}" onclick="selectPage('${esc(p.id)}')">
+      <strong>${esc(p.title)}</strong>
+      <small>${esc(p.path)} &middot; ${p.components.length} komp.</small>
+    </div>
+  `).join("");
+}
+
+function selectPage(id) {
+  selectedPageId = id;
+  const found = state.pages.find(p => p.id === id);
+  draft = clone(found);
+  document.getElementById("publishFeedback").innerHTML = "";
+  renderEditor();
+}
+
+function renderEditor() {
+  renderPageList();
+  document.getElementById("fId").value = draft.id;
+  document.getElementById("fPath").value = draft.path;
+  document.getElementById("fTitle").value = draft.title;
+  document.getElementById("fDesc").value = draft.description;
+
+  const box = document.getElementById("componentsBox");
+  if (!draft.components.length) {
+    box.innerHTML = `<p style="color:var(--muted);font-size:13px;">Brak komponentów. Dodaj Banner, Karuzelę lub Ofertę powyżej.</p>`;
+  } else {
+    box.innerHTML = draft.components.map((c, idx) => `
+      <div class="comp-card">
+        <div class="comp-head">
+          <div>
+            <span class="badge ${c.type === "offer" ? "warn" : "info"}">${c.type.toUpperCase()}</span>
+            <code style="font-size:12px;margin-left:6px;">comp:${esc(c.id)}</code>
+            ${c.type === "offer" ? `<span class="badge warn" style="margin-left:4px;">Cena wymaga akceptacji Admina</span>` : ""}
+          </div>
+          <div style="display:flex;gap:4px;">
+            <button class="btn sm" onclick="moveComp(${idx},-1)">↑</button>
+            <button class="btn sm" onclick="moveComp(${idx},1)">↓</button>
+            <button class="btn sm danger" onclick="removeComp(${idx})">Usuń</button>
+          </div>
+        </div>
+        ${c.type === "banner" ? `
+          <div class="row">
+            <div><label>Nagłówek banera</label><input type="text" value="${esc(c.title)}" oninput="updateComp(${idx},'title',this.value)" /></div>
+            <div><label>Przycisk CTA</label><input type="text" value="${esc(c.cta)}" oninput="updateComp(${idx},'cta',this.value)" /></div>
+          </div>
+          <label>Podtytuł</label><input type="text" value="${esc(c.subtitle)}" oninput="updateComp(${idx},'subtitle',this.value)" />
+        ` : c.type === "carousel" ? `
+          <label>Slajdy karuzeli (rozdzielone znakiem <code>|</code>)</label>
+          <input type="text" value="${esc(c.items)}" oninput="updateComp(${idx},'items',this.value)" />
+        ` : `
+          <div class="row">
+            <div><label>Nazwa oferty</label><input type="text" value="${esc(c.name)}" oninput="updateComp(${idx},'name',this.value)" /></div>
+            <div><label>Cena (PLN, dokładny Decimal)</label><input type="text" value="${esc(c.price)}" oninput="updateComp(${idx},'price',this.value)" /></div>
+          </div>
+        `}
+      </div>
+    `).join("");
+  }
+  refreshRuleStatus();
+}
+
+function refreshRuleStatus() {
+  const live = state.pages.find(p => p.id === selectedPageId);
+  const priceDiffs = detectPriceChanges(live, draft);
+  const badge = document.getElementById("priceRuleBadge");
+  const btn = document.getElementById("publishBtn");
+  const when = document.getElementById("publishWhen").value;
+
+  if (priceDiffs.length > 0) {
+    badge.className = "badge warn";
+    badge.textContent = `Zmiana ceny (${priceDiffs.map(d => d.field).join(", ")}) — wymaga akceptacji Admina`;
+    btn.className = currentRole() === "Admin" ? "btn ok" : "btn warn";
+    btn.textContent = currentRole() === "Admin"
+      ? (when === "now" ? "Zatwierdź jako Admin i opublikuj" : "Zatwierdź jako Admin i zaplanuj")
+      : "Wyślij do akceptacji Admina";
+  } else {
+    badge.className = "badge ok";
+    badge.textContent = "Brak zmian ceny — Edytor może opublikować od razu";
+    btn.className = "btn primary";
+    btn.textContent = when === "now" ? "Opublikuj od razu" : "Zaplanuj publikację";
+  }
+  document.getElementById("scriptPreview").textContent = buildBdScript(draft, !live);
+}
+
+function updateComp(idx, key, val) { draft.components[idx][key] = val; refreshRuleStatus(); }
+function removeComp(idx) { draft.components.splice(idx, 1); renderEditor(); }
+function moveComp(idx, dir) {
+  const to = idx + dir;
+  if (to < 0 || to >= draft.components.length) return;
+  const [item] = draft.components.splice(idx, 1);
+  draft.components.splice(to, 0, item);
+  renderEditor();
+}
+function addComponent(type) {
+  const id = `${type}_${Math.floor(Math.random() * 900 + 100)}`;
+  if (type === "banner") draft.components.push({ id, type, title: "Nowy banner", subtitle: "Opis promocji", cta: "Sprawdź" });
+  if (type === "carousel") draft.components.push({ id, type, items: "Zaleta 1|Zaleta 2|Zaleta 3" });
+  if (type === "offer") draft.components.push({ id, type, name: "Nowa oferta", price: "79.99" });
+  renderEditor();
+}
+
+async function publishDraft() {
+  const fb = document.getElementById("publishFeedback");
+  const live = state.pages.find(p => p.id === selectedPageId);
+  const pathTrim = draft.path.trim();
+  if (!draft.id.trim() || !draft.title.trim() || !pathTrim.startsWith("/")) {
+    fb.innerHTML = `<div class="status-box err">Podaj ID, tytuł oraz unikalny path zaczynający się od <code>/</code>.</div>`;
+    return;
+  }
+  // Enforce unique path across all pages (mirrors CAS on route:<slug>)
+  const conflict = state.pages.find(p => p.path === pathTrim && p.id !== selectedPageId);
+  if (conflict) {
+    fb.innerHTML = `<div class="status-box err">Konflikt unikalności ścieżki (<code>409 CasConflict</code>): ścieżka <code>${esc(pathTrim)}</code> należy już do strony <code>page:${esc(conflict.id)}</code>!</div>`;
+    return;
+  }
+
+  const when = document.getElementById("publishWhen").value;
+  const effectiveAt = when === "future" ? document.getElementById("publishAt").value : null;
+  if (when === "future" && !effectiveAt) {
+    fb.innerHTML = `<div class="status-box err">Wybierz przyszłą datę i godzinę publikacji.</div>`;
+    return;
+  }
+
+  const priceDiffs = detectPriceChanges(live, draft);
+  const needsAdmin = priceDiffs.length > 0;
+  const role = currentRole();
+
+  // Optional Live HTTP mode talking directly to `bd` API
+  if (currentMode() === "live" && when === "now") {
+    try {
+      const base = document.getElementById("apiUrl").value.replace(/\/$/, "");
+      const script = buildBdScript(draft, !live);
+      const res = await fetch(`${base}/v1/batch/apply?format=script&scope=PL&collection=pages`, {
+        method: "POST",
+        headers: {
+          "X-Role": role,
+          "X-Actor-Idp": "corp-oidc",
+          "X-Actor-Sub": role === "Admin" ? "adm-1" : "ed-1",
+          "X-Idempotency-Key": `ui-${draft.id}-${Date.now()}`
+        },
+        body: script
+      });
+      const txt = await res.text();
+      if (!res.ok) {
+        fb.innerHTML = `<div class="status-box warn">Serwer bd odpowiedział HTTP ${res.status}: <code>${esc(txt)}</code></div>`;
+        return;
+      }
+      fb.innerHTML = `<div class="status-box ok">Zapisano w serwerze bd (HTTP 200): <code>${esc(txt)}</code></div>`;
+    } catch (e) {
+      fb.innerHTML = `<div class="status-box err">Błąd połączenia z serwerem bd: ${esc(e.message)} (sprawdź URL lub przełącz na Tryb Demo).</div>`;
+      return;
+    }
+  }
+
+  if (needsAdmin && role !== "Admin") {
+    state.releases.push({
+      id: "rel-" + Date.now(),
+      pageId: draft.id,
+      snapshot: clone(draft),
+      priceDiffs,
+      effectiveAt,
+      status: "pending_admin",
+      author: "Ewa (Edytor)"
+    });
+    fb.innerHTML = `<div class="status-box warn"><strong>Wymagana akceptacja Admina (HTTP 409 dla Edytora):</strong> zmiana trafiła do zakładki <em>Kolejka akceptacji</em>. Przełącz rolę na <strong>Admin</strong>, aby ją zatwierdzić.</div>`;
+  } else if (when === "future") {
+    state.releases.push({
+      id: "rel-" + Date.now(),
+      pageId: draft.id,
+      snapshot: clone(draft),
+      priceDiffs,
+      effectiveAt,
+      status: "armed",
+      author: role === "Admin" ? "Adam (Admin)" : "Ewa (Edytor)"
+    });
+    fb.innerHTML = `<div class="status-box ok">Zaplanowano publikację w <code>ReleaseChain</code> na <strong>${esc(effectiveAt.replace("T", " "))}</strong>. Zobacz efekt w zakładce <em>Podgląd Aplikacji Frontowej</em> przestawiając czas <code>as_of</code>!</div>`;
+  } else {
+    applySnapshotNow(draft);
+    fb.innerHTML = `<div class="status-box ok">Opublikowano natychmiast jako <strong>${role}</strong> na ścieżce <code>${esc(draft.path)}</code>!</div>`;
+  }
+  renderAll();
+}
+
+function applySnapshotNow(snap) {
+  const idx = state.pages.findIndex(p => p.id === snap.id);
+  if (idx >= 0) state.pages[idx] = clone(snap);
+  else state.pages.push(clone(snap));
+  selectedPageId = snap.id;
+  draft = clone(snap);
+}
+
+function approveRelease(relId) {
+  const rel = state.releases.find(r => r.id === relId);
+  if (!rel || currentRole() !== "Admin") return;
+  if (!rel.effectiveAt) {
+    applySnapshotNow(rel.snapshot);
+    rel.status = "published";
+  } else {
+    rel.status = "armed";
+  }
+  renderAll();
+}
+
+function rejectRelease(relId) {
+  state.releases = state.releases.filter(r => r.id !== relId);
+  renderAll();
+}
+
+function renderApprovals() {
+  const pendingCount = state.releases.filter(r => r.status === "pending_admin").length;
+  document.getElementById("pendingBadge").textContent = pendingCount;
+  const el = document.getElementById("approvalsList");
+  if (!state.releases.length) {
+    el.innerHTML = `<p style="color:var(--muted);font-size:13px;">Brak oczekujących zmian cenowych ani zaplanowanych wydań.</p>`;
+    return;
+  }
+  el.innerHTML = state.releases.map(r => `
+    <div class="comp-card">
+      <div class="comp-head">
+        <div>
+          <strong>page:${esc(r.pageId)}</strong> (<code>${esc(r.snapshot.path)}</code>)
+          &middot; autor: ${esc(r.author)}
+          &middot; termin: <strong>${r.effectiveAt ? esc(r.effectiveAt.replace("T", " ")) : "Natychmiast"}</strong>
+        </div>
+        <span class="badge ${r.status === "pending_admin" ? "warn" : "ok"}">
+          ${r.status === "pending_admin" ? "Czeka na Admina" : r.status === "armed" ? "Uzbrojone (w przyszłości)" : "Opublikowane"}
+        </span>
+      </div>
+      ${r.priceDiffs.length ? `<div style="font-size:13px;margin-bottom:8px;">Zmiany cen: ${r.priceDiffs.map(d => `<code>${esc(d.field)}</code>: <s>${esc(d.before)}</s> → <strong>${esc(d.after)} PLN</strong>`).join(", ")}</div>` : ""}
+      ${r.status === "pending_admin" ? (
+        currentRole() === "Admin"
+          ? `<button class="btn sm ok" onclick="approveRelease('${r.id}')">Zatwierdź jako Admin</button>
+             <button class="btn sm danger" onclick="rejectRelease('${r.id}')">Odrzuć</button>`
+          : `<small style="color:var(--warn);">Przełącz rolę na górze na <strong>Admin</strong>, aby zatwierdzić.</small>`
+      ) : ""}
+    </div>
+  `).join("");
+}
+
+function renderSettings() {
+  document.getElementById("sSiteName").value = state.settings.site_name;
+  document.getElementById("sSeoSuffix").value = state.settings.seo_title_suffix;
+  document.getElementById("sOgImage").value = state.settings.default_og_image;
+  document.getElementById("sRobots").value = state.settings.robots_txt;
+}
+
+function resolvePageAt(path, asOfIso) {
+  let page = state.pages.find(p => p.path === path);
+  if (!page) return null;
+  let resolved = clone(page);
+  if (asOfIso) {
+    const targetTs = new Date(asOfIso).getTime();
+    const armed = state.releases
+      .filter(r => r.pageId === page.id && r.status === "armed" && r.effectiveAt && new Date(r.effectiveAt).getTime() <= targetTs)
+      .sort((a, b) => new Date(a.effectiveAt) - new Date(b.effectiveAt));
+    if (armed.length) resolved = clone(armed[armed.length - 1].snapshot);
+  }
+  return resolved;
+}
+
+function renderFrontend() {
+  const sel = document.getElementById("fePathSelect");
+  const prev = sel.value || "/";
+  const paths = [...state.pages.map(p => p.path), "/robots.txt"];
+  sel.innerHTML = paths.map(p => `<option value="${esc(p)}" ${p === prev ? "selected" : ""}>${esc(p)}</option>`).join("");
+
+  const view = document.getElementById("feView");
+  const chosenPath = sel.value;
+  if (chosenPath === "/robots.txt") {
+    view.innerHTML = `<div class="seo-bar">GET /robots.txt &larr; site:global.robots_txt</div><pre>${esc(state.settings.robots_txt)}</pre>`;
+    return;
+  }
+
+  const asOf = document.getElementById("feAsOf").value;
+  const page = resolvePageAt(chosenPath, asOf);
+  if (!page) {
+    view.innerHTML = `<h2>404 — Strona nie istnieje</h2>`;
+    return;
+  }
+  const fullTitle = `${page.title}${state.settings.seo_title_suffix}`;
+  const compsHtml = page.components.map(c => {
+    if (c.type === "banner") {
+      return `<div class="fe-banner"><h1>${esc(c.title)}</h1><p>${esc(c.subtitle)}</p><a class="fe-cta" href="#">${esc(c.cta)}</a></div>`;
+    }
+    if (c.type === "carousel") {
+      const slides = (c.items || "").split("|").filter(Boolean);
+      return `<div class="fe-carousel">${slides.map(s => `<div class="fe-slide">${esc(s)}</div>`).join("")}</div>`;
+    }
+    if (c.type === "offer") {
+      return `<div class="fe-offer"><div><strong>${esc(c.name)}</strong><div style="font-size:12px;color:var(--muted);">Komponent: <code>comp:${esc(c.id)}</code></div></div><div class="fe-price">${esc(normPrice(c.price))} PLN</div></div>`;
+    }
+    return "";
+  }).join("");
+
+  view.innerHTML = `
+    <div class="seo-bar">
+      &lt;title&gt;${esc(fullTitle)}&lt;/title&gt;<br/>
+      &lt;meta name="description" content="${esc(page.description)}" /&gt;<br/>
+      &lt;meta property="og:image" content="${esc(state.settings.default_og_image)}" /&gt;
+      ${asOf ? `<br/><span class="badge warn">TIME-TRAVEL PODGLĄD as_of=${esc(asOf.replace("T", " "))} (Cache-Control: private, no-store)</span>` : `<br/><span class="badge ok">LIVE (Cache-Tag: entity:page:${esc(page.id)},entity:site:global)</span>`}
+    </div>
+    ${compsHtml || "<p>Pusta strona bez komponentów.</p>"}
+  `;
+}
+
+function renderAll() { renderEditor(); renderApprovals(); renderSettings(); renderFrontend(); }
+
+// --- Events ---
+document.querySelectorAll("nav button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("nav button").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+    renderAll();
+  });
+});
+document.getElementById("roleSelect").addEventListener("change", renderAll);
+document.getElementById("publishWhen").addEventListener("change", e => {
+  document.getElementById("futureTimeWrap").style.display = e.target.value === "future" ? "block" : "none";
+  refreshRuleStatus();
+});
+["fId","fPath","fTitle","fDesc"].forEach((id, i) => {
+  const keys = ["id","path","title","description"];
+  document.getElementById(id).addEventListener("input", e => { draft[keys[i]] = e.target.value; refreshRuleStatus(); });
+});
+document.getElementById("newPageBtn").addEventListener("click", () => {
+  selectedPageId = null;
+  draft = { id: "promo-" + Math.floor(Math.random()*90+10), path: "/promocja", title: "Nowa promocja", description: "Opis SEO nowej strony", components: [{ id: "hero", type: "banner", title: "Promocja!", subtitle: "Sprawdź szczegóły", cta: "Więcej" }] };
+  renderEditor();
+});
+document.getElementById("publishBtn").addEventListener("click", publishDraft);
+document.getElementById("resetDraftBtn").addEventListener("click", () => selectPage(selectedPageId || state.pages[0].id));
+document.getElementById("saveSettingsBtn").addEventListener("click", () => {
+  state.settings.site_name = document.getElementById("sSiteName").value;
+  state.settings.seo_title_suffix = document.getElementById("sSeoSuffix").value;
+  state.settings.default_og_image = document.getElementById("sOgImage").value;
+  state.settings.robots_txt = document.getElementById("sRobots").value;
+  document.getElementById("settingsFeedback").innerHTML = `<div class="status-box ok">Zapisano ustawienia globalne <code>site:global</code>!</div>`;
+  renderFrontend();
+});
+document.getElementById("fePathSelect").addEventListener("change", renderFrontend);
+document.getElementById("feAsOf").addEventListener("input", renderFrontend);
+document.getElementById("feNowBtn").addEventListener("click", () => { document.getElementById("feAsOf").value = ""; renderFrontend(); });
+
+// Default future date = tomorrow 10:00
+const tmr = new Date(Date.now() + 86400000);
+document.getElementById("publishAt").value = tmr.toISOString().slice(0, 16);
+
+renderAll();
+</script>
+</body>
+</html>

@@ -1,0 +1,297 @@
+namespace cms_poc
+
+// Complete, verified end-to-end CMS configuration & test backing Tutorial 05 (`docs/tutorials/05-build-a-cms-with-ui.md`):
+// 1. Users: Editor & Admin (`IdentityMode.Strict`)
+// 2. Pages (`page:*`) with `title`, unique `path` (enforced via CAS `route:*` index), and `description`
+// 3. Ordered page components: `banner`, `carousel`, and `offer` with `comp:*.price` (`Money`)
+// 4. Rule: Editor can edit/publish anything freely EXCEPT adding or changing ANY price (`comp:*.price`), which requires Admin approval!
+// 5. Publish immediately (`POST /v1/batch/apply`) OR schedule in the future (`ReleaseChain` + `GET /v1/chains/{id}/armed?as_of=...`)
+// 6. Global site settings (`site:global`: SEO + `robots_txt`)
+// 7. Frontend rendering by unique `path` (`GET /v1/rendered/route:{slug}` + `site:global`)
+
+priv fn cms_tut_money(s: str) -> Val fails { KernelError } {
+    let d = decimal.Decimal.parse(s) catch {
+        std.Malformed { .. } => fail KernelError.StorageError { detail: "bad decimal '${s}'" },
+        std.Overflow { .. } => fail KernelError.StorageError { detail: "overflow '${s}'" },
+    }
+    Val.Money(d)
+}
+
+priv fn cms_tut_body(resp: http.Response) -> str fails { KernelError } {
+    match (resp.body) {
+        http.Body.Text(s) => s.clone(),
+        http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of()) catch {
+            std.Malformed { .. } => fail KernelError.StorageError { detail: "bad utf8" },
+        },
+        _ => "",
+    }
+}
+
+priv fn cms_tut_price_approval_rules() -> Vec<ApprovalRule> {
+    [
+        ApprovalRule {
+            id: "cms_price_change_requires_admin",
+            version: 1,
+            actions: ["publish"],
+            selector: RuleSelector { types: ["page"], elements: [], tags: [], paths: ["comp:*.price"] },
+            condition: .Some(RuleCondition.Changed { path: "comp:*.price" }),
+            role: "admin",
+        },
+    ]
+}
+
+priv fn cms_tut_pages_profile() -> BatchProfile {
+    let d = BatchDictionary.new("page:")
+    d.id_column_label = "ID strony"
+    d.list_label = "Strony"
+    d.add_column("Tytuł", "title", BatchColumnKind.Text)
+    d.add_column("Ścieżka", "path", BatchColumnKind.Text)
+    d.add_column("Opis", "description", BatchColumnKind.Text)
+    d.add_column("Kolejność komponentów", "components_order", BatchColumnKind.Text)
+    // Register more specific `comp:*.price` BEFORE generic `comp:*` so price fields parse as `Val.Money`!
+    d.add_column("Cena komponentu", "comp:*.price", BatchColumnKind.Money)
+    d.add_column("Pole komponentu", "comp:*", BatchColumnKind.Text)
+
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "page",
+        id_prefix: "page:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 160 }, required: true, allow_tombstone: false },
+            FieldSpec { pattern: "path", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
+            FieldSpec { pattern: "description", field_type: FieldType.Text { min_len: 0, max_len: 500 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "components_order", field_type: FieldType.Text { min_len: 0, max_len: 500 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "comp:*.price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "comp:*", field_type: FieldType.Text { min_len: 0, max_len: 2000 }, required: false, allow_tombstone: true },
+        ],
+    })
+
+    BatchProfile {
+        name: "pages",
+        entity_type: "page",
+        dict: move d,
+        schema: .Some(move reg),
+        validators: [ContentValidator.RequiredField { field: "title" }, ContentValidator.RequiredField { field: "path" }],
+        rules: cms_tut_price_approval_rules(),
+    }
+}
+
+priv fn cms_tut_settings_profile() -> BatchProfile {
+    let d = BatchDictionary.new("site:")
+    d.id_column_label = "ID"
+    d.list_label = "Ustawienia"
+    d.add_column("Nazwa serwisu", "site_name", BatchColumnKind.Text)
+    d.add_column("Sufiks SEO", "seo_title_suffix", BatchColumnKind.Text)
+    d.add_column("Domyślny OG Image", "default_og_image", BatchColumnKind.Text)
+    d.add_column("Robots.txt", "robots_txt", BatchColumnKind.Text)
+
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "site_settings",
+        id_prefix: "site:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "site_name", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: false, allow_tombstone: false },
+            FieldSpec { pattern: "seo_title_suffix", field_type: FieldType.Text { min_len: 0, max_len: 120 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "default_og_image", field_type: FieldType.Text { min_len: 0, max_len: 300 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "robots_txt", field_type: FieldType.Text { min_len: 0, max_len: 4000 }, required: false, allow_tombstone: true },
+        ],
+    })
+
+    BatchProfile {
+        name: "settings",
+        entity_type: "site_settings",
+        dict: move d,
+        schema: .Some(move reg),
+        validators: [],
+        rules: [],
+    }
+}
+
+/// Encodes a URL path like `"/oferty/swiatlowod"` into a single URL-safe route entity ID `"route:oferty~swiatlowod"`.
+priv fn route_entity_id(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed == "/" || trimmed.is_empty() {
+        return "route:_root"
+    }
+    if trimmed.starts_with("/") {
+        let sub = trimmed[1..trimmed.len()].clone()
+        let enc = sub.replace("/", "~")
+        "route:${enc}"
+    } else {
+        let enc = trimmed.replace("/", "~")
+        "route:${enc}"
+    }
+}
+
+/// Atomically reserves a unique URL `path` for `page_id` using CAS (`expected = .None`).
+/// Fails with `KernelError.CasConflict` if another page already owns this `path`!
+priv fn reserve_unique_route(path: str, page_id: str, scope_key: str, actor: str, now: u64) needs { Storage } fails { KernelError } {
+    let rid = route_entity_id(path)
+    let m: Map<str, Val> = Map.new()
+    m.insert("path", Val.Text(path.clone()))
+    m.insert("page", Val.Ref(page_id.clone()))
+    let rev = commit_rev(rid, scope_key, .None, move m, actor, now, "reserve unique route")?
+    publish_live_cas(rid, scope_key, .None, rev, Role.Editor)?
+}
+
+test "Tutorial 05 CMS end-to-end: Editor/Admin, components, price-only approval, future ReleaseChain, unique path, global SEO/robots.txt, frontend render" {
+    let reg = BatchRegistry.new()
+    reg.register(cms_tut_pages_profile())
+    reg.register(cms_tut_settings_profile())
+
+    let cfg = ApiConfig.strict(1500)
+    cfg.batch_registry = move reg
+
+    let editor_hdrs = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ed-1\r\nX-Actor-Display: Ewa Edytor\r\n"
+    let admin_hdrs = "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: adm-1\r\nX-Actor-Display: Adam Admin\r\n"
+
+    provide { Storage.Memory, BdApi(cfg) } {
+        // 1. Global site settings (SEO + robots.txt) published by Admin via `?collection=settings`.
+        let settings_sc = "Zmiana: Init Global SEO & robots.txt\n+global\n  site_name: FiberNet\n  seo_title_suffix:  | FiberNet PL\n  default_og_image: https://cdn.example/og.png\n  robots_txt: User-agent: * / Disallow: /admin\n"
+        let r_set = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=script&scope=PL&collection=settings",
+            "${admin_hdrs}X-Idempotency-Key: cms-init-settings\r\n",
+            settings_sc,
+        )
+        assert r_set.status == 200
+
+        // 2. Admin seeds initial page `page:fiber` with banner + carousel + offer (with price 99.99) and reserves unique path `/oferty/swiatlowod`.
+        let page_init = "Zmiana: Nowa strona Swiatlowod\n+fiber\n  title: Internet Swiatlowodowy\n  path: /oferty/swiatlowod\n  description: Najszybszy internet do domu\n  components_order: hero,slides,offer_pro\n  comp:hero.type: banner\n  comp:hero.title: Swiatlowod 1 Gb/s\n  comp:hero.cta: Sprawdz dostepnosc\n  comp:slides.type: carousel\n  comp:slides.items: Bez limitu|Wi-Fi 6 gratis|Montaz 0 zl\n  comp:offer_pro.type: offer\n  comp:offer_pro.name: Pakiet Pro 1Gb\n  comp:offer_pro.price: 99,99\n"
+
+        // Editor creating a page WITH a price is blocked (409) because `comp:offer_pro.price` is added!
+        let r_ed_init = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=script&scope=PL&collection=pages",
+            "${editor_hdrs}X-Idempotency-Key: cms-page-init\r\n",
+            page_init,
+        )
+        assert r_ed_init.status == 409
+
+        // Admin approves & publishes the page with price -> 200 OK!
+        let r_adm_init = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=script&scope=PL&collection=pages",
+            "${admin_hdrs}X-Idempotency-Key: cms-page-init-adm\r\n",
+            page_init,
+        )
+        assert r_adm_init.status == 200
+
+        // Reserve unique path `/oferty/swiatlowod` -> succeeds once, second page trying the same path fails with CasConflict!
+        reserve_unique_route("/oferty/swiatlowod", "page:fiber", "PL", "adm-1", 1500)?
+        assert (try reserve_unique_route("/oferty/swiatlowod", "page:other", "PL", "ed-1", 1501))
+            is .Err(KernelError.CasConflict { .. })
+
+        // 3. Editor freely edits title, description, banner, and carousel (NO price change) -> 200 OK immediately without Admin!
+        let non_price_edit = "Zmiana: Edycja banera i karuzeli\nfiber\n  title: Internet Swiatlowodowy 2027\n  comp:hero.title: Swiatlowod 1 Gb/s — Nowa Edycja\n  comp:slides.items: Bez limitu|Wi-Fi 7|Montaz 0 zl\n"
+        let r_ed_ok = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=script&scope=PL&collection=pages",
+            "${editor_hdrs}X-Idempotency-Key: cms-ed-banner-1\r\n",
+            non_price_edit,
+        )
+        assert r_ed_ok.status == 200
+
+        // 4. Editor tries to CHANGE existing price (99.99 -> 89.99) -> plan reports `required_roles: ["admin"]`, apply blocked (409)!
+        let price_change = "Zmiana: Obnizka ceny\nfiber\n  comp:offer_pro.price: 89,99\n"
+        let r_plan_p = http.call(
+            http.Method.Post,
+            "/v1/batch/plan?format=script&scope=PL&collection=pages",
+            editor_hdrs,
+            price_change,
+        )
+        assert r_plan_p.status == 200
+        let plan_p_body = cms_tut_body(r_plan_p)?
+        let plan_p = std.json.decode<BatchPlanDto>(plan_p_body) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad plan json" },
+        }
+        assert plan_p.ok && plan_p.entities[0].required_roles == ["admin"]
+
+        let r_ed_price = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=script&scope=PL&collection=pages",
+            "${editor_hdrs}X-Idempotency-Key: cms-ed-price-1\r\n",
+            price_change,
+        )
+        assert r_ed_price.status == 409
+
+        // Editor tries to ADD a brand new offer with price -> ALSO blocked (409)!
+        let add_offer = "Zmiana: Nowa oferta VIP\nfiber\n  components_order: hero,slides,offer_pro,offer_vip\n  comp:offer_vip.type: offer\n  comp:offer_vip.name: Pakiet VIP 2Gb\n  comp:offer_vip.price: 149,99\n"
+        let r_ed_add = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=script&scope=PL&collection=pages",
+            "${editor_hdrs}X-Idempotency-Key: cms-ed-add-offer\r\n",
+            add_offer,
+        )
+        assert r_ed_add.status == 409
+
+        // Admin publishes the new price -> 200 OK!
+        let r_adm_price = http.call(
+            http.Method.Post,
+            "/v1/batch/apply?format=script&scope=PL&collection=pages",
+            "${admin_hdrs}X-Idempotency-Key: cms-adm-price-1\r\n",
+            price_change,
+        )
+        assert r_adm_price.status == 200
+
+        // 5. Future scheduled publication via `ReleaseChain`:
+        //    - Banner update at t=2000 needs NO Admin approval (auto-armed).
+        //    - Promo price 69.99 at t=3000 requires Admin `PreviewToken` approval!
+        let live_page = resolve_entity("page:fiber", ReadContext.live(1500, ["PL"]))?
+        let ch = ReleaseChain.create(
+            "page:fiber",
+            "page",
+            [],
+            cms_tut_price_approval_rules(),
+            [],
+            "live-base",
+            1500,
+            live_page.fields,
+        )?
+        let fut_banner: Map<str, Val> = Map.new()
+        fut_banner.insert("comp:hero.title", Val.Text("Wiosenna Promocja 1 Gb/s"))
+        ch.add(1510, "rel-spring-banner", 2000, fut_banner)?
+
+        let fut_price: Map<str, Val> = Map.new()
+        fut_price.insert("comp:offer_pro.price", cms_tut_money("69.99")?)
+        ch.add(1515, "rel-may-price", 3000, fut_price)?
+        let prev_may = ch.preview("rel-may-price")?
+        assert prev_may.missing.len() == 1 && prev_may.missing[0].role == "admin"
+        let _ = ch.approve(1520, ApprovalRequest {
+            release_id: "rel-may-price",
+            actor: "adm-1",
+            role: "admin",
+            token: prev_may.token,
+        })?
+        save_chain(ch, "PL")?
+
+        // Preview future states over HTTP: t=2500 shows spring banner (89.99), t=3500 shows approved 69.99!
+        let r_ch_2500 = http.call(http.Method.Get, "/v1/chains/page:fiber/armed?scope=PL&as_of=2500", editor_hdrs, "")
+        assert r_ch_2500.status == 200
+        let body_2500 = cms_tut_body(r_ch_2500)?
+        assert body_2500.contains("Wiosenna Promocja 1 Gb/s") && body_2500.contains("89.99")
+
+        let r_ch_3500 = http.call(http.Method.Get, "/v1/chains/page:fiber/armed?scope=PL&as_of=3500", editor_hdrs, "")
+        assert r_ch_3500.status == 200
+        assert cms_tut_body(r_ch_3500)?.contains("69.99")
+
+        // 6. Frontend renders page by unique `path` in 1 call via JSON Byte Skeletons + reads global SEO / robots.txt!
+        let r_front = http.call(http.Method.Get, "/v1/rendered/route:oferty~swiatlowod?scope=PL")
+        assert r_front.status == 200
+        let front_json = cms_tut_body(r_front)?
+        assert front_json.contains("Internet Swiatlowodowy 2027")
+        assert front_json.contains("Swiatlowod 1 Gb/s")
+        assert front_json.contains("89.99")
+
+        let r_site = http.call(http.Method.Get, "/v1/entities/site:global?scope=PL")
+        assert r_site.status == 200
+        let site_json = cms_tut_body(r_site)?
+        assert site_json.contains("FiberNet") && site_json.contains("Disallow: /admin")
+    }
+}

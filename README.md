@@ -13,6 +13,7 @@ High-performance, headless data management engine written in [Blood](https://blo
   - [02. Podpięcie frontendu CMS, CDN `Cache-Tag` i podglądu w przyszłości](docs/tutorials/02-cms-frontend-cache-and-preview.md) (`/v1/rendered`, `/v1/mget`, `as_of`, `pins`, `FieldOrigin`)
   - [03. System zgód RODO + BOK za bramką OIDC](docs/tutorials/03-consent-system-oidc-and-audit.md) (`ApiConfig.strict`, `AppendOnly`, `on_behalf_of`, DSAR `/v1/audit`)
   - [04. Migracje między środowiskami (`DEV → STAGE → PROD`), `ReleaseChain` i Ops](docs/tutorials/04-migrations-releases-and-ops.md) (GitOps `plan`/`apply`, backup `Storage.Kv`)
+  - [05. Kompletny CMS od zera + Proste UI w przeglądarce](docs/tutorials/05-build-a-cms-with-ui.md) (Edytor/Admin, strony + unikalny `path`, banner/karuzela/oferta z ceną, akceptacja tylko cen, SEO/`robots.txt`, [`examples/cms-ui/index.html`](examples/cms-ui/index.html))
 - **[`docs/examples/README.md`](docs/examples/README.md)** — **punkt wejścia do przykładów**: ścieżki czytania (CMS, Backend, Batch/ImpEx, Security/RODO) oraz osobne przewodniki krok po kroku (`01`..`10`) z diagramami, danymi wejściowymi i wynikami.
 - **[`docs/CONCEPTS.md`](docs/CONCEPTS.md)** — szczegółowy przewodnik po wszystkich mechanizmach, niezmiennikach (`K2-1`..`K3-3`), generycznym silniku wsadowym TSV/skrypt (`RangeSeriesSpec` + `BatchRegistry`), audycie i podwójnej tożsamości (z diagramami Mermaid).
 - **[`docs/DECISIONS.md`](docs/DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-015`): dlaczego wybraliśmy dane rozwiązania, alternatywy i trade-offy.
@@ -49,7 +50,7 @@ Every concept has both a **human-readable walkthrough guide (`docs/examples/01..
 - [`schema.blood`](schema.blood) — declarative `SchemaRegistry`, `CollectionSchema.audit` (`AuditPolicy.Default` / `AllWrites` / field-delta `OnlyFields`), wildcard component row specs, typed `Ref` validation, 3 generic `CollectionMode`s.
 - [`api_http.blood`](api_http.blood) — single domain-agnostic `http.App` layer **`BdApi(cfg: ApiConfig)`** (`ApiConfig.dev()`, `ApiConfig.strict(server_now)`) with server-authoritative clock, injected `BatchRegistry` (`?collection=<name>`), verified gateway identity & delegation headers, DoS caps, dynamic `Cache-Control`, unified batch governance (`GET /health`, `GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `GET /v1/chains/{id}/armed`, `GET /v1/audit`, `GET /v1/audit/payload/{id}`, `POST /v1/mget`, `POST /v1/ledger/{id}`, `POST /v1/batch/plan`, `POST /v1/batch/apply`).
 - [`verify_model_tests.blood`](verify_model_tests.blood) & [`chain_verify_tests.blood`](chain_verify_tests.blood) — exhaustive `pkg/verify` model checking, native-engine `verify.spec.conform` against real `engine.blood` and `chain.blood`, and 6 mutation gates.
-- [`audit_tests.blood`](audit_tests.blood), [`batch_tests.blood`](batch_tests.blood), [`chain_tests.blood`](chain_tests.blood), [`quality_tests.blood`](quality_tests.blood) — unit/HTTP/security/audit/multi-domain regression suites (including non-telecom Logistics Shipping Zones), 500 `verify.property` PBT trials (`merge3`, `ReleaseChain`, and batch permutation invariance), and `SimFs` power-loss/ENOSPC/atomic `commit_batch`/disk-tamper-detection chaos tests.
+- [`audit_tests.blood`](audit_tests.blood), [`batch_tests.blood`](batch_tests.blood), [`chain_tests.blood`](chain_tests.blood), [`cms_tutorial_tests.blood`](cms_tutorial_tests.blood), [`quality_tests.blood`](quality_tests.blood) — unit/HTTP/security/audit/multi-domain/CMS-tutorial regression suites (including non-telecom Logistics Shipping Zones), 500 `verify.property` PBT trials (`merge3`, `ReleaseChain`, and batch permutation invariance), and `SimFs` power-loss/ENOSPC/atomic `commit_batch`/disk-tamper-detection chaos tests.
 - [`bench.blood`](bench.blood) — 8 statistical `blood bench` microbenchmarks (`-O3`).
 
 ## Quick Start & Quality Gates
@@ -57,7 +58,7 @@ Every concept has both a **human-readable walkthrough guide (`docs/examples/01..
 Requires [Blood `0.0.25`](https://blood-lang.org) and Clang 16+:
 
 ```bash
-# Mandatory quality gates (0 errors, 0 lint findings, 47/47 tests)
+# Mandatory quality gates (0 errors, 0 lint findings, 48/48 tests)
 blood check
 blood test
 blood lint

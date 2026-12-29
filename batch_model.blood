@@ -466,11 +466,20 @@ pub fn BatchDictionary.find_column(d: BatchDictionary, label: str) -> Option<Bat
             }
         }
     }
+    // Fallback: match declared wildcard column specs (e.g. `comp:*.price`, `comp:*`) in registration order.
+    for i in 0..d.columns.len() {
+        if d.columns.get_view(i) is .Some(c) {
+            if c.field.contains("*") && path_matches_rule(std.text.lower(c.field), low) {
+                return .Some(c.to_owned())
+            }
+        }
+    }
     .None
 }
 
 /// Returns `true` if `field` is allowed in scripts for this dictionary (or dictionary is open/empty).
-/// Generic component keys (`row:*`, `slot:*`), `order`, and any registered `RangeSeriesSpec.key_prefix` are allowed.
+/// Generic component keys (`row:*`, `slot:*`), `order`, declared wildcard columns, and any registered
+/// `RangeSeriesSpec.key_prefix` are allowed.
 pub fn BatchDictionary.is_known_field(d: BatchDictionary, field: str) -> bool {
     if d.columns.is_empty() && d.aliases.is_empty() {
         return true
@@ -487,7 +496,8 @@ pub fn BatchDictionary.is_known_field(d: BatchDictionary, field: str) -> bool {
     let low = std.text.lower(field)
     for i in 0..d.columns.len() {
         if d.columns.get_view(i) is .Some(c) {
-            if std.text.lower(c.field) == low || std.text.lower(c.label) == low {
+            let cf = std.text.lower(c.field)
+            if cf == low || std.text.lower(c.label) == low || (cf.contains("*") && path_matches_rule(cf, low)) {
                 return true
             }
         }
