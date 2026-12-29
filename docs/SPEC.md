@@ -1,0 +1,212 @@
+# `bd` — Specyfikacja Produktowa i Architektoniczna (`SPEC.md`)
+
+> **Status:** Kanoniczny kontrakt produktu po refinemenencie (2026-12-29).  
+> Ten dokument jest **jedynym źródłem prawdy** dla architektury, kontraktu HTTP/JSON, przenośności baz danych (`Storage.Kv` → `PostgreSQL` + `MongoDB`) oraz kolejności realizacji kamieni milowych **M1–M6**.
+
+---
+
+## 1. Wizja i granice odpowiedzialności
+
+`bd` to w 100% **headless, wysoko wydajny silnik zarządzania danymi** (CMS, PIM, CRM, zarządzanie zgodami RODO, konfiguracja, katalogi ofertowe) napisany w [Blood](https://blood-lang.org):
+- **Zero logiki domenowej w rdzeniu:** silnik nie zna pojęć „oferta”, „zgoda”, „produkt” ani „strona”. Każda domena jest opisana deklaratywnie w **Schema-as-Code** (`SchemaRegistry`).
+- **Jedno źródło prawdy (Single Source of Truth):** z jednego `SchemaRegistry` wynikają automatycznie:
+  1. Walidacja zapisu (typy, grupy, mapy, dyskryminowane bloki, cross-field `conditions`),
+  2. Indeksy wtórne i ograniczenia `unique: true`,
+  3. Kontrakt HTTP API + **OpenAPI 3.1** (`GET /v1/openapi.json`),
+  4. Typy **TypeScript** (`GET /v1/schema?format=ts`),
+  5. Walidatory **Zod** (`GET /v1/schema?format=zod`),
+  6. Kolumny silnika wsadowego **Batch / ImpEx** (`BatchDictionary.register_schema_fields`).
+- **Praca na dużych dokumentach (600 KB+, setki komponentów):** na zewnątrz czysty zagnieżdżony JSON 1:1 z TypeScript/Zod; w środku rzadkie klucze, `merge3` na poziomie komórki/pola, przesyłanie wyłącznie delty (`PATCH`) i pełna walidacja cross-field po stronie serwera.
+
+---
+
+## 2. Kontrakt JSON, duże dokumenty (600 KB+) i semantyka zapisu
+
+### 2.1. Odczyt (`GET`) — czysty zagnieżdżony JSON 1:1 z TypeScript/Zod
+Każdy endpoint odczytu (`GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `POST /v1/mget`, `GET /v1/collections/{col}/entities`) zwraca **zagnieżdżony obiekt `data` pasujący 1:1 do wygenerowanych typów TS/Zod** — klient nigdy nie musi ręcznie parsować `comp:hero.title` ani `components_order`.
+
+```json
+{
+  "entity_id": "page:fiber",
+  "collection": "page",
+  "scope_chain": ["global", "PL"],
+  "data": {
+    "title": "Internet Światłowodowy",
+    "path": "/oferty/swiatlowod",
+    "seo": { "title": "Światłowód 1 Gb/s", "noindex": false },
+    "layout": [
+      { "id": "hero", "type": "banner", "title": "1 Gb/s do domu", "cta": "Sprawdź" },
+      { "id": "slides", "type": "carousel", "items": ["Bez limitu", "Wi-Fi 7"] },
+      { "id": "offer_pro", "type": "offer", "name": "Pakiet Pro", "price": "99.99" }
+    ]
+  },
+  "active_revs": [12, 19],
+  "cache_tags": ["entity:page:fiber"],
+  "cacheable": true
+}
+```
+
+- **Metadane pochodzenia (`FieldOrigin`) nie brudzą `data`:** opcjonalny parametr `?meta=origins` dołącza obok `data` osobny obiekt `"origins": { "title": { "scope": "PL", "source": "live", "rev_id": 19 }, ... }`.
+- **Mapowanie wewnętrzne (przezroczyste dla klienta):** warstwa projekcji (`projection.blood`) mapuje w obie strony między strukturą JSON a płaską mapą `Map<str, Val>` (dzięki czemu pod spodem nadal bezstratnie działają rzadkie nakładki `global -> PL -> PL/pl-PL`, `Val.Tombstone`, bezkonfliktowy `merge3` i wildcardy `ApprovalRule` typu `comp:*.price`).
+
+### 2.2. Zapis dużych dokumentów: `PATCH` (rzadka delta) vs `PUT` (pełny dokument)
+Edytor zmieniający tytuł 1 banera na stronie o wadze **600 KB** nie może wysyłać ani zapisywać kopii całego dokumentu:
+
+- **`PATCH /v1/entities/{id}?scope=PL`** — **domyślna ścieżka edycji** (wysyłasz tylko zmianę, np. 300 B):
+  - Pola skalarne i `GroupSchema`: podajesz tylko zmienione pola (`"seo": { "title": "Nowe SEO" }`); jawny **`null`** na polu opcjonalnym zapisuje `Val.Tombstone` (usuwa nadpisanie w danym scope).
+  - **`BlockGroupSchema` (np. `layout`)** obsługuje operacje strukturalne bez wysyłania nietkniętych bloków:
+    ```json
+    {
+      "layout": {
+        "upsert": [{ "id": "hero", "title": "Nowy nagłówek" }],
+        "remove": ["old_banner"],
+        "order": ["hero", "slides", "offer_pro"]
+      }
+    }
+    ```
+  - **`KeyedMapSchema` (np. `tiers`)**: `"tiers": { "b2b": { "price": "249.00" }, "old_tier": null }`.
+  - **Walidacja cross-field po stronie serwera:** serwer w RAM-ie nakłada małą deltę na aktualny zmaterializowany stan encji (wraz z dziedziczeniem scope'ów) i uruchamia **pełną walidację na stanie wynikowym** (wszystkie `FieldSpec`, `BlockGroupSchema`, cross-field `ContentValidator` oraz reguły warunkowe `conditions` w stylu PayloadCMS — np. `RequiredIf`, `PriceAtMost`). Do `Storage` zapisywana jest **wyłącznie mała delta** (np. 300 B), nie kopia 600 KB!
+- **`PUT /v1/entities/{id}?scope=PL`** — pełne zastąpienie stanu encji w danym scope kompletnym obiektem zgodnym 1:1 z TS/Zod (wygodne dla małych encji, importów i klientów REST).
+
+### 2.3. Walidacja: `draft` (szkic) vs `strict` (publikacja)
+Aby edytor mógł bezpiecznie zapisać rozgrzebany szkic strony, ale nigdy nie zepsuł typów ani produkcji:
+1. **Zawsze twardo walidowane (`422` nawet na szkicu):** poprawność typów (`Text`/`Int`/`Money`/`Bool`/`Enum`/`StringList`/`Ref`/`Media`), brak literówek (`strict_fields`), znany `block_type`, brak obcych pól między blokami i spójność `order`.
+2. **Kompletność i warunki biznesowe (`required`, cross-field `conditions`):**
+   - Przy zapisie szkicu (`mode=draft`): zapis **przechodzi (`200/201`)**, a odpowiedź zwraca listę **`publish_blockers`** (np. `[{ "field": "layout.offer_pro.price", "reason": "required before publish" }]`), żeby UI mogło od razu podświetlić braki.
+   - Przy publikacji (`publish` / `schedule` / `mode=strict`): dowolny `publish_blocker` **twardo blokuje operację kodem `422`**.
+
+---
+
+## 3. Jeden spójny model publikacji i czasu
+
+Likwidujemy rozdział między `ScheduledRef` (`engine.blood`) a `ReleaseChain` (`chain.blood`):
+- **Jedna prawda dla wszystkich encji `Versioned`:** każda publikacja (natychmiastowa lub przyszła), czasowa nakładka (`TimeOverlay`), hotfix, cofnięcie (`revoke`), rollback i wycofanie (`Withdrawn`) żyją w jednym ujednoliconym modelu łańcucha wydań.
+- **Jeden punkt odczytu:** `GET /v1/entities/{id}?scope=...&as_of=...` oraz `GET /v1/rendered/{id}?scope=...&as_of=...` natywnie rozwiązują zarówno stan Live, jak i przyszły/przeszły stan na `as_of`, propagując ten sam `ReadContext` po grafie relacji i wyliczając `next_transition` dla nagłówka `Cache-Control: max-age`.
+- **Jedno spójne workflow po HTTP:**
+  - `POST /v1/entities/{id}/drafts` (utworzenie/aktualizacja szkicu — także na bazie już zaakceptowanej wersji oczekującej),
+  - `POST /v1/entities/{id}/releases` (zaplanowanie publikacji na `effective_at` lub natychmiast),
+  - `GET /v1/entities/{id}/releases/{rid}/preview` (diff + `PreviewToken` + `required_roles` + `publish_blockers`),
+  - `POST /v1/entities/{id}/releases/{rid}/approve` / `revoke` / `resolve-conflict`,
+  - `POST /v1/entities/{id}/hotfix` (szybka poprawka na Live z propagacją `K2-2`),
+  - `POST /v1/entities/{id}/overlays` (rzadka nakładka czasowa `K2-3`, np. weekend promo).
+
+---
+
+## 4. Indeksy wtórne, `unique: true` i zapytania listujące
+
+- **Deklarowane w `SchemaRegistry`** (zero ad-hoc skanów pełnych kolekcji w produkcji):
+  - `unique: true` na `FieldSpec` (opcjonalnie z `unique_per_scope: true|false`) — np. `path` w kolekcji `page` lub `sku` w `product`. Wymuszane atomowo w tej samej transakcji zapisu (`409 Conflict` przy duplikacie) — znika potrzeba ręcznych encji pomocniczych typu `route:*`!
+  - `indexed: true` na `FieldSpec` — dla pól używanych w filtrowaniu/sortowaniu (np. `currency`, `stage`, `status`, `updated_at`, `path`).
+- **Endpoint listujący:**
+  - `GET /v1/collections/{col}/entities?scope=PL&filter[stage]=qualified&sort=updated_at:desc&limit=50&cursor=...`
+  - Obsługuje wyłącznie zindeksowane pola (`400` przy próbie filtrowania po niezindeksowanym polu — przewidywalna wydajność `O(log N + K)`), paginację kursorową i zwraca zagnieżdżony JSON 1:1 z TS/Zod.
+- **Full-text search poza rdzeniem:** wyszukiwanie pełnotekstowe (Elasticsearch / OpenSearch / Meilisearch) podpinane jest przez transakcyjny **Outbox** (sekcja 8), nie w rdzeniu bazy.
+
+---
+
+## 5. Przenośność `Storage` (Kv → PostgreSQL + MongoDB) i prawdziwy `Clock`
+
+Ponieważ docelowo silnik będzie wspierał zarówno **PostgreSQL**, jak i **MongoDB (Replica Set)**, od razu zamrażamy twarde reguły kontraktu `service Storage`:
+
+| Reguła projektowa | `Storage.Kv` (embedded) | PostgreSQL | MongoDB (Replica Set) |
+| :--- | :--- | :--- | :--- |
+| **Brak JOIN-ów w `Storage`** | Point lookup + batch `mget` | Point lookup + `WHERE id = ANY($1)` | Point lookup + `$in` |
+| **Atomowy batch z limitem rozmiaru** | `kv.WriteBatch` (limit max `N` encji/operacji) | `BEGIN ... COMMIT` (spójny limit) | Multi-doc transaction (limit <16 MB / max ops na tx) |
+| **Optymistyczny CAS** | Sprawdzenie w mutexie + `WriteBatch` | `UPDATE ... WHERE version = $1` | `findOneAndUpdate({ _id, version })` |
+| **Indeksy i `unique`** | Klucze `uniq\|...` i `idx\|...` w tym samym `WriteBatch` | Indeksy `UNIQUE` / `BTREE` | Compound `unique` / B-tree indexes |
+| **Zegar (`service Clock`)** | `Clock.System` w `serve`, `Clock.Fixed(t)` w testach | `Clock.System` / UTC epoch | `Clock.System` / UTC epoch |
+| **Audyt + Outbox** | Zapisane w tym samym `WriteBatch` | Zapisane w tej samej transakcji SQL | Zapisane w tej samej sesji transakcyjnej |
+
+**Zasada twarda:** żadna operacja rdzenia nie może polegać na możliwościach specyficznych wyłącznie dla LSM/Kv (np. dowolnych skanach prefiksów poza jawnymi metodami indeksu w `service Storage`), a w trybie serwera HTTP znika zahardkodowany `server_now: 1500` na rzecz efektu `Clock`.
+
+---
+
+## 6. Opcjonalny RBAC / ABAC (`AccessPolicy`)
+
+Uprawnienia pozostają **opcjonalne** (domyślnie w dev wyłączone/proste) i **całkowicie odpięte od konkretnych domen**:
+- Konfiguracja deklaratywna `AccessPolicy`:
+  ```blood
+  AccessRule {
+      id: "pl_editors_pages",
+      effect: AccessEffect.Allow, // lub Deny (Deny zawsze wygrywa)
+      principals: PrincipalMatch.Role("editor"), // lub Claim("dept", "marketing")
+      actions: [Action.Read, Action.WriteDraft, Action.Publish],
+      collections: ["page"],
+      scope_patterns: ["PL", "PL/*"],
+      field_patterns: ["*"], // lub np. Deny dla ["comp:*.price", "site_settings.*"]
+  }
+  ```
+- **Współpraca z `ApprovalRule`:** `AccessPolicy` decyduje *czy w ogóle wolno wykonać akcję* (`403 Forbidden` + zdarzenie `outcome: "denied"` w audycie); `ApprovalRule` decyduje *czyje podpisy są potrzebne do publikacji* (`409 Conflict` / kolejka akceptacji).
+- Odczyt audytu (`GET /v1/audit*`) i podgląd nieopublikowanych stanów (`as_of != now`, `draft`, `pins`) wymagają jawnych uprawnień (`Action.ReadAudit`, `Action.Preview`).
+
+---
+
+## 7. Media i pliki binarne (`FieldType.Media` + `service BlobStore`)
+
+- Nowy typ w schemacie: **`FieldType.Media { allowed_mimes: Vec<str>, max_bytes: u64 }`** (w TS/Zod emitowany jako typowany obiekt/referencja mediów z `media_id`, `url`, `mime`, `width`, `height`, `alt`).
+- Metadane mediów żyją w standardowej kolekcji (`media:*`: `sha256`, `mime`, `bytes`, `width`, `height`, `storage_key`, opcjonalne `alt` w warstwach językowych!).
+- Bajty plików obsługuje wąski, wymienny efekt **`service BlobStore`**:
+  - `BlobStore.Memory` (testy),
+  - `BlobStore.LocalFs(dir)` (dev / single-node),
+  - Kontrakt pod S3/GCS (`put`, `get`, `delete`, `presign_upload`, `presign_download`).
+- Przetwarzanie obrazków (resize/WebP/AVIF) świadomie zostawiamy dedykowanej warstwie CDN / imgproxy przed `BlobStore` — rdzeń `bd` pozostaje lekki i szybki.
+
+---
+
+## 8. Transakcyjny Outbox i Migracje między środowiskami
+
+### 8.1. Transakcyjny Outbox
+Każda zaakceptowana mutacja (`publish`, `fast.put`, `ledger.append`, `delete`, `media.upload`) atomowo dopisuje zdarzenie do kolejki **`OutboxEvent`** w tej samej transakcji `Storage`:
+- Pola: `seq`, `event_type` (`entity.published`, `entity.withdrawn`, `fast.updated`, `ledger.appended`), `collection`, `entity_id`, `scope_key`, `rev_id`, `cache_tags`, `occurred_at`.
+- Konsumenci (CDN purge, Meilisearch/OpenSearch indexer, CRM webhooki) czytają przez `GET /v1/outbox?after_seq=...&limit=...` lub podpięty worker — **gwarancja *at-least-once* bez utraty zdarzeń po crashu**.
+
+### 8.2. Deterministyczne Migracje (`DEV → STAGE → PROD`)
+- **Paczka migracyjna (`ChangeBundle`):** deterministyczny, wersjonowany plik JSON/TSV zawierający:
+  - `schema_fingerprint` (wykrywa niezgodność wersji schematu między `STAGE` a `PROD` zanim cokolwiek zapisze!),
+  - listę encji i zakresów (`scope_key`, `data`/`patch`, wymagane `deps`),
+  - `bundle_hash` + obowiązkowy `X-Idempotency-Key`.
+- **Przepływ 3-krokowy:** `export` (wybrane encje/kolekcje/scope'y) → `plan` (dry-run diff na środowisku docelowym + walidacja schematu + wykrycie konfliktów z hotfixami na PROD) → `apply` (atomowy zapis z pełnym śladem audytowym).
+
+---
+
+## 9. Kompletny katalog HTTP API + OpenAPI 3.1
+
+Docelowa powierzchnia `BdApi(cfg: ApiConfig)` (każdy endpoint udokumentowany automatycznie w `GET /v1/openapi.json`):
+
+| Grupa | Endpointy |
+| :--- | :--- |
+| **System & Kontrakty** | `GET /health`, `GET /v1/schema?format=json\|ts\|zod`, `GET /v1/openapi.json` |
+| **Odczyt encji & Listy** | `GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `POST /v1/mget`, `GET /v1/collections/{col}/entities` |
+| **Zapis & Workflow (`Versioned`)** | `PUT /v1/entities/{id}`, `PATCH /v1/entities/{id}`, `POST /v1/entities/{id}/drafts`, `POST /v1/entities/{id}/releases`, `GET /v1/entities/{id}/releases/{rid}/preview`, `POST /v1/entities/{id}/releases/{rid}/approve`, `POST /v1/entities/{id}/releases/{rid}/revoke`, `POST /v1/entities/{id}/releases/{rid}/resolve-conflict`, `POST /v1/entities/{id}/hotfix`, `POST /v1/entities/{id}/overlays` |
+| **Szybkie dane (`MutableFast`)** | `GET /v1/fast/{id}`, `PUT /v1/fast/{id}`, `PATCH /v1/fast/{id}` |
+| **Ledger (`AppendOnly`)** | `POST /v1/ledger/{id}`, `GET /v1/ledger/{id}` (historia + `?latest=true`) |
+| **Batch / ImpEx** | `POST /v1/batch/plan`, `POST /v1/batch/apply` |
+| **Media** | `POST /v1/media/uploads`, `GET /v1/media/{id}`, `DELETE /v1/media/{id}` |
+| **Audyt & Integracje** | `GET /v1/audit`, `GET /v1/audit/payload/{id}`, `GET /v1/outbox`, `POST /v1/migrations/export`, `POST /v1/migrations/plan`, `POST /v1/migrations/apply` |
+
+---
+
+## 10. Mapa drogowa realizacji (Kamienie milowe M1–M6)
+
+Każdy kamień milowy jest pionowym, kompletnym przyrostem kończonym pełną bramką jakości (`blood check` + `blood lint` `0` + `blood test` 100% + aktualizacja docs i przykładów):
+
+- **M1 — Kontrakt JSON 1:1 z TS/Zod + prawdziwy `Clock` + pełne HTTP CRUD/Draft/Fast/Ledger**
+  - Warstwa projekcji (`projection.blood`): dwukierunkowe mapowanie zagnieżdżonego JSON-a (`GroupSchema`, `KeyedMapSchema`, `BlockGroupSchema` z `upsert`/`remove`/`order`, `StringList`) ↔ płaska mapa `Val`.
+  - Efekt `service Clock` (`Clock.System` w `serve`, `Clock.Fixed` w testach).
+  - Tryb walidacji `draft` (`publish_blockers`) vs `strict` z serwerową walidacją cross-field po nałożeniu małej delty `PATCH`.
+  - Endpointy: `PUT/PATCH /v1/entities/{id}`, `GET/PUT/PATCH /v1/fast/{id}`, `GET /v1/ledger/{id}`, oraz zagnieżdżone `data` (i opcjonalne `?meta=origins`) na `GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `POST /v1/mget`.
+- **M2 — Jeden spójny model publikacji i czasu (`ReleaseChain` pod `/v1/entities`)**
+  - Unifikacja odczytu `GET /v1/entities/{id}?as_of=...` i `GET /v1/rendered/{id}?as_of=...` z `ReleaseChain` (jedna prawda, `next_transition` w `Cache-Control`).
+  - Pełne HTTP workflow: `releases`, `preview`, `approve`, `revoke`, `resolve-conflict`, `hotfix`, `overlays`.
+- **M3 — Indeksy wtórne, `unique: true` i listowanie z paginacją kursorową**
+  - `unique: true` i `indexed: true` w `FieldSpec`, atomowa aktualizacja indeksów w `service Storage` (zgodnie z kontraktem przenośnym na Postgres/Mongo).
+  - `GET /v1/collections/{col}/entities?filter[...]=...&sort=...&limit=...&cursor=...`.
+  - Uproszczenie Tutoriala 05 (natywne `unique: true` na `page.path` zamiast ręcznej encji `route:*`!).
+- **M4 — Deklaratywny `AccessPolicy` (RBAC/ABAC) + OpenAPI 3.1**
+  - `AccessPolicy` per rola/claim, akcja, kolekcja, wzorzec scope i wzorzec pola (`Allow`/`Deny`, audyt `denied`).
+  - Automatyczny generator `GET /v1/openapi.json` (OpenAPI 3.1) z `SchemaRegistry` i pełnego routera `BdApi`.
+- **M5 — Media (`FieldType.Media` + `service BlobStore`)**
+  - Walidacja MIME/rozmiaru, metadane w `media:*`, `BlobStore.Memory` + `BlobStore.LocalFs` + kontrakt S3 presigned, endpointy `/v1/media/*` + obsługa w TS/Zod/OpenAPI.
+- **M6 — Transakcyjny Outbox i Migracje między środowiskami (`DEV → STAGE → PROD`)**
+  - Atomowy `OutboxEvent` w `Storage.commit_batch` / `append_ledger_audited` + `GET /v1/outbox`.
+  - `ChangeBundle` (`export` / `plan` / `apply` z `schema_fingerprint`, wykrywaniem konfliktów i idempotentnością).

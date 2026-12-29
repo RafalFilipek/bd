@@ -8,6 +8,7 @@ High-performance, headless data management engine written in [Blood](https://blo
 
 ## Documentation & Architecture
 
+- **[`docs/SPEC.md`](docs/SPEC.md)** — **kanoniczna specyfikacja produktu i architektury** (kontrakt zagnieżdżonego JSON 1:1 z TS/Zod, rzadki `PATCH` pod dokumenty 600 KB+, jeden model publikacji `ReleaseChain`, indeksy/`unique`, przenośność `Kv` → `PostgreSQL` + `MongoDB`, RBAC `AccessPolicy`, Media/`BlobStore`, Outbox/Migracje oraz kamienie milowe **M1–M6**).
 - **[`docs/tutorials/README.md`](docs/tutorials/README.md)** — **tutoriale wdrożeniowe (jak używać `bd` w swoim projekcie)**:
   - [01. Własny katalog PIM / Logistyka od zera](docs/tutorials/01-own-domain-pim-and-batch.md) (`SchemaRegistry`, `RangeSeriesSpec`, `BatchRegistry`, `BdApi(ApiConfig)`, `curl`)
   - [02. Podpięcie frontendu CMS, CDN `Cache-Tag` i podglądu w przyszłości](docs/tutorials/02-cms-frontend-cache-and-preview.md) (`/v1/rendered`, `/v1/mget`, `as_of`, `pins`, `FieldOrigin`)
