@@ -11,6 +11,12 @@ priv const ROUTE_GET_AUDIT: u32 = 8
 priv const ROUTE_GET_AUDIT_PAYLOAD: u32 = 9
 priv const ROUTE_POST_LEDGER: u32 = 10
 priv const ROUTE_GET_SCHEMA: u32 = 11
+priv const ROUTE_PUT_ENTITY: u32 = 12
+priv const ROUTE_PATCH_ENTITY: u32 = 13
+priv const ROUTE_GET_FAST: u32 = 14
+priv const ROUTE_PUT_FAST: u32 = 15
+priv const ROUTE_PATCH_FAST: u32 = 16
+priv const ROUTE_GET_LEDGER: u32 = 17
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -19,10 +25,43 @@ priv const MAX_INCLUDES: u64 = 64
 priv const MAX_OVERLAYS: u64 = 16
 priv const MAX_PINS: u64 = 64
 priv const MAX_BATCH_BYTES: u64 = 524_288
+priv const MAX_WRITE_BYTES: u64 = 2_097_152
 
 /// Default authoritative server clock used by deterministic tests (`ApiConfig.dev()`).
 /// Clients can NEVER override `now` via query params or JSON body (prevents RBAC bypass & cache poisoning).
 priv const DEFAULT_SERVER_NOW: u64 = 1500
+
+/// Authoritative Unix epoch seconds from Blood's `std.sys.Clock` effect (`Clock.Live` in production, mockable in tests).
+pub fn wall_unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000_000).to_u64()
+    }
+}
+
+@derive(std.Json)
+pub struct EntityWriteAckDto {
+    pub entity_id: str,
+    pub collection: str,
+    pub scope_key: str,
+    pub rev_id: u64,
+    pub mode: str,
+    pub published: bool,
+    @std.Json(omit_empty: true)
+    pub overlay: Option<str>,
+    pub changed_fields_count: u64,
+    pub publish_blockers: Vec<ValidationBlocker>,
+}
+
+@derive(std.Json)
+pub struct FastWriteAckDto {
+    pub entity_id: str,
+    pub collection: str,
+    pub scope_key: str,
+    pub changed_fields_count: u64,
+}
 
 @derive(std.Json)
 pub struct LedgerAppendRequestDto {
@@ -184,7 +223,80 @@ priv fn kernel_error_response(err: KernelError) -> http.Response {
     }
 }
 
-priv fn handle_get_entity(req: http.Request, server_now: u64) -> http.Response needs { Storage } {
+priv fn push_json_str_val(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {
+        escape_del: false,
+        escape_non_ascii: false,
+    })
+}
+
+priv fn render_nested_graph_json(
+    reg: SchemaRegistry,
+    col: CollectionSchema,
+    graph: GraphResponse,
+    scope_chain: [str],
+    include_origins: bool,
+) -> str fails { KernelError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"entity_id\":")
+    push_json_str_val(mut out, graph.data.entity_id)
+    out.push_str(",\"collection\":")
+    push_json_str_val(mut out, col.name)
+    out.push_str(",\"scope_chain\":[")
+    for i in 0..scope_chain.len() {
+        if i > 0 { out.push_byte(44u8) }
+        push_json_str_val(mut out, scope_chain[i])
+    }
+    out.push_str("],\"data\":")
+    push_projected_fields_json(mut out, col, graph.data.fields)
+
+    if !graph.refs.is_empty() {
+        out.push_str(",\"refs\":{")
+        let rks_raw: Vec<str> = []
+        let rks_v = graph.refs.keys_view()
+        for i in 0..rks_v.len() {
+            rks_raw.push(rks_v[i].clone())
+        }
+        rks_raw.sort()
+        for i in 0..rks_raw.len() {
+            let rk = rks_raw[i]
+            if graph.refs.lookup(rk) is .Some(re) {
+                if i > 0 { out.push_byte(44u8) }
+                push_json_str_val(mut out, rk)
+                out.push_byte(58u8)
+                match (try reg.resolve_collection(re.entity_id)) {
+                    .Ok(rcol) => push_projected_fields_json(mut out, rcol, re.fields),
+                    .Err(_) => out.push_str(std.json.encode(ResolvedEntity.to_dto(re))),
+                }
+            }
+        }
+        out.push_byte(125u8)
+    }
+
+    if include_origins {
+        out.push_str(",\"origins\":")
+        push_origins_json(mut out, graph.data.origins)
+    }
+
+    out.push_str(",\"active_revs\":[")
+    for i in 0..graph.data.active_revs.len() {
+        if i > 0 { out.push_byte(44u8) }
+        out.push_u64(graph.data.active_revs[i])
+    }
+    out.push_str("],\"cache_tags\":[")
+    for i in 0..graph.cache_tags.len() {
+        if i > 0 { out.push_byte(44u8) }
+        push_json_str_val(mut out, graph.cache_tags[i])
+    }
+    out.push_str("],\"cacheable\":")
+    out.push_str(if graph.cacheable { "true" } else { "false" })
+    out.push_byte(125u8)
+    out.to_str() catch {
+        std.Malformed { .. } => fail KernelError.StorageError { detail: "utf8 error encoding nested entity response" },
+    }
+}
+
+priv fn handle_get_entity(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
@@ -239,11 +351,39 @@ priv fn handle_get_entity(req: http.Request, server_now: u64) -> http.Response n
         .None => Role.Viewer,
     }
 
+    let scope_copy = scope_chain.clone()
     let ctx = ReadContext.live(server_now, move scope_chain)
     ctx.as_of = as_of_ts
     ctx.overlays = move overlays
     ctx.pins = move pins
     ctx.actor_role = role
+
+    let want_flat = q.lookup("format") == .Some("flat")
+    let include_origins = match (q.lookup("meta")) {
+        .Some(m) => m.contains("origins"),
+        .None => false,
+    }
+
+    // When `cfg.schema` knows this entity's collection and `?format=flat` is NOT set,
+    // stream clean nested JSON (`data` 1:1 with TS/Zod, optional `origins` beside `data`).
+    if !want_flat {
+        if cfg.schema is .Some(reg) {
+            if (try reg.resolve_collection(entity_id)) is .Ok(col) {
+                let graph = resolve_graph(entity_id, includes.view_of(), ctx) catch {
+                    err => return kernel_error_response(err),
+                }
+                let tags_csv = std.text.join(graph.cache_tags, ",")
+                let cc = cache_control_header(graph.cacheable, server_now, .None)
+                let body = render_nested_graph_json(reg, col, graph, scope_copy.view_of(), include_origins) catch {
+                    err => return kernel_error_response(err),
+                }
+                return http.Response.text(200, move body)
+                    .with_content_type("application/json; charset=utf-8")
+                    .with_added_header("Cache-Control", cc)
+                    .with_added_header("Cache-Tag", tags_csv)
+            }
+        }
+    }
 
     let res = resolve_graph_json(entity_id, includes.view_of(), ctx) catch {
         err => return kernel_error_response(err),
@@ -478,28 +618,66 @@ pub enum IdentityMode {
 /// Complete domain-agnostic HTTP configuration injected via `BdApi(cfg)`.
 pub struct ApiConfig {
     pub server_now: u64,
+    pub use_system_clock: bool,
     pub identity_mode: IdentityMode,
     pub batch_registry: BatchRegistry,
     pub schema: Option<SchemaRegistry>,
+    pub collection_validators: Map<str, Vec<ContentValidator>>,
+    pub collection_rules: Map<str, Vec<ApprovalRule>>,
 }
 
 /// Local development / deterministic test config (`DEFAULT_SERVER_NOW = 1500`, `IdentityMode.Dev`, empty registry).
 pub fn ApiConfig.dev() -> ApiConfig {
     ApiConfig {
         server_now: DEFAULT_SERVER_NOW,
+        use_system_clock: false,
         identity_mode: IdentityMode.Dev,
         batch_registry: BatchRegistry.new(),
         schema: .None,
+        collection_validators: Map.new(),
+        collection_rules: Map.new(),
     }
 }
 
-/// Production-hardened config enforcing verified gateway OIDC/identity headers (`401` if missing) with empty registry.
+/// Deterministic strict-identity config for tests & fixed-clock verification (`IdentityMode.Strict`, explicit `server_now`).
 pub fn ApiConfig.strict(server_now: u64) -> ApiConfig {
     ApiConfig {
         server_now,
+        use_system_clock: false,
         identity_mode: IdentityMode.Strict,
         batch_registry: BatchRegistry.new(),
         schema: .None,
+        collection_validators: Map.new(),
+        collection_rules: Map.new(),
+    }
+}
+
+/// Production config using live wall-clock time (`std.sys.Clock`) and strict verified gateway identity (`401` if missing).
+pub fn ApiConfig.production() -> ApiConfig {
+    ApiConfig {
+        server_now: 0,
+        use_system_clock: true,
+        identity_mode: IdentityMode.Strict,
+        batch_registry: BatchRegistry.new(),
+        schema: .None,
+        collection_validators: Map.new(),
+        collection_rules: Map.new(),
+    }
+}
+
+pub fn ApiConfig.add_validators(mut cfg: ApiConfig, collection: str, move validators: Vec<ContentValidator>) {
+    cfg.collection_validators.insert(collection.clone(), move validators)
+}
+
+pub fn ApiConfig.add_rules(mut cfg: ApiConfig, collection: str, move rules: Vec<ApprovalRule>) {
+    cfg.collection_rules.insert(collection.clone(), move rules)
+}
+
+priv fn resolve_server_now(cfg: ApiConfig) -> u64 needs { std.sys.Clock } {
+    if cfg.use_system_clock {
+        wall_unix_secs()
+    } else {
+        cfg.server_now
     }
 }
 
@@ -895,27 +1073,61 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig) -> http.Response n
     let body = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
     }
-    let dto = std.json.decode<LedgerAppendRequestDto>(body) catch {
-        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid ledger append JSON" }),
-    }
     validate_ident("entity_id", entity_id) catch {
         err => return kernel_error_response(err),
     }
-    if dto.content_rev_ref is .Some(rid) {
+
+    let content_rev_ref: Option<u64> = .None
+    let payload: Map<str, Val> = Map.new()
+    let parsed_nested = false
+
+    // Try clean nested JSON `{ "content_rev_ref"?: 1, "data": { ... } }` first when schema knows this collection.
+    if cfg.schema is .Some(reg) {
+        if (try reg.resolve_collection(entity_id)) is .Ok(col) {
+            if (try std.json.decode<std.json.Value>(body)) is .Ok(jv) {
+                let data_opt: Option<std.json.Value> = try { .Some(jv.get("data")?) } catch { NotFound { .. } => .None }
+                if data_opt is .Some(data_val) {
+                    let ref_opt: Option<std.json.Value> = try { .Some(jv.get("content_rev_ref")?) } catch { NotFound { .. } => .None }
+                    if ref_opt is .Some(rv) {
+                        if rv is std.json.Value.Number { value } {
+                            let rid = std.num.parse_u64(value.text) catch {
+                                std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid content_rev_ref" }),
+                            }
+                            content_rev_ref = .Some(rid)
+                        } else if rv != std.json.Value.Null {
+                            return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "content_rev_ref must be integer or null" })
+                        }
+                    }
+                    payload = dehydrate_put_json(col, data_val) catch {
+                        err => return kernel_error_response(err),
+                    }
+                    parsed_nested = true
+                }
+            }
+        }
+    }
+
+    if !parsed_nested {
+        let dto = std.json.decode<LedgerAppendRequestDto>(body) catch {
+            std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid ledger append JSON" }),
+        }
+        content_rev_ref = dto.content_rev_ref
+        for i in 0..dto.payload.len() {
+            if dto.payload.get_view(i) is .Some(pe) {
+                let v = Val.from_dto(pe.value) catch {
+                    err => return kernel_error_response(err),
+                }
+                payload.insert(pe.field.clone(), move v)
+            }
+        }
+    }
+
+    if content_rev_ref is .Some(rid) {
         let rev_opt = Storage.get_revision(rid) catch {
             err => return kernel_error_response(err),
         }
         if rev_opt.is_none() {
             return kernel_error_response(KernelError.NotFound { what: "referenced content revision #${rid}" })
-        }
-    }
-    let payload: Map<str, Val> = Map.new()
-    for i in 0..dto.payload.len() {
-        if dto.payload.get_view(i) is .Some(pe) {
-            let v = Val.from_dto(pe.value) catch {
-                err => return kernel_error_response(err),
-            }
-            payload.insert(pe.field.clone(), move v)
         }
     }
     let actor_canon = PrincipalRef.canonical_id(audit_ctx.actor)
@@ -924,7 +1136,7 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig) -> http.Response n
         .None => .None,
     }
     let seq = if cfg.schema is .Some(reg) {
-        schema_append_ledger_audited(reg, entity_id, dto.content_rev_ref, move payload, audit_ctx) catch {
+        schema_append_ledger_audited(reg, entity_id, content_rev_ref, move payload, audit_ctx) catch {
             err => return kernel_error_response(err),
         }
     } else {
@@ -934,7 +1146,7 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig) -> http.Response n
             entity_id: entity_id.clone(),
             actor: actor_canon.clone(),
             at: audit_ctx.at,
-            content_rev_ref: dto.content_rev_ref,
+            content_rev_ref,
             payload,
         }
         let ev = build_audit_event(audit_ctx, AuditEventMeta {
@@ -944,7 +1156,7 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig) -> http.Response n
             scope_key: "global",
             before_ref: .None,
             after_ref: .None,
-            content_rev_ref: dto.content_rev_ref,
+            content_rev_ref,
             payload_ref: .None,
             detail: "payload_hash=${payload_hash}",
         })
@@ -1087,19 +1299,571 @@ priv fn handle_get_schema(req: http.Request, cfg: ApiConfig) -> http.Response {
     }
 }
 
-priv fn dispatch_bd_request(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+@derive(Eq, Copy)
+priv enum WriteKind {
+    Put,
+    Patch,
+}
+
+/// `PUT /v1/entities/{id}` (full nested JSON) and `PATCH /v1/entities/{id}` (tiny sparse delta for 600 KB+ docs).
+/// Query params:
+/// - `scope=<scope_key>` (default `"global"`), optional `scope_chain=global,PL` for inherited validation context
+/// - `mode=strict|draft` (default `"strict"`; `draft` collects missing required / cross-field violations in `publish_blockers`)
+/// - `publish=true|false` (default `true` for strict without `overlay`, `false` for `draft` or when `overlay` is set)
+/// - `overlay=<ref_name>` (e.g. `draft/ewa` — saves revision onto named overlay without touching Live)
+/// - `return=ack|data` (default `"ack"` — avoids echoing 600 KB documents back over the wire!)
+priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) -> http.Response needs { Storage } {
+    if req.body_bytes().len() > MAX_WRITE_BYTES {
+        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_WRITE_BYTES} bytes" })
+    }
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let .Some(reg) = cfg.schema else {
+        return http.Response.json(404, ApiErrorDto {
+            error: "no_schema",
+            message: "PUT/PATCH /v1/entities requires ApiConfig.schema",
+        })
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    let action_name = if kind == WriteKind.Patch { "entity.patch" } else { "entity.put" }
+    if role == Role.Viewer {
+        if record_http_security_denial(req, role, cfg.server_now, action_name, entity_id, "Viewer denied entity write") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto {
+            error: "forbidden",
+            message: "entity write requires Editor or higher role",
+        })
+    }
+    let audit_ctx = match (extract_http_audit_context(req, role, cfg, HttpAuditDefaults {
+        channel: "api",
+        reason: action_name.clone(),
+    })) {
+        .Ok(c) => c,
+        .Err(resp) => {
+            if record_http_security_denial(req, role, cfg.server_now, action_name, entity_id, "identity validation failed") is .Some(er) {
+                return er
+            }
+            return resp
+        },
+    }
+
+    validate_ident("entity_id", entity_id) catch {
+        err => return kernel_error_response(err),
+    }
+    let col = reg.resolve_collection(entity_id) catch {
+        err => return kernel_error_response(err),
+    }
+    if col.mode != CollectionMode.Versioned {
+        return kernel_error_response(KernelError.ModeMismatch {
+            collection: col.name,
+            expected: CollectionMode.label(col.mode),
+            actual: "Versioned",
+        })
+    }
+
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    validate_ident("scope_key", scope_key) catch {
+        err => return kernel_error_response(err),
+    }
+    let overlay_opt: Option<str> = match (q.lookup("overlay")) {
+        .Some(ov) => {
+            if ov.trim().is_empty() {
+                .None
+            } else {
+                validate_ident("overlay", ov) catch {
+                    err => return kernel_error_response(err),
+                }
+                .Some(ov)
+            }
+        },
+        .None => .None,
+    }
+    let mode_str = std.text.lower(q.lookup("mode") ?? "strict")
+    let val_mode = if mode_str == "strict" {
+        ValidationMode.Strict
+    } else if mode_str == "draft" {
+        ValidationMode.Draft
+    } else {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid mode '${mode_str}'; use 'strict' or 'draft'" })
+    }
+    let do_publish = match (q.lookup("publish")) {
+        .Some(ps) => {
+            let low = std.text.lower(ps)
+            if low == "true" || low == "1" {
+                true
+            } else if low == "false" || low == "0" {
+                false
+            } else {
+                return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid publish flag '${ps}'" })
+            }
+        },
+        .None => val_mode == ValidationMode.Strict && overlay_opt.is_none(),
+    }
+    if do_publish && val_mode == ValidationMode.Draft {
+        return http.Response.json(400, ApiErrorDto {
+            error: "bad_query",
+            message: "cannot combine mode=draft with publish=true; publish requires mode=strict",
+        })
+    }
+
+    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
+    }
+    let jv = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
+    }
+
+    // Load current revision & materialized fields in this scope/overlay (for sparse delta & CAS).
+    let live_rev_opt = get_ref("live", entity_id, scope_key) catch {
+        err => return kernel_error_response(err),
+    }
+    let base_rev_opt: Option<u64> = match (overlay_opt) {
+        .Some(ov) => {
+            let ov_rev = get_ref(ov, entity_id, scope_key) catch {
+                err => return kernel_error_response(err),
+            }
+            match (ov_rev) {
+                .Some(r) => .Some(r),
+                .None => live_rev_opt,
+            }
+        },
+        .None => live_rev_opt,
+    }
+    if req.header("X-Expected-Rev") is .Some(exp_s) {
+        let exp_rev = std.num.parse_u64(exp_s.trim()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_header", message: "invalid X-Expected-Rev" }),
+        }
+        if base_rev_opt != .Some(exp_rev) {
+            return kernel_error_response(KernelError.CasConflict {
+                key: "${entity_id}@${scope_key}",
+                expected: .Some(exp_rev),
+                actual: base_rev_opt,
+            })
+        }
+    }
+
+    let scope_existing: Map<str, Val> = match (base_rev_opt) {
+        .Some(rid) => materialize_lineage(rid) catch {
+            err => return kernel_error_response(err),
+        },
+        .None => Map.new(),
+    }
+
+    // Optional inherited scope chain for full cross-field validation (e.g. `?scope=PL&scope_chain=global,PL`).
+    let has_rules = match (cfg.collection_rules.lookup(col.name)) {
+        .Some(rs) => do_publish && !rs.is_empty(),
+        .None => false,
+    }
+    let scope_chain_opt = q.lookup("scope_chain")
+    let delta: Map<str, Val> = Map.new()
+    let materialized: Map<str, Val> = Map.new()
+    let d_eval: Vec<FieldDiff> = []
+    if kind == WriteKind.Put {
+        let inherited_base: Map<str, Val> = match (scope_chain_opt) {
+            .Some(sc_csv) => {
+                let scs = parse_csv(sc_csv)
+                let read_ctx = ReadContext.live(cfg.server_now, move scs)
+                if overlay_opt is .Some(ov) {
+                    read_ctx.overlays = [ov.clone()]
+                    read_ctx.actor_role = role
+                }
+                match (try resolve_entity(entity_id, read_ctx)) {
+                    .Ok(res) => res.fields,
+                    .Err(_) => scope_existing.clone(),
+                }
+            },
+            .None => scope_existing.clone(),
+        }
+        let desired = dehydrate_put_json(col, jv) catch {
+            err => return kernel_error_response(err),
+        }
+        delta = compute_put_delta(scope_existing, desired)
+        materialized = apply_patch_map(inherited_base, delta)
+        if has_rules {
+            d_eval = compute_delta(inherited_base, materialized)
+        }
+    } else {
+        let inherited_base: Map<str, Val> = match (scope_chain_opt) {
+            .Some(sc_csv) => {
+                let scs = parse_csv(sc_csv)
+                let read_ctx = ReadContext.live(cfg.server_now, move scs)
+                if overlay_opt is .Some(ov) {
+                    read_ctx.overlays = [ov.clone()]
+                    read_ctx.actor_role = role
+                }
+                match (try resolve_entity(entity_id, read_ctx)) {
+                    .Ok(res) => res.fields,
+                    .Err(_) => move scope_existing,
+                }
+            },
+            .None => move scope_existing,
+        }
+        delta = dehydrate_patch_json(col, jv, inherited_base) catch {
+            err => return kernel_error_response(err),
+        }
+        // Compute FieldDiff ONLY for keys in `delta` (O(|delta|), zero full-map scan on 600 KB docs!).
+        if has_rules {
+            let dks = delta.keys_view()
+            for di in 0..dks.len() {
+                let dk = dks[di]
+                let before_v = inherited_base.lookup(dk)
+                let after_v: Option<Val> = match (delta.lookup(dk)) {
+                    .Some(Val.Tombstone) | .None => .None,
+                    .Some(v) => .Some(move v),
+                }
+                if before_v != after_v {
+                    d_eval.push(FieldDiff { path: dk.clone(), before: move before_v, after: move after_v })
+                }
+            }
+        }
+        // Mutate `inherited_base` IN PLACE into `materialized` (ZERO 600 KB clone!).
+        let dks = delta.keys_view()
+        for di in 0..dks.len() {
+            let dk = dks[di]
+            if delta.lookup(dk) is .Some(v) {
+                if v == Val.Tombstone {
+                    let _ = inherited_base.remove(dk)
+                } else {
+                    inherited_base.insert(dk.clone(), move v)
+                }
+            }
+        }
+        materialized = move inherited_base
+    }
+
+    // Full server-side schema & cross-field validation on the materialized post-patch state!
+    // For PATCH on an existing validated document, skip redundant UTF-8 re-scans of untouched 500 KB fields!
+    let blockers = if kind == WriteKind.Patch && base_rev_opt.is_some() {
+        validate_fields_delta_with_mode(reg, col, materialized, delta, val_mode, false, scope_key) catch {
+            err => return kernel_error_response(err),
+        }
+    } else {
+        validate_fields_with_mode(reg, col, materialized, val_mode, false, scope_key) catch {
+            err => return kernel_error_response(err),
+        }
+    }
+    if cfg.collection_validators.lookup(col.name) is .Some(vals) {
+        let vblockers = check_content_validators_for_mode(col.name, vals.view_of(), materialized, val_mode) catch {
+            err => return kernel_error_response(err),
+        }
+        for vi in 0..vblockers.len() {
+            if vblockers.get_view(vi) is .Some(vb) {
+                blockers.push(vb.to_owned())
+            }
+        }
+    }
+
+    // If publishing directly, enforce collection `ApprovalRule`s against the real delta!
+    if has_rules {
+        if cfg.collection_rules.lookup(col.name) is .Some(rules) {
+            let subj = RuleSubject { type_name: col.name.clone(), element_id: entity_id.clone(), tags: [] }
+            let reqs = evaluate_required_approvals(rules.view_of(), subj, "publish", d_eval.view_of())
+            if !reqs.is_empty() && role != Role.Reviewer && role != Role.Admin {
+                if record_http_security_denial(req, role, cfg.server_now, "entity.publish", entity_id, "approval rule requires higher role") is .Some(er) {
+                    return er
+                }
+                return kernel_error_response(KernelError.InsufficientApprovals {
+                    rev_id: 0,
+                    have: 0,
+                    need: reqs.len(),
+                })
+            }
+        }
+    }
+
+    let changed_count = delta.len()
+    let rev_id = commit_rev_audited(entity_id, scope_key, base_rev_opt, move delta, audit_ctx) catch {
+        err => return kernel_error_response(err),
+    }
+
+    let published = false
+    if overlay_opt is .Some(ov) {
+        set_ref(ov, entity_id, scope_key, rev_id) catch {
+            err => return kernel_error_response(err),
+        }
+    } else if do_publish {
+        publish_live_cas_audited(entity_id, scope_key, live_rev_opt, rev_id, role, audit_ctx) catch {
+            err => return kernel_error_response(err),
+        }
+        published = true
+    }
+
+    let status: u16 = if base_rev_opt.is_none() { 201 } else { 200 }
+    let ack = EntityWriteAckDto {
+        entity_id: entity_id.clone(),
+        collection: col.name.clone(),
+        scope_key: scope_key.clone(),
+        rev_id,
+        mode: mode_str,
+        published,
+        overlay: overlay_opt,
+        changed_fields_count: changed_count,
+        publish_blockers: move blockers,
+    }
+    if q.lookup("return") == .Some("data") {
+        let ack_json = std.json.encode(ack)
+        let data_json = project_fields_to_json_str(col, materialized) catch {
+            err => return kernel_error_response(err),
+        }
+        // Splice `"data":...` cleanly into ack object only when explicitly requested.
+        let prefix = ack_json[0..(ack_json.len() - 1)]
+        let combined = "${prefix},\"data\":${data_json}}"
+        return http.Response.text(status, move combined)
+            .with_content_type("application/json; charset=utf-8")
+            .with_added_header("Cache-Control", "private, no-store")
+    }
+    http.Response.json(status, ack)
+        .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `GET /v1/fast/{id}?scope=PL` — reads a `MutableFast` entity as clean nested JSON 1:1 with TS/Zod.
+priv fn handle_get_fast(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    let doc_opt = Storage.get_fast_doc(entity_id, scope_key) catch {
+        err => return kernel_error_response(err),
+    }
+    let .Some(doc) = doc_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "fast doc '${entity_id}' in scope '${scope_key}'" })
+    }
+    if cfg.schema is .Some(reg) {
+        if (try reg.resolve_collection(entity_id)) is .Ok(col) {
+            let data_json = project_fields_to_json_str(col, doc) catch {
+                err => return kernel_error_response(err),
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"entity_id\":")
+            push_json_str_val(mut out, entity_id)
+            out.push_str(",\"collection\":")
+            push_json_str_val(mut out, col.name)
+            out.push_str(",\"scope_key\":")
+            push_json_str_val(mut out, scope_key)
+            out.push_str(",\"data\":")
+            out.push_str(data_json)
+            out.push_byte(125u8)
+            let body = out.to_str() catch {
+                std.Malformed { .. } => return kernel_error_response(KernelError.StorageError { detail: "utf8 error" }),
+            }
+            return http.Response.text(200, move body)
+                .with_content_type("application/json; charset=utf-8")
+                .with_added_header("Cache-Control", "no-cache")
+        }
+    }
+    let entries: Vec<PatchEntryDto> = []
+    let ks = sorted_keys(doc)
+    for i in 0..ks.len() {
+        if doc.lookup(ks[i]) is .Some(v) {
+            entries.push(PatchEntryDto { field: ks[i].clone(), value: Val.to_dto(v) })
+        }
+    }
+    http.Response.json(200, entries)
+        .with_added_header("Cache-Control", "no-cache")
+}
+
+/// `PUT /v1/fast/{id}` and `PATCH /v1/fast/{id}` for `MutableFast` collections
+/// (enforcing `SchemaRegistry` and `CollectionSchema.audit` `Default`/`AllWrites`/`OnlyFields`).
+priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, kind: WriteKind) -> http.Response needs { Storage } {
+    if req.body_bytes().len() > MAX_WRITE_BYTES {
+        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_WRITE_BYTES} bytes" })
+    }
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let .Some(reg) = cfg.schema else {
+        return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "PUT/PATCH /v1/fast requires ApiConfig.schema" })
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    let action_name = if kind == WriteKind.Patch { "fast.patch" } else { "fast.put" }
+    if role == Role.Viewer {
+        if record_http_security_denial(req, role, cfg.server_now, action_name, entity_id, "Viewer denied fast write") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "fast write requires Editor or higher role" })
+    }
+    let audit_ctx = match (extract_http_audit_context(req, role, cfg, HttpAuditDefaults {
+        channel: "api",
+        reason: action_name.clone(),
+    })) {
+        .Ok(c) => c,
+        .Err(resp) => {
+            if record_http_security_denial(req, role, cfg.server_now, action_name, entity_id, "identity validation failed") is .Some(er) {
+                return er
+            }
+            return resp
+        },
+    }
+    validate_ident("entity_id", entity_id) catch {
+        err => return kernel_error_response(err),
+    }
+    let col = reg.resolve_collection(entity_id) catch {
+        err => return kernel_error_response(err),
+    }
+    if col.mode != CollectionMode.MutableFast {
+        return kernel_error_response(KernelError.ModeMismatch {
+            collection: col.name,
+            expected: CollectionMode.label(col.mode),
+            actual: "MutableFast",
+        })
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    validate_ident("scope_key", scope_key) catch {
+        err => return kernel_error_response(err),
+    }
+    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
+    }
+    let jv = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
+    }
+    let existing = (Storage.get_fast_doc(entity_id, scope_key) catch {
+        err => return kernel_error_response(err),
+    }) ?? Map.new()
+
+    let next_doc: Map<str, Val> = Map.new()
+    let changed_count: u64 = 0
+    if kind == WriteKind.Put {
+        next_doc = dehydrate_put_json(col, jv) catch {
+            err => return kernel_error_response(err),
+        }
+        changed_count = compute_put_delta(existing, next_doc).len()
+    } else {
+        let delta = dehydrate_patch_json(col, jv, existing) catch {
+            err => return kernel_error_response(err),
+        }
+        changed_count = delta.len()
+        next_doc = apply_patch_map(existing, delta)
+    }
+
+    if cfg.collection_validators.lookup(col.name) is .Some(vals) {
+        let _ = check_content_validators_for_mode(col.name, vals.view_of(), next_doc, ValidationMode.Strict) catch {
+            err => return kernel_error_response(err),
+        }
+    }
+
+    schema_put_fast_audited(reg, entity_id, scope_key, move next_doc, audit_ctx) catch {
+        err => return kernel_error_response(err),
+    }
+    http.Response.json(200, FastWriteAckDto {
+        entity_id,
+        collection: col.name,
+        scope_key,
+        changed_fields_count: changed_count,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `GET /v1/ledger/{id}?latest=true|false` — reads `AppendOnly` history or latest entry as nested JSON.
+priv fn handle_get_ledger(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let q = parse_query_map(req.query())
+    let only_latest = q.lookup("latest") == .Some("true") || q.lookup("latest") == .Some("1")
+    let entries: Vec<LedgerEntry> = if only_latest {
+        let latest = latest_ledger_entry(entity_id) catch {
+            err => return kernel_error_response(err),
+        }
+        match (latest) {
+            .Some(e) => [move e],
+            .None => [],
+        }
+    } else {
+        Storage.list_ledger(entity_id) catch {
+            err => return kernel_error_response(err),
+        }
+    }
+
+    let col_opt: Option<CollectionSchema> = match (cfg.schema) {
+        .Some(reg) => match (try reg.resolve_collection(entity_id)) {
+            .Ok(c) => .Some(move c),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"entity_id\":")
+    push_json_str_val(mut out, entity_id)
+    out.push_str(",\"count\":")
+    out.push_u64(entries.len())
+    out.push_str(",\"entries\":[")
+    for i in 0..entries.len() {
+        if entries.get_view(i) is .Some(e) {
+            if i > 0 { out.push_byte(44u8) }
+            out.push_str("{\"seq\":")
+            out.push_u64(e.seq)
+            out.push_str(",\"actor\":")
+            push_json_str_val(mut out, e.actor)
+            out.push_str(",\"at\":")
+            out.push_u64(e.at)
+            if e.content_rev_ref is .Some(cr) {
+                out.push_str(",\"content_rev_ref\":")
+                out.push_u64(cr)
+            }
+            out.push_str(",\"data\":")
+            match (col_opt) {
+                .Some(col) => push_projected_fields_json(mut out, col, e.payload.clone()),
+                .None => {
+                    let dto_fields: Vec<PatchEntryDto> = []
+                    let ks = sorted_keys(e.payload.clone())
+                    for ki in 0..ks.len() {
+                        if e.payload.lookup(ks[ki]) is .Some(v) {
+                            dto_fields.push(PatchEntryDto { field: ks[ki].clone(), value: Val.to_dto(v) })
+                        }
+                    }
+                    out.push_str(std.json.encode(dto_fields))
+                },
+            }
+            out.push_byte(125u8)
+        }
+    }
+    out.push_str("]}")
+    let body = out.to_str() catch {
+        std.Malformed { .. } => return kernel_error_response(KernelError.StorageError { detail: "utf8 error" }),
+    }
+    http.Response.text(200, move body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_added_header("Cache-Control", "private, no-store")
+}
+
+priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> http.Response needs { Storage } {
+    let eff = cfg.clone()
+    eff.server_now = now
     match (req.route_id()) {
         ROUTE_HEALTH => http.Response.json(200, HealthDto { status: "ok" }),
-        ROUTE_GET_ENTITY => handle_get_entity(req, cfg.server_now),
-        ROUTE_GET_RENDERED => handle_get_rendered(req, cfg.server_now),
-        ROUTE_POST_MGET => handle_post_mget(req, cfg.server_now),
-        ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req, cfg),
-        ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, cfg),
-        ROUTE_GET_CHAIN_ARMED => handle_get_chain_armed(req, cfg.server_now),
-        ROUTE_GET_AUDIT => handle_get_audit(req, cfg),
-        ROUTE_GET_AUDIT_PAYLOAD => handle_get_audit_payload(req, cfg),
-        ROUTE_POST_LEDGER => handle_post_ledger(req, cfg),
-        ROUTE_GET_SCHEMA => handle_get_schema(req, cfg),
+        ROUTE_GET_ENTITY => handle_get_entity(req, eff, eff.server_now),
+        ROUTE_PUT_ENTITY => handle_write_entity(req, eff, WriteKind.Put),
+        ROUTE_PATCH_ENTITY => handle_write_entity(req, eff, WriteKind.Patch),
+        ROUTE_GET_RENDERED => handle_get_rendered(req, eff.server_now),
+        ROUTE_POST_MGET => handle_post_mget(req, eff.server_now),
+        ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req, eff),
+        ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, eff),
+        ROUTE_GET_CHAIN_ARMED => handle_get_chain_armed(req, eff.server_now),
+        ROUTE_GET_AUDIT => handle_get_audit(req, eff),
+        ROUTE_GET_AUDIT_PAYLOAD => handle_get_audit_payload(req, eff),
+        ROUTE_POST_LEDGER => handle_post_ledger(req, eff),
+        ROUTE_GET_LEDGER => handle_get_ledger(req, eff),
+        ROUTE_GET_FAST => handle_get_fast(req, eff),
+        ROUTE_PUT_FAST => handle_write_fast(req, eff, WriteKind.Put),
+        ROUTE_PATCH_FAST => handle_write_fast(req, eff, WriteKind.Patch),
+        ROUTE_GET_SCHEMA => handle_get_schema(req, eff),
         _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
     }
 }
@@ -1107,6 +1871,8 @@ priv fn dispatch_bd_request(req: http.Request, cfg: ApiConfig) -> http.Response 
 priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
     b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
+    b.add(http.Method.Put, "/v1/entities/{id}", ROUTE_PUT_ENTITY)?
+    b.add(http.Method.Patch, "/v1/entities/{id}", ROUTE_PATCH_ENTITY)?
     b.add(http.Method.Get, "/v1/rendered/{id}", ROUTE_GET_RENDERED)?
     b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
     b.add(http.Method.Post, "/v1/batch/plan", ROUTE_POST_BATCH_PLAN)?
@@ -1115,18 +1881,33 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Get, "/v1/audit", ROUTE_GET_AUDIT)?
     b.add(http.Method.Get, "/v1/audit/payload/{id}", ROUTE_GET_AUDIT_PAYLOAD)?
     b.add(http.Method.Post, "/v1/ledger/{id}", ROUTE_POST_LEDGER)?
+    b.add(http.Method.Get, "/v1/ledger/{id}", ROUTE_GET_LEDGER)?
+    b.add(http.Method.Get, "/v1/fast/{id}", ROUTE_GET_FAST)?
+    b.add(http.Method.Put, "/v1/fast/{id}", ROUTE_PUT_FAST)?
+    b.add(http.Method.Patch, "/v1/fast/{id}", ROUTE_PATCH_FAST)?
     b.add(http.Method.Get, "/v1/schema", ROUTE_GET_SCHEMA)?
 }
 
-/// Domain-agnostic `http.App` layer for `bd` (CMS, PIM, logistics, CRM, consents, etc.).
-/// Configure authoritative `server_now`, `IdentityMode`, and `BatchRegistry` via `ApiConfig`
-/// (e.g. `ApiConfig.dev()` or `ApiConfig.strict(server_now)`).
+/// Deterministic domain-agnostic `http.App` layer for `bd` using `cfg.server_now` (pure `needs { Storage }`).
 pub layer BdApi(cfg: ApiConfig): http.App needs { Storage } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_bd_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        dispatch_bd_request(req, cfg)
+        dispatch_bd_request_at(req, cfg, cfg.server_now)
+    }
+}
+
+/// Production live-clock `http.App` layer for `bd` reading authoritative wall-clock UTC time
+/// via Blood's `std.sys.Clock` effect (`std.sys.Clock.Live` in `serve`, mockable in tests).
+pub layer BdApiLive(cfg: ApiConfig): http.App needs { Storage, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_bd_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let now = resolve_server_now(cfg)
+        dispatch_bd_request_at(req, cfg, now)
     }
 }

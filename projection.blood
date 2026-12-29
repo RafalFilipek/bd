@@ -1,0 +1,1243 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Bidirectional Nested JSON Projection Layer (`projection.blood`)
+// Maps 1:1 between TypeScript/Zod nested JSON (`typegen.blood`) and flat
+// sparse `Map<str, Val>` storage (preserving scope overlays, `Val.Tombstone`,
+// cell-level `merge3`, and wildcard `ApprovalRule`s like `comp:*.price`).
+//
+// Hydration (`GET`) streams directly into `std.bytes.Bytes` (zero intermediate
+// AST allocations) so 600 KB+ pages serialize in microseconds.
+// Dehydration (`PATCH`) accepts tiny ~300 B sparse deltas (including block
+// `upsert`/`remove`/`order`) so large documents never bounce over the wire.
+// ---------------------------------------------------------------------------
+
+priv fn proj_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {
+        escape_del: false,
+        escape_non_ascii: false,
+    })
+}
+
+priv fn proj_is_order_field(col: CollectionSchema, pattern: str) -> bool {
+    for i in 0..col.block_groups.len() {
+        if col.block_groups.get_view(i) is .Some(bg) {
+            if !bg.order_field.is_empty() && bg.order_field == pattern {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn proj_find_field(fields: [FieldSpec], key: str) -> Option<FieldSpec> {
+    for i in 0..fields.len() {
+        if fields[i].pattern == key {
+            return .Some(fields[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn proj_find_group(col: CollectionSchema, name: str) -> Option<GroupSchema> {
+    for i in 0..col.groups.len() {
+        if col.groups.get_view(i) is .Some(g) {
+            if g.name == name {
+                return .Some(g.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn proj_find_keyed_map(col: CollectionSchema, name: str) -> Option<KeyedMapSchema> {
+    for i in 0..col.keyed_maps.len() {
+        if col.keyed_maps.get_view(i) is .Some(km) {
+            if km.name == name {
+                return .Some(km.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn proj_find_block_group(col: CollectionSchema, name: str) -> Option<BlockGroupSchema> {
+    for i in 0..col.block_groups.len() {
+        if col.block_groups.get_view(i) is .Some(bg) {
+            if bg.name == name {
+                return .Some(bg.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn proj_find_block_schema(allowed_blocks: [BlockSchema], btype: str) -> Option<BlockSchema> {
+    for i in 0..allowed_blocks.len() {
+        if allowed_blocks[i].block_type == btype {
+            return .Some(allowed_blocks[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn proj_push_val_typed(mut out: std.bytes.Bytes, ft: Option<FieldType>, val: Val) {
+    match (ft) {
+        .Some(FieldType.StringList { delimiter, .. }) => match (val) {
+            Val.Text(raw) => {
+                out.push_byte(91u8) // '['
+                if !raw.is_empty() {
+                    let parts = raw.split(delimiter)
+                    for i in 0..parts.len() {
+                        if i > 0 { out.push_byte(44u8) }
+                        proj_push_json_str(mut out, parts[i])
+                    }
+                }
+                out.push_byte(93u8) // ']'
+            },
+            _ => proj_push_val_untyped(mut out, val),
+        },
+        _ => proj_push_val_untyped(mut out, val),
+    }
+}
+
+priv fn proj_push_val_untyped(mut out: std.bytes.Bytes, val: Val) {
+    match (val) {
+        Val.Text(s) => proj_push_json_str(mut out, s),
+        Val.Int(n) => out.push_i64(n),
+        Val.Money(d) => proj_push_json_str(mut out, d.to_str()),
+        Val.Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        Val.Ref(r) => {
+            out.push_str("{\"kind\":\"ref\",\"ref_id\":")
+            proj_push_json_str(mut out, r)
+            out.push_byte(125u8)
+        },
+        Val.Tombstone => out.push_str("null"),
+    }
+}
+
+priv fn proj_collect_prefixed_entries(fields: Map<str, Val>, prefix: str) -> Map<str, Vec<str>> {
+    let entries: Map<str, Vec<str>> = Map.new()
+    let ks = fields.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if !k.starts_with(prefix) || k.len() <= prefix.len() { continue }
+        let rest = k[prefix.len()..k.len()]
+        let dot = rest.find(".") catch { NotFound { .. } => continue }
+        if dot == 0 || dot + 1 >= rest.len() { continue }
+        let eid = rest[0..dot].clone()
+        let sub = rest[(dot + 1)..rest.len()].clone()
+        let subs = entries.lookup(eid) ?? []
+        subs.push(move sub)
+        entries.insert(move eid, move subs)
+    }
+    entries
+}
+
+priv fn proj_sorted_vec(move items: Vec<str>) -> Vec<str> {
+    items.sort()
+    items
+}
+
+/// Streams a nested JSON object 1:1 with `typegen.blood` TypeScript/Zod directly into `out`.
+pub fn push_projected_fields_json(mut out: std.bytes.Bytes, col: CollectionSchema, fields: Map<str, Val>) {
+    out.push_byte(123u8) // '{'
+    let first = true
+    let emitted: Set<str> = Set.new()
+
+    // 1. Flat declared fields (skipping wildcards and internal block `order_field`s).
+    for fi in 0..col.fields.len() {
+        if col.fields.get_view(fi) is .Some(fs) {
+            if fs.pattern.contains("*") || proj_is_order_field(col, fs.pattern) { continue }
+            if fields.lookup(fs.pattern) is .Some(v) {
+                if v == Val.Tombstone { continue }
+                if !first { out.push_byte(44u8) }
+                first = false
+                proj_push_json_str(mut out, fs.pattern)
+                out.push_byte(58u8)
+                proj_push_val_typed(mut out, .Some(fs.field_type.clone()), v)
+                let _ = emitted.insert(fs.pattern.clone())
+            }
+        }
+    }
+
+    // 2. Nested `GroupSchema` objects (`seo: { title, noindex }`).
+    for gi in 0..col.groups.len() {
+        let .Some(grp) = col.groups.get_view(gi) else { continue }
+        let gpref = "${grp.name}."
+        let gkeys: Vec<str> = []
+        for fi in 0..grp.fields.len() {
+            if grp.fields.get_view(fi) is .Some(fs) {
+                if fs.pattern.contains("*") { continue }
+                let full_k = "${gpref}${fs.pattern}"
+                if fields.lookup(full_k) is .Some(v) {
+                    if v != Val.Tombstone {
+                        gkeys.push(fs.pattern.clone())
+                    }
+                }
+            }
+        }
+        // Include extra keys inside non-strict group.
+        if !grp.strict_fields {
+            let ks = fields.keys_view()
+            for ki in 0..ks.len() {
+                let k = ks[ki]
+                if k.starts_with(gpref) && k.len() > gpref.len() {
+                    let sub = k[gpref.len()..k.len()].clone()
+                    if !gkeys.contains(sub) {
+                        if fields.lookup(k) is .Some(v) {
+                            if v != Val.Tombstone { gkeys.push(move sub) }
+                        }
+                    }
+                }
+            }
+        }
+        if !gkeys.is_empty() {
+            if !first { out.push_byte(44u8) }
+            first = false
+            proj_push_json_str(mut out, grp.name)
+            out.push_str(":{")
+            let gfirst = true
+            for si in 0..gkeys.len() {
+                let sub = gkeys[si]
+                let full_k = "${gpref}${sub}"
+                if fields.lookup(full_k) is .Some(v) {
+                    if v == Val.Tombstone { continue }
+                    if !gfirst { out.push_byte(44u8) }
+                    gfirst = false
+                    proj_push_json_str(mut out, sub)
+                    out.push_byte(58u8)
+                    let ft_opt: Option<FieldType> = match (proj_find_field(grp.fields.view_of(), sub)) {
+                        .Some(sp) => .Some(sp.field_type),
+                        .None => .None,
+                    }
+                    proj_push_val_typed(mut out, ft_opt, v)
+                    let _ = emitted.insert(move full_k)
+                }
+            }
+            out.push_byte(125u8)
+        }
+    }
+
+    // 3. `KeyedMapSchema` objects (`tiers: { b2b: { price, min_qty }, retail: { ... } }`).
+    for ki in 0..col.keyed_maps.len() {
+        let .Some(km) = col.keyed_maps.get_view(ki) else { continue }
+        let entries = proj_collect_prefixed_entries(fields, km.key_prefix)
+        let eids_raw: Vec<str> = []
+        let eks = entries.keys_view()
+        for ei in 0..eks.len() {
+            eids_raw.push(eks[ei].clone())
+        }
+        let eids = proj_sorted_vec(move eids_raw)
+        if !eids.is_empty() {
+            if !first { out.push_byte(44u8) }
+            first = false
+            proj_push_json_str(mut out, km.name)
+            out.push_str(":{")
+            let efirst = true
+            for ei in 0..eids.len() {
+                let eid = eids[ei]
+                let subs = proj_sorted_vec(entries.lookup(eid) ?? [])
+                if subs.is_empty() { continue }
+                if !efirst { out.push_byte(44u8) }
+                efirst = false
+                proj_push_json_str(mut out, eid)
+                out.push_str(":{")
+                let sfirst = true
+                for si in 0..subs.len() {
+                    let sub = subs[si]
+                    let full_k = "${km.key_prefix}${eid}.${sub}"
+                    if fields.lookup(full_k) is .Some(v) {
+                        if v == Val.Tombstone { continue }
+                        if !sfirst { out.push_byte(44u8) }
+                        sfirst = false
+                        proj_push_json_str(mut out, sub)
+                        out.push_byte(58u8)
+                        let ft_opt: Option<FieldType> = match (proj_find_field(km.fields.view_of(), sub)) {
+                            .Some(sp) => .Some(sp.field_type),
+                            .None => .None,
+                        }
+                        proj_push_val_typed(mut out, ft_opt, v)
+                        let _ = emitted.insert(move full_k)
+                    }
+                }
+                out.push_byte(125u8)
+            }
+            out.push_byte(125u8)
+        }
+    }
+
+    // 4. `BlockGroupSchema` discriminated arrays (`layout: [ { id, type, ... }, ... ]`).
+    for bi in 0..col.block_groups.len() {
+        let .Some(bg) = col.block_groups.get_view(bi) else { continue }
+        let entries = proj_collect_prefixed_entries(fields, bg.key_prefix)
+        if !bg.order_field.is_empty() {
+            let _ = emitted.insert(bg.order_field.clone())
+        }
+        let ordered_ids: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        if !bg.order_field.is_empty() {
+            if fields.lookup(bg.order_field) is .Some(Val.Text(ord_s)) {
+                if !ord_s.trim().is_empty() {
+                    let parts = ord_s.split(",")
+                    for pi in 0..parts.len() {
+                        let bid = parts[pi].trim()
+                        if !bid.is_empty() && entries.contains(bid) && !seen.contains(bid) {
+                            let _ = seen.insert(bid.clone())
+                            ordered_ids.push(move bid)
+                        }
+                    }
+                }
+            }
+        }
+        let extra_ids: Vec<str> = []
+        let bks = entries.keys_view()
+        for ei in 0..bks.len() {
+            let bid = bks[ei]
+            if !seen.contains(bid) {
+                extra_ids.push(bid.clone())
+            }
+        }
+        let extra_sorted = proj_sorted_vec(move extra_ids)
+        for ei in 0..extra_sorted.len() {
+            ordered_ids.push(extra_sorted[ei].clone())
+        }
+
+        if !ordered_ids.is_empty() {
+            if !first { out.push_byte(44u8) }
+            first = false
+            proj_push_json_str(mut out, bg.name)
+            out.push_str(":[")
+            let bfirst = true
+            for oi in 0..ordered_ids.len() {
+                let bid = ordered_ids[oi]
+                let type_k = "${bg.key_prefix}${bid}.type"
+                let btype = match (fields.lookup(type_k)) {
+                    .Some(Val.Text(t)) => t,
+                    _ => continue,
+                }
+                let _ = emitted.insert(move type_k)
+                let bschema_opt = proj_find_block_schema(bg.allowed_blocks.view_of(), btype)
+                if !bfirst { out.push_byte(44u8) }
+                bfirst = false
+                out.push_str("{\"id\":")
+                proj_push_json_str(mut out, bid)
+                out.push_str(",\"type\":")
+                proj_push_json_str(mut out, btype)
+                let subs = proj_sorted_vec(entries.lookup(bid) ?? [])
+                for si in 0..subs.len() {
+                    let sub = subs[si]
+                    if sub == "type" { continue }
+                    let full_k = "${bg.key_prefix}${bid}.${sub}"
+                    if fields.lookup(full_k) is .Some(v) {
+                        if v == Val.Tombstone { continue }
+                        out.push_byte(44u8)
+                        proj_push_json_str(mut out, sub)
+                        out.push_byte(58u8)
+                        let ft_opt: Option<FieldType> = match (bschema_opt) {
+                            .Some(bs) => match (proj_find_field(bs.fields.view_of(), sub)) {
+                                .Some(sp) => .Some(sp.field_type),
+                                .None => .None,
+                            },
+                            .None => .None,
+                        }
+                        proj_push_val_typed(mut out, ft_opt, v)
+                        let _ = emitted.insert(move full_k)
+                    }
+                }
+                out.push_byte(125u8)
+            }
+            out.push_byte(93u8)
+        }
+    }
+
+    // 5. Preserve extra flat fields for non-strict collections.
+    if !col.strict_fields {
+        let extra_ks: Vec<str> = []
+        let all_ks = fields.keys_view()
+        for i in 0..all_ks.len() {
+            let k = all_ks[i]
+            if !emitted.contains(k) {
+                extra_ks.push(k.clone())
+            }
+        }
+        let extra_sorted = proj_sorted_vec(move extra_ks)
+        for i in 0..extra_sorted.len() {
+            let k = extra_sorted[i]
+            if fields.lookup(k) is .Some(v) {
+                if v == Val.Tombstone { continue }
+                if !first { out.push_byte(44u8) }
+                first = false
+                proj_push_json_str(mut out, k)
+                out.push_byte(58u8)
+                proj_push_val_untyped(mut out, v)
+            }
+        }
+    }
+
+    out.push_byte(125u8) // '}'
+}
+
+/// Projects flat `Map<str, Val>` into a clean nested JSON string matching `typegen.blood` TS/Zod 1:1.
+pub fn project_fields_to_json_str(col: CollectionSchema, fields: Map<str, Val>) -> str fails { KernelError } {
+    let out = std.bytes.Bytes.new()
+    push_projected_fields_json(mut out, col, fields)
+    out.to_str() catch {
+        std.Malformed { .. } => fail KernelError.StorageError { detail: "utf8 error encoding projected json" },
+    }
+}
+
+/// Serializes `origins: Map<str, FieldOrigin>` as a compact JSON object for `?meta=origins`.
+pub fn push_origins_json(mut out: std.bytes.Bytes, origins: Map<str, FieldOrigin>) {
+    out.push_byte(123u8)
+    let ks_raw: Vec<str> = []
+    let oks = origins.keys_view()
+    for i in 0..oks.len() {
+        ks_raw.push(oks[i].clone())
+    }
+    let ks = proj_sorted_vec(move ks_raw)
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if origins.lookup(k) is .Some(o) {
+            if i > 0 { out.push_byte(44u8) }
+            proj_push_json_str(mut out, k)
+            out.push_str(":{\"scope_key\":")
+            proj_push_json_str(mut out, o.scope_key)
+            out.push_str(",\"source_label\":")
+            proj_push_json_str(mut out, o.source_label)
+            out.push_str(",\"rev_id\":")
+            out.push_u64(o.rev_id)
+            out.push_byte(125u8)
+        }
+    }
+    out.push_byte(125u8)
+}
+
+// ---------------------------------------------------------------------------
+// Dehydration: Nested JSON (`PUT` full / `PATCH` sparse) -> `Map<str, Val>`
+// ---------------------------------------------------------------------------
+
+priv fn proj_json_to_val(col_name: str, field_path: str, ft: FieldType, jv: std.json.Value) -> Val fails { KernelError } {
+    match (ft) {
+        FieldType.Text { .. } | FieldType.Enum { .. } => match (jv) {
+            std.json.Value.Str { value } => Val.Text(value.clone()),
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field_path.clone(),
+                reason: "expected JSON string",
+            },
+        },
+        FieldType.Int { .. } => match (jv) {
+            std.json.Value.Number { value } => {
+                let n = std.num.parse_i64(value.text) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field_path.clone(),
+                        reason: "expected integer JSON number, got '${value.text}'",
+                    },
+                }
+                Val.Int(n)
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field_path.clone(),
+                reason: "expected JSON integer number",
+            },
+        },
+        FieldType.Money { .. } => match (jv) {
+            std.json.Value.Str { value } => {
+                let d = decimal.Decimal.parse(value) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field_path.clone(),
+                        reason: "invalid decimal money string '${value}'",
+                    },
+                }
+                Val.Money(d)
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field_path.clone(),
+                reason: "expected MoneyString (JSON string, e.g. \"99.99\")",
+            },
+        },
+        FieldType.Bool => match (jv) {
+            std.json.Value.Bool { value } => Val.Bool(value),
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field_path.clone(),
+                reason: "expected JSON boolean",
+            },
+        },
+        FieldType.Ref { .. } => match (jv) {
+            std.json.Value.Object { .. } => {
+                let kind_v = jv.get("kind") catch {
+                    NotFound { .. } => fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field_path.clone(),
+                        reason: "EntityRef object requires {\"kind\":\"ref\",\"ref_id\":\"...\"}",
+                    },
+                }
+                let ref_v = jv.get("ref_id") catch {
+                    NotFound { .. } => fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field_path.clone(),
+                        reason: "EntityRef object missing 'ref_id'",
+                    },
+                }
+                if kind_v.as_str() != .Some("ref") {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field_path.clone(),
+                        reason: "EntityRef 'kind' must be \"ref\"",
+                    }
+                }
+                let .Some(rid) = ref_v.as_str() else {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field_path.clone(),
+                        reason: "EntityRef 'ref_id' must be a string",
+                    }
+                }
+                Val.Ref(rid)
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field_path.clone(),
+                reason: "expected EntityRef object {\"kind\":\"ref\",\"ref_id\":\"...\"}",
+            },
+        },
+        FieldType.StringList { delimiter, .. } => match (jv) {
+            std.json.Value.List { items } => {
+                let parts: Vec<str> = []
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    let .Some(s) = item.as_str() else {
+                        fail KernelError.SchemaViolation {
+                            collection: col_name.clone(),
+                            field: field_path.clone(),
+                            reason: "StringList items must all be JSON strings",
+                        }
+                    }
+                    if s.is_empty() {
+                        fail KernelError.SchemaViolation {
+                            collection: col_name.clone(),
+                            field: field_path.clone(),
+                            reason: "StringList cannot contain empty string item",
+                        }
+                    }
+                    if !delimiter.is_empty() && s.contains(delimiter) {
+                        fail KernelError.SchemaViolation {
+                            collection: col_name.clone(),
+                            field: field_path.clone(),
+                            reason: "StringList item cannot contain delimiter '${delimiter}'",
+                        }
+                    }
+                    parts.push(move s)
+                }
+                Val.Text(std.text.join(parts, delimiter))
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field_path.clone(),
+                reason: "expected JSON array of strings for StringList",
+            },
+        },
+    }
+}
+
+priv fn proj_json_to_untyped_val(col_name: str, field_path: str, jv: std.json.Value) -> Val fails { KernelError } {
+    match (jv) {
+        std.json.Value.Null => Val.Tombstone,
+        std.json.Value.Bool { value } => Val.Bool(value),
+        std.json.Value.Str { value } => Val.Text(value.clone()),
+        std.json.Value.Number { value } => {
+            let n = std.num.parse_i64(value.text) catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field_path.clone(),
+                    reason: "unsupported non-integer number '${value.text}'",
+                },
+            }
+            Val.Int(n)
+        },
+        _ => fail KernelError.SchemaViolation {
+            collection: col_name.clone(),
+            field: field_path.clone(),
+            reason: "unsupported JSON value for untyped field",
+        },
+    }
+}
+
+priv fn proj_dehydrate_block_array(
+    col_name: str,
+    bg: BlockGroupSchema,
+    items_val: std.json.Value,
+    mut out: Map<str, Val>,
+) fails { KernelError } {
+    let std.json.Value.List { items } = items_val else {
+        fail KernelError.SchemaViolation {
+            collection: col_name.clone(),
+            field: bg.name.clone(),
+            reason: "block group '${bg.name}' expects a JSON array of blocks",
+        }
+    }
+    let ord_ids: Vec<str> = []
+    let seen_ids: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let blk = items.get(i)
+        let std.json.Value.Object { keys, values } = blk else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: bg.name.clone(),
+                reason: "every block in '${bg.name}' must be a JSON object",
+            }
+        }
+        let bid_v = blk.get("id") catch {
+            NotFound { .. } => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: bg.name.clone(),
+                reason: "block at index ${i} missing required 'id'",
+            },
+        }
+        let .Some(bid) = bid_v.as_str() else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: bg.name.clone(),
+                reason: "block 'id' at index ${i} must be a non-empty string",
+            }
+        }
+        if bid.is_empty() || bid.contains(",") || bid.contains(".") {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: bg.name.clone(),
+                reason: "invalid block id '${bid}'",
+            }
+        }
+        if seen_ids.contains(bid) {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: bg.name.clone(),
+                reason: "duplicate block id '${bid}' in '${bg.name}'",
+            }
+        }
+        let _ = seen_ids.insert(bid.clone())
+        ord_ids.push(bid.clone())
+
+        let btype_v = blk.get("type") catch {
+            NotFound { .. } => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: "${bg.key_prefix}${bid}.type",
+                reason: "block '${bid}' missing required 'type'",
+            },
+        }
+        let .Some(btype) = btype_v.as_str() else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: "${bg.key_prefix}${bid}.type",
+                reason: "block '${bid}' 'type' must be a string",
+            }
+        }
+        let .Some(bschema) = proj_find_block_schema(bg.allowed_blocks.view_of(), btype) else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: "${bg.key_prefix}${bid}.type",
+                reason: "unknown block type '${btype}' in block group '${bg.name}'",
+            }
+        }
+        out.insert("${bg.key_prefix}${bid}.type", Val.Text(btype.clone()))
+
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for ki in 0..n {
+            let k = keys.get(ki)
+            if k == "id" || k == "type" { continue }
+            let fv = values.get(ki)
+            let full_k = "${bg.key_prefix}${bid}.${k}"
+            match (proj_find_field(bschema.fields.view_of(), k)) {
+                .Some(spec) => {
+                    if fv == std.json.Value.Null { continue }
+                    let v = proj_json_to_val(col_name, full_k, spec.field_type, fv)?
+                    out.insert(move full_k, move v)
+                },
+                .None => {
+                    if bschema.strict_fields {
+                        fail KernelError.SchemaViolation {
+                            collection: col_name.clone(),
+                            field: full_k,
+                            reason: "unknown field '${k}' for block type '${btype}'",
+                        }
+                    }
+                    let v = proj_json_to_untyped_val(col_name, full_k, fv)?
+                    out.insert(move full_k, move v)
+                },
+            }
+        }
+    }
+    if !bg.order_field.is_empty() {
+        out.insert(bg.order_field.clone(), Val.Text(std.text.join(ord_ids, ",")))
+    }
+}
+
+/// Dehydrates a full nested JSON object (1:1 with `typegen.blood` TS/Zod) into flat `Map<str, Val>`.
+pub fn dehydrate_put_json(col: CollectionSchema, root: std.json.Value) -> Map<str, Val> fails { KernelError } {
+    let std.json.Value.Object { keys, values } = root else {
+        fail KernelError.SchemaViolation {
+            collection: col.name.clone(),
+            field: "$",
+            reason: "PUT body must be a JSON object",
+        }
+    }
+    let out: Map<str, Val> = Map.new()
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        let k = keys.get(i)
+        let jv = values.get(i)
+
+        // 1. BlockGroup array
+        if proj_find_block_group(col, k) is .Some(bg) {
+            if jv == std.json.Value.Null { continue }
+            proj_dehydrate_block_array(col.name, bg, jv, mut out)?
+            continue
+        }
+
+        // 2. KeyedMap object
+        if proj_find_keyed_map(col, k) is .Some(km) {
+            if jv == std.json.Value.Null { continue }
+            let std.json.Value.Object { keys: ekeys, values: evals } = jv else {
+                fail KernelError.SchemaViolation {
+                    collection: col.name.clone(),
+                    field: km.name.clone(),
+                    reason: "keyed map '${km.name}' must be a JSON object",
+                }
+            }
+            let en = std.num.min<u64>(ekeys.len(), evals.len())
+            for ei in 0..en {
+                let eid = ekeys.get(ei)
+                let ev = evals.get(ei)
+                if ev == std.json.Value.Null { continue }
+                let std.json.Value.Object { keys: skeys, values: svals } = ev else {
+                    fail KernelError.SchemaViolation {
+                        collection: col.name.clone(),
+                        field: "${km.key_prefix}${eid}",
+                        reason: "keyed map entry '${eid}' must be a JSON object",
+                    }
+                }
+                let sn = std.num.min<u64>(skeys.len(), svals.len())
+                for si in 0..sn {
+                    let sub = skeys.get(si)
+                    let sv = svals.get(si)
+                    let full_k = "${km.key_prefix}${eid}.${sub}"
+                    match (proj_find_field(km.fields.view_of(), sub)) {
+                        .Some(spec) => {
+                            if sv == std.json.Value.Null { continue }
+                            let v = proj_json_to_val(col.name, full_k, spec.field_type, sv)?
+                            out.insert(move full_k, move v)
+                        },
+                        .None => {
+                            if km.strict_fields {
+                                fail KernelError.SchemaViolation {
+                                    collection: col.name.clone(),
+                                    field: full_k,
+                                    reason: "unknown field '${sub}' in keyed map '${km.name}'",
+                                }
+                            }
+                            let v = proj_json_to_untyped_val(col.name, full_k, sv)?
+                            out.insert(move full_k, move v)
+                        },
+                    }
+                }
+            }
+            continue
+        }
+
+        // 3. Nested Group object
+        if proj_find_group(col, k) is .Some(grp) {
+            if jv == std.json.Value.Null { continue }
+            let std.json.Value.Object { keys: gkeys, values: gvals } = jv else {
+                fail KernelError.SchemaViolation {
+                    collection: col.name.clone(),
+                    field: grp.name.clone(),
+                    reason: "group '${grp.name}' must be a JSON object",
+                }
+            }
+            let gn = std.num.min<u64>(gkeys.len(), gvals.len())
+            for gi in 0..gn {
+                let sub = gkeys.get(gi)
+                let sv = gvals.get(gi)
+                let full_k = "${grp.name}.${sub}"
+                match (proj_find_field(grp.fields.view_of(), sub)) {
+                    .Some(spec) => {
+                        if sv == std.json.Value.Null { continue }
+                        let v = proj_json_to_val(col.name, full_k, spec.field_type, sv)?
+                        out.insert(move full_k, move v)
+                    },
+                    .None => {
+                        if grp.strict_fields {
+                            fail KernelError.SchemaViolation {
+                                collection: col.name.clone(),
+                                field: full_k,
+                                reason: "unknown field '${sub}' in group '${grp.name}'",
+                            }
+                        }
+                        let v = proj_json_to_untyped_val(col.name, full_k, sv)?
+                        out.insert(move full_k, move v)
+                    },
+                }
+            }
+            continue
+        }
+
+        // 4. Flat collection field
+        match (proj_find_field(col.fields.view_of(), k)) {
+            .Some(spec) => {
+                if jv == std.json.Value.Null { continue }
+                let v = proj_json_to_val(col.name, k, spec.field_type, jv)?
+                out.insert(k.clone(), move v)
+            },
+            .None => {
+                if col.strict_fields {
+                    fail KernelError.SchemaViolation {
+                        collection: col.name.clone(),
+                        field: k.clone(),
+                        reason: "unknown field rejected by strict schema",
+                    }
+                }
+                let v = proj_json_to_untyped_val(col.name, k, jv)?
+                out.insert(k.clone(), move v)
+            },
+        }
+    }
+    out
+}
+
+priv fn proj_tombstone_prefix(existing: Map<str, Val>, prefix: str, mut out: Map<str, Val>) {
+    let ks = existing.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if k.starts_with(prefix) {
+            out.insert(k.clone(), Val.Tombstone)
+        }
+    }
+}
+
+priv fn proj_existing_order(existing: Map<str, Val>, bg: BlockGroupSchema) -> Vec<str> {
+    let ord: Vec<str> = []
+    if !bg.order_field.is_empty() {
+        if existing.lookup(bg.order_field) is .Some(Val.Text(s)) {
+            if !s.trim().is_empty() {
+                let parts = s.split(",")
+                for i in 0..parts.len() {
+                    let id = parts[i].trim()
+                    if !id.is_empty() && !ord.contains(id) {
+                        ord.push(move id)
+                    }
+                }
+            }
+        }
+    }
+    ord
+}
+
+priv fn proj_dehydrate_block_patch(
+    col_name: str,
+    bg: BlockGroupSchema,
+    jv: std.json.Value,
+    existing: Map<str, Val>,
+    mut out: Map<str, Val>,
+) fails { KernelError } {
+    // Allow full array replacement directly in PATCH, or sparse `{ upsert, remove, order }` object!
+    if jv is std.json.Value.List { .. } {
+        let new_map: Map<str, Val> = Map.new()
+        proj_dehydrate_block_array(col_name, bg, jv, mut new_map)?
+        // Tombstone any existing block key not present in `new_map`.
+        let eks = existing.keys_view()
+        for i in 0..eks.len() {
+            let k = eks[i]
+            if k.starts_with(bg.key_prefix) && !new_map.contains(k) {
+                out.insert(k.clone(), Val.Tombstone)
+            }
+        }
+        let nks = new_map.keys_view()
+        for i in 0..nks.len() {
+            let k = nks[i]
+            if new_map.lookup(k) is .Some(v) {
+                out.insert(k.clone(), move v)
+            }
+        }
+        return ()
+    }
+
+    let std.json.Value.Object { keys: op_keys, values: op_vals } = jv else {
+        fail KernelError.SchemaViolation {
+            collection: col_name.clone(),
+            field: bg.name.clone(),
+            reason: "PATCH on block group '${bg.name}' expects { upsert?, remove?, order? } or array",
+        }
+    }
+    let opn = std.num.min<u64>(op_keys.len(), op_vals.len())
+    for oi in 0..opn {
+        let ok = op_keys.get(oi)
+        if ok != "upsert" && ok != "remove" && ok != "order" {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: "${bg.name}.${ok}",
+                reason: "unknown block patch op '${ok}' (allowed: upsert, remove, order)",
+            }
+        }
+    }
+
+    let order_ids = proj_existing_order(existing, bg)
+    let order_touched = false
+    let explicit_order = false
+
+    // 1. `remove`: tombstone all existing keys for each block ID
+    let rem_opt: Option<std.json.Value> = try { .Some(jv.get("remove")?) } catch { NotFound { .. } => .None }
+    if rem_opt is .Some(rem_v) {
+        let std.json.Value.List { items } = rem_v else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: "${bg.name}.remove",
+                reason: "'remove' must be a JSON array of block IDs",
+            }
+        }
+        for ri in 0..items.len() {
+            let .Some(rid) = items.get(ri).as_str() else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: "${bg.name}.remove",
+                    reason: "block ID in 'remove' must be a string",
+                }
+            }
+            proj_tombstone_prefix(existing, "${bg.key_prefix}${rid}.", mut out)
+            let filtered: Vec<str> = []
+            for k in 0..order_ids.len() {
+                if order_ids[k] != rid {
+                    filtered.push(order_ids[k].clone())
+                }
+            }
+            order_ids = move filtered
+            order_touched = true
+        }
+    }
+
+    // 2. `upsert`: sparse patch or creation of specific blocks by `id` (never sending untouched blocks!)
+    let ups_opt: Option<std.json.Value> = try { .Some(jv.get("upsert")?) } catch { NotFound { .. } => .None }
+    if ups_opt is .Some(ups_v) {
+        let std.json.Value.List { items } = ups_v else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: "${bg.name}.upsert",
+                reason: "'upsert' must be a JSON array of block patch objects",
+            }
+        }
+        for ui in 0..items.len() {
+            let blk = items.get(ui)
+            let std.json.Value.Object { keys, values } = blk else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: "${bg.name}.upsert",
+                    reason: "every entry in 'upsert' must be a JSON object",
+                }
+            }
+            let bid_v = blk.get("id") catch {
+                NotFound { .. } => fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: "${bg.name}.upsert",
+                    reason: "upsert block at index ${ui} missing required 'id'",
+                },
+            }
+            let .Some(bid) = bid_v.as_str() else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: "${bg.name}.upsert",
+                    reason: "upsert block 'id' must be a string",
+                }
+            }
+            if bid.is_empty() || bid.contains(",") || bid.contains(".") {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: "${bg.name}.upsert",
+                    reason: "invalid block id '${bid}'",
+                }
+            }
+            let type_k = "${bg.key_prefix}${bid}.type"
+            let explicit_type_opt: Option<std.json.Value> = try { .Some(blk.get("type")?) } catch { NotFound { .. } => .None }
+            let btype = match (explicit_type_opt) {
+                .Some(tv) => {
+                    let .Some(ts) = tv.as_str() else {
+                        fail KernelError.SchemaViolation {
+                            collection: col_name.clone(),
+                            field: type_k,
+                            reason: "block 'type' must be a string",
+                        }
+                    }
+                    out.insert(type_k.clone(), Val.Text(ts.clone()))
+                    ts
+                },
+                .None => match (existing.lookup(type_k)) {
+                    .Some(Val.Text(et)) => et,
+                    _ => fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: type_k,
+                        reason: "new block '${bid}' must specify 'type'",
+                    },
+                },
+            }
+            let .Some(bschema) = proj_find_block_schema(bg.allowed_blocks.view_of(), btype) else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: type_k,
+                    reason: "unknown block type '${btype}' in block group '${bg.name}'",
+                }
+            }
+            if !order_ids.contains(bid) {
+                order_ids.push(bid.clone())
+                order_touched = true
+            }
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for ki in 0..n {
+                let k = keys.get(ki)
+                if k == "id" || k == "type" { continue }
+                let fv = values.get(ki)
+                let full_k = "${bg.key_prefix}${bid}.${k}"
+                match (proj_find_field(bschema.fields.view_of(), k)) {
+                    .Some(spec) => {
+                        if fv == std.json.Value.Null {
+                            out.insert(move full_k, Val.Tombstone)
+                        } else {
+                            let v = proj_json_to_val(col_name, full_k, spec.field_type, fv)?
+                            out.insert(move full_k, move v)
+                        }
+                    },
+                    .None => {
+                        if bschema.strict_fields {
+                            fail KernelError.SchemaViolation {
+                                collection: col_name.clone(),
+                                field: full_k,
+                                reason: "unknown field '${k}' for block type '${btype}'",
+                            }
+                        }
+                        let v = proj_json_to_untyped_val(col_name, full_k, fv)?
+                        out.insert(move full_k, move v)
+                    },
+                }
+            }
+        }
+    }
+
+    // 3. `order`: explicit block reordering in O(block_count) bytes
+    let ord_opt: Option<std.json.Value> = try { .Some(jv.get("order")?) } catch { NotFound { .. } => .None }
+    if ord_opt is .Some(ord_v) {
+        let std.json.Value.List { items } = ord_v else {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: "${bg.name}.order",
+                reason: "'order' must be a JSON array of block IDs",
+            }
+        }
+        let next_ord: Vec<str> = []
+        for ii in 0..items.len() {
+            let .Some(id) = items.get(ii).as_str() else {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: "${bg.name}.order",
+                    reason: "every item in 'order' must be a string block ID",
+                }
+            }
+            next_ord.push(move id)
+        }
+        order_ids = move next_ord
+        explicit_order = true
+    }
+
+    if !bg.order_field.is_empty() && (explicit_order || order_touched) {
+        out.insert(bg.order_field.clone(), Val.Text(std.text.join(order_ids, ",")))
+    }
+}
+
+/// Dehydrates a tiny sparse `PATCH` JSON object into a minimal `Map<str, Val>` delta
+/// (designed for 600 KB+ documents: edit 1 block field -> ~300 B wire + 1-key storage delta!).
+pub fn dehydrate_patch_json(
+    col: CollectionSchema,
+    root: std.json.Value,
+    existing: Map<str, Val>,
+) -> Map<str, Val> fails { KernelError } {
+    let std.json.Value.Object { keys, values } = root else {
+        fail KernelError.SchemaViolation {
+            collection: col.name.clone(),
+            field: "$",
+            reason: "PATCH body must be a JSON object",
+        }
+    }
+    let out: Map<str, Val> = Map.new()
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        let k = keys.get(i)
+        let jv = values.get(i)
+
+        // 1. BlockGroup sparse patch (`{ upsert, remove, order }`) or full array
+        if proj_find_block_group(col, k) is .Some(bg) {
+            if jv == std.json.Value.Null {
+                proj_tombstone_prefix(existing, bg.key_prefix, mut out)
+                if !bg.order_field.is_empty() {
+                    out.insert(bg.order_field.clone(), Val.Tombstone)
+                }
+            } else {
+                proj_dehydrate_block_patch(col.name, bg, jv, existing, mut out)?
+            }
+            continue
+        }
+
+        // 2. KeyedMap sparse patch (`{ "b2b": { "price": "229.00" }, "old": null }`)
+        if proj_find_keyed_map(col, k) is .Some(km) {
+            if jv == std.json.Value.Null {
+                proj_tombstone_prefix(existing, km.key_prefix, mut out)
+                continue
+            }
+            let std.json.Value.Object { keys: ekeys, values: evals } = jv else {
+                fail KernelError.SchemaViolation {
+                    collection: col.name.clone(),
+                    field: km.name.clone(),
+                    reason: "PATCH on keyed map '${km.name}' must be a JSON object",
+                }
+            }
+            let en = std.num.min<u64>(ekeys.len(), evals.len())
+            for ei in 0..en {
+                let eid = ekeys.get(ei)
+                let ev = evals.get(ei)
+                if ev == std.json.Value.Null {
+                    proj_tombstone_prefix(existing, "${km.key_prefix}${eid}.", mut out)
+                    continue
+                }
+                let std.json.Value.Object { keys: skeys, values: svals } = ev else {
+                    fail KernelError.SchemaViolation {
+                        collection: col.name.clone(),
+                        field: "${km.key_prefix}${eid}",
+                        reason: "keyed map entry '${eid}' patch must be a JSON object or null",
+                    }
+                }
+                let sn = std.num.min<u64>(skeys.len(), svals.len())
+                for si in 0..sn {
+                    let sub = skeys.get(si)
+                    let sv = svals.get(si)
+                    let full_k = "${km.key_prefix}${eid}.${sub}"
+                    match (proj_find_field(km.fields.view_of(), sub)) {
+                        .Some(spec) => {
+                            if sv == std.json.Value.Null {
+                                out.insert(move full_k, Val.Tombstone)
+                            } else {
+                                let v = proj_json_to_val(col.name, full_k, spec.field_type, sv)?
+                                out.insert(move full_k, move v)
+                            }
+                        },
+                        .None => {
+                            if km.strict_fields {
+                                fail KernelError.SchemaViolation {
+                                    collection: col.name.clone(),
+                                    field: full_k,
+                                    reason: "unknown field '${sub}' in keyed map '${km.name}'",
+                                }
+                            }
+                            let v = proj_json_to_untyped_val(col.name, full_k, sv)?
+                            out.insert(move full_k, move v)
+                        },
+                    }
+                }
+            }
+            continue
+        }
+
+        // 3. Group sparse patch (`{ "title": "New", "noindex": null }`)
+        if proj_find_group(col, k) is .Some(grp) {
+            if jv == std.json.Value.Null {
+                proj_tombstone_prefix(existing, "${grp.name}.", mut out)
+                continue
+            }
+            let std.json.Value.Object { keys: gkeys, values: gvals } = jv else {
+                fail KernelError.SchemaViolation {
+                    collection: col.name.clone(),
+                    field: grp.name.clone(),
+                    reason: "PATCH on group '${grp.name}' must be a JSON object or null",
+                }
+            }
+            let gn = std.num.min<u64>(gkeys.len(), gvals.len())
+            for gi in 0..gn {
+                let sub = gkeys.get(gi)
+                let sv = gvals.get(gi)
+                let full_k = "${grp.name}.${sub}"
+                match (proj_find_field(grp.fields.view_of(), sub)) {
+                    .Some(spec) => {
+                        if sv == std.json.Value.Null {
+                            out.insert(move full_k, Val.Tombstone)
+                        } else {
+                            let v = proj_json_to_val(col.name, full_k, spec.field_type, sv)?
+                            out.insert(move full_k, move v)
+                        }
+                    },
+                    .None => {
+                        if grp.strict_fields {
+                            fail KernelError.SchemaViolation {
+                                collection: col.name.clone(),
+                                field: full_k,
+                                reason: "unknown field '${sub}' in group '${grp.name}'",
+                            }
+                        }
+                        let v = proj_json_to_untyped_val(col.name, full_k, sv)?
+                        out.insert(move full_k, move v)
+                    },
+                }
+            }
+            continue
+        }
+
+        // 4. Flat field (`null` -> `Val.Tombstone`)
+        match (proj_find_field(col.fields.view_of(), k)) {
+            .Some(spec) => {
+                if jv == std.json.Value.Null {
+                    out.insert(k.clone(), Val.Tombstone)
+                } else {
+                    let v = proj_json_to_val(col.name, k, spec.field_type, jv)?
+                    out.insert(k.clone(), move v)
+                }
+            },
+            .None => {
+                if col.strict_fields {
+                    fail KernelError.SchemaViolation {
+                        collection: col.name.clone(),
+                        field: k.clone(),
+                        reason: "unknown field rejected by strict schema",
+                    }
+                }
+                let v = proj_json_to_untyped_val(col.name, k, jv)?
+                out.insert(k.clone(), move v)
+            },
+        }
+    }
+    out
+}
+
+/// Computes the minimal sparse delta transforming `existing` into `desired` (for `PUT` storage efficiency).
+pub fn compute_put_delta(existing: Map<str, Val>, desired: Map<str, Val>) -> Map<str, Val> {
+    let delta: Map<str, Val> = Map.new()
+    let dks = desired.keys_view()
+    for i in 0..dks.len() {
+        let k = dks[i]
+        if desired.lookup(k) is .Some(nv) {
+            if existing.lookup(k) != .Some(nv.clone()) {
+                delta.insert(k.clone(), move nv)
+            }
+        }
+    }
+    let eks = existing.keys_view()
+    for i in 0..eks.len() {
+        let k = eks[i]
+        if !desired.contains(k) {
+            if existing.lookup(k) is .Some(ov) {
+                if ov != Val.Tombstone {
+                    delta.insert(k.clone(), Val.Tombstone)
+                }
+            }
+        }
+    }
+    delta
+}

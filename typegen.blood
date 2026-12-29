@@ -425,7 +425,7 @@ pub fn generate_typescript(reg: SchemaRegistry) -> str {
         out.push("export interface ${cname} {\n")
         for fi in 0..c.fields.len() {
             if c.fields.get_view(fi) is .Some(fs) {
-                if fs.pattern.contains("*") { continue }
+                if fs.pattern.contains("*") || is_block_order_field(c.block_groups.view_of(), fs.pattern) { continue }
                 let opt = if fs.required { "" } else { "?" }
                 out.push("  ${ts_prop_key(fs.pattern)}${opt}: ${ts_type_for_field(fs.field_type)};\n")
             }
@@ -495,11 +495,32 @@ priv fn zod_expr_for_field(ft: FieldType, reg: SchemaRegistry) -> str {
     }
 }
 
+priv fn is_block_order_field(bgs: [BlockGroupSchema], pattern: str) -> bool {
+    for i in 0..bgs.len() {
+        if !bgs[i].order_field.is_empty() && bgs[i].order_field == pattern {
+            return true
+        }
+    }
+    false
+}
+
 priv fn emit_zod_fields_body(fields: [FieldSpec], reg: SchemaRegistry) -> str {
     let out = ""
     for i in 0..fields.len() {
         let fs = fields[i]
         if fs.pattern.contains("*") { continue }
+        let zexpr = zod_expr_for_field(fs.field_type, reg)
+        let suffix = if fs.required { "" } else { ".optional()" }
+        out.push("  ${ts_prop_key(fs.pattern)}: ${zexpr}${suffix},\n")
+    }
+    out
+}
+
+priv fn emit_zod_collection_fields_body(fields: [FieldSpec], bgs: [BlockGroupSchema], reg: SchemaRegistry) -> str {
+    let out = ""
+    for i in 0..fields.len() {
+        let fs = fields[i]
+        if fs.pattern.contains("*") || is_block_order_field(bgs, fs.pattern) { continue }
         let zexpr = zod_expr_for_field(fs.field_type, reg)
         let suffix = if fs.required { "" } else { ".optional()" }
         out.push("  ${ts_prop_key(fs.pattern)}: ${zexpr}${suffix},\n")
@@ -568,7 +589,7 @@ pub fn generate_zod(reg: SchemaRegistry) -> str {
 
         let c_strict = if c.strict_fields { ".strict()" } else { "" }
         out.push("export const ${cname}Schema = z.object({\n")
-        out.push(emit_zod_fields_body(c.fields.view_of(), reg))
+        out.push(emit_zod_collection_fields_body(c.fields.view_of(), c.block_groups.view_of(), reg))
         for gi in 0..c.groups.len() {
             if c.groups.get_view(gi) is .Some(g) {
                 let gname = "${cname}${pascal_case(g.name)}GroupSchema"

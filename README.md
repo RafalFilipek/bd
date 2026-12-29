@@ -48,19 +48,20 @@ Every concept has both a **human-readable walkthrough guide (`docs/examples/01..
 - [`chain.blood`](chain.blood) — `ReleaseChain` aggregate (`based_on`/`candidate`/`armed_live`, `armed_at`, forward propagation, `K2-1`..`K3-3`, `resolve_conflict`, `add_overlay`, `resolve_armed` + `next_transition`, JSON `save_chain`/`save_chain_audited`/`load_chain`) and 8 UTF-8-aware declarative `ContentValidator`s.
 - [`skeleton.blood`](skeleton.blood) — RFC 8259-escaped byte-sliced `JsonSkeleton` materialization, bounded cycle-safe recursive stitching (`{"$ref":...}`), and `Storage`-cached `render_entity_stitched`.
 - [`batch_model.blood`](batch_model.blood), [`batch_table.blood`](batch_table.blood), [`batch_script.blood`](batch_script.blood), [`batch_engine.blood`](batch_engine.blood) — 100% domain-agnostic headless ImpEx/batch engine (`RangeSeriesSpec`, `BatchProfile`, `BatchRegistry`, `BatchDictionary.register_schema_fields`, TSV + power-user spreadsheet script → unified IR, collection-isolated O(1) lazy load, ranked precedence + `* if` fixpoint solver, cycle/conflict detection, UTF-8 Polish Levenshtein diagnostics, unified `SchemaRegistry`/`ContentValidator`/`ApprovalRule`/`ApprovalPolicy` checks, atomic `Storage.commit_batch` apply with durable idempotency & archived raw source).
-- [`schema.blood`](schema.blood) — declarative global `SchemaRegistry` (`Enum`, `StringList`, `GroupSchema`, `KeyedMapSchema`, PayloadCMS-style discriminated `BlockGroupSchema`/`BlockSchema`, `CollectionSchema.audit` `AuditPolicy`, wildcard specs, typed `Ref` validation, 3 generic `CollectionMode`s).
+- [`schema.blood`](schema.blood) — declarative global `SchemaRegistry` (`Enum`, `StringList`, `GroupSchema`, `KeyedMapSchema`, PayloadCMS-style discriminated `BlockGroupSchema`/`BlockSchema`, `ValidationMode.Strict`/`Draft` with `publish_blockers`, delta-aware `validate_fields_delta_with_mode`, `CollectionSchema.audit` `AuditPolicy`, wildcard specs, typed `Ref` validation, 3 generic `CollectionMode`s).
+- [`projection.blood`](projection.blood) — zero-AST streaming nested JSON hydration (`GET` 1:1 with TypeScript/Zod, optional `?meta=origins`) and surgical sparse dehydration (`PUT` + `PATCH` with block `upsert`/`remove`/`order` and `null` Tombstone for 600 KB+ documents).
 - [`typegen.blood`](typegen.blood) — lossless `SchemaIntrospectionDto` JSON export (OpenAPI 3.1-ready), strict TypeScript generator (`generate_typescript` → `bd-types.ts`), and Zod runtime validator generator (`generate_zod` → `bd-schemas.ts`) directly from `SchemaRegistry`.
-- [`api_http.blood`](api_http.blood) — single domain-agnostic `http.App` layer **`BdApi(cfg: ApiConfig)`** (`ApiConfig.dev()`, `ApiConfig.strict(server_now)`, global `cfg.schema`) with server-authoritative clock, injected `BatchRegistry` (`?collection=<name>`), verified gateway identity & delegation headers, DoS caps, dynamic `Cache-Control`, unified batch governance (`GET /health`, `GET /v1/schema?format=json|ts|zod`, `GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `GET /v1/chains/{id}/armed`, `GET /v1/audit`, `GET /v1/audit/payload/{id}`, `POST /v1/mget`, `POST /v1/ledger/{id}`, `POST /v1/batch/plan`, `POST /v1/batch/apply`).
+- [`api_http.blood`](api_http.blood) — domain-agnostic `http.App` layers **`BdApi(cfg)`** (deterministic) and **`BdApiLive(cfg)`** (live `std.sys.Clock`, `ApiConfig.production()`) with nested JSON CRUD/Draft/Fast/Ledger endpoints (`GET /health`, `GET /v1/schema?format=json|ts|zod`, `GET/PUT/PATCH /v1/entities/{id}`, `GET /v1/rendered/{id}`, `POST /v1/mget`, `GET/PUT/PATCH /v1/fast/{id}`, `GET/POST /v1/ledger/{id}`, `GET /v1/chains/{id}/armed`, `GET /v1/audit`, `GET /v1/audit/payload/{id}`, `POST /v1/batch/plan`, `POST /v1/batch/apply`).
 - [`verify_model_tests.blood`](verify_model_tests.blood) & [`chain_verify_tests.blood`](chain_verify_tests.blood) — exhaustive `pkg/verify` model checking, native-engine `verify.spec.conform` against real `engine.blood` and `chain.blood`, and 6 mutation gates.
-- [`audit_tests.blood`](audit_tests.blood), [`batch_tests.blood`](batch_tests.blood), [`chain_tests.blood`](chain_tests.blood), [`cms_tutorial_tests.blood`](cms_tutorial_tests.blood), [`typegen_tests.blood`](typegen_tests.blood), [`quality_tests.blood`](quality_tests.blood) — unit/HTTP/security/audit/multi-domain/typegen/CMS-tutorial regression suites (CMS, PIM, CRM, Consents, Logistics), 500 `verify.property` PBT trials (`merge3`, `ReleaseChain`, and batch permutation invariance), and `SimFs` power-loss/ENOSPC/atomic `commit_batch`/disk-tamper-detection chaos tests.
-- [`bench.blood`](bench.blood) — 8 statistical `blood bench` microbenchmarks (`-O3`).
+- [`audit_tests.blood`](audit_tests.blood), [`batch_tests.blood`](batch_tests.blood), [`chain_tests.blood`](chain_tests.blood), [`cms_tutorial_tests.blood`](cms_tutorial_tests.blood), [`typegen_tests.blood`](typegen_tests.blood), [`projection_tests.blood`](projection_tests.blood), [`quality_tests.blood`](quality_tests.blood) — unit/HTTP/security/audit/multi-domain/typegen/M1-projection/600 KB-stress/CMS-tutorial regression suites, 500 `verify.property` PBT trials (`merge3`, `ReleaseChain`, and batch permutation invariance), and `SimFs` power-loss/ENOSPC/atomic `commit_batch`/disk-tamper-detection chaos tests.
+- [`bench.blood`](bench.blood) — 11 statistical `blood bench` microbenchmarks (`-O3`).
 
 ## Quick Start & Quality Gates
 
 Requires [Blood `0.0.25`](https://blood-lang.org) and Clang 16+:
 
 ```bash
-# Mandatory quality gates (0 errors, 0 lint findings, 50/50 tests)
+# Mandatory quality gates (0 errors, 0 lint findings, 54/54 tests)
 blood check
 blood test
 blood lint
@@ -74,7 +75,7 @@ blood bench --samples 7 --warmup-ms 100 --min-ms 150
 # Run 10,000-record Storage.Kv (LSM+WAL on disk) benchmark
 blood run --release -- bench-kv /tmp/cms_bench_kv
 
-# Start HTTP/1.1 server backed by persistent Storage.Kv (pass --seed-demo for sample data)
+# Start HTTP/1.1 server backed by persistent Storage.Kv & live Clock (pass --seed-demo / --strict)
 blood run -- serve 8080 ./cms_data
 ```
 
@@ -88,6 +89,8 @@ blood run -- serve 8080 ./cms_data
 | 30-offer page — naive populate + JSON encode | `65.27 µs` | `66.01 µs` | `2.0 MiB` |
 | 200-row Offer Table (79 KB JSON) — materialized HIT | **`2.27 µs`** *(~440k req/s / core, **82× faster**)* | `2.44 µs` | `2.3 MiB` |
 | 200-row Offer Table (3 scopes + JSON) — on-the-fly | `186.9 µs` | `189.9 µs` | `2.4 MiB` |
+| **600 KB page (120 blocks) — surgical 66 B `PATCH` (1-key delta + validation + ack)** | **`53.2 µs`** *(**35× faster** than full `PUT`, **9,000× less upload**)* | `1.01 ms` | `7.3 MiB` |
+| 600 KB page (120 blocks) — full 600 KB `PUT` | `1.87 ms` | `1.89 ms` | `9.2 MiB` |
 | **Batch TSV plan — 1 row in 1,000-offer catalog (O(1) lazy load)** | **`11.10 µs`** *(~90k plans/s / core)* | `11.28 µs` | `3.7 MiB` |
 | **Batch TSV plan — 200 offers governed (`Schema` + `Validators` + `ApprovalRules`)** | **`2.80 ms`** *(~71k offers/s)* | `3.22 ms` | `5.6 MiB` |
 | DataLoader `mget` 100 entities | **`99.15 µs`** | `105.5 µs` | `2.2 MiB` |

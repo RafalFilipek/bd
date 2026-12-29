@@ -1,0 +1,421 @@
+namespace cms_poc
+
+// Milestone M1 End-to-End Tests:
+// 1. Nested JSON 1:1 with TypeScript/Zod (`GET`, `PUT`, `PATCH`, `?meta=origins`, `?format=flat`, CAS, ApprovalRules)
+// 2. Editorial `mode=draft` with `publish_blockers` (schema `required` + cross-field `ContentValidator.RequiredIf`)
+// 3. Large-document (600 KB+, 120 blocks) surgical `PATCH` (64 B wire, 1-key storage delta, <350 B ack!)
+// 4. `MutableFast` (`/v1/fast/{id}` GET/PUT/PATCH + `OnlyFields` delta audit), `AppendOnly` (`/v1/ledger/{id}` nested POST + GET), and live `BdApiLive` (`std.sys.Clock`)
+
+priv fn m1_body(resp: http.Response) -> str fails { KernelError } {
+    match (resp.body) {
+        http.Body.Text(s) => s.clone(),
+        http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of()) catch {
+            std.Malformed { .. } => fail KernelError.StorageError { detail: "bad utf8" },
+        },
+        _ => "",
+    }
+}
+
+priv fn build_m1_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "page",
+        id_prefix: "page:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
+            FieldSpec { pattern: "path", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
+            FieldSpec { pattern: "description", field_type: FieldType.Text { min_len: 0, max_len: 1000 }, required: false, allow_tombstone: true },
+            FieldSpec { pattern: "components_order", field_type: FieldType.Text { min_len: 0, max_len: 4000 }, required: false, allow_tombstone: true },
+        ],
+        groups: [
+            GroupSchema {
+                name: "seo",
+                required: false,
+                strict_fields: true,
+                fields: [
+                    FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false },
+                    FieldSpec { pattern: "noindex", field_type: FieldType.Bool, required: false, allow_tombstone: true },
+                ],
+            },
+        ],
+        keyed_maps: [],
+        block_groups: [
+            BlockGroupSchema {
+                name: "layout",
+                key_prefix: "comp:",
+                order_field: "components_order",
+                allowed_blocks: [
+                    BlockSchema {
+                        block_type: "banner",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
+                            FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 0, max_len: 10000 }, required: false, allow_tombstone: true },
+                            FieldSpec { pattern: "cta", field_type: FieldType.Text { min_len: 0, max_len: 80 }, required: false, allow_tombstone: true },
+                        ],
+                    },
+                    BlockSchema {
+                        block_type: "carousel",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "items", field_type: FieldType.StringList { delimiter: "|", min_items: 1, max_items: 20 }, required: true, allow_tombstone: false },
+                        ],
+                    },
+                    BlockSchema {
+                        block_type: "offer",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false },
+                            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false },
+                        ],
+                    },
+                ],
+            },
+        ],
+    })
+
+    reg.register(CollectionSchema {
+        name: "product",
+        id_prefix: "prod:",
+        mode: CollectionMode.MutableFast,
+        strict_fields: true,
+        audit: AuditPolicy.OnlyFields(["name", "tier:*.price"]),
+        fields: [
+            FieldSpec { pattern: "sku", field_type: FieldType.Text { min_len: 2, max_len: 64 }, required: true, allow_tombstone: false },
+            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
+            FieldSpec { pattern: "currency", field_type: FieldType.Enum { values: ["PLN", "EUR", "USD"] }, required: true, allow_tombstone: false },
+            FieldSpec { pattern: "stock", field_type: FieldType.Int { min: 0, max: 1000000 }, required: false, allow_tombstone: false },
+        ],
+        groups: [],
+        keyed_maps: [
+            KeyedMapSchema {
+                name: "tiers",
+                key_prefix: "tier:",
+                strict_fields: true,
+                fields: [
+                    FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false },
+                    FieldSpec { pattern: "min_qty", field_type: FieldType.Int { min: 1, max: 100000 }, required: false, allow_tombstone: true },
+                ],
+            },
+        ],
+        block_groups: [],
+    })
+
+    reg.register(CollectionSchema {
+        name: "consent_event",
+        id_prefix: "consent:",
+        mode: CollectionMode.AppendOnly,
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "channel", field_type: FieldType.Enum { values: ["web", "call_center", "mobile"] }, required: true, allow_tombstone: false },
+            FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false },
+        ],
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+    })
+
+    reg
+}
+
+priv fn m1_price_rules() -> Vec<ApprovalRule> {
+    [
+        ApprovalRule {
+            id: "m1_price_requires_admin",
+            version: 1,
+            actions: ["publish"],
+            selector: RuleSelector { types: ["page"], elements: [], tags: [], paths: ["comp:*.price"] },
+            condition: .Some(RuleCondition.Changed { path: "comp:*.price" }),
+            role: "admin",
+        },
+    ]
+}
+
+priv fn jget(v: std.json.Value, k: str) -> std.json.Value {
+    v.get(k) catch { NotFound { .. } => std.json.Value.Null }
+}
+
+test "M1 Nested JSON 1:1 with TS/Zod: PUT, GET (+ ?meta=origins), sparse PATCH, Tombstone, ApprovalRules & CAS" {
+    let cfg = ApiConfig.strict(2000)
+    cfg.schema = .Some(build_m1_schema())
+    cfg.add_rules("page", m1_price_rules())
+
+    let editor_hdrs = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ed-1\r\nX-Actor-Display: Ewa\r\n"
+    let admin_hdrs = "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: adm-1\r\nX-Actor-Display: Adam\r\n"
+
+    provide { Storage.Memory, BdApi(cfg) } {
+        let put_body = "{\"title\":\"Fiber Plans\",\"path\":\"/fiber\",\"description\":\"Fast home internet\",\"seo\":{\"title\":\"Fiber SEO\",\"noindex\":false},\"layout\":[{\"id\":\"hero\",\"type\":\"banner\",\"title\":\"Fiber 1Gb\",\"cta\":\"Check\"},{\"id\":\"slides\",\"type\":\"carousel\",\"items\":[\"Unlimited\",\"Wi-Fi 7\"]},{\"id\":\"offer_pro\",\"type\":\"offer\",\"name\":\"Pro 1Gb\",\"price\":\"99.99\"}]}"
+
+        // Editor creating page with price is blocked by ApprovalRule (`409`), Admin publishes (`201`)!
+        let r_ed_block = http.call(http.Method.Put, "/v1/entities/page:fiber?scope=global", editor_hdrs, put_body)
+        assert r_ed_block.status == 409
+
+        let r_put = http.call(http.Method.Put, "/v1/entities/page:fiber?scope=global", admin_hdrs, put_body)
+        assert r_put.status == 201
+        let put_body_s = m1_body(r_put)?
+        let ack1 = std.json.decode<EntityWriteAckDto>(put_body_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad ack json" },
+        }
+        assert ack1.published && ack1.publish_blockers.is_empty() && ack1.changed_fields_count > 5
+
+        // GET returns clean nested JSON 1:1 with TS/Zod (NO `components_order` leak, NO `origins` unless requested)
+        let r_get = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=global")
+        assert r_get.status == 200
+        let get_str = m1_body(r_get)?
+        assert !get_str.contains("components_order")
+        assert !get_str.contains("\"origins\"")
+        let gval = std.json.decode<std.json.Value>(get_str) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad nested get json" },
+        }
+        let data = jget(gval, "data")
+        assert jget(data, "title") == std.json.Value.Str { value: "Fiber Plans" }
+        let seo = jget(data, "seo")
+        assert jget(seo, "title") == std.json.Value.Str { value: "Fiber SEO" }
+        let layout = jget(data, "layout")
+        let std.json.Value.List { items: litems } = layout else {
+            fail KernelError.StorageError { detail: "layout should be array" }
+        }
+        assert litems.len() == 3
+        assert jget(litems.get(1), "items") is std.json.Value.List { .. }
+        assert jget(litems.get(2), "price") == std.json.Value.Str { value: "99.99" }
+
+        // `?meta=origins` adds `origins` beside `data` without polluting `data`
+        let r_orig = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=global&meta=origins")
+        assert r_orig.status == 200
+        assert m1_body(r_orig)?.contains("\"origins\"")
+
+        // Sparse PATCH in PL scope overriding ONLY banner title + seo.title + removing description (`null` -> Tombstone)
+        let pl_patch = "{\"description\":null,\"seo\":{\"title\":\"Swiatlowod PL\"},\"layout\":{\"upsert\":[{\"id\":\"hero\",\"title\":\"Swiatlowod 1 Gb/s\"}]}}"
+        let r_pl = http.call(http.Method.Patch, "/v1/entities/page:fiber?scope=PL&scope_chain=global,PL", editor_hdrs, pl_patch)
+        assert r_pl.status == 201
+        let pl_ack_s = m1_body(r_pl)?
+        let ack_pl = std.json.decode<EntityWriteAckDto>(pl_ack_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad pl ack" },
+        }
+        assert ack_pl.published && ack_pl.changed_fields_count == 3
+
+        // Inherited GET `?scope=global,PL` merges global offer/carousel + PL banner & seo, and Tombstone hid description!
+        let r_pl_get = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=global,PL")
+        assert r_pl_get.status == 200
+        let pl_body = m1_body(r_pl_get)?
+        assert pl_body.contains("Swiatlowod 1 Gb/s")
+        assert pl_body.contains("Swiatlowod PL")
+        assert pl_body.contains("\"price\":\"99.99\"")
+        assert !pl_body.contains("Fast home internet")
+
+        // Stale CAS `X-Expected-Rev: 9999` -> 409
+        let r_cas = http.call(
+            http.Method.Patch,
+            "/v1/entities/page:fiber?scope=global",
+            "${editor_hdrs}X-Expected-Rev: 9999\r\n",
+            "{\"title\":\"Stale\"}",
+        )
+        assert r_cas.status == 409
+
+        // Editor price change via PATCH -> 409; Admin price change + block remove/reorder -> 200!
+        let price_patch = "{\"layout\":{\"upsert\":[{\"id\":\"offer_pro\",\"price\":\"89.99\"}],\"remove\":[\"slides\"],\"order\":[\"offer_pro\",\"hero\"]}}"
+        let r_ed_p = http.call(http.Method.Patch, "/v1/entities/page:fiber?scope=global", editor_hdrs, price_patch)
+        assert r_ed_p.status == 409
+
+        let r_adm_p = http.call(http.Method.Patch, "/v1/entities/page:fiber?scope=global", admin_hdrs, price_patch)
+        assert r_adm_p.status == 200
+        let r_after = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=global")
+        let after_s = m1_body(r_after)?
+        let after_val = std.json.decode<std.json.Value>(after_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad after json" },
+        }
+        let after_data = jget(after_val, "data")
+        let std.json.Value.List { items: after_layout } = jget(after_data, "layout") else {
+            fail KernelError.StorageError { detail: "expected layout array" }
+        }
+        assert after_layout.len() == 2
+        assert jget(after_layout.get(0), "id") == std.json.Value.Str { value: "offer_pro" }
+        assert jget(after_layout.get(0), "price") == std.json.Value.Str { value: "89.99" }
+        assert jget(after_layout.get(1), "id") == std.json.Value.Str { value: "hero" }
+    }
+}
+
+test "M1 Editorial Draft Mode (publish_blockers) vs Strict Mode with cross-field ContentValidator.RequiredIf" {
+    let cfg = ApiConfig.strict(2000)
+    cfg.schema = .Some(build_m1_schema())
+    // Cross-field PayloadCMS-style condition: if `seo.noindex == true`, then `description` is REQUIRED before publish!
+    cfg.add_validators("page", [
+        ContentValidator.RequiredIf {
+            when_field: "seo.noindex",
+            equals: Val.Bool(true),
+            requires_field: "description",
+        },
+    ])
+
+    let ed_hdrs = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ed-1\r\n"
+
+    provide { Storage.Memory, BdApi(cfg) } {
+        // 1. Half-finished draft: missing `path`, missing `offer.price`, AND `seo.noindex=true` without `description`!
+        let incomplete_draft = "{\"title\":\"Work in progress\",\"seo\":{\"title\":\"Draft SEO\",\"noindex\":true},\"layout\":[{\"id\":\"o1\",\"type\":\"offer\",\"name\":\"Draft Offer\"}]}"
+
+        // In `mode=strict`, blocked `422` immediately.
+        let r_strict_fail = http.call(http.Method.Put, "/v1/entities/page:wip?scope=PL&mode=strict", ed_hdrs, incomplete_draft)
+        assert r_strict_fail.status == 422
+
+        // Combining `mode=draft&publish=true` is rejected `400`.
+        let r_bad_combo = http.call(http.Method.Put, "/v1/entities/page:wip?scope=PL&mode=draft&publish=true", ed_hdrs, incomplete_draft)
+        assert r_bad_combo.status == 400
+
+        // In `mode=draft&overlay=draft/ewa`, SAVES cleanly (`201`) and returns ALL 3 `publish_blockers` for the UI!
+        let r_draft = http.call(http.Method.Put, "/v1/entities/page:wip?scope=PL&mode=draft&overlay=draft/ewa", ed_hdrs, incomplete_draft)
+        assert r_draft.status == 201
+        let d_ack_s = m1_body(r_draft)?
+        let d_ack = std.json.decode<EntityWriteAckDto>(d_ack_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad draft ack" },
+        }
+        assert !d_ack.published && d_ack.overlay == .Some("draft/ewa")
+        assert d_ack.publish_blockers.len() == 3
+
+        // Bad type (`noindex: "yes"` instead of bool) STILL fails `422` even in `mode=draft`!
+        let r_bad_type = http.call(
+            http.Method.Patch,
+            "/v1/entities/page:wip?scope=PL&mode=draft&overlay=draft/ewa",
+            ed_hdrs,
+            "{\"seo\":{\"noindex\":\"yes\"}}",
+        )
+        assert r_bad_type.status == 422
+
+        // Complete the 3 missing fields via tiny PATCH -> `publish_blockers` drops to 0!
+        let fix_patch = "{\"path\":\"/wip\",\"description\":\"Noindex reason explained\",\"layout\":{\"upsert\":[{\"id\":\"o1\",\"price\":\"49.00\"}]}}"
+        let r_fix = http.call(http.Method.Patch, "/v1/entities/page:wip?scope=PL&mode=draft&overlay=draft/ewa", ed_hdrs, fix_patch)
+        assert r_fix.status == 200
+        let fix_ack_s = m1_body(r_fix)?
+        let fix_ack = std.json.decode<EntityWriteAckDto>(fix_ack_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad fix ack" },
+        }
+        assert fix_ack.publish_blockers.is_empty() && fix_ack.changed_fields_count == 3
+    }
+}
+
+test "M1 Large 600 KB+ Document (120 components): tiny 64 B PATCH, 1-key Storage delta, <350 B ack (no 600 KB bounce!)" {
+    let cfg = ApiConfig.strict(2000)
+    cfg.schema = .Some(build_m1_schema())
+    let admin_hdrs = "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: adm-1\r\n"
+
+    // Build a realistic ~550-600 KB JSON payload with 120 banner/offer components (~4.6 KB copy per banner).
+    let filler = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. "
+    let big_copy = ""
+    for _ in 0..38 {
+        big_copy.push(filler)
+    }
+
+    let put_buf = std.bytes.Bytes.new()
+    put_buf.push_str("{\"title\":\"Mega Enterprise Landing\",\"path\":\"/mega\",\"seo\":{\"title\":\"Mega SEO\",\"noindex\":false},\"layout\":[")
+    for i in 0..120 {
+        if i > 0 { put_buf.push_byte(44u8) }
+        put_buf.push_str("{\"id\":\"b${i}\",\"type\":\"banner\",\"title\":\"Section ${i}\",\"body\":\"${big_copy}\",\"cta\":\"CTA ${i}\"}")
+    }
+    put_buf.push_str("]}")
+    let huge_put = put_buf.to_str() catch {
+        std.Malformed { .. } => fail KernelError.StorageError { detail: "bad utf8" },
+    }
+    assert huge_put.len() > 550_000
+
+    provide { Storage.Memory, BdApi(cfg) } {
+        // 1. Seed the ~600 KB document once via PUT.
+        let r_seed = http.call(http.Method.Put, "/v1/entities/page:mega?scope=PL", admin_hdrs, huge_put)
+        assert r_seed.status == 201
+        let seed_ack_str = m1_body(r_seed)?
+        assert seed_ack_str.len() < 350
+
+        // 2. Editor updates 1 title in block #60 via a tiny 66-byte PATCH!
+        let tiny_patch = "{\"layout\":{\"upsert\":[{\"id\":\"b60\",\"title\":\"Updated Section 60\"}]}}"
+        assert tiny_patch.len() < 100
+        let r_patch = http.call(http.Method.Patch, "/v1/entities/page:mega?scope=PL", admin_hdrs, tiny_patch)
+        assert r_patch.status == 200
+        let patch_ack_str = m1_body(r_patch)?
+        // Response ack does NOT bounce 600 KB back over the wire!
+        assert patch_ack_str.len() < 350
+        let p_ack = std.json.decode<EntityWriteAckDto>(patch_ack_str) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad patch ack" },
+        }
+        // Only ONE field was committed to Storage!
+        assert p_ack.changed_fields_count == 1 && p_ack.published && p_ack.publish_blockers.is_empty()
+
+        // Verify stored revision in Storage truly contains ONLY 1 key (`comp:b60.title`), NOT 120 blocks!
+        let stored_rev = Storage.get_revision(p_ack.rev_id)?
+        let .Some(rev) = stored_rev else { fail KernelError.StorageError { detail: "missing rev" } }
+        assert rev.patch.len() == 1
+        assert rev.patch.lookup("comp:b60.title") == .Some(Val.Text("Updated Section 60"))
+
+        // Verify GET still streams the complete >550 KB nested page with Section 60 updated and Section 119 intact.
+        let r_get = http.call(http.Method.Get, "/v1/entities/page:mega?scope=PL")
+        assert r_get.status == 200
+        let full_get = m1_body(r_get)?
+        assert full_get.len() > 550_000
+        assert full_get.contains("Updated Section 60")
+        assert full_get.contains("Section 119")
+    }
+}
+
+test "M1 MutableFast (/v1/fast GET/PUT/PATCH + OnlyFields audit), AppendOnly (/v1/ledger nested POST+GET) & BdApiLive Clock" {
+    let cfg = ApiConfig.strict(2500)
+    cfg.schema = .Some(build_m1_schema())
+    let ed_hdrs = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: erp-bot\r\nX-Actor-Display: ERP Sync\r\n"
+    let adm_hdrs = "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: adm-1\r\n"
+
+    provide { Storage.Memory, BdApi(cfg) } {
+        // 1. MutableFast PUT + GET + sparse PATCH with OnlyFields(["name", "tier:*.price"])
+        let fast_put = "{\"sku\":\"RTR-7\",\"name\":\"Router Wi-Fi 7\",\"currency\":\"PLN\",\"stock\":50,\"tiers\":{\"retail\":{\"price\":\"299.00\"},\"b2b\":{\"price\":\"249.00\",\"min_qty\":10}}}"
+        let r_fp = http.call(http.Method.Put, "/v1/fast/prod:r1?scope=PL", ed_hdrs, fast_put)
+        assert r_fp.status == 200
+        let events_after_put = query_audit(AuditQuery.empty())?.len()
+        assert events_after_put == 1
+
+        let r_fg = http.call(http.Method.Get, "/v1/fast/prod:r1?scope=PL")
+        assert r_fg.status == 200
+        let fg_body = m1_body(r_fg)?
+        assert fg_body.contains("\"currency\":\"PLN\"") && fg_body.contains("\"price\":\"249.00\"")
+
+        // Noisy ERP stock update (NOT in OnlyFields) -> 200 OK, ZERO new audit events!
+        let r_stock = http.call(http.Method.Patch, "/v1/fast/prod:r1?scope=PL", ed_hdrs, "{\"stock\":49}")
+        assert r_stock.status == 200
+        assert query_audit(AuditQuery.empty())?.len() == 1
+
+        // Price tier update (IN OnlyFields) -> 200 OK AND emits new audit event!
+        let r_tier = http.call(http.Method.Patch, "/v1/fast/prod:r1?scope=PL", ed_hdrs, "{\"tiers\":{\"retail\":{\"price\":\"279.00\"}}}")
+        assert r_tier.status == 200
+        assert query_audit(AuditQuery.empty())?.len() == 2
+
+        let r_fg2 = http.call(http.Method.Get, "/v1/fast/prod:r1?scope=PL")
+        assert m1_body(r_fg2)?.contains("\"stock\":49") && m1_body(r_fg2)?.contains("\"price\":\"279.00\"")
+
+        // 2. AppendOnly nested POST /v1/ledger/{id} + GET /v1/ledger/{id} (?latest=false and ?latest=true)
+        let r_l1 = http.call(http.Method.Post, "/v1/ledger/consent:u99", ed_hdrs, "{\"data\":{\"channel\":\"web\",\"granted\":true}}")
+        assert r_l1.status == 201
+        let r_l2 = http.call(http.Method.Post, "/v1/ledger/consent:u99", adm_hdrs, "{\"data\":{\"channel\":\"call_center\",\"granted\":false}}")
+        assert r_l2.status == 201
+
+        let r_lg_all = http.call(http.Method.Get, "/v1/ledger/consent:u99")
+        assert r_lg_all.status == 200
+        let lg_all = m1_body(r_lg_all)?
+        assert lg_all.contains("\"count\":2") && lg_all.contains("\"channel\":\"web\"") && lg_all.contains("\"channel\":\"call_center\"")
+
+        let r_lg_latest = http.call(http.Method.Get, "/v1/ledger/consent:u99?latest=true")
+        assert r_lg_latest.status == 200
+        let lg_lat = m1_body(r_lg_latest)?
+        assert lg_lat.contains("\"count\":1") && lg_lat.contains("\"granted\":false") && !lg_lat.contains("\"channel\":\"web\"")
+    }
+
+    // 3. Live wall-clock `BdApiLive(ApiConfig.production())` reads real Unix timestamp from `std.sys.Clock.Live`!
+    let prod_cfg = ApiConfig.production()
+    prod_cfg.schema = .Some(build_m1_schema())
+    provide { std.sys.Clock.Live, Storage.Memory, BdApiLive(prod_cfg) } {
+        let r_live = http.call(http.Method.Post, "/v1/ledger/consent:live1", ed_hdrs, "{\"data\":{\"channel\":\"mobile\",\"granted\":true}}")
+        assert r_live.status == 201
+        let live_s = m1_body(r_live)?
+        let led_resp = std.json.decode<LedgerAppendResponseDto>(live_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad live ledger resp" },
+        }
+        assert led_resp.at > 1_700_000_000
+    }
+}

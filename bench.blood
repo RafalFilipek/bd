@@ -254,3 +254,93 @@ pub fn bench_batch_plan_1_row_in_1000_catalog(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+priv fn bench_mega_page_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "page",
+        id_prefix: "page:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
+            FieldSpec { pattern: "path", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
+            FieldSpec { pattern: "components_order", field_type: FieldType.Text { min_len: 0, max_len: 4000 }, required: false, allow_tombstone: true },
+        ],
+        groups: [],
+        keyed_maps: [],
+        block_groups: [
+            BlockGroupSchema {
+                name: "layout",
+                key_prefix: "comp:",
+                order_field: "components_order",
+                allowed_blocks: [
+                    BlockSchema {
+                        block_type: "banner",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
+                            FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 0, max_len: 10000 }, required: false, allow_tombstone: true },
+                        ],
+                    },
+                ],
+            },
+        ],
+    })
+    reg
+}
+
+priv fn bench_build_600kb_page_json() -> str {
+    let filler = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. "
+    let big_copy = ""
+    for _ in 0..38 {
+        big_copy.push(filler)
+    }
+    let out = "{\"title\":\"Mega Page\",\"path\":\"/mega\",\"layout\":["
+    for i in 0..120 {
+        if i > 0 { out.push(",") }
+        out.push("{\"id\":\"b${i}\",\"type\":\"banner\",\"title\":\"Section ${i}\",\"body\":\"${big_copy}\"}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Benchmark 10: 600 KB (120-block) page — surgical 66 B `PATCH` (1-key delta + full schema validation + <350 B ack).
+pub fn bench_600kb_page_surgical_patch(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let cfg = ApiConfig.dev()
+    cfg.schema = .Some(bench_mega_page_schema())
+    let huge_put = bench_build_600kb_page_json()
+    let tiny_patch = "{\"layout\":{\"upsert\":[{\"id\":\"b60\",\"title\":\"Updated Section 60\"}]}}"
+    let hdrs = "X-Role: Editor\r\n"
+
+    provide { Storage.Memory, BdApi(cfg) } {
+        let r0 = http.call(http.Method.Put, "/v1/entities/page:mega?scope=PL", hdrs, huge_put)
+        assert r0.status == 201
+        while b.step() {
+            let r = http.call(http.Method.Patch, "/v1/entities/page:mega?scope=PL", hdrs, tiny_patch)
+            acc = acc.wrapping_add(r.status.to_u64())
+        }
+    }
+    acc
+}
+
+/// Benchmark 11: 600 KB (120-block) page — full 600 KB `PUT` (PayloadCMS-style full-document save over wire).
+pub fn bench_600kb_page_full_put(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let cfg = ApiConfig.dev()
+    cfg.schema = .Some(bench_mega_page_schema())
+    let huge_put = bench_build_600kb_page_json()
+    let hdrs = "X-Role: Editor\r\n"
+
+    provide { Storage.Memory, BdApi(cfg) } {
+        let r0 = http.call(http.Method.Put, "/v1/entities/page:mega?scope=PL", hdrs, huge_put)
+        assert r0.status == 201
+        while b.step() {
+            let r = http.call(http.Method.Put, "/v1/entities/page:mega?scope=PL", hdrs, huge_put)
+            acc = acc.wrapping_add(r.status.to_u64())
+        }
+    }
+    acc
+}

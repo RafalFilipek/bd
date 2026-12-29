@@ -429,14 +429,48 @@ priv fn validate_order_field_val(
     out
 }
 
-priv fn validate_fields(
+/// Validation strictness mode for entity writes.
+/// - `Strict`: types, structure, required fields, and cross-field `ContentValidator`s all fail closed (`422`).
+/// - `Draft`: types, `strict_fields`, block discriminators, and order integrity still fail closed (`422`),
+///   while missing `required` fields and cross-field `ContentValidator` failures are returned as `publish_blockers`
+///   so editors can save half-finished large drafts without losing work.
+@derive(Eq, Copy)
+pub enum ValidationMode {
+    Strict,
+    Draft,
+}
+
+@derive(std.Json, Eq)
+pub struct ValidationBlocker {
+    pub field: str,
+    pub reason: str,
+}
+
+priv fn field_is_present(patch: Map<str, Val>, key: str) -> bool {
+    match (patch.get_view(key)) {
+        .Some(v) => v != Val.Tombstone,
+        .None => false,
+    }
+}
+
+priv fn should_check_val(only_touched: Option<Set<str>>, field: str) -> bool {
+    match (only_touched) {
+        .Some(s) => s.contains(field),
+        .None => true,
+    }
+}
+
+priv fn validate_fields_core(
     reg: SchemaRegistry,
     col: CollectionSchema,
     patch: Map<str, Val>,
+    only_touched: Option<Set<str>>,
     check_required: bool,
+    collect_blockers_only: bool,
     verify_refs_exist: bool,
     ref_scope: str,
-) needs { Storage } fails { KernelError } {
+) -> Vec<ValidationBlocker> needs { Storage } fails { KernelError } {
+    let blockers: Vec<ValidationBlocker> = []
     // Track present IDs/groups for structural validation.
     let present_groups: Set<str> = Set.new()
     // Map "<km_name>" -> Set of present entry IDs.
@@ -448,12 +482,13 @@ priv fn validate_fields(
     let ks = patch.keys_view()
     for i in 0..ks.len() {
         let field = ks[i]
-        let .Some(val) = patch.lookup(field) else { continue }
+        let touched = should_check_val(only_touched, field)
 
         // 1. BlockGroup order_field or `<key_prefix><block_id>.<sub_field>`?
         let handled_bg = for bi in 0..col.block_groups.len() {
             if col.block_groups.get_view(bi) is .Some(bg) {
                 if !bg.order_field.is_empty() && field == bg.order_field {
+                    let .Some(val) = patch.lookup(field) else { break true }
                     let ids = validate_order_field_val(col.name, field, val, check_required)?
                     bg_orders.insert(bg.name.clone(), move ids)
                     break true
@@ -490,17 +525,20 @@ priv fn validate_fields(
                             reason: "malformed keyed map key under '${km.key_prefix}' (expected '${km.key_prefix}<id>.<field>')",
                         }
                     }
-                    match (find_field_spec_in(km.fields.view_of(), sub)) {
-                        .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
-                        .None => {
-                            if km.strict_fields {
-                                fail KernelError.SchemaViolation {
-                                    collection: col.name.clone(),
-                                    field: field.clone(),
-                                    reason: "unknown field '${sub}' in keyed map '${km.name}'",
+                    if touched {
+                        let .Some(val) = patch.lookup(field) else { break true }
+                        match (find_field_spec_in(km.fields.view_of(), sub)) {
+                            .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
+                            .None => {
+                                if km.strict_fields {
+                                    fail KernelError.SchemaViolation {
+                                        collection: col.name.clone(),
+                                        field: field.clone(),
+                                        reason: "unknown field '${sub}' in keyed map '${km.name}'",
+                                    }
                                 }
-                            }
-                        },
+                            },
+                        }
                     }
                     let eids = km_entries.lookup(km.name) ?? []
                     if !eids.contains(eid) {
@@ -520,18 +558,21 @@ priv fn validate_fields(
             if col.groups.get_view(gi) is .Some(grp) {
                 let gpref = "${grp.name}."
                 if field.starts_with(gpref) && field.len() > gpref.len() {
-                    let sub = field[gpref.len()..field.len()].clone()
-                    match (find_field_spec_in(grp.fields.view_of(), sub)) {
-                        .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
-                        .None => {
-                            if grp.strict_fields {
-                                fail KernelError.SchemaViolation {
-                                    collection: col.name.clone(),
-                                    field: field.clone(),
-                                    reason: "unknown field '${sub}' in group '${grp.name}'",
+                    if touched {
+                        let .Some(val) = patch.lookup(field) else { break true }
+                        let sub = field[gpref.len()..field.len()].clone()
+                        match (find_field_spec_in(grp.fields.view_of(), sub)) {
+                            .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
+                            .None => {
+                                if grp.strict_fields {
+                                    fail KernelError.SchemaViolation {
+                                        collection: col.name.clone(),
+                                        field: field.clone(),
+                                        reason: "unknown field '${sub}' in group '${grp.name}'",
+                                    }
                                 }
-                            }
-                        },
+                            },
+                        }
                     }
                     let _ = present_groups.insert(grp.name.clone())
                     break true
@@ -543,17 +584,20 @@ priv fn validate_fields(
         if handled_grp { continue }
 
         // 4. Flat collection fields.
-        match (find_field_spec_in(col.fields.view_of(), field)) {
-            .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
-            .None => {
-                if col.strict_fields {
-                    fail KernelError.SchemaViolation {
-                        collection: col.name.clone(),
-                        field: field.clone(),
-                        reason: "unknown field rejected by strict schema",
+        if touched {
+            let .Some(val) = patch.lookup(field) else { continue }
+            match (find_field_spec_in(col.fields.view_of(), field)) {
+                .Some(spec) => validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)?,
+                .None => {
+                    if col.strict_fields {
+                        fail KernelError.SchemaViolation {
+                            collection: col.name.clone(),
+                            field: field.clone(),
+                            reason: "unknown field rejected by strict schema",
+                        }
                     }
-                }
-            },
+                },
+            }
         }
     }
 
@@ -579,6 +623,7 @@ priv fn validate_fields(
                         let sub = subs[si]
                         if sub == "type" { continue }
                         let full_k = "${bg.key_prefix}${bid}.${sub}"
+                        if !should_check_val(only_touched, full_k) { continue }
                         let .Some(sv) = patch.lookup(full_k) else { continue }
                         match (find_field_spec_in(bschema.fields.view_of(), sub)) {
                             .Some(spec) => validate_val(reg, col.name, full_k, spec, sv, verify_refs_exist, ref_scope)?,
@@ -598,13 +643,11 @@ priv fn validate_fields(
                             if bschema.fields.get_view(fi) is .Some(fs) {
                                 if fs.required && !fs.pattern.contains("*") {
                                     let req_k = "${bg.key_prefix}${bid}.${fs.pattern}"
-                                    match (patch.lookup(req_k)) {
-                                        .None | .Some(Val.Tombstone) => fail KernelError.SchemaViolation {
-                                            collection: col.name.clone(),
+                                    if !field_is_present(patch, req_k) {
+                                        blockers.push(ValidationBlocker {
                                             field: req_k,
                                             reason: "required field '${fs.pattern}' missing on block '${bid}' (type '${btype}')",
-                                        },
-                                        .Some(_) => (),
+                                        })
                                     }
                                 }
                             }
@@ -677,7 +720,7 @@ priv fn validate_fields(
         }
     }
 
-    // 6. Required fields check for KeyedMaps, Groups, and flat fields.
+    // 6. Required fields check for KeyedMaps, Groups, and flat fields (zero-clone view lookups!).
     if check_required {
         for ki in 0..col.keyed_maps.len() {
             let .Some(km) = col.keyed_maps.get_view(ki) else { continue }
@@ -688,13 +731,11 @@ priv fn validate_fields(
                     if km.fields.get_view(fi) is .Some(fs) {
                         if fs.required && !fs.pattern.contains("*") {
                             let req_k = "${km.key_prefix}${eid}.${fs.pattern}"
-                            match (patch.lookup(req_k)) {
-                                .None | .Some(Val.Tombstone) => fail KernelError.SchemaViolation {
-                                    collection: col.name.clone(),
+                            if !field_is_present(patch, req_k) {
+                                blockers.push(ValidationBlocker {
                                     field: req_k,
                                     reason: "required field '${fs.pattern}' missing on keyed map entry '${eid}'",
-                                },
-                                .Some(_) => (),
+                                })
                             }
                         }
                     }
@@ -708,13 +749,11 @@ priv fn validate_fields(
                     if grp.fields.get_view(fi) is .Some(fs) {
                         if fs.required && !fs.pattern.contains("*") {
                             let req_k = "${grp.name}.${fs.pattern}"
-                            match (patch.lookup(req_k)) {
-                                .None | .Some(Val.Tombstone) => fail KernelError.SchemaViolation {
-                                    collection: col.name.clone(),
+                            if !field_is_present(patch, req_k) {
+                                blockers.push(ValidationBlocker {
                                     field: req_k,
                                     reason: "required field '${req_k}' missing in group '${grp.name}'",
-                                },
-                                .Some(_) => (),
+                                })
                             }
                         }
                     }
@@ -725,23 +764,111 @@ priv fn validate_fields(
             if col.fields.get_view(i) is .Some(fs) {
                 let is_wildcard = fs.pattern.contains("*")
                 if fs.required && !is_wildcard {
-                    match (patch.lookup(fs.pattern)) {
-                        .None => fail KernelError.SchemaViolation {
-                            collection: col.name.clone(),
+                    match (patch.get_view(fs.pattern)) {
+                        .None => blockers.push(ValidationBlocker {
                             field: fs.pattern.clone(),
                             reason: "required field missing",
+                        }),
+                        .Some(v) => {
+                            if v == Val.Tombstone {
+                                blockers.push(ValidationBlocker {
+                                    field: fs.pattern.clone(),
+                                    reason: "required field cannot be Tombstone on base write",
+                                })
+                            }
                         },
-                        .Some(Val.Tombstone) => fail KernelError.SchemaViolation {
-                            collection: col.name.clone(),
-                            field: fs.pattern.clone(),
-                            reason: "required field cannot be Tombstone on base write",
-                        },
-                        .Some(_) => (),
                     }
                 }
             }
         }
     }
+
+    if !collect_blockers_only && !blockers.is_empty() {
+        fail KernelError.SchemaViolation {
+            collection: col.name.clone(),
+            field: blockers[0].field.clone(),
+            reason: blockers[0].reason.clone(),
+        }
+    }
+    blockers
+}
+
+priv fn validate_fields(
+    reg: SchemaRegistry,
+    col: CollectionSchema,
+    patch: Map<str, Val>,
+    check_required: bool,
+    verify_refs_exist: bool,
+    ref_scope: str,
+) needs { Storage } fails { KernelError } {
+    let _ = validate_fields_core(reg, col, patch, .None, check_required, false, verify_refs_exist, ref_scope)?
+}
+
+/// Validates a full materialized entity state in either `ValidationMode.Strict` (fails `422` on any missing
+/// required field) or `ValidationMode.Draft` (still fails `422` on bad types/structure, but returns missing
+/// required fields as `publish_blockers` so editors can save incomplete large drafts).
+pub fn validate_fields_with_mode(
+    reg: SchemaRegistry,
+    col: CollectionSchema,
+    materialized: Map<str, Val>,
+    mode: ValidationMode,
+    verify_refs_exist: bool,
+    ref_scope: str,
+) -> Vec<ValidationBlocker> needs { Storage } fails { KernelError } {
+    let draft_only = mode == ValidationMode.Draft
+    validate_fields_core(reg, col, materialized, .None, true, draft_only, verify_refs_exist, ref_scope)?
+}
+
+/// Delta-aware validation for `PATCH` on large documents (e.g. 600 KB+, 120+ blocks):
+/// runs full type/UTF-8/enum/strict checks ONLY on keys touched in `delta` (zero redundant scanning
+/// of untouched 500 KB fields!), while still verifying all `required` fields and block `order` integrity.
+pub fn validate_fields_delta_with_mode(
+    reg: SchemaRegistry,
+    col: CollectionSchema,
+    materialized: Map<str, Val>,
+    delta: Map<str, Val>,
+    mode: ValidationMode,
+    verify_refs_exist: bool,
+    ref_scope: str,
+) -> Vec<ValidationBlocker> needs { Storage } fails { KernelError } {
+    let touched: Set<str> = Set.new()
+    let dks = delta.keys_view()
+    for i in 0..dks.len() {
+        let _ = touched.insert(dks[i].clone())
+    }
+    let draft_only = mode == ValidationMode.Draft
+    validate_fields_core(reg, col, materialized, .Some(move touched), true, draft_only, verify_refs_exist, ref_scope)?
+}
+
+/// Evaluates cross-field `ContentValidator`s (`RequiredIf`, `PriceAtMost`, etc.) on a server-materialized state.
+/// In `Strict` mode fails `422` on the first violation; in `Draft` mode collects every violation as `ValidationBlocker`.
+pub fn check_content_validators_for_mode(
+    collection: str,
+    validators: [ContentValidator],
+    content: Map<str, Val>,
+    mode: ValidationMode,
+) -> Vec<ValidationBlocker> fails { KernelError } {
+    let blockers: Vec<ValidationBlocker> = []
+    for i in 0..validators.len() {
+        let single: Vec<ContentValidator> = [validators[i].clone()]
+        let res = try run_validators(collection, single.view_of(), content)
+        if res is .Err(err) {
+            match (err) {
+                KernelError.SchemaViolation { field, reason, .. } => {
+                    if mode == ValidationMode.Strict {
+                        fail KernelError.SchemaViolation {
+                            collection: collection.clone(),
+                            field,
+                            reason,
+                        }
+                    }
+                    blockers.push(ValidationBlocker { field, reason })
+                },
+                other => fail other,
+            }
+        }
+    }
+    blockers
 }
 
 /// Validates a materialized entity document against its registered `CollectionSchema` (types, strict fields, required fields).

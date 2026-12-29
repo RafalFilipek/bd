@@ -190,11 +190,11 @@ Docelowa powierzchnia `BdApi(cfg: ApiConfig)` (każdy endpoint udokumentowany au
 
 Każdy kamień milowy jest pionowym, kompletnym przyrostem kończonym pełną bramką jakości (`blood check` + `blood lint` `0` + `blood test` 100% + aktualizacja docs i przykładów):
 
-- **M1 — Kontrakt JSON 1:1 z TS/Zod + prawdziwy `Clock` + pełne HTTP CRUD/Draft/Fast/Ledger**
-  - Warstwa projekcji (`projection.blood`): dwukierunkowe mapowanie zagnieżdżonego JSON-a (`GroupSchema`, `KeyedMapSchema`, `BlockGroupSchema` z `upsert`/`remove`/`order`, `StringList`) ↔ płaska mapa `Val`.
-  - Efekt `service Clock` (`Clock.System` w `serve`, `Clock.Fixed` w testach).
-  - Tryb walidacji `draft` (`publish_blockers`) vs `strict` z serwerową walidacją cross-field po nałożeniu małej delty `PATCH`.
-  - Endpointy: `PUT/PATCH /v1/entities/{id}`, `GET/PUT/PATCH /v1/fast/{id}`, `GET /v1/ledger/{id}`, oraz zagnieżdżone `data` (i opcjonalne `?meta=origins`) na `GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `POST /v1/mget`.
+- **M1 — Kontrakt JSON 1:1 z TS/Zod + prawdziwy `Clock` + pełne HTTP CRUD/Draft/Fast/Ledger** — ✅ **ZREALIZOWANE (`54/54` testów, `0` lintów)**
+  - Warstwa projekcji ([`projection.blood`](../projection.blood)): bezalokacyjne strumieniowe renderowanie zagnieżdżonego JSON-a 1:1 z TS/Zod oraz rzadkie `PATCH` (`upsert`/`remove`/`order`, `null` → Tombstone) z delta-aware walidacją (`validate_fields_delta_with_mode`: **`53.2 µs`** mediany na stronie **600 KB / 120 bloków**, **35× szybciej** niż pełny `PUT` i **9 000× mniej danych po sieci**).
+  - Prawdziwy zegar: `BdApiLive(cfg)` (`std.sys.Clock`, `ApiConfig.production()`) w `serve` + czysty deterministyczny `BdApi(cfg)` w testach.
+  - Tryb walidacji `draft` (`publish_blockers` dla `required` + cross-field `ContentValidator`) vs `strict` (twarde `422`).
+  - Endpointy: `GET/PUT/PATCH /v1/entities/{id}` (`?meta=origins`, `?mode=draft|strict`, `?overlay=...`, `?return=ack|data`, `X-Expected-Rev`), `GET/PUT/PATCH /v1/fast/{id}`, `GET/POST /v1/ledger/{id}`.
 - **M2 — Jeden spójny model publikacji i czasu (`ReleaseChain` pod `/v1/entities`)**
   - Unifikacja odczytu `GET /v1/entities/{id}?as_of=...` i `GET /v1/rendered/{id}?as_of=...` z `ReleaseChain` (jedna prawda, `next_transition` w `Cache-Control`).
   - Pełne HTTP workflow: `releases`, `preview`, `approve`, `revoke`, `resolve-conflict`, `hotfix`, `overlays`.
