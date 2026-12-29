@@ -1,0 +1,864 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Milestone M2 — Unified Publishing & Temporal Workflow HTTP Handlers
+// (`ReleaseChain` natively integrated under `/v1/entities/{id}`)
+//
+// Endpoints:
+//   GET  /v1/entities/{id}/releases
+//   POST /v1/entities/{id}/releases
+//   GET  /v1/entities/{id}/releases/{rid}/preview
+//   POST /v1/entities/{id}/releases/{rid}/approve
+//   POST /v1/entities/{id}/releases/{rid}/revoke
+//   POST /v1/entities/{id}/releases/{rid}/resolve-conflict
+//   POST /v1/entities/{id}/hotfix
+//   POST /v1/entities/{id}/overlays
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct ReleaseSummaryDto {
+    pub release_id: str,
+    pub effective_at: u64,
+    pub armed: bool,
+    pub has_conflict: bool,
+    pub missing_roles: Vec<str>,
+    pub approvals_count: u64,
+}
+
+@derive(std.Json)
+pub struct OverlaySummaryDto {
+    pub overlay_id: str,
+    pub from_ts: u64,
+    pub to_ts: u64,
+    pub priority: u64,
+    pub approved: bool,
+}
+
+@derive(std.Json)
+pub struct ReleaseListResponseDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub epoch: u64,
+    pub state: str,
+    pub seen_head: str,
+    @std.Json(omit_empty: true)
+    pub next_transition: Option<u64>,
+    pub releases: Vec<ReleaseSummaryDto>,
+    pub overlays: Vec<OverlaySummaryDto>,
+}
+
+@derive(std.Json)
+pub struct ReleasePreviewResponseDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub release_id: str,
+    pub token: str,
+    pub delta_hash: str,
+    pub armed: bool,
+    pub has_conflict: bool,
+    pub missing_roles: Vec<str>,
+    @std.Json(omit_empty: true)
+    pub seen_pred: Option<str>,
+    pub conflicts: Vec<FieldConflictDto>,
+}
+
+@derive(std.Json)
+pub struct ReleaseApproveRequestDto {
+    pub role: str,
+    pub token: str,
+}
+
+@derive(std.Json)
+pub struct ReleaseRevokeResponseDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub release_id: str,
+    pub outcome: str,
+    pub collisions: Vec<str>,
+    @std.Json(omit_empty: true)
+    pub withdrawn_reason: Option<str>,
+}
+
+@derive(std.Json)
+pub struct HotfixResponseDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub at: u64,
+    pub seen_head: str,
+    pub conflicted_releases: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct OverlayCreateResponseDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub overlay_id: str,
+    pub from_ts: u64,
+    pub to_ts: u64,
+    pub priority: u64,
+    pub approved: bool,
+}
+
+priv fn rel_jget(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    try { .Some(v.get(k)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn rel_parse_u64_field(v: std.json.Value, field: str) -> Result<u64, http.Response> {
+    let .Some(fv) = rel_jget(v, field) else {
+        return .Err(http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required integer field '${field}'" }))
+    }
+    let std.json.Value.Number { value } = fv else {
+        return .Err(http.Response.json(400, ApiErrorDto { error: "bad_json", message: "field '${field}' must be an integer" }))
+    }
+    let n = std.num.parse_u64(value.text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Err(http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid u64 for '${field}'" })),
+    }
+    .Ok(n)
+}
+
+priv fn rel_parse_str_field(v: std.json.Value, field: str) -> Result<str, http.Response> {
+    let .Some(fv) = rel_jget(v, field) else {
+        return .Err(http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required string field '${field}'" }))
+    }
+    let .Some(s) = fv.as_str() else {
+        return .Err(http.Response.json(400, ApiErrorDto { error: "bad_json", message: "field '${field}' must be a string" }))
+    }
+    if s.trim().is_empty() {
+        return .Err(http.Response.json(400, ApiErrorDto { error: "bad_json", message: "field '${field}' cannot be empty" }))
+    }
+    .Ok(s)
+}
+
+priv fn rel_build_preview_dto(
+    ch: ReleaseChain,
+    entity_id: str,
+    scope_key: str,
+    release_id: str,
+) -> ReleasePreviewResponseDto fails { KernelError } {
+    let prev = ch.preview(release_id)?
+    let missing_roles: Vec<str> = []
+    for i in 0..prev.missing.len() {
+        if prev.missing.get_view(i) is .Some(req) {
+            missing_roles.push(req.role.clone())
+        }
+    }
+    let armed_flag = for i in 0..ch.items.len() {
+        if ch.items.get_view(i) is .Some(it) {
+            if it.release_id == release_id {
+                break it.armed_live.is_some()
+            }
+        }
+    } else {
+        false
+    }
+    let seen_pred: Option<str> = .None
+    let conflicts: Vec<FieldConflictDto> = []
+    if prev.has_conflict {
+        let ci = ch.conflict_info(release_id)?
+        seen_pred = .Some(ci.seen_pred)
+        for i in 0..ci.conflicts.len() {
+            if ci.conflicts.get_view(i) is .Some(fc) {
+                conflicts.push(FieldConflictDto {
+                    field: fc.field.clone(),
+                    base: match (fc.base) { .Some(v) => .Some(Val.to_dto(v)), .None => .None },
+                    live: match (fc.live) { .Some(v) => .Some(Val.to_dto(v)), .None => .None },
+                    target: match (fc.target) { .Some(v) => .Some(Val.to_dto(v)), .None => .None },
+                })
+            }
+        }
+    }
+    ReleasePreviewResponseDto {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        release_id: prev.release_id,
+        token: prev.token,
+        delta_hash: prev.delta_hash,
+        armed: armed_flag,
+        has_conflict: prev.has_conflict,
+        missing_roles: move missing_roles,
+        seen_pred: move seen_pred,
+        conflicts: move conflicts,
+    }
+}
+
+/// Loads an existing `ReleaseChain` for `(entity_id, scope_key)` or transparently bootstraps one
+/// from the entity's current Live revision (inheriting `cfg.collection_rules` & `cfg.collection_validators`).
+priv fn load_or_bootstrap_chain(
+    entity_id: str,
+    scope_key: str,
+    col: CollectionSchema,
+    cfg: ApiConfig,
+) -> ReleaseChain needs { Storage } fails { KernelError } {
+    if load_chain(entity_id, scope_key)? is .Some(ch) {
+        return ch
+    }
+    let .Some(live_rev) = get_ref("live", entity_id, scope_key)? else {
+        fail KernelError.NotFound { what: "live entity '${entity_id}' in scope '${scope_key}' (create entity before scheduling releases)" }
+    }
+    let initial_fields = materialize_lineage(live_rev)?
+    let rules = cfg.collection_rules.lookup(col.name) ?? []
+    let validators = cfg.collection_validators.lookup(col.name) ?? []
+    ReleaseChain.create(
+        entity_id,
+        col.name,
+        [],
+        move rules,
+        move validators,
+        "v1",
+        0,
+        move initial_fields,
+    )?
+}
+
+priv fn role_can_approve_requirement(http_role: Role, required_role: str) -> bool {
+    let low = std.text.lower(required_role)
+    if http_role == Role.Admin {
+        return true
+    }
+    if low == "admin" {
+        return false
+    }
+    http_role == Role.Reviewer
+}
+
+/// `GET /v1/entities/{id}/releases?scope=...` — lists all scheduled releases, overlays, and chain head state.
+priv fn handle_get_releases(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    if !Role.can_preview(role) {
+        if record_http_security_denial(req, role, cfg.server_now, "releases.list", entity_id, "Viewer denied releases list") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "listing releases requires Editor or higher role" })
+    }
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+
+    let ch_opt = load_chain(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let .Some(ch) = ch_opt else {
+        let live_opt = get_ref("live", entity_id, scope_key) catch { err => return kernel_error_response(err) }
+        if live_opt.is_none() {
+            return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in scope '${scope_key}'" })
+        }
+        return http.Response.json(200, ReleaseListResponseDto {
+            entity_id,
+            scope_key,
+            epoch: 0,
+            state: "visible",
+            seen_head: "",
+            next_transition: .None,
+            releases: [],
+            overlays: [],
+        })
+        .with_added_header("Cache-Control", "private, no-store")
+    }
+
+    let head = ch.head(cfg.server_now)
+    let armed = ch.resolve_armed(cfg.server_now)
+    let state_label = match (armed.state) {
+        ArmedState.Empty => "empty",
+        ArmedState.Visible(_) => "visible",
+        ArmedState.Withdrawn(_) => "withdrawn",
+    }
+    let rels: Vec<ReleaseSummaryDto> = []
+    for i in 0..ch.items.len() {
+        if ch.items.get_view(i) is .Some(it) {
+            let mroles: Vec<str> = match (try ch.preview(it.release_id)) {
+                .Ok(pv) => {
+                    let out_r: Vec<str> = []
+                    for mi in 0..pv.missing.len() {
+                        if pv.missing.get_view(mi) is .Some(mr) {
+                            out_r.push(mr.role.clone())
+                        }
+                    }
+                    out_r
+                },
+                .Err(_) => [],
+            }
+            rels.push(ReleaseSummaryDto {
+                release_id: it.release_id.clone(),
+                effective_at: it.at,
+                armed: it.armed_live.is_some(),
+                has_conflict: !it.conflicts.is_empty(),
+                missing_roles: move mroles,
+                approvals_count: it.approvals.len(),
+            })
+        }
+    }
+    let ovs: Vec<OverlaySummaryDto> = []
+    for i in 0..ch.overlays.len() {
+        if ch.overlays.get_view(i) is .Some(ov) {
+            ovs.push(OverlaySummaryDto {
+                overlay_id: ov.overlay_id.clone(),
+                from_ts: ov.from_ts,
+                to_ts: ov.to_ts,
+                priority: ov.priority,
+                approved: ov.approved,
+            })
+        }
+    }
+
+    http.Response.json(200, ReleaseListResponseDto {
+        entity_id,
+        scope_key,
+        epoch: ch.next_seq,
+        state: state_label,
+        seen_head: head.seen_head,
+        next_transition: armed.next_transition,
+        releases: move rels,
+        overlays: move ovs,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `POST /v1/entities/{id}/releases?scope=...` — schedules a future release with a clean nested JSON `patch`.
+priv fn handle_post_release(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+    if req.body_bytes().len() > MAX_WRITE_BYTES {
+        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body too large" })
+    }
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let .Some(reg) = cfg.schema else {
+        return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "POST /v1/entities/{id}/releases requires ApiConfig.schema" })
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    if role == Role.Viewer {
+        if record_http_security_denial(req, role, cfg.server_now, "release.add", entity_id, "Viewer denied release schedule") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "scheduling releases requires Editor or higher role" })
+    }
+    let audit_ctx = match (extract_http_audit_context(req, role, cfg, HttpAuditDefaults {
+        channel: "api",
+        reason: "release.add",
+    })) {
+        .Ok(c) => c,
+        .Err(resp) => {
+            if record_http_security_denial(req, role, cfg.server_now, "release.add", entity_id, "identity validation failed") is .Some(er) {
+                return er
+            }
+            return resp
+        },
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+    let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
+    if col.mode != CollectionMode.Versioned {
+        return kernel_error_response(KernelError.ModeMismatch {
+            collection: col.name,
+            expected: CollectionMode.label(col.mode),
+            actual: "Versioned",
+        })
+    }
+
+    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
+    }
+    let jv = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
+    }
+    let release_id = match (rel_parse_str_field(jv, "release_id")) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let effective_at = match (rel_parse_u64_field(jv, "effective_at")) {
+        .Ok(n) => n,
+        .Err(r) => return r,
+    }
+    let .Some(patch_jv) = rel_jget(jv, "patch") else {
+        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required 'patch' object" })
+    }
+
+    let ch = load_or_bootstrap_chain(entity_id, scope_key, col, cfg) catch {
+        err => return kernel_error_response(err),
+    }
+    let base_state = match (ch.resolve_armed(effective_at).state) {
+        ArmedState.Visible(m) => m,
+        _ => match (ch.head(cfg.server_now).content) {
+            .Some(m) => m,
+            .None => Map.new(),
+        },
+    }
+    let delta = dehydrate_patch_json(col, patch_jv, base_state) catch {
+        err => return kernel_error_response(err),
+    }
+    let next_mat = apply_patch_map(base_state, delta)
+    let _ = validate_fields_delta_with_mode(reg, col, next_mat, delta, ValidationMode.Strict, false, scope_key) catch {
+        err => return kernel_error_response(err),
+    }
+    ch.add(cfg.server_now, release_id, effective_at, delta) catch {
+        err => return kernel_error_response(err),
+    }
+    save_chain_audited(ch, scope_key, audit_ctx) catch {
+        err => return kernel_error_response(err),
+    }
+    let preview_dto = rel_build_preview_dto(ch, entity_id, scope_key, release_id) catch {
+        err => return kernel_error_response(err),
+    }
+    http.Response.json(201, preview_dto)
+        .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `GET /v1/entities/{id}/releases/{rid}/preview?scope=...` — returns canonical `PreviewToken`, `missing_roles`, and conflicts.
+priv fn handle_get_release_preview(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let release_id = match (req.param(1)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing release id" }),
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    if !Role.can_preview(role) {
+        if record_http_security_denial(req, role, cfg.server_now, "release.preview", entity_id, "Viewer denied release preview") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "release preview requires Editor or higher role" })
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    let ch_opt = load_chain(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let .Some(ch) = ch_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "release chain for '${entity_id}' in '${scope_key}'" })
+    }
+    let dto = rel_build_preview_dto(ch, entity_id, scope_key, release_id) catch {
+        err => return kernel_error_response(err),
+    }
+    http.Response.json(200, dto)
+        .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `POST /v1/entities/{id}/releases/{rid}/approve?scope=...` — approves a release using its canonical `PreviewToken`.
+priv fn handle_post_release_approve(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let release_id = match (req.param(1)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing release id" }),
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    let audit_ctx = match (extract_http_audit_context(req, role, cfg, HttpAuditDefaults {
+        channel: "api",
+        reason: "release.approve",
+    })) {
+        .Ok(c) => c,
+        .Err(resp) => {
+            if record_http_security_denial(req, role, cfg.server_now, "release.approve", entity_id, "identity validation failed") is .Some(er) {
+                return er
+            }
+            return resp
+        },
+    }
+    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
+    }
+    let dto = std.json.decode<ReleaseApproveRequestDto>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "expected { role, token }" }),
+    }
+    if !role_can_approve_requirement(role, dto.role) {
+        if record_http_security_denial(req, role, cfg.server_now, "release.approve", entity_id, "role '${role_label(role)}' cannot approve '${dto.role}'") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto {
+            error: "forbidden",
+            message: "HTTP role '${role_label(role)}' cannot sign approval for '${dto.role}'",
+        })
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    let ch_opt = load_chain(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let .Some(ch) = ch_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "release chain for '${entity_id}' in '${scope_key}'" })
+    }
+    let actor_canon = PrincipalRef.canonical_id(audit_ctx.actor)
+    let _ = ch.approve(cfg.server_now, ApprovalRequest {
+        release_id: release_id.clone(),
+        actor: move actor_canon,
+        role: dto.role,
+        token: dto.token,
+    }) catch {
+        err => return kernel_error_response(err),
+    }
+    save_chain_audited(ch, scope_key, audit_ctx) catch {
+        err => return kernel_error_response(err),
+    }
+    let preview_dto = rel_build_preview_dto(ch, entity_id, scope_key, release_id) catch {
+        err => return kernel_error_response(err),
+    }
+    http.Response.json(200, preview_dto)
+        .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `POST /v1/entities/{id}/releases/{rid}/revoke?scope=...` — disarms pre-entry or performs surgical rollback / `Withdrawn` post-entry (`K2-4`/`K2-5`).
+priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let release_id = match (req.param(1)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing release id" }),
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    if role != Role.Reviewer && role != Role.Admin {
+        if record_http_security_denial(req, role, cfg.server_now, "release.revoke", entity_id, "revoke requires Reviewer or Admin") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "revoking releases requires Reviewer or Admin role" })
+    }
+    let audit_ctx = match (extract_http_audit_context(req, role, cfg, HttpAuditDefaults {
+        channel: "api",
+        reason: "release.revoke",
+    })) {
+        .Ok(c) => c,
+        .Err(resp) => {
+            if record_http_security_denial(req, role, cfg.server_now, "release.revoke", entity_id, "identity validation failed") is .Some(er) {
+                return er
+            }
+            return resp
+        },
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    let ch_opt = load_chain(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let .Some(ch) = ch_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "release chain for '${entity_id}' in '${scope_key}'" })
+    }
+    let outcome = ch.revoke(cfg.server_now, release_id) catch {
+        err => return kernel_error_response(err),
+    }
+    save_chain_audited(ch, scope_key, audit_ctx) catch {
+        err => return kernel_error_response(err),
+    }
+    let out_label = "already"
+    let collisions: Vec<str> = []
+    let w_reason: Option<str> = .None
+    match (outcome) {
+        RevokeOutcome.Already => { out_label = "already" },
+        RevokeOutcome.Disarmed => { out_label = "disarmed" },
+        RevokeOutcome.RolledBack { collisions: cols } => {
+            out_label = "rolled_back"
+            collisions = move cols
+        },
+        RevokeOutcome.Withdrawn { reason } => {
+            out_label = "withdrawn"
+            w_reason = .Some(move reason)
+        },
+    }
+    http.Response.json(200, ReleaseRevokeResponseDto {
+        entity_id,
+        scope_key,
+        release_id,
+        outcome: out_label,
+        collisions: move collisions,
+        withdrawn_reason: move w_reason,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `POST /v1/entities/{id}/releases/{rid}/resolve-conflict?scope=...` — resolves a hotfix propagation conflict using `seen_pred` and nested `patch`.
+priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+    if req.body_bytes().len() > MAX_WRITE_BYTES {
+        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body too large" })
+    }
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let release_id = match (req.param(1)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing release id" }),
+    }
+    let .Some(reg) = cfg.schema else {
+        return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "resolve-conflict requires ApiConfig.schema" })
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    if role == Role.Viewer {
+        if record_http_security_denial(req, role, cfg.server_now, "release.resolve_conflict", entity_id, "Viewer denied conflict resolution") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "conflict resolution requires Editor or higher role" })
+    }
+    let audit_ctx = match (extract_http_audit_context(req, role, cfg, HttpAuditDefaults {
+        channel: "api",
+        reason: "release.resolve_conflict",
+    })) {
+        .Ok(c) => c,
+        .Err(resp) => {
+            if record_http_security_denial(req, role, cfg.server_now, "release.resolve_conflict", entity_id, "identity validation failed") is .Some(er) {
+                return er
+            }
+            return resp
+        },
+    }
+    let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    let ch_opt = load_chain(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let .Some(ch) = ch_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "release chain for '${entity_id}' in '${scope_key}'" })
+    }
+    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
+    }
+    let jv = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
+    }
+    let seen_pred = match (rel_parse_str_field(jv, "seen_pred")) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let .Some(patch_jv) = rel_jget(jv, "patch") else {
+        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required 'patch' object" })
+    }
+    let ci = ch.conflict_info(release_id) catch { err => return kernel_error_response(err) }
+    let res_delta = dehydrate_patch_json(col, patch_jv, ci.candidate) catch {
+        err => return kernel_error_response(err),
+    }
+    ch.resolve_conflict(cfg.server_now, release_id, res_delta, seen_pred) catch {
+        err => return kernel_error_response(err),
+    }
+    save_chain_audited(ch, scope_key, audit_ctx) catch {
+        err => return kernel_error_response(err),
+    }
+    let preview_dto = rel_build_preview_dto(ch, entity_id, scope_key, release_id) catch {
+        err => return kernel_error_response(err),
+    }
+    http.Response.json(200, preview_dto)
+        .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `POST /v1/entities/{id}/hotfix?scope=...` — applies an emergency Live hotfix with `K2-2` forward propagation!
+priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+    if req.body_bytes().len() > MAX_WRITE_BYTES {
+        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body too large" })
+    }
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let .Some(reg) = cfg.schema else {
+        return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "POST /v1/entities/{id}/hotfix requires ApiConfig.schema" })
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    if !Role.can_hotfix(role) {
+        if record_http_security_denial(req, role, cfg.server_now, "release.hotfix", entity_id, "hotfix requires HotfixPublisher or Admin") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "hotfix requires HotfixPublisher or Admin role" })
+    }
+    let audit_ctx = match (extract_http_audit_context(req, role, cfg, HttpAuditDefaults {
+        channel: "api",
+        reason: "release.hotfix",
+    })) {
+        .Ok(c) => c,
+        .Err(resp) => {
+            if record_http_security_denial(req, role, cfg.server_now, "release.hotfix", entity_id, "identity validation failed") is .Some(er) {
+                return er
+            }
+            return resp
+        },
+    }
+    let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+
+    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
+    }
+    let jv = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
+    }
+    let .Some(patch_jv) = rel_jget(jv, "patch") else {
+        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required 'patch' object" })
+    }
+
+    let ch = load_or_bootstrap_chain(entity_id, scope_key, col, cfg) catch {
+        err => return kernel_error_response(err),
+    }
+    let head = ch.head(cfg.server_now)
+    let seen_head = match (rel_jget(jv, "seen_head")) {
+        .Some(sv) => sv.as_str() ?? head.seen_head.clone(),
+        .None => head.seen_head.clone(),
+    }
+    let base_map = head.content ?? Map.new()
+    let delta = dehydrate_patch_json(col, patch_jv, base_map) catch {
+        err => return kernel_error_response(err),
+    }
+    let next_mat = apply_patch_map(base_map, delta)
+    let _ = validate_fields_delta_with_mode(reg, col, next_mat, delta, ValidationMode.Strict, false, scope_key) catch {
+        err => return kernel_error_response(err),
+    }
+    ch.hotfix(cfg.server_now, delta, seen_head) catch {
+        err => return kernel_error_response(err),
+    }
+    save_chain_audited(ch, scope_key, audit_ctx) catch {
+        err => return kernel_error_response(err),
+    }
+    let new_head = ch.head(cfg.server_now)
+    let conflicted: Vec<str> = []
+    for i in 0..ch.items.len() {
+        if ch.items.get_view(i) is .Some(it) {
+            if !it.conflicts.is_empty() {
+                conflicted.push(it.release_id.clone())
+            }
+        }
+    }
+    http.Response.json(200, HotfixResponseDto {
+        entity_id,
+        scope_key,
+        at: cfg.server_now,
+        seen_head: new_head.seen_head,
+        conflicted_releases: move conflicted,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `POST /v1/entities/{id}/overlays?scope=...` — registers a time-bounded sparse `TimeOverlay` (`K2-3`, e.g. Black Weekend).
+priv fn handle_post_overlay(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+    if req.body_bytes().len() > MAX_WRITE_BYTES {
+        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body too large" })
+    }
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let .Some(reg) = cfg.schema else {
+        return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "POST /v1/entities/{id}/overlays requires ApiConfig.schema" })
+    }
+    let role = match (req.header("X-Role")) {
+        .Some(r) => Role.parse(r),
+        .None => Role.Viewer,
+    }
+    if role == Role.Viewer {
+        if record_http_security_denial(req, role, cfg.server_now, "release.overlay", entity_id, "Viewer denied overlay creation") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "creating overlays requires Editor or higher role" })
+    }
+    let audit_ctx = match (extract_http_audit_context(req, role, cfg, HttpAuditDefaults {
+        channel: "api",
+        reason: "release.overlay",
+    })) {
+        .Ok(c) => c,
+        .Err(resp) => {
+            if record_http_security_denial(req, role, cfg.server_now, "release.overlay", entity_id, "identity validation failed") is .Some(er) {
+                return er
+            }
+            return resp
+        },
+    }
+    let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+
+    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" }),
+    }
+    let jv = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
+    }
+    let overlay_id = match (rel_parse_str_field(jv, "overlay_id")) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let from_ts = match (rel_parse_u64_field(jv, "from_ts")) {
+        .Ok(n) => n,
+        .Err(r) => return r,
+    }
+    let to_ts = match (rel_parse_u64_field(jv, "to_ts")) {
+        .Ok(n) => n,
+        .Err(r) => return r,
+    }
+    let priority: u64 = match (rel_jget(jv, "priority")) {
+        .Some(std.json.Value.Number { value }) => std.num.parse_u64(value.text) catch {
+            std.Malformed { .. } | std.Overflow { .. } => 10,
+        },
+        _ => 10,
+    }
+    let approved: bool = match (rel_jget(jv, "approved")) {
+        .Some(std.json.Value.Bool { value }) => value,
+        _ => true,
+    }
+    let .Some(patch_jv) = rel_jget(jv, "patch") else {
+        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required 'patch' object" })
+    }
+
+    let ch = load_or_bootstrap_chain(entity_id, scope_key, col, cfg) catch {
+        err => return kernel_error_response(err),
+    }
+    let base_map = match (ch.resolve_armed(from_ts).state) {
+        ArmedState.Visible(m) => m,
+        _ => match (ch.head(cfg.server_now).content) {
+            .Some(m) => m,
+            .None => Map.new(),
+        },
+    }
+    let delta = dehydrate_patch_json(col, patch_jv, base_map) catch {
+        err => return kernel_error_response(err),
+    }
+    let next_mat = apply_patch_map(base_map, delta)
+    let _ = validate_fields_delta_with_mode(reg, col, next_mat, delta, ValidationMode.Strict, false, scope_key) catch {
+        err => return kernel_error_response(err),
+    }
+    ch.add_overlay(TimeOverlay {
+        overlay_id: overlay_id.clone(),
+        from_ts,
+        to_ts,
+        priority,
+        patch: move delta,
+        approved,
+    }) catch {
+        err => return kernel_error_response(err),
+    }
+    save_chain_audited(ch, scope_key, audit_ctx) catch {
+        err => return kernel_error_response(err),
+    }
+    http.Response.json(201, OverlayCreateResponseDto {
+        entity_id,
+        scope_key,
+        overlay_id,
+        from_ts,
+        to_ts,
+        priority,
+        approved,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}

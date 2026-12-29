@@ -1968,6 +1968,7 @@ pub fn save_chain_audited(c: ReleaseChain, scope_key: str, ctx: AuditContext) ne
     let dto = c.to_dto()
     let raw = std.json.encode(dto)
     Storage.put_chain_json("${c.element_id}|${scope_key}", raw)?
+    Storage.invalidate_entity_snapshots(c.element_id)?
     let ev = build_audit_event(ctx, AuditEventMeta {
         action: "chain.save",
         outcome: "ok",

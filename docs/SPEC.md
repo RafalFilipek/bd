@@ -195,9 +195,9 @@ Każdy kamień milowy jest pionowym, kompletnym przyrostem kończonym pełną br
   - Prawdziwy zegar: `BdApiLive(cfg)` (`std.sys.Clock`, `ApiConfig.production()`) w `serve` + czysty deterministyczny `BdApi(cfg)` w testach.
   - Tryb walidacji `draft` (`publish_blockers` dla `required` + cross-field `ContentValidator`) vs `strict` (twarde `422`).
   - Endpointy: `GET/PUT/PATCH /v1/entities/{id}` (`?meta=origins`, `?mode=draft|strict`, `?overlay=...`, `?return=ack|data`, `X-Expected-Rev`), `GET/PUT/PATCH /v1/fast/{id}`, `GET/POST /v1/ledger/{id}`.
-- **M2 — Jeden spójny model publikacji i czasu (`ReleaseChain` pod `/v1/entities`)**
-  - Unifikacja odczytu `GET /v1/entities/{id}?as_of=...` i `GET /v1/rendered/{id}?as_of=...` z `ReleaseChain` (jedna prawda, `next_transition` w `Cache-Control`).
-  - Pełne HTTP workflow: `releases`, `preview`, `approve`, `revoke`, `resolve-conflict`, `hotfix`, `overlays`.
+- **M2 — Jeden spójny model publikacji i czasu (`ReleaseChain` pod `/v1/entities`)** — ✅ **ZREALIZOWANE (`56/56` testów, `0` lintów)**
+  - Unifikacja odczytu w [`engine.blood`](../engine.blood) (`resolve_entity` i `next_scheduled_transition`): `GET /v1/entities/{id}?as_of=...` oraz `GET /v1/rendered/{id}?as_of=...` natywnie czytają `ReleaseChain`, wyliczają dynamiczny `Cache-Control: max-age` z `next_transition` i automatycznie unieważniają snapshoty przy każdym zapisie łańcucha (`save_chain_audited`).
+  - Pełne HTTP workflow w [`api_releases.blood`](../api_releases.blood): `GET/POST /v1/entities/{id}/releases` (z auto-bootstrapem z Live), `GET .../preview` (`PreviewToken` + `seen_pred` + `conflicts`), `POST .../approve`, `POST .../revoke` (pre-entry `disarmed` + post-entry chirurgiczny `rolled_back` / `withdrawn`), `POST .../resolve-conflict`, `POST /v1/entities/{id}/hotfix` (`K2-2`), `POST /v1/entities/{id}/overlays` (`K2-3`), oraz synchronizacja bezpośrednich `PUT`/`PATCH` z istniejącym łańcuchem.
 - **M3 — Indeksy wtórne, `unique: true` i listowanie z paginacją kursorową**
   - `unique: true` i `indexed: true` w `FieldSpec`, atomowa aktualizacja indeksów w `service Storage` (zgodnie z kontraktem przenośnym na Postgres/Mongo).
   - `GET /v1/collections/{col}/entities?filter[...]=...&sort=...&limit=...&cursor=...`.

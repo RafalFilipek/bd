@@ -1,0 +1,299 @@
+namespace cms_poc
+
+// Milestone M2 End-to-End Tests:
+// 1. Unified temporal publishing under `/v1/entities/{id}` (`POST /releases`, `PreviewToken`, `POST /approve`,
+//    `GET /v1/entities/{id}?as_of=...`, dynamic `Cache-Control: max-age` from `next_transition`, `K2-1` gate, `POST /overlays`)
+// 2. `POST /hotfix` (`K2-2` clean propagation preserving approvals vs conflict detection),
+//    `GET /preview` (`seen_pred` + `conflicts`), `POST /resolve-conflict`, and `POST /revoke` (pre-entry disarm + post-entry surgical rollback)
+
+priv fn m2_body(resp: http.Response) -> str fails { KernelError } {
+    match (resp.body) {
+        http.Body.Text(s) => s.clone(),
+        http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of()) catch {
+            std.Malformed { .. } => fail KernelError.StorageError { detail: "bad utf8" },
+        },
+        _ => "",
+    }
+}
+
+priv fn build_m2_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "page",
+        id_prefix: "page:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
+            FieldSpec { pattern: "path", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
+            FieldSpec { pattern: "components_order", field_type: FieldType.Text { min_len: 0, max_len: 2000 }, required: false, allow_tombstone: true },
+        ],
+        groups: [],
+        keyed_maps: [],
+        block_groups: [
+            BlockGroupSchema {
+                name: "layout",
+                key_prefix: "comp:",
+                order_field: "components_order",
+                allowed_blocks: [
+                    BlockSchema {
+                        block_type: "banner",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: true, allow_tombstone: false },
+                            FieldSpec { pattern: "cta", field_type: FieldType.Text { min_len: 0, max_len: 80 }, required: false, allow_tombstone: true },
+                        ],
+                    },
+                    BlockSchema {
+                        block_type: "offer",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false },
+                            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false },
+                        ],
+                    },
+                ],
+            },
+        ],
+    })
+    reg
+}
+
+priv fn m2_price_rules() -> Vec<ApprovalRule> {
+    [
+        ApprovalRule {
+            id: "m2_price_requires_admin",
+            version: 1,
+            actions: ["publish"],
+            selector: RuleSelector { types: ["page"], elements: [], tags: [], paths: ["comp:*.price"] },
+            condition: .Some(RuleCondition.Changed { path: "comp:*.price" }),
+            role: "admin",
+        },
+    ]
+}
+
+test "M2 Unified Temporal Model: GET /v1/entities/{id}?as_of= reads ReleaseChain natively + Cache-Control max-age + overlays" {
+    let cfg = ApiConfig.strict(2000)
+    cfg.schema = .Some(build_m2_schema())
+    cfg.add_rules("page", m2_price_rules())
+
+    let ed_hdrs = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ed-1\r\n"
+    let adm_hdrs = "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: adm-1\r\n"
+
+    provide { Storage.Memory, BdApi(cfg) } {
+        // 1. Seed initial Live page via M1 PUT.
+        let init_put = "{\"title\":\"Fiber\",\"path\":\"/fiber\",\"layout\":[{\"id\":\"hero\",\"type\":\"banner\",\"title\":\"Winter 1Gb\",\"cta\":\"Order\"},{\"id\":\"offer_pro\",\"type\":\"offer\",\"name\":\"Pro 1Gb\",\"price\":\"99.99\"}]}"
+        let r0 = http.call(http.Method.Put, "/v1/entities/page:fiber?scope=PL", adm_hdrs, init_put)
+        assert r0.status == 201
+
+        // Viewer denied GET /releases; Editor sees empty list cleanly.
+        let r_list_v = http.call(http.Method.Get, "/v1/entities/page:fiber/releases?scope=PL")
+        assert r_list_v.status == 403
+        let r_list0 = http.call(http.Method.Get, "/v1/entities/page:fiber/releases?scope=PL", ed_hdrs, "")
+        assert r_list0.status == 200
+        assert m2_body(r_list0)?.contains("\"releases\":[]")
+
+        // 2. Schedule non-price banner release at t=2030 (30s from now=2000) -> auto-bootstraps chain & auto-arms!
+        let rel1_req = "{\"release_id\":\"rel-spring\",\"effective_at\":2030,\"patch\":{\"layout\":{\"upsert\":[{\"id\":\"hero\",\"title\":\"Spring 1Gb\"}]}}}"
+        let r_rel1 = http.call(http.Method.Post, "/v1/entities/page:fiber/releases?scope=PL", ed_hdrs, rel1_req)
+        assert r_rel1.status == 201
+        let rel1_s = m2_body(r_rel1)?
+        let rel1_dto = std.json.decode<ReleasePreviewResponseDto>(rel1_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad rel1 preview" },
+        }
+        assert rel1_dto.armed && rel1_dto.missing_roles.is_empty()
+
+        // 3. Live GET /v1/entities/page:fiber at now=2000 has exact CDN Cache-Control bounded to max-age=30!
+        let r_live = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=PL")
+        assert r_live.status == 200
+        assert r_live.header("Cache-Control") == .Some("public, max-age=30, stale-while-revalidate=300")
+        let live_body = m2_body(r_live)?
+        assert live_body.contains("Winter 1Gb") && live_body.contains("\"price\":\"99.99\"")
+
+        // 4. Schedule price promo release at t=2500 -> requires Admin approval + returns canonical PreviewToken!
+        let rel2_req = "{\"release_id\":\"rel-promo\",\"effective_at\":2500,\"patch\":{\"layout\":{\"upsert\":[{\"id\":\"offer_pro\",\"price\":\"69.99\"}]}}}"
+        let r_rel2 = http.call(http.Method.Post, "/v1/entities/page:fiber/releases?scope=PL", ed_hdrs, rel2_req)
+        assert r_rel2.status == 201
+        let rel2_s = m2_body(r_rel2)?
+        let rel2_dto = std.json.decode<ReleasePreviewResponseDto>(rel2_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad rel2 preview" },
+        }
+        assert !rel2_dto.armed && rel2_dto.missing_roles == ["admin"]
+        assert rel2_dto.token.starts_with("pt1:")
+
+        // Preview at as_of=2600 BEFORE approval: sees armed `Spring 1Gb` (2030), NOT unapproved `69.99` (K2-1 gate!).
+        let r_pre = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=PL&as_of=2600", ed_hdrs, "")
+        assert r_pre.status == 200
+        let pre_body = m2_body(r_pre)?
+        assert pre_body.contains("Spring 1Gb") && pre_body.contains("\"price\":\"99.99\"")
+
+        // Editor cannot sign `admin` approval -> 403; Admin signs with PreviewToken -> 200 armed=true!
+        let app_body = std.json.encode(ReleaseApproveRequestDto { role: "admin", token: rel2_dto.token.clone() })
+        let r_app_ed = http.call(http.Method.Post, "/v1/entities/page:fiber/releases/rel-promo/approve?scope=PL", ed_hdrs, app_body)
+        assert r_app_ed.status == 403
+
+        let r_app_adm = http.call(http.Method.Post, "/v1/entities/page:fiber/releases/rel-promo/approve?scope=PL", adm_hdrs, app_body)
+        assert r_app_adm.status == 200
+        let app_s = m2_body(r_app_adm)?
+        let app_dto = std.json.decode<ReleasePreviewResponseDto>(app_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad approve dto" },
+        }
+        assert app_dto.armed && app_dto.missing_roles.is_empty()
+
+        // Now GET /v1/entities/page:fiber?scope=PL&as_of=2600 natively shows approved `69.99`!
+        let r_post = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=PL&as_of=2600", ed_hdrs, "")
+        assert r_post.status == 200
+        let post_body = m2_body(r_post)?
+        assert post_body.contains("Spring 1Gb") && post_body.contains("\"price\":\"69.99\"")
+
+        // 5. Add time-bounded sparse overlay (Black Weekend 2700..2800) via POST /overlays!
+        let ov_req = "{\"overlay_id\":\"black-weekend\",\"from_ts\":2700,\"to_ts\":2800,\"priority\":10,\"patch\":{\"layout\":{\"upsert\":[{\"id\":\"hero\",\"cta\":\"WEEKEND ONLY\"}]}}}"
+        let r_ov = http.call(http.Method.Post, "/v1/entities/page:fiber/overlays?scope=PL", ed_hdrs, ov_req)
+        assert r_ov.status == 201
+
+        // Inside overlay window (t=2750) -> sees WEEKEND ONLY + 69.99; after window (t=2850) -> reverts CTA to Order!
+        let r_ov_in = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=PL&as_of=2750", ed_hdrs, "")
+        assert r_ov_in.status == 200
+        let ov_in_s = m2_body(r_ov_in)?
+        assert ov_in_s.contains("WEEKEND ONLY") && ov_in_s.contains("\"price\":\"69.99\"")
+
+        let r_ov_out = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=PL&as_of=2850", ed_hdrs, "")
+        assert r_ov_out.status == 200
+        let ov_out_s = m2_body(r_ov_out)?
+        assert ov_out_s.contains("\"cta\":\"Order\"") && ov_out_s.contains("\"price\":\"69.99\"")
+    }
+}
+
+test "M2 Hotfix Propagation (K2-2), Conflict Resolution (seen_pred), and Pre/Post-Entry Revoke (K2-4)" {
+    let cfg = ApiConfig.strict(2000)
+    cfg.schema = .Some(build_m2_schema())
+    cfg.add_rules("page", m2_price_rules())
+
+    let ed_hdrs = "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ed-1\r\n"
+    let hf_hdrs = "X-Role: HotfixPublisher\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ops-1\r\n"
+    let adm_hdrs = "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: adm-1\r\n"
+
+    provide { Storage.Memory, BdApi(cfg) } {
+        // 1. Seed page and schedule + approve `rel-may` (price 100.00 -> 80.00 at t=2500).
+        let init_put = "{\"title\":\"Base\",\"path\":\"/promo\",\"layout\":[{\"id\":\"o1\",\"type\":\"offer\",\"name\":\"Plan A\",\"price\":\"100.00\"}]}"
+        assert http.call(http.Method.Put, "/v1/entities/page:promo?scope=PL", adm_hdrs, init_put).status == 201
+
+        let r_rel = http.call(
+            http.Method.Post,
+            "/v1/entities/page:promo/releases?scope=PL",
+            ed_hdrs,
+            "{\"release_id\":\"rel-may\",\"effective_at\":2500,\"patch\":{\"layout\":{\"upsert\":[{\"id\":\"o1\",\"price\":\"80.00\"}]}}}",
+        )
+        assert r_rel.status == 201
+        let rel_s = m2_body(r_rel)?
+        let rel_dto = std.json.decode<ReleasePreviewResponseDto>(rel_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad rel dto" },
+        }
+        let app_req = std.json.encode(ReleaseApproveRequestDto { role: "admin", token: rel_dto.token })
+        assert http.call(http.Method.Post, "/v1/entities/page:promo/releases/rel-may/approve?scope=PL", adm_hdrs, app_req).status == 200
+
+        // 2. Clean Hotfix on UNRELATED field (`title: "Base 2027"`):
+        //    - Editor gets 403; HotfixPublisher gets 200 with 0 conflicts; `rel-may` STAYS armed (K2-2)!
+        let hf1 = "{\"patch\":{\"title\":\"Base 2027\"}}"
+        assert http.call(http.Method.Post, "/v1/entities/page:promo/hotfix?scope=PL", ed_hdrs, hf1).status == 403
+        let r_hf1 = http.call(http.Method.Post, "/v1/entities/page:promo/hotfix?scope=PL", hf_hdrs, hf1)
+        assert r_hf1.status == 200
+        let hf1_s = m2_body(r_hf1)?
+        let hf1_dto = std.json.decode<HotfixResponseDto>(hf1_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad hf1 dto" },
+        }
+        assert hf1_dto.conflicted_releases.is_empty()
+
+        let r_fut1 = http.call(http.Method.Get, "/v1/entities/page:promo?scope=PL&as_of=2600", ed_hdrs, "")
+        let fut1_s = m2_body(r_fut1)?
+        assert fut1_s.contains("Base 2027") && fut1_s.contains("\"price\":\"80.00\"")
+
+        // 3. Conflicting Hotfix touches SAME price field (`90.00`) -> `rel-may` flagged with conflict!
+        let hf2 = "{\"patch\":{\"layout\":{\"upsert\":[{\"id\":\"o1\",\"price\":\"90.00\"}]}}}"
+        let r_hf2 = http.call(http.Method.Post, "/v1/entities/page:promo/hotfix?scope=PL", hf_hdrs, hf2)
+        assert r_hf2.status == 200
+        let hf2_s = m2_body(r_hf2)?
+        let hf2_dto = std.json.decode<HotfixResponseDto>(hf2_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad hf2 dto" },
+        }
+        assert hf2_dto.conflicted_releases == ["rel-may"]
+
+        // Inspect conflict via GET /preview -> returns `seen_pred` and exact `FieldConflictDto`!
+        let r_prev = http.call(http.Method.Get, "/v1/entities/page:promo/releases/rel-may/preview?scope=PL", ed_hdrs, "")
+        assert r_prev.status == 200
+        let prev_s = m2_body(r_prev)?
+        let prev_dto = std.json.decode<ReleasePreviewResponseDto>(prev_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad conflict preview" },
+        }
+        assert prev_dto.has_conflict && prev_dto.conflicts.len() == 1
+        let .Some(seen_pred) = prev_dto.seen_pred else {
+            fail KernelError.StorageError { detail: "expected seen_pred" }
+        }
+
+        // Resolve conflict with `seen_pred` + new agreed price `75.00`, then Admin re-approves!
+        let res_body = "{\"seen_pred\":\"${seen_pred}\",\"patch\":{\"layout\":{\"upsert\":[{\"id\":\"o1\",\"price\":\"75.00\"}]}}}"
+        let r_res = http.call(http.Method.Post, "/v1/entities/page:promo/releases/rel-may/resolve-conflict?scope=PL", ed_hdrs, res_body)
+        assert r_res.status == 200
+        let res_s = m2_body(r_res)?
+        let res_dto = std.json.decode<ReleasePreviewResponseDto>(res_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad resolve dto" },
+        }
+        assert !res_dto.has_conflict && res_dto.missing_roles == ["admin"]
+
+        let app2 = std.json.encode(ReleaseApproveRequestDto { role: "admin", token: res_dto.token })
+        assert http.call(http.Method.Post, "/v1/entities/page:promo/releases/rel-may/approve?scope=PL", adm_hdrs, app2).status == 200
+
+        let r_fut2 = http.call(http.Method.Get, "/v1/entities/page:promo?scope=PL&as_of=2600", ed_hdrs, "")
+        assert m2_body(r_fut2)?.contains("\"price\":\"75.00\"")
+
+        // 4. Pre-entry revoke -> `disarmed`, future preview reverts to `90.00`!
+        let r_rev = http.call(http.Method.Post, "/v1/entities/page:promo/releases/rel-may/revoke?scope=PL", adm_hdrs, "{}")
+        assert r_rev.status == 200
+        let rev_s = m2_body(r_rev)?
+        let rev_dto = std.json.decode<ReleaseRevokeResponseDto>(rev_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad revoke dto" },
+        }
+        assert rev_dto.outcome == "disarmed"
+
+        let r_fut3 = http.call(http.Method.Get, "/v1/entities/page:promo?scope=PL&as_of=2600", ed_hdrs, "")
+        assert m2_body(r_fut3)?.contains("\"price\":\"90.00\"")
+    }
+
+    // 5. Post-entry surgical rollback at t=3000 (`K2-4`): schedule & approve at t=2000, advance clock to t=3000, revoke -> rolled_back!
+    let cfg_t1 = ApiConfig.strict(2000)
+    cfg_t1.schema = .Some(build_m2_schema())
+    let cfg_t2 = ApiConfig.strict(3000)
+    cfg_t2.schema = .Some(build_m2_schema())
+
+    provide { Storage.Memory } {
+        provide { BdApi(cfg_t1) } {
+            let init_p = "{\"title\":\"Before\",\"path\":\"/rb\",\"layout\":[{\"id\":\"o1\",\"type\":\"offer\",\"name\":\"Plan B\",\"price\":\"120.00\"}]}"
+            assert http.call(http.Method.Put, "/v1/entities/page:rb?scope=PL", adm_hdrs, init_p).status == 201
+            let r_add = http.call(
+                http.Method.Post,
+                "/v1/entities/page:rb/releases?scope=PL",
+                ed_hdrs,
+                "{\"release_id\":\"rel-auto\",\"effective_at\":2500,\"patch\":{\"title\":\"After\"}}",
+            )
+            assert r_add.status == 201
+        }
+        provide { BdApi(cfg_t2) } {
+            // At t=3000, `rel-auto` is already LIVE (`title == "After"`).
+            let r_live_after = http.call(http.Method.Get, "/v1/entities/page:rb?scope=PL")
+            assert m2_body(r_live_after)?.contains("\"title\":\"After\"")
+
+            // Admin revokes `rel-auto` POST-ENTRY -> surgical `rolled_back` restores `"Before"`!
+            let r_rb = http.call(http.Method.Post, "/v1/entities/page:rb/releases/rel-auto/revoke?scope=PL", adm_hdrs, "{}")
+            assert r_rb.status == 200
+            let rb_s = m2_body(r_rb)?
+            let rb_dto = std.json.decode<ReleaseRevokeResponseDto>(rb_s) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad rollback dto" },
+            }
+            assert rb_dto.outcome == "rolled_back"
+
+            let r_live_restored = http.call(http.Method.Get, "/v1/entities/page:rb?scope=PL")
+            assert m2_body(r_live_restored)?.contains("\"title\":\"Before\"")
+        }
+    }
+}

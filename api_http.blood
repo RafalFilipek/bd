@@ -17,6 +17,14 @@ priv const ROUTE_GET_FAST: u32 = 14
 priv const ROUTE_PUT_FAST: u32 = 15
 priv const ROUTE_PATCH_FAST: u32 = 16
 priv const ROUTE_GET_LEDGER: u32 = 17
+priv const ROUTE_GET_RELEASES: u32 = 18
+priv const ROUTE_POST_RELEASE: u32 = 19
+priv const ROUTE_GET_RELEASE_PREVIEW: u32 = 20
+priv const ROUTE_POST_RELEASE_APPROVE: u32 = 21
+priv const ROUTE_POST_RELEASE_REVOKE: u32 = 22
+priv const ROUTE_POST_RELEASE_RESOLVE: u32 = 23
+priv const ROUTE_POST_HOTFIX: u32 = 24
+priv const ROUTE_POST_OVERLAY: u32 = 25
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -372,8 +380,16 @@ priv fn handle_get_entity(req: http.Request, cfg: ApiConfig, server_now: u64) ->
                 let graph = resolve_graph(entity_id, includes.view_of(), ctx) catch {
                     err => return kernel_error_response(err),
                 }
+                let dep_ids: Vec<str> = [entity_id.clone()]
+                let rks_v = graph.refs.keys_view()
+                for ri in 0..rks_v.len() {
+                    dep_ids.push(rks_v[ri].clone())
+                }
+                let valid_until = next_scheduled_transition(dep_ids.view_of(), scope_copy.view_of(), server_now) catch {
+                    err => return kernel_error_response(err),
+                }
                 let tags_csv = std.text.join(graph.cache_tags, ",")
-                let cc = cache_control_header(graph.cacheable, server_now, .None)
+                let cc = cache_control_header(graph.cacheable, server_now, valid_until)
                 let body = render_nested_graph_json(reg, col, graph, scope_copy.view_of(), include_origins) catch {
                     err => return kernel_error_response(err),
                 }
@@ -1579,6 +1595,14 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
     }
 
     let changed_count = delta.len()
+    let sync_delta: Option<Map<str, Val>> = if do_publish && overlay_opt.is_none() {
+        let has_chain = (load_chain(entity_id, scope_key) catch {
+            err => return kernel_error_response(err),
+        }).is_some()
+        if has_chain { .Some(delta.clone()) } else { .None }
+    } else {
+        .None
+    }
     let rev_id = commit_rev_audited(entity_id, scope_key, base_rev_opt, move delta, audit_ctx) catch {
         err => return kernel_error_response(err),
     }
@@ -1591,6 +1615,19 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, kind: WriteKind) 
     } else if do_publish {
         publish_live_cas_audited(entity_id, scope_key, live_rev_opt, rev_id, role, audit_ctx) catch {
             err => return kernel_error_response(err),
+        }
+        if sync_delta is .Some(sd) {
+            if (load_chain(entity_id, scope_key) catch { err => return kernel_error_response(err) }) is .Some(ch) {
+                let sh = ch.head(cfg.server_now).seen_head
+                if !sd.is_empty() {
+                    ch.hotfix(cfg.server_now, sd, sh) catch {
+                        err => return kernel_error_response(err),
+                    }
+                    save_chain_audited(ch, scope_key, audit_ctx) catch {
+                        err => return kernel_error_response(err),
+                    }
+                }
+            }
         }
         published = true
     }
@@ -1864,6 +1901,14 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_PUT_FAST => handle_write_fast(req, eff, WriteKind.Put),
         ROUTE_PATCH_FAST => handle_write_fast(req, eff, WriteKind.Patch),
         ROUTE_GET_SCHEMA => handle_get_schema(req, eff),
+        ROUTE_GET_RELEASES => handle_get_releases(req, eff),
+        ROUTE_POST_RELEASE => handle_post_release(req, eff),
+        ROUTE_GET_RELEASE_PREVIEW => handle_get_release_preview(req, eff),
+        ROUTE_POST_RELEASE_APPROVE => handle_post_release_approve(req, eff),
+        ROUTE_POST_RELEASE_REVOKE => handle_post_release_revoke(req, eff),
+        ROUTE_POST_RELEASE_RESOLVE => handle_post_release_resolve_conflict(req, eff),
+        ROUTE_POST_HOTFIX => handle_post_hotfix(req, eff),
+        ROUTE_POST_OVERLAY => handle_post_overlay(req, eff),
         _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
     }
 }
@@ -1873,6 +1918,14 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
     b.add(http.Method.Put, "/v1/entities/{id}", ROUTE_PUT_ENTITY)?
     b.add(http.Method.Patch, "/v1/entities/{id}", ROUTE_PATCH_ENTITY)?
+    b.add(http.Method.Get, "/v1/entities/{id}/releases", ROUTE_GET_RELEASES)?
+    b.add(http.Method.Post, "/v1/entities/{id}/releases", ROUTE_POST_RELEASE)?
+    b.add(http.Method.Get, "/v1/entities/{id}/releases/{rid}/preview", ROUTE_GET_RELEASE_PREVIEW)?
+    b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/approve", ROUTE_POST_RELEASE_APPROVE)?
+    b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/revoke", ROUTE_POST_RELEASE_REVOKE)?
+    b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/resolve-conflict", ROUTE_POST_RELEASE_RESOLVE)?
+    b.add(http.Method.Post, "/v1/entities/{id}/hotfix", ROUTE_POST_HOTFIX)?
+    b.add(http.Method.Post, "/v1/entities/{id}/overlays", ROUTE_POST_OVERLAY)?
     b.add(http.Method.Get, "/v1/rendered/{id}", ROUTE_GET_RENDERED)?
     b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
     b.add(http.Method.Post, "/v1/batch/plan", ROUTE_POST_BATCH_PLAN)?

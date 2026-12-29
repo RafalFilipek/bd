@@ -839,63 +839,102 @@ pub fn resolve_entity(
     for s_idx in 0..ctx.scope_chain.len() {
         let scope_key = ctx.scope_chain[s_idx]
 
-        if get_ref("live", entity_id, scope_key)? is .Some(live_id) {
-            apply_rev_to_resolved(
-                live_id,
-                scope_key,
-                "live",
-                mut fields,
-                mut origins,
-                mut active_revs,
-            )?
-        }
-
-        let scheds = Storage.list_scheduled(entity_id, scope_key)?
-        let due_indices: Vec<u64> = []
-        for i in 0..scheds.len() {
-            if scheds.get_view(i) is .Some(sc) {
-                if sc.effective_from <= ctx.as_of {
-                    let expired = match (sc.effective_until) {
-                        .Some(until_ts) => ctx.as_of >= until_ts,
-                        .None => false,
+        // Unified temporal model (M2): if a `ReleaseChain` exists for `(entity_id, scope_key)`,
+        // resolve it natively at `ctx.as_of` (covering Live, armed future releases, `TimeOverlay`s,
+        // surgical rollbacks, and `Withdrawn` per K2-1..K3-3).
+        if load_chain(entity_id, scope_key)? is .Some(ch) {
+            let armed = ch.resolve_armed(ctx.as_of)
+            match (armed.state) {
+                ArmedState.Visible(m) => {
+                    let marker = if ch.next_seq > 0 { ch.next_seq } else { 1 }
+                    active_revs.push(marker)
+                    let ks = m.keys_view()
+                    for ki in 0..ks.len() {
+                        let f = ks[ki]
+                        if m.lookup(f) is .Some(val) {
+                            if val == Val.Tombstone {
+                                let _ = fields.remove(f)
+                                let _ = origins.remove(f)
+                            } else {
+                                fields.insert(f.clone(), move val)
+                                origins.insert(
+                                    f.clone(),
+                                    FieldOrigin {
+                                        scope_key: scope_key.clone(),
+                                        source_label: "chain",
+                                        rev_id: marker,
+                                    },
+                                )
+                            }
+                        }
                     }
-                    if !expired {
-                        due_indices.push(i)
-                    }
-                }
+                },
+                ArmedState.Withdrawn(_) => {
+                    fields.clear()
+                    origins.clear()
+                    active_revs.clear()
+                },
+                ArmedState.Empty => (),
             }
-        }
-        due_indices.sort_by { a, b =>
-            let ta = match (scheds.get_view(a)) { .Some(x) => x.effective_from, .None => 0 }
-            let tb = match (scheds.get_view(b)) { .Some(x) => x.effective_from, .None => 0 }
-            if ta < tb {
-                Ordering.Less
-            } else if ta > tb {
-                Ordering.Greater
-            } else if a < b {
-                Ordering.Less
-            } else if a > b {
-                Ordering.Greater
-            } else {
-                Ordering.Equal
-            }
-        }
-        let pol = policy_for(entity_id)?
-        for i in 0..due_indices.len() {
-            let idx = due_indices[i]
-            if scheds.get_view(idx) is .Some(sc) {
-                // Re-verify approval policy dynamically so post-schedule revokes block entry immediately!
-                if pol.required_approvals > 0 && active_approvals(sc.rev_id)? < pol.required_approvals {
-                    continue
-                }
+        } else {
+            if get_ref("live", entity_id, scope_key)? is .Some(live_id) {
                 apply_rev_to_resolved(
-                    sc.rev_id,
+                    live_id,
                     scope_key,
-                    "scheduled:${sc.release_id}",
+                    "live",
                     mut fields,
                     mut origins,
                     mut active_revs,
                 )?
+            }
+
+            let scheds = Storage.list_scheduled(entity_id, scope_key)?
+            let due_indices: Vec<u64> = []
+            for i in 0..scheds.len() {
+                if scheds.get_view(i) is .Some(sc) {
+                    if sc.effective_from <= ctx.as_of {
+                        let expired = match (sc.effective_until) {
+                            .Some(until_ts) => ctx.as_of >= until_ts,
+                            .None => false,
+                        }
+                        if !expired {
+                            due_indices.push(i)
+                        }
+                    }
+                }
+            }
+            due_indices.sort_by { a, b =>
+                let ta = match (scheds.get_view(a)) { .Some(x) => x.effective_from, .None => 0 }
+                let tb = match (scheds.get_view(b)) { .Some(x) => x.effective_from, .None => 0 }
+                if ta < tb {
+                    Ordering.Less
+                } else if ta > tb {
+                    Ordering.Greater
+                } else if a < b {
+                    Ordering.Less
+                } else if a > b {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            let pol = policy_for(entity_id)?
+            for i in 0..due_indices.len() {
+                let idx = due_indices[i]
+                if scheds.get_view(idx) is .Some(sc) {
+                    // Re-verify approval policy dynamically so post-schedule revokes block entry immediately!
+                    if pol.required_approvals > 0 && active_approvals(sc.rev_id)? < pol.required_approvals {
+                        continue
+                    }
+                    apply_rev_to_resolved(
+                        sc.rev_id,
+                        scope_key,
+                        "scheduled:${sc.release_id}",
+                        mut fields,
+                        mut origins,
+                        mut active_revs,
+                    )?
+                }
             }
         }
 
@@ -950,7 +989,8 @@ pub fn resolve_entity(
     }
 }
 
-/// Computes the earliest upcoming scheduled transition strictly `> now` across `dep_entities` & `scope_chain`.
+/// Computes the earliest upcoming scheduled transition strictly `> now` across `dep_entities` & `scope_chain`,
+/// covering BOTH unified `ReleaseChain`s (`next_transition`) and legacy `ScheduledRef`s.
 pub fn next_scheduled_transition(
     dep_entities: [str],
     scope_chain: [str],
@@ -960,7 +1000,20 @@ pub fn next_scheduled_transition(
     for ei in 0..dep_entities.len() {
         let eid = dep_entities[ei]
         for si in 0..scope_chain.len() {
-            let scs = Storage.list_scheduled(eid, scope_chain[si])?
+            let sc_key = scope_chain[si]
+            if load_chain(eid, sc_key)? is .Some(ch) {
+                let armed = ch.resolve_armed(now)
+                if armed.next_transition is .Some(nt) {
+                    if nt > now {
+                        best = match (best) {
+                            .None => .Some(nt),
+                            .Some(b) => .Some(if nt < b { nt } else { b }),
+                        }
+                    }
+                }
+                continue
+            }
+            let scs = Storage.list_scheduled(eid, sc_key)?
             for k in 0..scs.len() {
                 if scs.get_view(k) is .Some(sc) {
                     if sc.effective_from > now {
