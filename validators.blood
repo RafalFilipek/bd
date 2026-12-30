@@ -4,7 +4,7 @@ namespace cms_poc
 // Content validators (`validators.blood`)
 // ---------------------------------------------------------------------------
 // Rules about a whole document that one field's type cannot express. The engine knows no rule of its own: a
-// collection lists them in `ApiConfig.collection_validators` or in its `BatchProfile`, over any fields it has.
+// collection lists them in `ApiConfig.collection_validators`, over any fields it has.
 // They hold for every content a reader can get, now and at any planned moment (`consistency.blood`).
 // ---------------------------------------------------------------------------
 
@@ -218,21 +218,6 @@ priv fn validator_error(v: ContentValidator, content: Map<str, Val>) -> Option<F
         },
     }
     .None
-}
-
-/// Fails with the first rule `content` breaks.
-pub fn run_validators(
-    collection: str,
-    validators: [ContentValidator],
-    content: Map<str, Val>,
-) fails { KernelError } {
-    let errors = validator_errors(validators, content)
-    if errors.is_empty() { return }
-    fail KernelError.SchemaViolation {
-        collection: collection.clone(),
-        field: errors[0].path.clone(),
-        reason: errors[0].message.clone(),
-    }
 }
 
 /// `text` with its length in front, so two parts of a tag cannot run into each other.

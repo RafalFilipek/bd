@@ -1,7 +1,6 @@
 namespace cms_poc
 
-// Comprehensive multi-domain Schema-as-Code + Introspection + TypeScript + Zod tests
-// covering CMS, PIM, CRM, and Consents on a single global `SchemaRegistry`.
+// One `SchemaRegistry` for several unrelated domains: validation and `GET /v1/schema`.
 
 priv fn tg_money(s: str) -> Val fails { KernelError } {
     let d = decimal.Decimal.parse(s) catch {
@@ -264,7 +263,7 @@ test "Rich Schema validation across CMS, PIM, CRM, and Consents (Enum, StringLis
     }
 }
 
-test "HTTP GET /v1/schema (JSON, TypeScript, Zod) and global POST /v1/ledger schema enforcement" {
+test "HTTP GET /v1/schema (JSON) and global POST /v1/ledger schema enforcement" {
     // 1. Without `cfg.schema`, `GET /v1/schema` returns 404.
     let cfg_empty = ApiConfig.dev()
     provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg_empty) } {
@@ -272,7 +271,7 @@ test "HTTP GET /v1/schema (JSON, TypeScript, Zod) and global POST /v1/ledger sch
         assert r404.status == 404
     }
 
-    // 2. With multi-domain `SchemaRegistry`, test JSON, TS, Zod, bad format, and ledger validation.
+    // 2. With multi-domain `SchemaRegistry`, test JSON, bad format, and ledger validation.
     let reg = build_global_multidomain_schema()
     let cfg = ApiConfig.strict(2000)
     cfg.schema = .Some(move reg)
@@ -300,43 +299,11 @@ test "HTTP GET /v1/schema (JSON, TypeScript, Zod) and global POST /v1/ledger sch
         assert dto.collections[3].name == "consent_event"
         assert dto.collections[3].mode == "AppendOnly"
 
-        // 2b. `GET /v1/schema?format=ts` generates strict TypeScript (`bd-types.ts`)
-        let r_ts = http.call(http.Method.Get, "/v1/schema?format=ts")
-        assert r_ts.status == 200
-        let ts_code = tg_body(r_ts)?
-        assert ts_code.contains("export type MoneyString = string")
-        assert ts_code.contains("export interface EntityRef<T extends string = string>")
-        assert ts_code.contains("export interface PageSeoGroup")
-        assert ts_code.contains("export interface PageLayoutBannerBlock")
-        assert ts_code.contains("export interface PageLayoutCarouselBlock")
-        assert ts_code.contains("export interface PageLayoutOfferBlock")
-        assert ts_code.contains("export type PageLayoutBlock = PageLayoutBannerBlock | PageLayoutCarouselBlock | PageLayoutOfferBlock")
-        assert ts_code.contains("export interface ProductTiersEntry")
-        assert ts_code.contains("\"PLN\" | \"EUR\" | \"USD\"")
-        assert ts_code.contains("export interface CrmLeadContactGroup")
-        assert ts_code.contains("EntityRef<\"product\">")
-        assert ts_code.contains("export interface ConsentEvent")
-        assert ts_code.contains("export interface BdCollections")
-        assert ts_code.contains("export type BdCollectionName = keyof BdCollections")
-
-        // 2c. `GET /v1/schema?format=zod` generates strict Zod runtime validators (`bd-schemas.ts`)
-        let r_zod = http.call(http.Method.Get, "/v1/schema?format=zod")
-        assert r_zod.status == 200
-        let zod_code = tg_body(r_zod)?
-        assert zod_code.contains("import { z } from \"zod\";")
-        assert zod_code.contains("export const MoneyStringSchema =")
-        assert zod_code.contains("export const PageLayoutBlockSchema = z.discriminatedUnion(\"type\", [")
-        assert zod_code.contains("z.enum([\"PLN\", \"EUR\", \"USD\"])")
-        assert zod_code.contains("z.enum([\"web\", \"call_center\", \"mobile\"])")
-        assert zod_code.contains("z.record(z.string().min(1), ProductTiersEntrySchema)")
-        assert zod_code.contains(".strict()")
-        assert zod_code.contains("export const BdSchemas = {")
-
-        // 2d. Unknown format -> 400
+        // 2b. Unknown format -> 400
         let r_bad_fmt = http.call(http.Method.Get, "/v1/schema?format=xml")
         assert r_bad_fmt.status == 400
 
-        // 2e. `POST /v1/ledger/consent:cust-42` enforces `cfg.schema`!
+        // 2c. `POST /v1/ledger/consent:cust-42` enforces `cfg.schema`!
         // Invalid Enum channel `"pigeon"` -> 422 schema_violation
         let bad_consent_req = std.json.encode(LedgerAppendRequestDto {
             content_rev_ref: .None,

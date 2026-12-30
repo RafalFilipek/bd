@@ -30,7 +30,7 @@ pub struct ReleaseSummaryDto {
     pub missing_roles: Vec<str>,
     pub approvals_count: u64,
     @std.Json(omit_empty: true)
-    pub campaign_id: Option<str>,
+    pub release_group_id: Option<str>,
     @std.Json(omit_empty: true)
     pub effective_until: Option<u64>,
     /// Rules the content would break because of this release; a waiting release with some is held by them.
@@ -552,20 +552,20 @@ priv fn save_release(
     })
 }
 
-/// The campaign named by `campaign_id` in the body, when it still takes members.
-priv fn parse_target_campaign(jv: std.json.Value, now: u64) -> Result<Option<CampaignRecord>, http.Response> needs { Storage } {
-    let .Some(cv) = rel_jget(jv, "campaign_id") else { return .Ok(.None) }
+/// The release group named by `release_group_id` in the body, when it still takes members.
+priv fn parse_target_release_group(jv: std.json.Value, now: u64) -> Result<Option<ReleaseGroupRecord>, http.Response> needs { Storage } {
+    let .Some(cv) = rel_jget(jv, "release_group_id") else { return .Ok(.None) }
     let .Some(cid) = cv.as_str() else {
-        return .Err(http.Response.json(400, ApiErrorDto { error: "bad_json", message: "field 'campaign_id' must be a string" }))
+        return .Err(http.Response.json(400, ApiErrorDto { error: "bad_json", message: "field 'release_group_id' must be a string" }))
     }
     if cid.trim().is_empty() { return .Ok(.None) }
-    validate_ident("campaign_id", cid) catch { err => return .Err(kernel_error_response(err)) }
-    let loaded = Storage.get_campaign(cid) catch { err => return .Err(kernel_error_response(err)) }
-    let .Some(camp) = loaded else {
-        return .Err(kernel_error_response(KernelError.NotFound { what: "campaign '${cid}'" }))
+    validate_ident("release_group_id", cid) catch { err => return .Err(kernel_error_response(err)) }
+    let loaded = Storage.get_release_group(cid) catch { err => return .Err(kernel_error_response(err)) }
+    let .Some(group) = loaded else {
+        return .Err(kernel_error_response(KernelError.NotFound { what: "release group '${cid}'" }))
     }
-    campaign_check_accepts_members(camp, now) catch { err => return .Err(kernel_error_response(err)) }
-    .Ok(.Some(move camp))
+    release_group_check_accepts_members(group, now) catch { err => return .Err(kernel_error_response(err)) }
+    .Ok(.Some(move group))
 }
 
 priv fn parse_expected_version_str(raw: str) -> Option<u64> {
@@ -586,8 +586,8 @@ priv fn parse_expected_version_str(raw: str) -> Option<u64> {
 /// `releases` with every change due by `now` applied, also when the scheduler has not stored it yet.
 priv fn releases_at(head: EntityHead, releases: Vec<ReleaseRecord>, now: u64) -> Vec<ReleaseRecord> needs { Storage } fails { KernelError } {
     let live = LiveScope.from_head(head, releases)
-    let campaigns: Map<str, Option<u64>> = Map.new()
-    while next_release_step(live.state, live.releases.view_of(), now, .None, mut campaigns)? is .Some(step) {
+    let release_groups: Map<str, Option<u64>> = Map.new()
+    while next_release_step(live.state, live.releases.view_of(), now, .None, mut release_groups)? is .Some(step) {
         let _ = live.apply_step(step, [])
     }
     live.releases.clone()
@@ -658,7 +658,7 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
                 has_conflict: !r.conflicts.is_empty(),
                 missing_roles: missing_release_roles(head, r.to_owned(), rules.view_of(), validators.view_of()),
                 approvals_count: r.approvals.len(),
-                campaign_id: r.campaign_id.clone(),
+                release_group_id: r.release_group_id.clone(),
                 effective_until: r.effective_until,
                 problems: release_problems(plan, plan_rule, r.to_owned()) catch { err => return kernel_error_response(err) },
                 brings_live: r.brings_live,
@@ -711,7 +711,7 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
 
 /// `POST /v1/entities/{id}/releases?scope=...` schedules a change (`ReleaseRecord`) for `effective_at`.
 /// An entity that is not live then (new or withdrawn) needs a whole document in `patch`, and the release brings
-/// it live. `"withdraw"` instead of `patch` takes the entity off live. `campaign_id` makes it a campaign member.
+/// it live. `"withdraw"` instead of `patch` takes the entity off live. `release_group_id` makes it a release group member.
 priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
     let door = match (entity_door(req, "release.add", AccessAction.Publish, "POST", "/releases")) {
         .Ok(d) => d,
@@ -730,7 +730,7 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         .Err(r) => return r,
     }
     validate_ident("release_id", release_id) catch { err => return kernel_error_response(err) }
-    let camp_opt = match (parse_target_campaign(jv, server_now)) { .Ok(c) => c, .Err(resp) => return resp }
+    let camp_opt = match (parse_target_release_group(jv, server_now)) { .Ok(c) => c, .Err(resp) => return resp }
 
     let effective_at = match (rel_jget(jv, "effective_at")) {
         .Some(_) => match (rel_parse_u64_field(jv, "effective_at")) {
@@ -809,7 +809,7 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
     }
 
     let camp_id_opt: Option<str> = match (camp_opt) {
-        .Some(c) => .Some(c.campaign_id.clone()),
+        .Some(c) => .Some(c.release_group_id.clone()),
         .None => .None,
     }
     let until_opt: Option<u64> = match (camp_opt) {
@@ -833,7 +833,7 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         author_sub: w.audit.actor.subject.clone(),
         entered_base_rev_id: .None,
         entered_rev_id: .None,
-        campaign_id: move camp_id_opt,
+        release_group_id: move camp_id_opt,
         effective_until: until_opt,
         brings_live: !live_then && withdraw.is_none(),
         withdraw: move withdraw,
@@ -841,15 +841,15 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
     arm_when_ready(mut rec, head, rules.view_of(), validators.view_of(), server_now)
 
     let tx = StorageCommit.empty()
-    if camp_opt is .Some(camp) {
-        let mref = CampaignMember {
+    if camp_opt is .Some(group) {
+        let mref = ReleaseGroupMember {
             entity_id: w.target.clone(),
             scope_key: w.scope_key.clone(),
             release_id: release_id.clone(),
         }
-        let next_camp = CampaignRecord.next(camp, server_now)
+        let next_camp = ReleaseGroupRecord.next(group, server_now)
         if !next_camp.members.contains(mref) { next_camp.members.push(move mref) }
-        tx.campaign_puts.push(move next_camp)
+        tx.release_group_puts.push(move next_camp)
     }
     save_release(w, cfg, move tx, head, rec, ReleaseTrace {
         status: 201,

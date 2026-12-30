@@ -7,8 +7,8 @@ namespace cms_poc
 //   TR-2: hours follow the wall clock of the zone, also across clock changes, midnight and hemispheres
 //   TR-3: from and until bound the weekly hours
 //   TR-4: every read answers `time_rules`, and a cached response ends with the next change
-//   RV-1: `ref_value` in a text points at one declared field and counts as a reference
-//   GEN-1: TypeScript, Zod and OpenAPI know both
+//   RV-1: a value named in a Json field points at one declared field and counts as a reference
+//   GEN-1: OpenAPI knows time rules
 // ---------------------------------------------------------------------------
 
 /// `on` or `off` at `at`, then the next change.
@@ -93,7 +93,7 @@ priv fn tr_schema() -> SchemaRegistry {
     let shop = CollectionSchema.new("shop", "shop:", CollectionMode.Versioned)
     shop.fields.push(tr_field("name", FieldType.Text { min_len: 1, max_len: 80 }, true))
     shop.fields.push(tr_field("hours", FieldType.Ref { target_collection: "hours" }, false))
-    shop.fields.push(tr_field("body", FieldType.RichText { max_nodes: 20, allowed_ref_collections: ["shop"] }, false))
+    shop.fields.push(tr_field("body", FieldType.Json { max_objects: 20, allowed_ref_collections: ["shop"] }, false))
     shop.groups.push(GroupSchema {
         name: "contact",
         required: false,
@@ -145,14 +145,14 @@ test "TR-4: every read answers time rules, and a cached response ends with the n
     provide { Storage.Memory, ReadCache.Memory(64) } {
         tr_seed()?
         let banner = "\"shop:a\":{\"comp:b1.shown\":{\"active\":true,\"changes_at\":1800}}"
-        let (first, h1) = tr_ok(1190, http.Method.Get, "/v1/rendered/shop:a", "")?
+        let (first, h1) = tr_ok(1190, http.Method.Get, "/v1/entities/shop:a?include=*", "")?
         assert first.contains("\"shown\":{\"until\":\"1970-01-01T00:30:00Z\"}")
         assert first.contains(banner) && first.contains("\"hours:main\":{\"open\":{\"active\":false,\"changes_at\":1200}}")
         assert h1 == "MISS public, max-age=10, stale-while-revalidate=300"
-        let (_, h2) = tr_ok(1195, http.Method.Get, "/v1/rendered/shop:a", "")?
+        let (_, h2) = tr_ok(1195, http.Method.Get, "/v1/entities/shop:a?include=*", "")?
         assert h2 == "HIT public, max-age=5, stale-while-revalidate=300"
         // The rule of the referenced entity turned on: nobody wrote anything, and the old answer is gone.
-        let (after, h3) = tr_ok(1200, http.Method.Get, "/v1/rendered/shop:a", "")?
+        let (after, h3) = tr_ok(1200, http.Method.Get, "/v1/entities/shop:a?include=*", "")?
         assert after.contains("\"hours:main\":{\"open\":{\"active\":true}}") && h3.starts_with("MISS")
 
         // Without the reference only the entity's own rule counts.
@@ -174,37 +174,33 @@ test "TR-4: every read answers time rules, and a cached response ends with the n
 }
 
 priv fn tr_body(ref_id: str, field: str) -> str {
-    "{\"body\":[{\"type\":\"paragraph\",\"children\":[{\"type\":\"text\",\"text\":\"Call \"},{\"type\":\"ref_value\",\"ref_id\":\"${ref_id}\",\"field\":\"${field}\"}]}]}"
+    "{\"body\":[{\"any\":[\"Call \",{\"kind\":\"value\",\"ref_id\":\"${ref_id}\",\"field\":\"${field}\"}]}]}"
 }
 
-test "RV-1: a value of another entity inside a text is a checked reference" {
+test "RV-1: a value of another entity inside a Json field is a checked reference" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
         tr_seed()?
         let _ = tr_ok(1000, http.Method.Put, "/v1/entities/shop:b", "{\"name\":\"B\"}")?
         let _ = tr_ok(1100, http.Method.Patch, "/v1/entities/shop:b", tr_body("shop:a", "contact.phone"))?
         // The number comes with the text, and the shop knows who shows it.
-        let (rendered, _) = tr_ok(1100, http.Method.Get, "/v1/rendered/shop:b", "")?
-        assert rendered.contains("\"type\":\"ref_value\"") && rendered.contains("\"phone\":\"555\"")
+        let (rendered, _) = tr_ok(1100, http.Method.Get, "/v1/entities/shop:b?include=*", "")?
+        assert rendered.contains("\"field\":\"contact.phone\"") && rendered.contains("\"phone\":\"555\"")
         assert tr_ok(1100, http.Method.Get, "/v1/entities/shop:a/used-by", "")?.0.contains("shop:b")
         // A new number reaches the cached page.
         let _ = tr_ok(1110, http.Method.Patch, "/v1/entities/shop:a", "{\"contact\":{\"phone\":\"777\"}}")?
-        assert tr_ok(1110, http.Method.Get, "/v1/rendered/shop:b", "")?.0.contains("\"phone\":\"777\"")
+        assert tr_ok(1110, http.Method.Get, "/v1/entities/shop:b?include=*", "")?.0.contains("\"phone\":\"777\"")
 
         // A misspelled field, a field that is not one value, a field of a block, a collection that is not allowed.
         let bad = [("shop:a", "contact.fone"), ("shop:a", "body"), ("shop:a", "comp:b1.text"), ("shop:a", ""), ("hours:main", "open")]
         for i in 0..bad.len() {
             let (status, why, _) = tr_call(1120, http.Method.Patch, "/v1/entities/shop:b", tr_body(bad[i].0, bad[i].1))?
-            assert status == 422 && why.contains("ref_value")
+            assert status == 422 && (why.contains("ref_id") || why.contains("allowed_ref_collections"))
         }
     }
 }
 
-test "GEN-1: TypeScript, Zod and OpenAPI know time rules and values in text" {
+test "GEN-1: OpenAPI knows time rules" {
     let reg = tr_schema()
-    let ts = generate_typescript(reg)
-    assert ts.contains("open: TimeRule") && ts.contains("{ type: \"ref_value\"; ref_id: string; field: string }")
-    let zod = generate_zod(reg)
-    assert zod.contains("open: TimeRuleSchema") && zod.contains("z.literal(\"ref_value\")")
     let api = generate_openapi_31(.Some(reg), "t", "1")
     assert api.contains("\"$$ref\":\"#/components/schemas/TimeRule\"") && api.contains("\"TimeRuleAnswers\":{")
     let _ = std.json.decode<std.json.Value>(api)?

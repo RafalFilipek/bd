@@ -30,12 +30,14 @@ pub enum WriteRight {
 pub struct WriteDoor {
     /// Name of the action in the audit log.
     pub action: str,
-    /// What is written: an entity id, or `campaign:<id>`.
+    /// What is written: an entity id, or `release_group:<id>`.
     pub target: str,
     pub scope_key: str = "global",
     pub right: WriteRight = WriteRight.Edit,
     /// The policy must allow one of these. Fields are checked later, by `OpenWrite.allow`.
     pub access: Vec<AccessAction>,
+    /// A write of many entities: the policy is asked about each of these instead of about `target`.
+    pub parts: Vec<WritePart> = [],
     /// Collection the policy is asked about; found from `target` when not given.
     pub collection: Option<str> = .None,
     /// Entities only: the kind of collection this route may write.
@@ -43,8 +45,12 @@ pub struct WriteDoor {
     pub method: str,
     pub path: str,
     pub max_bytes: u64 = MAX_WRITE_BYTES,
-    /// The body is a file, not text; `OpenWrite.body` stays empty.
-    pub binary: bool = false,
+}
+
+/// One entity of a write that touches many.
+pub struct WritePart {
+    pub entity_id: str,
+    pub access: AccessAction,
 }
 
 /// A write that was let in.
@@ -125,19 +131,14 @@ priv fn open_write(
             message: "request body exceeds ${door.max_bytes} bytes",
         }))
     }
-    let body: str = if door.binary {
-        ""
-    } else {
-        std.text.from_utf8_slice(req.body_bytes()) catch {
-            std.Malformed { .. } => return .Err(http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" })),
-        }
+    let body: str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return .Err(http.Response.json(400, ApiErrorDto { error: "bad_utf8", message: "invalid utf8 body" })),
     }
     if door.right == WriteRight.Approve && refuse_approver(req, caller, now, door, body) is .Some(resp) {
         return .Err(resp)
     }
 
-    let fingerprint = if door.binary { "bin:${req.body_bytes().len()}:${sha256_bytes_hex(req.body_bytes())}" } else { body.clone() }
-    let idem: Option<HttpIdemContext> = match (gw_check_http_idempotency(req, door.method, door.path, fingerprint)) {
+    let idem: Option<HttpIdemContext> = match (gw_check_http_idempotency(req, door.method, door.path, body)) {
         HttpIdemCheck.None => .None,
         HttpIdemCheck.Fresh(ic) => .Some(move ic),
         HttpIdemCheck.Replay(resp) => return .Err(resp),
@@ -247,6 +248,18 @@ priv fn refuse_access(
     collection: str,
 ) -> Option<http.Response> needs { Storage } {
     let .Some(policy) = cfg.access_policy else { return .None }
+    for i in 0..door.parts.len() {
+        if gw_check_access(req, cfg, caller, now, GwAccessCheck {
+            action: door.parts[i].access,
+            collection: gw_resolve_collection_name(cfg, door.parts[i].entity_id),
+            entity_id: door.parts[i].entity_id.clone(),
+            scope_key: door.scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return .Some(resp)
+        }
+    }
+    if !door.parts.is_empty() { return .None }
     for i in 0..door.access.len() {
         let decision = policy.evaluate(AccessRequest {
             caller: caller.clone(),
@@ -342,9 +355,29 @@ pub fn OpenWrite.audit_of(
         before_ref: before.clone(),
         after_ref: after.clone(),
         content_rev_ref: content_rev,
-        payload_ref: .None,
         detail: detail.clone(),
     }
+}
+
+/// The write about one entity of a batch: the same caller and time, its own target and version.
+pub fn OpenWrite.part(w: OpenWrite, action: str, entity_id: str, move col: CollectionSchema, seen: Option<u64>) -> OpenWrite {
+    let one = w.clone()
+    one.action = action.clone()
+    one.target = entity_id.clone()
+    one.collection = col.name.clone()
+    one.col = .Some(move col)
+    one.seen = seen
+    one.body = ""
+    one
+}
+
+/// The last check before a commit: does the plan still hold (`consistency.blood`).
+pub fn OpenWrite.keep_plan(w: OpenWrite, cfg: ApiConfig, mut tx: StorageCommit) -> KeptPlan needs { Storage } fails { KernelError } {
+    keep_consistent(mut tx, cfg, PlanCaller {
+        scope_chain: w.q.lookup("scope_chain"),
+        accept: w.accept.clone(),
+        now: w.now,
+    })?
 }
 
 /// Stores the write and answers. Everything `done` says goes into the same commit as `tx`.
@@ -354,11 +387,7 @@ pub fn OpenWrite.commit(
     move tx: StorageCommit,
     move done: WriteDone,
 ) -> http.Response needs { Storage, ReadCache } {
-    let kept = keep_consistent(mut tx, cfg, PlanCaller {
-        scope_chain: w.q.lookup("scope_chain"),
-        accept: w.accept.clone(),
-        now: w.now,
-    }) catch { err => return kernel_error_response(err) }
+    let kept = w.keep_plan(cfg, mut tx) catch { err => return kernel_error_response(err) }
     if done.audit is .Some(meta) {
         let noted = meta.clone()
         if kept.accepted > 0 { noted.detail.push(" accepted_problems=${kept.accepted}") }
@@ -385,7 +414,7 @@ pub fn OpenWrite.commit(
     }
     check_whole_write(tx) catch { err => return kernel_error_response(err) }
     let stale = touched_entities(tx)
-    let campaigns = touched_campaigns(tx)
+    let release_groups = touched_release_groups(tx)
 
     let res = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
     if res.replayed && w.idem is .Some(ic) {
@@ -393,7 +422,7 @@ pub fn OpenWrite.commit(
         return stored_answer(ic) catch { err => return kernel_error_response(err) }
     }
     for i in 0..stale.len() { ReadCache.invalidate_entity(stale[i]) }
-    for i in 0..campaigns.len() { invalidate_campaign_members(.Some(campaigns[i].clone())) }
+    for i in 0..release_groups.len() { invalidate_release_group_members(.Some(release_groups[i].clone())) }
 
     let new_ids = match (done.new_id) {
         NewId.Ledger(_) => res.ledger_seqs,
@@ -440,14 +469,14 @@ priv fn touched_entities(tx: StorageCommit) -> Vec<str> {
     out
 }
 
-/// Changing one member of a campaign can let all the others in or hold them back.
-priv fn touched_campaigns(tx: StorageCommit) -> Vec<str> {
+/// Changing one member of a release group can let all the others in or hold them back.
+priv fn touched_release_groups(tx: StorageCommit) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..tx.release_puts.len() {
-        if tx.release_puts[i].campaign_id is .Some(cid) && !out.contains(cid) { out.push(cid.clone()) }
+        if tx.release_puts[i].release_group_id is .Some(cid) && !out.contains(cid) { out.push(cid.clone()) }
     }
-    for i in 0..tx.campaign_puts.len() {
-        if !out.contains(tx.campaign_puts[i].campaign_id) { out.push(tx.campaign_puts[i].campaign_id.clone()) }
+    for i in 0..tx.release_group_puts.len() {
+        if !out.contains(tx.release_group_puts[i].release_group_id) { out.push(tx.release_group_puts[i].release_group_id.clone()) }
     }
     out
 }

@@ -6,14 +6,12 @@ namespace cms_poc
 //      scope globs `PL/*`, explicit `Deny` overrides `Allow`, zero-trust
 //      `allow_admin_bypass: false`, `ReadAudit`, `Preview`, SHA-256 `denied` audit)
 //   2. Field-level `Deny` across PUT, PATCH, drafts, releases, hotfix, restore,
-//      and batch/apply + clean cooperation with `ApprovalRule` (`409` vs `403`)
+//      and batch + clean cooperation with `ApprovalRule` (`409` vs `403`)
 //   3. Anti-spoofing: forged `X-Claims: __bd_policy_write=1,__bd_policy_preview=1`
 //      is stripped in `extract_http_caller` and denied `403`
 //   4. Automatic OpenAPI 3.1.0 generator (`GET /v1/openapi.json` &
 //      `GET /v1/schema?format=openapi`) parsed as valid JSON with all 43 routes,
-//      full + `Patch` collection schemas, `UiFieldMeta`, and `oneOf`+`discriminator`
-//   5. TypeScript & Zod `PATCH` codegen (`BlockPatchOp<T>`, `${Collection}Patch`,
-//      `BdCollectionPatches`, `${Collection}PatchSchema`, `BdPatchSchemas`)
+//      full + `Patch` collection schemas and `oneOf`+`discriminator`
 // ---------------------------------------------------------------------------
 
 priv fn m4_body_str(resp: http.Response) -> str fails { KernelError } {
@@ -75,7 +73,7 @@ priv fn m4_build_schema() -> SchemaRegistry {
             FieldSpec { pattern: "subtitle", field_type: FieldType.Text { min_len: 0, max_len: 200 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
             FieldSpec { pattern: "published_at", field_type: FieldType.DateTime, required: false, allow_tombstone: true, indexed: true, unique: false, unique_per_scope: false },
             FieldSpec { pattern: "featured_offers", field_type: FieldType.RefList { target_collection: "offer", min_items: 0, max_items: 10 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec { pattern: "body", field_type: FieldType.RichText { max_nodes: 100, allowed_ref_collections: ["page", "offer"] }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "body", field_type: FieldType.Json { max_objects: 100, allowed_ref_collections: ["page", "offer"] }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
         ],
         groups: [
             GroupSchema {
@@ -135,17 +133,7 @@ priv fn m4_build_schema() -> SchemaRegistry {
         ],
     })
 
-    reg.set_collection_ui("page", UiFieldMeta { label: "Landing Page", description: "Versioned marketing landing page" })
-    reg.set_field_ui("page", "title", UiFieldMeta { label: "Page Title", description: "Primary H1 title shown in browser" })
-    reg.set_field_ui("page", "seo.meta_title", UiFieldMeta { label: "SEO Meta Title", description: "Search engine snippet title" })
     reg
-}
-
-priv fn m4_offer_batch_dict() -> BatchDictionary {
-    let dict = BatchDictionary.new("offer:")
-    dict.add_column("Tytuł", "title", BatchColumnKind.Text)
-    dict.add_column("Cena", "price", BatchColumnKind.Money)
-    dict
 }
 
 priv fn m4_cfo_rules() -> Vec<ApprovalRule> {
@@ -304,19 +292,8 @@ test "M4-2: Field-level Deny across all write doors + cooperation with ApprovalR
         field_patterns: [],
     })
 
-    let breg = BatchRegistry.new()
-    breg.register(BatchProfile {
-        name: "offer",
-        entity_type: "offer",
-        dict: m4_offer_batch_dict(),
-        rules: m4_cfo_rules(),
-        validators: [],
-        schema: .Some(reg.clone()),
-    })
-
     let cfg = ApiConfig.strict(1000)
     cfg.schema = .Some(reg)
-    cfg.batch_registry = breg
     cfg.collection_rules.insert("offer", m4_cfo_rules())
     cfg.with_access_policy(move pol)
 
@@ -359,14 +336,12 @@ test "M4-2: Field-level Deny across all write doors + cooperation with ApprovalR
         // 6. Marketing POST /restore to rev1 (where `price` differs!) -> 403!
         assert http.call(http.Method.Post, "/v1/entities/offer:1/restore?scope=PL", mkt_h, "{\"rev_id\":${rev1}}").status == 403
 
-        // 7. Marketing POST /batch/apply changing `Cena` (price) -> 403; changing `Tytuł` -> 200!
-        let mkt_b1 = "${mkt_h}X-Idempotency-Key: m4-b-deny\r\n"
-        let tsv_deny = "Zmiana\tM4 Price Test\nRekordy\tdodaj lub zmień\nID\tTytuł\tCena\n1\tFiber 300 Super\t12,00\n"
-        assert http.call(http.Method.Post, "/v1/batch/apply?scope=PL&collection=offer", mkt_b1, tsv_deny).status == 403
-
-        let mkt_b2 = "${mkt_h}X-Idempotency-Key: m4-b-ok\r\n"
-        let tsv_ok = "Zmiana\tM4 Title Test\nRekordy\tdodaj lub zmień\nID\tTytuł\n1\tFiber Batch Updated\n"
-        assert http.call(http.Method.Post, "/v1/batch/apply?scope=PL&collection=offer", mkt_b2, tsv_ok).status == 200
+        // 7. A batch asks the same policy about every entity and field in it.
+        let mkt_deny = "{\"writes\":[{\"op\":\"patch\",\"entity_id\":\"offer:1\",\"data\":{\"title\":\"Fiber 300 Super\",\"price\":\"12.00\"}}]}"
+        let r_deny = http.call(http.Method.Post, "/v1/batch?scope=PL", "${mkt_h}X-Idempotency-Key: m4-b-deny\r\n", mkt_deny)
+        assert r_deny.status == 422 && m4_body_str(r_deny)?.contains("\"status\":403")
+        let mkt_ok = "{\"writes\":[{\"op\":\"patch\",\"entity_id\":\"offer:1\",\"data\":{\"title\":\"Fiber Batch Updated\"}}]}"
+        assert http.call(http.Method.Post, "/v1/batch?scope=PL", "${mkt_h}X-Idempotency-Key: m4-b-ok\r\n", mkt_ok).status == 200
 
         // 8. Cooperation with `ApprovalRule`:
         //    `editor` IS allowed by AccessPolicy to publish `price`, so it passes 403 -> hits ApprovalRule (409)!
@@ -439,8 +414,8 @@ test "M4-4: Automatic OpenAPI 3.1.0 spec (/v1/openapi.json & /v1/schema?format=o
         assert (try paths_v.get("/v1/entities/{id}/hotfix")).is_ok()
         assert (try paths_v.get("/v1/entities/{id}/overlays")).is_ok()
         assert (try paths_v.get("/v1/approvals/inbox")).is_ok()
-        assert (try paths_v.get("/v1/campaigns")).is_ok()
-        assert (try paths_v.get("/v1/batch/apply")).is_ok()
+        assert (try paths_v.get("/v1/release-groups")).is_ok()
+        assert (try paths_v.get("/v1/batch")).is_ok()
         assert (try paths_v.get("/v1/fast/{id}")).is_ok()
         assert (try paths_v.get("/v1/ledger/{id}")).is_ok()
         assert (try paths_v.get("/v1/audit")).is_ok()
@@ -460,9 +435,6 @@ test "M4-4: Automatic OpenAPI 3.1.0 spec (/v1/openapi.json & /v1/schema?format=o
         assert (try schemas_v.get("PageLayoutCarouselBlock")).is_ok()
         assert (try schemas_v.get("BlockPatchOp")).is_ok()
 
-        assert oa_text.contains("\"title\":\"Landing Page\"")
-        assert oa_text.contains("\"title\":\"Page Title\"")
-        assert oa_text.contains("\"title\":\"SEO Meta Title\"")
         assert oa_text.contains("\"discriminator\":{\"propertyName\":\"type\"")
         assert oa_text.contains("\"slides\":")
         assert oa_text.contains("\"type\":[\"string\",\"null\"]")
@@ -470,39 +442,6 @@ test "M4-4: Automatic OpenAPI 3.1.0 spec (/v1/openapi.json & /v1/schema?format=o
         let r_alias = http.call(http.Method.Get, "/v1/schema?format=openapi", "", "")
         assert r_alias.status == 200
         assert (m4_body_str(r_alias)?) == oa_text
-        assert bd_route_specs().len() == 50
-    }
-}
-
-test "M4-5: TypeScript & Zod PATCH codegen (BlockPatchOp, Patch schemas, tombstones)" {
-    let reg = m4_build_schema()
-    let cfg = ApiConfig.dev()
-    cfg.server_now = 1000
-    cfg.schema = .Some(reg)
-
-    provide { Storage.Memory, ReadCache.Memory(128), BdApi(cfg) } {
-        let r_ts = http.call(http.Method.Get, "/v1/schema?format=ts", "", "")
-        assert r_ts.status == 200
-        let ts = m4_body_str(r_ts)?
-        assert ts.contains("export interface BlockPatchOp<T>")
-        assert ts.contains("export interface PagePatch")
-        assert ts.contains("export interface OfferPatch")
-        assert ts.contains("subtitle?: string | null;")
-        assert ts.contains("layout?: PageLayoutBlock[] | BlockPatchOp<PageLayoutBlock>;")
-        assert ts.contains("export interface BdCollectionPatches")
-        assert ts.contains("page: PagePatch;")
-        assert ts.contains("offer: OfferPatch;")
-
-        let r_zod = http.call(http.Method.Get, "/v1/schema?format=zod", "", "")
-        assert r_zod.status == 200
-        let zod = m4_body_str(r_zod)?
-        assert zod.contains("export const blockPatchOpSchema =")
-        assert zod.contains("export const PagePatchSchema = z.object(")
-        assert zod.contains("export const OfferPatchSchema = z.object(")
-        assert zod.contains("subtitle: z.string().min(0).max(200).nullable().optional(),")
-        assert zod.contains("layout: z.union([z.array(PageLayoutBlockSchema), blockPatchOpSchema(PageLayoutBlockSchema)]).optional(),")
-        assert zod.contains("export type PagePatchInput = z.infer<typeof PagePatchSchema>;")
-        assert zod.contains("export const BdPatchSchemas = {")
-        assert zod.contains("page: PagePatchSchema,")
+        assert bd_route_specs().len() == 43
     }
 }

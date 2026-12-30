@@ -3,8 +3,7 @@ namespace cms_poc
 // ---------------------------------------------------------------------------
 // Declarative Optional RBAC / ABAC AccessPolicy (`access.blood`) — M4
 // ---------------------------------------------------------------------------
-// Completely domain-agnostic access control decoupled from any specific model
-// (CMS, CRM, PIM, GDPR Consents). Works alongside `ApprovalRule`:
+// Access control over collections, scopes and fields, whatever they hold. Works alongside `ApprovalRule`:
 //   - `AccessPolicy` decides IF a caller is allowed to execute an action on
 //     `(collection, scope_key, fields)` -> `403 Forbidden` + SHA-256 `denied` audit.
 //   - `ApprovalRule` decides WHOSE signatures are required before publishing

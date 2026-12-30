@@ -1,0 +1,633 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Release groups: releases of many entities planned, moved and called off together
+// ---------------------------------------------------------------------------
+// - `POST, GET /v1/release-groups`, `GET /v1/release-groups/{cid}`: create, list, read with every member
+// - `PATCH /v1/release-groups/{cid}`       : name, start and end in one place, for the release group and every member
+// - `POST  /v1/release-groups/{cid}/revoke`: calls the release group off, also when part of it is already live
+// - `?release_group=<cid>` on reads        : everything as it will look, before anyone approves
+//
+// Both writes touch the release group and all its members in ONE `Storage.commit`, with a CAS on the release group
+// record and on every `EntityHead`, so a member added or approved meanwhile answers `409` instead of
+// being lost.
+// ---------------------------------------------------------------------------
+
+/// Refuses a member for a release group that is over.
+priv fn release_group_check_accepts_members(group: ReleaseGroupRecord, now: u64) fails { KernelError } {
+    let closed = match (group.status) {
+        ReleaseGroupStatus.Revoked | ReleaseGroupStatus.Promoted | ReleaseGroupStatus.Ended => true,
+        ReleaseGroupStatus.Open | ReleaseGroupStatus.Armed | ReleaseGroupStatus.PartiallyPromoted => false,
+    }
+    if closed {
+        fail KernelError.InvalidSchedule {
+            reason: "release group '${group.release_group_id}' is ${release_group_status_to_str(group.status)} and cannot accept new releases",
+        }
+    }
+    if group.effective_until is .Some(until) && until <= now {
+        fail KernelError.InvalidSchedule {
+            reason: "release group '${group.release_group_id}' ended at ${until} and cannot accept new releases",
+        }
+    }
+}
+
+/// The end of a release or release group must come after its start.
+priv fn check_release_window(id: str, effective_at: u64, effective_until: Option<u64>) fails { KernelError } {
+    if effective_until is .Some(until) && until <= effective_at {
+        fail KernelError.InvalidSchedule {
+            reason: "'${id}' effective_until (${until}) must be after effective_at (${effective_at})",
+        }
+    }
+}
+
+/// Approving, editing or revoking one member can let all the others in or hold them back.
+priv fn invalidate_release_group_members(release_group_id: Option<str>) needs { Storage, ReadCache } {
+    let .Some(cid) = release_group_id else { return }
+    if (try Storage.get_release_group(cid)) is .Ok(.Some(group)) {
+        for i in 0..group.members.len() {
+            ReadCache.invalidate_entity(group.members[i].entity_id)
+        }
+    }
+}
+
+/// Distinct `(entity_id, scope_key)` of the members, in the order they joined.
+priv fn release_group_scopes(group: ReleaseGroupRecord) -> Vec<ScopeEntityKey> {
+    let out: Vec<ScopeEntityKey> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..group.members.len() {
+        let m = group.members[i]
+        if seen.insert("${m.entity_id}@${m.scope_key}") {
+            out.push(ScopeEntityKey { entity_id: m.entity_id.clone(), scope_key: m.scope_key.clone() })
+        }
+    }
+    out
+}
+
+/// Promotes whatever is due on every member, then returns the release group as it is after that.
+priv fn load_settled_release_group(cid: str, cfg: ApiConfig, now: u64) -> ReleaseGroupRecord needs { Storage, ReadCache } fails { KernelError } {
+    let .Some(group) = Storage.get_release_group(cid)? else {
+        fail KernelError.NotFound { what: "release group '${cid}'" }
+    }
+    let scopes = release_group_scopes(group)
+    for i in 0..scopes.len() {
+        settle_entity(scopes[i].entity_id, scopes[i].scope_key, now, cfg.schema)?
+    }
+    Storage.get_release_group(cid)? ?? group
+}
+
+/// Turns `?release_group=<cid>` into a preview of that release group with all its members approved. Without `as_of`
+/// the preview shows the moment the whole release group is live.
+priv fn apply_release_group_preview(
+    mut ctx: ReadContext,
+    release_group: Option<str>,
+    as_of_given: bool,
+) needs { Storage } fails { KernelError } {
+    let .Some(cid) = release_group else { return }
+    if cid.trim().is_empty() { return }
+    validate_ident("release_group", cid)?
+    if as_of_given && ctx.as_of < ctx.now {
+        fail KernelError.InvalidSchedule { reason: "release group preview needs 'as_of' now or later" }
+    }
+    let .Some(group) = Storage.get_release_group(cid)? else {
+        fail KernelError.NotFound { what: "release group '${cid}'" }
+    }
+    if !as_of_given {
+        let at = later_of(ctx.now, group.effective_at)
+        for i in 0..group.members.len() {
+            let m = group.members[i]
+            let rels = Storage.list_releases(m.entity_id, m.scope_key)?
+            if find_release_by_id(rels.view_of(), m.release_id) is .Some(r) {
+                if r.status == ReleaseStatus.Pending || r.status == ReleaseStatus.Armed {
+                    at = later_of(at, r.effective_at)
+                }
+            }
+        }
+        ctx.as_of = at
+    }
+    ctx.release_group = .Some(cid.clone())
+}
+
+/// The door of `/v1/release-groups` and `/v1/release-groups/{cid}<suffix>`. A release group spans collections and scopes, so
+/// the policy is asked about all of them.
+priv fn open_release_group_write(
+    req: http.Request,
+    cfg: ApiConfig,
+    server_now: u64,
+    action: str,
+    access: AccessAction,
+    method: str,
+    path_suffix: str,
+) -> Result<OpenWrite, http.Response> needs { Storage } {
+    let (target, path) = match (req.param(0)) {
+        .Some(cid) => ("release_group:${cid}", "/v1/release-groups/${cid}${path_suffix}"),
+        .None => ("release_group", "/v1/release-groups"),
+    }
+    match (open_write(req, cfg, server_now, WriteDoor {
+        action: action.clone(),
+        target,
+        scope_key: "*",
+        access: [access],
+        collection: .Some("*"),
+        method: method.clone(),
+        path,
+    })) {
+        .Ok(w) => {
+            w.collection = "release_group"
+            w.scope_key = "global"
+            .Ok(move w)
+        },
+        .Err(resp) => .Err(move resp),
+    }
+}
+
+/// `PATCH /v1/release-groups/{cid}` — `{ name?, effective_at?, effective_until? }` (`null` removes the end).
+/// - A new start moves every waiting member by the same distance, so members scheduled apart stay apart.
+///   Refused with `409 release_group_started` once any member is live.
+/// - A new end also applies to members that are live.
+/// - Approvals stay valid: they cover what changes, not when (same as `PATCH` of a single release).
+priv fn handle_patch_release_group(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let w = match (open_release_group_write(req, cfg, server_now, "release_group.edit", AccessAction.Publish, "PATCH", "")) {
+        .Ok(x) => x,
+        .Err(resp) => return resp,
+    }
+    let .Some(cid) = req.param(0) else { return missing_release_group_id() }
+    let jv = match (w.json()) { .Ok(v) => v, .Err(resp) => return resp }
+    let new_name: Option<str> = match (rel_jget(jv, "name")) {
+        .Some(_) => match (rel_parse_str_field(jv, "name")) { .Ok(s) => .Some(s), .Err(r) => return r },
+        .None => .None,
+    }
+    let new_start: Option<u64> = match (rel_jget(jv, "effective_at")) {
+        .Some(_) => match (rel_parse_u64_field(jv, "effective_at")) { .Ok(n) => .Some(n), .Err(r) => return r },
+        .None => .None,
+    }
+    let until_sent = rel_jget(jv, "effective_until").is_some()
+    let new_until: Option<u64> = match (rel_jget(jv, "effective_until")) {
+        .Some(std.json.Value.Null) | .None => .None,
+        .Some(_) => match (rel_parse_u64_field(jv, "effective_until")) { .Ok(n) => .Some(n), .Err(r) => return r },
+    }
+    if new_name.is_none() && new_start.is_none() && !until_sent {
+        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "send at least one of 'name', 'effective_at', 'effective_until'" })
+    }
+
+    let group = load_settled_release_group(cid, cfg, server_now) catch { err => return kernel_error_response(err) }
+    if w.seen.is_some() && w.seen != group.version {
+        return kernel_error_response(KernelError.CasConflict { key: w.target, expected: w.seen, actual: group.version })
+    }
+    if group.status == ReleaseGroupStatus.Revoked || group.status == ReleaseGroupStatus.Ended {
+        return kernel_error_response(KernelError.InvalidSchedule {
+            reason: "release group '${cid}' is ${release_group_status_to_str(group.status)} and cannot be changed",
+        })
+    }
+
+    let next = ReleaseGroupRecord.next(group, server_now)
+    if new_name is .Some(n) { next.name = n.clone() }
+    if new_start is .Some(s) { next.effective_at = s }
+    if until_sent { next.effective_until = new_until }
+    let start_moves = next.effective_at != group.effective_at
+    if start_moves && next.effective_at <= server_now {
+        return kernel_error_response(KernelError.InvalidSchedule {
+            reason: "release group '${cid}' effective_at (${next.effective_at}) must be strictly in the future (> ${server_now})",
+        })
+    }
+    if until_sent && new_until is .Some(u) && u <= server_now {
+        return kernel_error_response(KernelError.InvalidSchedule {
+            reason: "release group '${cid}' effective_until (${u}) must be strictly in the future (> ${server_now})",
+        })
+    }
+    check_release_window(cid, next.effective_at, next.effective_until) catch { err => return kernel_error_response(err) }
+
+    let tx = StorageCommit.empty()
+    let scopes = release_group_scopes(group)
+    if start_moves || next.effective_until != group.effective_until {
+        for i in 0..scopes.len() {
+            if stage_member_schedule(mut tx, scopes[i], group, next, server_now) is .Err(resp) {
+                return resp
+            }
+        }
+    }
+    let moved = tx.release_puts.len()
+    let until_s = match (next.effective_until) { .Some(u) => "${u}", .None => "none" }
+    let audit = w.audit_of(
+        .Some("effective_at=${group.effective_at}"),
+        .Some("effective_at=${next.effective_at}"),
+        .None,
+        "effective_until=${until_s} rescheduled_releases=${moved}",
+    )
+    let done = WriteDone {
+        status: 200,
+        etag: .Some(gw_etag_for_version(next.version ?? 0)),
+        body: std.json.encode(ReleaseGroupPatchResponseDto {
+            release_group_id: next.release_group_id.clone(),
+            name: next.name.clone(),
+            effective_at: next.effective_at,
+            effective_until: next.effective_until,
+            status: release_group_status_to_str(next.status),
+            rescheduled_releases: moved,
+        }),
+        audit: .Some(move audit),
+        event: .Some(WriteEvent { kind: "release_group.edited" }),
+    }
+    tx.release_group_puts.push(move next)
+    w.commit(cfg, move tx, move done)
+}
+
+priv fn missing_release_group_id() -> http.Response {
+    http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing release group id" })
+}
+
+@derive(std.Json)
+pub struct ReleaseGroupPatchResponseDto {
+    pub release_group_id: str,
+    pub name: str,
+    pub effective_at: u64,
+    @std.Json(omit_empty: true)
+    pub effective_until: Option<u64>,
+    pub status: str,
+    pub rescheduled_releases: u64,
+}
+
+/// Stages the new schedule of `next` for the members of one scope.
+priv fn stage_member_schedule(
+    mut tx: StorageCommit,
+    scope: ScopeEntityKey,
+    group: ReleaseGroupRecord,
+    next: ReleaseGroupRecord,
+    now: u64,
+) -> Result<(), http.Response> needs { Storage } {
+    let head_opt = Storage.get_head(scope.entity_id, scope.scope_key) catch { err => return .Err(kernel_error_response(err)) }
+    let .Some(head) = head_opt else { return .Ok(()) }
+    let rels = Storage.list_releases(scope.entity_id, scope.scope_key) catch { err => return .Err(kernel_error_response(err)) }
+    let touched = false
+    for i in 0..rels.len() {
+        let r = rels[i].clone()
+        if r.release_group_id != .Some(group.release_group_id.clone()) { continue }
+        let waiting = r.status == ReleaseStatus.Pending || r.status == ReleaseStatus.Armed
+        let was_live = r.status == ReleaseStatus.Entered || r.status == ReleaseStatus.Ended
+        if next.effective_at != group.effective_at && was_live {
+            return .Err(http.Response.json(409, ApiErrorDto {
+                error: "release_group_started",
+                message: "release group '${group.release_group_id}' is already live on '${scope.entity_id}'; its start cannot move",
+            }))
+        }
+        if !waiting && r.status != ReleaseStatus.Entered { continue }
+        if waiting && next.effective_at != group.effective_at {
+            if r.effective_at + next.effective_at <= group.effective_at + now {
+                return .Err(kernel_error_response(KernelError.InvalidSchedule {
+                    reason: "release '${r.release_id}' on '${scope.entity_id}' would start in the past",
+                }))
+            }
+            r.effective_at = r.effective_at + next.effective_at - group.effective_at
+        }
+        r.effective_until = next.effective_until
+        check_release_window(r.release_id, r.effective_at, r.effective_until) catch { err => return .Err(kernel_error_response(err)) }
+        tx.release_puts.push(move r)
+        touched = true
+    }
+    if !touched { return .Ok(()) }
+    let _ = stage_schedule_change(mut tx, head, .None, now) catch { err => return .Err(kernel_error_response(err)) }
+    tx.outbox_events.push(OutboxEvent {
+        seq: 0,
+        event_type: "release.edited",
+        collection: head.collection.clone(),
+        entity_id: head.entity_id.clone(),
+        scope_key: head.scope_key.clone(),
+        rev_id: head.live_rev_id,
+        occurred_at: now,
+    })
+    .Ok(())
+}
+
+/// `POST /v1/release-groups/{cid}/revoke` — disarms members still waiting and rolls back those already live.
+/// Once any member is live this takes the role that revoking a live release takes.
+priv fn handle_post_release_group_revoke(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let w = match (open_release_group_write(req, cfg, server_now, "release_group.revoke", AccessAction.Revoke, "POST", "/revoke")) {
+        .Ok(x) => x,
+        .Err(resp) => return resp,
+    }
+    let .Some(cid) = req.param(0) else { return missing_release_group_id() }
+    let group = load_settled_release_group(cid, cfg, server_now) catch { err => return kernel_error_response(err) }
+    if group.status == ReleaseGroupStatus.Ended {
+        return kernel_error_response(KernelError.InvalidSchedule { reason: "release group '${cid}' has already ended" })
+    }
+
+    let tx = StorageCommit.empty()
+    let scopes = release_group_scopes(group)
+    let disarmed: u64 = 0
+    let rolled_back: u64 = 0
+    let collisions: Vec<ReleaseGroupCollisionDto> = []
+    for i in 0..scopes.len() {
+        let sk = scopes[i]
+        let head_opt = Storage.get_head(sk.entity_id, sk.scope_key) catch { err => return kernel_error_response(err) }
+        let .Some(head) = head_opt else { continue }
+        let ids: Vec<str> = []
+        for j in 0..group.members.len() {
+            let m = group.members[j]
+            if m.entity_id == sk.entity_id && m.scope_key == sk.scope_key { ids.push(m.release_id.clone()) }
+        }
+        let staged = stage_revoke(mut tx, head, ids.view_of(), cfg.schema, w.author, server_now) catch {
+            err => return kernel_error_response(err),
+        }
+        if staged is .Some(done) {
+            disarmed += done.disarmed
+            rolled_back += done.rolled_back
+            if !done.collisions.is_empty() {
+                collisions.push(ReleaseGroupCollisionDto {
+                    entity_id: sk.entity_id.clone(),
+                    scope_key: sk.scope_key.clone(),
+                    fields: done.collisions.clone(),
+                })
+            }
+        }
+    }
+    if rolled_back > 0 && cfg.access_policy.is_none() && !w.caller.can_audit() {
+        if record_http_security_denial(req, w.caller, server_now, "release_group.revoke", "release_group:${cid}", "revoking a live release group requires Reviewer or Admin") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "revoking a release group that is already live requires Reviewer or Admin role" })
+    }
+
+    let next = ReleaseGroupRecord.next(group, server_now)
+    next.status = ReleaseGroupStatus.Revoked
+    let audit = w.audit_of(
+        .Some(release_group_status_to_str(group.status)),
+        .Some("revoked"),
+        .None,
+        "revoked_releases=${disarmed} rolled_back=${rolled_back} entities_with_collisions=${collisions.len()}",
+    )
+    tx.release_group_puts.push(move next)
+    w.commit(cfg, move tx, WriteDone {
+        status: 200,
+        body: std.json.encode(ReleaseGroupRevokeResponseDto {
+            release_group_id: cid,
+            status: "revoked",
+            revoked_releases: disarmed,
+            rolled_back_releases: rolled_back,
+            collisions: move collisions,
+        }),
+        audit: .Some(move audit),
+        event: .Some(WriteEvent { kind: "release_group.revoked" }),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Create, list, read
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct ReleaseGroupMemberStatusDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub release_id: str,
+    pub status: str,
+    pub effective_at: u64,
+    pub armed: bool,
+    pub has_conflict: bool,
+    pub missing_roles: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ReleaseGroupDetailDto {
+    pub release_group_id: str,
+    pub name: str,
+    pub effective_at: u64,
+    @std.Json(omit_empty: true)
+    pub effective_until: Option<u64>,
+    pub policy: str,
+    pub status: str,
+    pub author: str,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub ready_to_promote: bool,
+    pub members: Vec<ReleaseGroupMemberStatusDto>,
+}
+
+@derive(std.Json)
+pub struct ReleaseGroupListResponseDto {
+    pub count: u64,
+    pub release_groups: Vec<ReleaseGroupRecord>,
+}
+
+@derive(std.Json)
+pub struct ReleaseGroupRevokeResponseDto {
+    pub release_group_id: str,
+    pub status: str,
+    /// Members that had not gone live yet.
+    pub revoked_releases: u64,
+    /// Members that were live and got their previous content back.
+    pub rolled_back_releases: u64,
+    /// Fields left as they are because someone changed them after the release group went live.
+    pub collisions: Vec<ReleaseGroupCollisionDto>,
+}
+
+@derive(std.Json)
+pub struct ReleaseGroupCollisionDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub fields: Vec<str>,
+}
+
+/// `POST /v1/release-groups` — creates a multi-entity Release group (`Atomic` or `Partial`).
+priv fn handle_post_release_group(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let w = match (open_release_group_write(req, cfg, server_now, "release_group.create", AccessAction.Publish, "POST", "")) {
+        .Ok(x) => x,
+        .Err(resp) => return resp,
+    }
+    let jv = match (w.json()) { .Ok(v) => v, .Err(resp) => return resp }
+    let release_group_id = match (rel_parse_str_field(jv, "release_group_id")) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    validate_ident("release_group_id", release_group_id) catch { err => return kernel_error_response(err) }
+    let name: str = match (rel_jget(jv, "name")) {
+        .Some(nv) => nv.as_str() ?? release_group_id.clone(),
+        .None => release_group_id.clone(),
+    }
+    let effective_at = match (rel_parse_u64_field(jv, "effective_at")) {
+        .Ok(n) => n,
+        .Err(r) => return r,
+    }
+    if effective_at <= server_now {
+        return kernel_error_response(KernelError.InvalidSchedule {
+            reason: "release group '${release_group_id}' effective_at (${effective_at}) must be strictly in the future (> ${server_now})",
+        })
+    }
+    let effective_until: Option<u64> = match (rel_jget(jv, "effective_until")) {
+        .Some(_) => match (rel_parse_u64_field(jv, "effective_until")) {
+            .Ok(n) => .Some(n),
+            .Err(r) => return r,
+        },
+        .None => .None,
+    }
+    check_release_window(release_group_id, effective_at, effective_until) catch { err => return kernel_error_response(err) }
+    let policy_str: str = match (rel_jget(jv, "policy")) {
+        .Some(pv) => pv.as_str() ?? "atomic",
+        .None => "atomic",
+    }
+    let policy = release_group_policy_from_str(policy_str) catch { err => return kernel_error_response(err) }
+
+    let existing = Storage.get_release_group(release_group_id) catch { err => return kernel_error_response(err) }
+    if existing.is_some() {
+        return kernel_error_response(KernelError.ChainRejected {
+            reason: "release group '${release_group_id}' already exists",
+        })
+    }
+
+    let rec = ReleaseGroupRecord {
+        release_group_id: release_group_id.clone(),
+        name,
+        effective_at,
+        policy,
+        status: ReleaseGroupStatus.Open,
+        members: [],
+        author_sub: w.audit.actor.subject.clone(),
+        created_at: server_now,
+        updated_at: server_now,
+        effective_until,
+        version: .Some(1),
+    }
+    let detail = ReleaseGroupDetailDto {
+        release_group_id: rec.release_group_id.clone(),
+        name: rec.name.clone(),
+        effective_at: rec.effective_at,
+        effective_until: rec.effective_until,
+        policy: release_group_policy_to_str(rec.policy),
+        status: release_group_status_to_str(rec.status),
+        author: rec.author_sub.clone(),
+        created_at: rec.created_at,
+        updated_at: rec.updated_at,
+        ready_to_promote: false,
+        members: [],
+    }
+    w.target = "release_group:${release_group_id}"
+    let audit = w.audit_of(.None, .Some("open"), .None, "policy=${release_group_policy_to_str(policy)} effective_at=${effective_at}")
+    let tx = StorageCommit.empty()
+    tx.release_group_puts.push(move rec)
+    w.commit(cfg, move tx, WriteDone {
+        status: 201,
+        body: std.json.encode(detail),
+        audit: .Some(move audit),
+        event: .Some(WriteEvent { kind: "release_group.created" }),
+    })
+}
+
+/// `GET /v1/release-groups?limit=...`
+priv fn handle_list_release_groups(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: "*",
+            entity_id: "release_groups",
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_preview() {
+        if record_http_security_denial(req, caller, server_now, "release_groups.list", "release_groups", "Viewer denied release groups list") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "listing release groups requires Editor or higher role" })
+    }
+    let q = parse_query_map(req.query())
+    let limit: u64 = match (q.lookup("limit")) {
+        .Some(ls) => {
+            let n = std.num.parse_u64(ls) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid limit '${ls}'" }),
+            }
+            if n == 0 || n > MAX_LIST_LIMIT { MAX_LIST_LIMIT } else { n }
+        },
+        .None => 100,
+    }
+    let groups = Storage.list_release_groups(limit) catch { err => return kernel_error_response(err) }
+    let count = groups.len()
+    http.Response.json(200, ReleaseGroupListResponseDto {
+        count,
+        release_groups: move groups,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `GET /v1/release-groups/{cid}` — returns release group details + live per-member approval/conflict status.
+priv fn handle_get_release_group(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    let cid = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing release group id" }),
+    }
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: "*",
+            entity_id: "release_group:${cid}",
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_preview() {
+        if record_http_security_denial(req, caller, server_now, "release_group.get", "release_group:${cid}", "Viewer denied release group get") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "viewing release groups requires Editor or higher role" })
+    }
+    let camp_opt = Storage.get_release_group(cid) catch { err => return kernel_error_response(err) }
+    let .Some(group) = camp_opt else {
+        return kernel_error_response(KernelError.NotFound { what: "release group '${cid}'" })
+    }
+
+    let member_dtos: Vec<ReleaseGroupMemberStatusDto> = []
+    for i in 0..group.members.len() {
+        let m = group.members[i]
+        let head_opt = Storage.get_head(m.entity_id, m.scope_key) catch { err => return kernel_error_response(err) }
+        let rels = Storage.list_releases(m.entity_id, m.scope_key) catch { err => return kernel_error_response(err) }
+        let st_str = "missing"
+        let eff_at: u64 = group.effective_at
+        let armed = false
+        let has_conf = false
+        let mroles: Vec<str> = []
+        if find_release_by_id(rels.view_of(), m.release_id) is .Some(r) {
+            st_str = rel_status_label(r.status)
+            eff_at = r.effective_at
+            armed = r.status == ReleaseStatus.Armed
+            has_conf = !r.conflicts.is_empty()
+            if head_opt is .Some(h) {
+                let (rules, validators) = resolve_col_rules_and_validators(cfg, h.collection)
+                mroles = missing_release_roles(h, r, rules.view_of(), validators.view_of())
+            }
+        }
+        member_dtos.push(ReleaseGroupMemberStatusDto {
+            entity_id: m.entity_id.clone(),
+            scope_key: m.scope_key.clone(),
+            release_id: m.release_id.clone(),
+            status: st_str,
+            effective_at: eff_at,
+            armed,
+            has_conflict: has_conf,
+            missing_roles: move mroles,
+        })
+    }
+
+    let ready = is_release_group_ready_for_entry(cid, server_now) catch { err => return kernel_error_response(err) }
+    http.Response.json(200, ReleaseGroupDetailDto {
+        release_group_id: group.release_group_id,
+        name: group.name,
+        effective_at: group.effective_at,
+        effective_until: group.effective_until,
+        policy: release_group_policy_to_str(group.policy),
+        status: release_group_status_to_str(group.status),
+        author: group.author_sub,
+        created_at: group.created_at,
+        updated_at: group.updated_at,
+        ready_to_promote: ready,
+        members: move member_dtos,
+    })
+    .with_added_header("ETag", gw_etag_for_version(group.version ?? 0))
+    .with_added_header("Cache-Control", "private, no-store")
+}

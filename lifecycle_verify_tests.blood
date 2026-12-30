@@ -16,7 +16,7 @@ namespace cms_poc
 //
 // The world: entity `doc:1` with fields `f0`, `f1`, `f2`, all `0`.
 //   release A: enters at 100, sets f0=1, ends at 300
-//   release B: enters at 200, sets f0=2 and f1=2 (ends at 300 only in the atomic campaign)
+//   release B: enters at 200, sets f0=2 and f1=2 (ends at 300 only in the atomic release group)
 //   overlay:   shows f2=4 from 100 to 200
 // The clock stands at 0, 100, 200 or 300. Values: 0 original, 1 A, 2 B, 3 by hand, 4 overlay.
 // ---------------------------------------------------------------------------
@@ -80,7 +80,7 @@ pub enum LifeAct {
     Tick,
 }
 
-/// `atomic`: A and B belong to one atomic campaign. Each other flag removes one rule (`LV-2`).
+/// `atomic`: A and B belong to one atomic release group. Each other flag removes one rule (`LV-2`).
 @derive(Copy)
 pub struct LifeModel {
     pub atomic: bool = false,
@@ -425,7 +425,7 @@ priv fn life_cfg() -> ApiConfig {
 
 /// `BdApi` with only the routes used here. A router is built for every call, and this suite makes about
 /// a hundred thousand of them; the requests go to the same handlers.
-priv layer LifeApi(cfg: ApiConfig): http.App needs { Storage, ReadCache, BlobStore } {
+priv layer LifeApi(cfg: ApiConfig): http.App needs { Storage, ReadCache } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
         b.add(http.Method.Put, "/v1/entities/{id}", ROUTE_PUT_ENTITY)?
@@ -438,7 +438,7 @@ priv layer LifeApi(cfg: ApiConfig): http.App needs { Storage, ReadCache, BlobSto
         b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/revoke", ROUTE_POST_RELEASE_REVOKE)?
         b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/resolve-conflict", ROUTE_POST_RELEASE_RESOLVE)?
         b.add(http.Method.Post, "/v1/entities/{id}/overlays", ROUTE_POST_OVERLAY)?
-        b.add(http.Method.Post, "/v1/campaigns", ROUTE_POST_CAMPAIGN)?
+        b.add(http.Method.Post, "/v1/release-groups", ROUTE_POST_RELEASE_GROUP)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -450,7 +450,7 @@ priv layer LifeApi(cfg: ApiConfig): http.App needs { Storage, ReadCache, BlobSto
 priv fn life_call(cfg: ApiConfig, now: u64, method: http.Method, path: str, headers: str, body: str) -> Option<str> needs { Storage, ReadCache } fails { KernelError } {
     let at = cfg.clone()
     at.server_now = now
-    provide { BlobStore.Memory } { provide { LifeApi(at) } {
+    provide { LifeApi(at) } {
         let resp = http.call(method, path, headers, body)
         if resp.status == 422 {
             // `LV-8`: somebody who always clicks "save anyway", where the collection allows it.
@@ -463,7 +463,7 @@ priv fn life_call(cfg: ApiConfig, now: u64, method: http.Method, path: str, head
         if resp.status >= 500 { fail KernelError.StorageError { detail: "${path} answered ${resp.status}" } }
         if resp.status >= 400 { return .None }
         .Some(r3_body(resp)?)
-    } }
+    }
 }
 
 priv fn life_must(got: Option<str>, what: str) -> str fails { KernelError } {
@@ -474,11 +474,11 @@ priv fn life_must(got: Option<str>, what: str) -> str fails { KernelError } {
 priv fn life_seed(cfg: ApiConfig, atomic: bool) needs { Storage, ReadCache } fails { KernelError } {
     let post = http.Method.Post
     let policy = if atomic { "atomic" } else { "partial" }
-    let b_campaign = if atomic { ",\"campaign_id\":\"c\"" } else { "" }
+    let b_release_group = if atomic { ",\"release_group_id\":\"c\"" } else { "" }
     let _ = life_must(life_call(cfg, 1, http.Method.Put, "/v1/entities/doc:1", CL_ADMIN, "{\"f0\":0,\"f1\":0,\"f2\":0}")?, "doc")?
-    let _ = life_must(life_call(cfg, 2, post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"c\",\"name\":\"C\",\"effective_at\":100,\"effective_until\":300,\"policy\":\"${policy}\"}")?, "campaign")?
-    let _ = life_must(life_call(cfg, 3, post, "/v1/entities/doc:1/releases", CL_ED, "{\"release_id\":\"a\",\"campaign_id\":\"c\",\"patch\":{\"f0\":1}}")?, "release a")?
-    let _ = life_must(life_call(cfg, 4, post, "/v1/entities/doc:1/releases", CL_ED, "{\"release_id\":\"b\"${b_campaign},\"effective_at\":200,\"patch\":{\"f0\":2,\"f1\":2}}")?, "release b")?
+    let _ = life_must(life_call(cfg, 2, post, "/v1/release-groups", CL_ED, "{\"release_group_id\":\"c\",\"name\":\"C\",\"effective_at\":100,\"effective_until\":300,\"policy\":\"${policy}\"}")?, "release_group")?
+    let _ = life_must(life_call(cfg, 3, post, "/v1/entities/doc:1/releases", CL_ED, "{\"release_id\":\"a\",\"release_group_id\":\"c\",\"patch\":{\"f0\":1}}")?, "release a")?
+    let _ = life_must(life_call(cfg, 4, post, "/v1/entities/doc:1/releases", CL_ED, "{\"release_id\":\"b\"${b_release_group},\"effective_at\":200,\"patch\":{\"f0\":2,\"f1\":2}}")?, "release b")?
     let _ = life_must(life_call(cfg, 5, post, "/v1/entities/doc:1/overlays", CL_ADMIN, "{\"overlay_id\":\"o\",\"from_ts\":100,\"to_ts\":200,\"priority\":1,\"patch\":{\"f2\":4}}")?, "overlay")?
 }
 
@@ -692,7 +692,7 @@ test "LV-3: the engine answers like the model after every action in every state"
     life_conform(false).assert_proved()
 }
 
-test "LV-4: the engine answers like the model for an atomic campaign" {
+test "LV-4: the engine answers like the model for an atomic release group" {
     life_conform(true).assert_proved()
 }
 
@@ -796,7 +796,7 @@ test "LV-6: no order of events shows content that breaks a rule, and a held rele
     assert got.states > 1000 && got.held > 50
 }
 
-test "LV-7: the same for an atomic campaign" {
+test "LV-7: the same for an atomic release group" {
     let got = life_search(true, ProblemPolicy.Refuse)?
     assert life_first_broken(got) == ""
     assert got.states > 500 && got.held > 50

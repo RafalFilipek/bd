@@ -12,7 +12,6 @@ namespace cms_poc
 //   WR-6: lists find an entity by what an active overlay shows, also after an edit under it
 //   WR-7: an import deletes the way `DELETE` does
 //   WR-8: a fast write or a draft that did not see the newest one is refused
-//   WR-9: a media file goes only with its asset, and assets have history
 // ---------------------------------------------------------------------------
 
 priv fn wr_field(pattern: str, field_type: FieldType, required: bool, indexed: bool) -> FieldSpec {
@@ -44,19 +43,7 @@ priv fn wr_cfg(now: u64) -> ApiConfig {
     let schema = wr_schema()
     let cfg = ApiConfig.dev()
     cfg.server_now = now
-    cfg.schema = .Some(schema.clone())
-    let dict = BatchDictionary.new("note:")
-    dict.register_schema_fields(schema.find_by_name("note") ?? CollectionSchema.new("note", "note:", CollectionMode.Versioned))
-    let breg = BatchRegistry.new()
-    breg.register(BatchProfile {
-        name: "note",
-        entity_type: "note",
-        dict: move dict,
-        schema: .Some(move schema),
-        validators: [],
-        rules: [],
-    })
-    cfg.batch_registry = move breg
+    cfg.schema = .Some(move schema)
     cfg
 }
 
@@ -89,8 +76,8 @@ priv fn wr_step(method: http.Method, path: str, body: str, want: u16) -> WrStep 
     WrStep { method, path: path.clone(), body: body.clone(), want }
 }
 
-/// The HTTP writes, in an order in which each one succeeds. Approvals, conflicts and media need more set up;
-/// they go through the same `OpenWrite.commit`, and `releases_http_tests.blood` and `m5_media_tests.blood` drive them.
+/// The HTTP writes, in an order in which each one succeeds. Approvals and conflicts need more set up;
+/// they go through the same `OpenWrite.commit`, and `releases_http_tests.blood` drives them.
 priv fn wr_every_write() -> Vec<WrStep> {
     let n = "/v1/entities/note:a"
     [
@@ -101,12 +88,12 @@ priv fn wr_every_write() -> Vec<WrStep> {
         wr_step(http.Method.Post, "${n}/restore", "{\"rev_id\":1}", 200),
         wr_step(http.Method.Post, "${n}/hotfix", "{\"seen_head\":\"v:3\",\"patch\":{\"title\":\"Fixed\"}}", 200),
         wr_step(http.Method.Post, "${n}/overlays", "{\"overlay_id\":\"o\",\"from_ts\":500,\"to_ts\":5000,\"patch\":{\"title\":\"Over\"}}", 201),
-        wr_step(http.Method.Post, "/v1/campaigns", "{\"campaign_id\":\"c\",\"effective_at\":2000}", 201),
-        wr_step(http.Method.Post, "${n}/releases", "{\"release_id\":\"r\",\"campaign_id\":\"c\",\"patch\":{\"title\":\"Rel\"}}", 201),
+        wr_step(http.Method.Post, "/v1/release-groups", "{\"release_group_id\":\"c\",\"effective_at\":2000}", 201),
+        wr_step(http.Method.Post, "${n}/releases", "{\"release_id\":\"r\",\"release_group_id\":\"c\",\"patch\":{\"title\":\"Rel\"}}", 201),
         wr_step(http.Method.Patch, "${n}/releases/r", "{\"patch\":{\"title\":\"Rel 2\"}}", 200),
-        wr_step(http.Method.Patch, "/v1/campaigns/c", "{\"effective_at\":2500}", 200),
+        wr_step(http.Method.Patch, "/v1/release-groups/c", "{\"effective_at\":2500}", 200),
         wr_step(http.Method.Post, "${n}/releases/r/revoke", "", 200),
-        wr_step(http.Method.Post, "/v1/campaigns/c/revoke", "", 200),
+        wr_step(http.Method.Post, "/v1/release-groups/c/revoke", "", 200),
         wr_step(http.Method.Delete, n, "", 200),
         wr_step(http.Method.Put, "/v1/fast/stock:a", "{\"qty\":5}", 200),
         wr_step(http.Method.Patch, "/v1/fast/stock:a", "{\"qty\":4}", 200),
@@ -186,7 +173,6 @@ test "WR-3: a write that leaves something out is refused" {
         before_ref: .None,
         after_ref: .None,
         content_rev_ref: .None,
-        payload_ref: .None,
         detail: "",
     }))
     assert (try check_whole_write(tx)).is_ok()
@@ -243,34 +229,36 @@ test "WR-6: lists find an entity by what an active overlay shows" {
     }
 }
 
-priv fn wr_import(now: u64, key: str, script: str, want: u16) -> str needs { Storage, ReadCache } fails { KernelError } {
-    let got = wr_call(now, http.Method.Post, "/v1/batch/apply?format=script&scope=global&collection=note", "${CL_ADMIN}X-Idempotency-Key: ${key}\r\n", script)?
+priv fn wr_batch(now: u64, key: str, query: str, writes: str, want: u16) -> str needs { Storage, ReadCache } fails { KernelError } {
+    let got = wr_call(now, http.Method.Post, "/v1/batch${query}", "${CL_ADMIN}X-Idempotency-Key: ${key}\r\n", "{\"writes\":[${writes}]}")?
     cl_ok(got, want)?
     got.1
 }
 
-priv fn wr_import_scenario() needs { Storage, ReadCache } fails { KernelError } {
+priv const WR_DROP_A: str = "{\"op\":\"delete\",\"entity_id\":\"note:a\"}"
+priv const WR_DROP_B: str = "{\"op\":\"delete\",\"entity_id\":\"note:b\"}"
+
+priv fn wr_batch_delete_scenario() needs { Storage, ReadCache } fails { KernelError } {
     wr_put(1000, "note:a", "{\"title\":\"One\"}")?
     wr_put(1000, "note:b", "{\"title\":\"Points at a\",\"next\":{\"kind\":\"ref\",\"ref_id\":\"note:a\"}}")?
 
-    // Somebody still points at it. The plan already says so.
-    let plan = wr_call(1100, http.Method.Post, "/v1/batch/plan?format=script&scope=global&collection=note", CL_ADMIN, "-a\n")?
-    assert plan.0 == 200 && plan.1.contains("note:b@global")
-    assert wr_import(1100, "i1", "-a\n", 400)?.contains("note:b@global")
+    // Somebody still points at it. A dry run already says so.
+    assert wr_batch(1100, "d1", "?dry_run=true", WR_DROP_A, 422)?.contains("\"entity_id\":\"note:b\",\"scope_key\":\"global\"")
+    assert wr_batch(1100, "i1", "", WR_DROP_A, 422)?.contains("\"entity_id\":\"note:b\",\"scope_key\":\"global\"")
     assert wr_do(1150, http.Method.Get, "/v1/entities/note:a", "", 200)?.contains("One")
 
     // Both together leave nothing pointing nowhere.
-    let _ = wr_import(1200, "i2", "-a\n-b\n", 200)?
+    let _ = wr_batch(1200, "i2", "", "${WR_DROP_A},${WR_DROP_B}", 200)?
     assert wr_call(1300, http.Method.Get, "/v1/entities/note:a", CL_ADMIN, "")?.0 == 404
     assert wr_do(1300, http.Method.Get, "/v1/entities/note:a?as_of=1150", "", 200)?.contains("One")
     let _ = wr_do(1400, http.Method.Post, "/v1/entities/note:a/restore", "{\"rev_id\":1}", 200)?
     assert wr_do(1500, http.Method.Get, "/v1/entities/note:a", "", 200)?.contains("One")
 }
 
-test "WR-7: an import deletes the way DELETE does" {
-    provide { Storage.Memory, ReadCache.Memory(64) } { wr_import_scenario()? }
+test "WR-7: a batch deletes the way DELETE does" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { wr_batch_delete_scenario()? }
     provide { std.sim.SimDisk(), std.sys.SimFs } {
-        provide { Storage.Kv("/wr7"), ReadCache.Memory(64) } { wr_import_scenario()? }
+        provide { Storage.Kv("/wr7"), ReadCache.Memory(64) } { wr_batch_delete_scenario()? }
     }
 }
 
@@ -300,27 +288,5 @@ test "WR-8: a fast write or a draft that did not see the newest one is refused" 
     provide { Storage.Memory, ReadCache.Memory(64) } { wr_lost_update_scenario()? }
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         provide { Storage.Kv("/wr8"), ReadCache.Memory(64) } { wr_lost_update_scenario()? }
-    }
-}
-
-test "WR-9: a media file goes only with its asset, and assets have history" {
-    provide { Storage.Memory, ReadCache.Memory(64), BdApi(wr_cfg(1000)) } {
-        let json = "${CL_ADMIN}Content-Type: application/json\r\n"
-        let up = "{\"media_id\":\"logo\",\"mime\":\"text/plain\",\"data_text\":\"LOGO\",\"alt\":\"Our logo\"}"
-        assert http.call(http.Method.Post, "/v1/media/uploads", json, up).status == 201
-        // A text for one market leaves the common one alone.
-        let up_de = "{\"media_id\":\"logo\",\"mime\":\"text/plain\",\"data_text\":\"LOGO\",\"alt\":\"Unser Logo\"}"
-        assert http.call(http.Method.Post, "/v1/media/uploads?scope=DE", json, up_de).status == 201
-        assert r3_body(http.call(http.Method.Get, "/v1/media/logo", CL_ADMIN, ""))?.contains("Our logo")
-        assert r3_body(http.call(http.Method.Get, "/v1/media/logo?scope=DE", CL_ADMIN, ""))?.contains("Unser Logo")
-        assert Storage.list_timeline("media:logo", "global", .None, 0)?.len() == 2
-
-        // Somebody deletes a version that is no longer the newest: the asset stays, and so does its file.
-        let stale = http.call(http.Method.Delete, "/v1/media/logo", "${CL_ADMIN}If-Match: \"v:1\"\r\n", "")
-        assert stale.status == 409
-        assert http.call(http.Method.Get, "/v1/media/logo?download=1", CL_ADMIN, "").status == 200
-
-        assert http.call(http.Method.Delete, "/v1/media/logo", CL_ADMIN, "").status == 200
-        assert http.call(http.Method.Get, "/v1/media/logo?download=1", CL_ADMIN, "").status == 404
     }
 }

@@ -1,746 +1,111 @@
 namespace cms_poc
 
-priv fn b_money(s: str) -> Val fails { KernelError } {
-    let d = decimal.Decimal.parse(s) catch {
-        std.Malformed { .. } => fail KernelError.ChainRejected { reason: "bad decimal ${s}" },
-        std.Overflow { .. } => fail KernelError.ChainRejected { reason: "overflow ${s}" },
+// ---------------------------------------------------------------------------
+// `POST /v1/batch` (`api_batch.blood`), ADR-012
+// ---------------------------------------------------------------------------
+//   BA-1: all or nothing, and a refusal names every refused write in the order of the request
+//   BA-2: a dry run shows what the real one stores, and stores nothing
+//   BA-3: a write that did not see the newest version stops the whole batch
+//   BA-4: a malformed batch is refused before anything is read
+//   BA-5: the same key answers again without a second write
+//   BA-6: a delete sees the references as the batch leaves them, wherever it stands in the list
+// ---------------------------------------------------------------------------
+
+priv fn ba_post(now: u64, key: str, query: str, writes: str) -> (u16, str) needs { Storage, ReadCache } fails { KernelError } {
+    wr_call(now, http.Method.Post, "/v1/batch${query}", "${CL_ADMIN}X-Idempotency-Key: ${key}\r\n", "{\"writes\":[${writes}]}")?
+}
+
+priv fn ba_get(now: u64, id: str) -> (u16, str) needs { Storage, ReadCache } fails { KernelError } {
+    wr_call(now, http.Method.Get, "/v1/entities/${id}", CL_ADMIN, "")?
+}
+
+priv fn ba_decode(raw: str) -> BatchResponseDto fails { KernelError } {
+    std.json.decode<BatchResponseDto>(raw) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad batch answer: ${raw}" },
     }
-    Val.Money(d)
 }
 
-priv fn seed_batch_offers() needs { Storage } fails { KernelError } {
-    let o1: Map<str, Val> = Map.new()
-    o1.insert("name", Val.Text("Love 24m"))
-    o1.insert("price", b_money("100.00")?)
-    o1.insert("contract_months", Val.Int(24))
-    o1.insert("hero", Val.Text("Standard"))
-    o1.insert("notice", Val.Text("przez 24 miesiące"))
-    o1.insert("order", Val.Int(10))
-    let _ = publish_live_fields("offer:love-24", "PL", move o1, "seed", 100, "seed")?
-
-    let o2: Map<str, Val> = Map.new()
-    o2.insert("name", Val.Text("Love 12m"))
-    o2.insert("price", b_money("120.00")?)
-    o2.insert("contract_months", Val.Int(12))
-    o2.insert("hero", Val.Text("Krótka umowa"))
-    o2.insert("order", Val.Int(20))
-    let _ = publish_live_fields("offer:love-12", "PL", move o2, "seed", 100, "seed")?
-
-    let o3: Map<str, Val> = Map.new()
-    o3.insert("name", Val.Text("Stara Oferta"))
-    o3.insert("price", b_money("80.00")?)
-    o3.insert("contract_months", Val.Int(24))
-    o3.insert("order", Val.Int(30))
-    let _ = publish_live_fields("offer:love-old", "PL", move o3, "seed", 100, "seed")?
+test "BA-1: a batch stores everything or nothing and names every refused write" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        wr_put(1000, "note:a", "{\"title\":\"One\"}")?
+        let (status, body) = ba_post(1100, "k", "", "{\"op\":\"patch\",\"entity_id\":\"note:a\",\"data\":{\"title\":\"Two\"}},{\"op\":\"delete\",\"entity_id\":\"note:ghost\"},{\"op\":\"put\",\"entity_id\":\"note:b\",\"data\":{}},{\"op\":\"put\",\"entity_id\":\"stock:x\",\"data\":{\"qty\":1}}")?
+        assert status == 422 && body.contains("\"error\":\"batch_refused\"") && body.contains("3 of 4 writes refused")
+        let ghost = body.find("{\"index\":1,\"op\":\"delete\"") catch { NotFound { .. } => 999999 }
+        let empty = body.find("{\"index\":2,\"op\":\"put\"") catch { NotFound { .. } => 0 }
+        let fast = body.find("{\"index\":3,\"op\":\"put\"") catch { NotFound { .. } => 0 }
+        assert ghost < empty && empty < fast
+        assert !body.contains("\"index\":0")
+        assert ba_get(1200, "note:a")?.1.contains("One")
+        assert ba_get(1200, "note:b")?.0 == 404
+    }
 }
 
-test "Batch TSV: defaults (*), cell formulas, inline & subtable price tiers, Pozycja, ApprovalRule, idempotent apply, stale guard" {
-    provide { Storage.Memory } {
-        seed_batch_offers()?
-        let dict = demo_offer_batch_dictionary()
+test "BA-2: a dry run shows what the real batch stores and stores nothing" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        wr_put(1000, "note:a", "{\"title\":\"One\"}")?
+        let writes = "{\"op\":\"patch\",\"entity_id\":\"note:a\",\"data\":{\"title\":\"Two\"}},{\"op\":\"put\",\"entity_id\":\"note:b\",\"data\":{\"title\":\"New\"}}"
+        let (s1, dry) = ba_post(1100, "d", "?dry_run=true", writes)?
+        assert s1 == 200
+        assert ba_get(1150, "note:a")?.1.contains("One") && ba_get(1150, "note:b")?.0 == 404
+        let (s2, real) = ba_post(1200, "r", "", writes)?
+        assert s2 == 200
+        let d = ba_decode(dry)?
+        let r = ba_decode(real)?
+        assert d.dry_run && !r.dry_run
+        assert std.json.encode(d.writes) == std.json.encode(r.writes)
+        assert ba_get(1250, "note:a")?.1.contains("Two") && ba_get(1250, "note:b")?.1.contains("New")
+    }
+}
 
-        let tsv = "Zmiana\tZGL-1024 Ceny zimowe\n\n"
-        tsv.push("Internet\tOferty\tdodaj lub zmień\n")
-        tsv.push("Kod oferty\tNazwa\tCena\tWyróżnienie\tCeny\tPozycja\n")
-        tsv.push("*\t\t\tPromocja Zima\t\t\n")
-        tsv.push("love-24\t\t= -20%\t\t1-6: 30; 7-24: 80\t\n")
-        tsv.push("love-12\t\t= @love-24 + 20\t(wyczyść)\t\tpoczątek\n")
-        tsv.push("net-2g\tInternet 2 Gb/s\t149,99\t\t\tpo:love-24\n\n")
-        tsv.push("Internet\tOferty › Ceny\tzastąp\n")
-        tsv.push("Kod oferty\tOd miesiąca\tDo miesiąca\tKwota\tJednostka\n")
-        tsv.push("*\t\t\t\tzł/mies.\n")
-        tsv.push("net-2g\t1\t6\t50\t\n")
-        tsv.push("net-2g\t7\t24\t149,99\t\n")
+test "BA-3: a write that did not see the newest version stops the whole batch" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        wr_put(1000, "note:a", "{\"title\":\"One\"}")?
+        let _ = wr_do(1050, http.Method.Patch, "/v1/entities/note:a", "{\"title\":\"Theirs\"}", 200)?
+        let fresh = "{\"op\":\"put\",\"entity_id\":\"note:b\",\"if_match\":\"v:0\",\"data\":{\"title\":\"New\"}}"
+        let (status, body) = ba_post(1100, "k1", "", "${fresh},{\"op\":\"patch\",\"entity_id\":\"note:a\",\"if_match\":\"v:1\",\"data\":{\"title\":\"Mine\"}}")?
+        assert status == 422 && body.contains("\"index\":1") && body.contains("\"status\":409")
+        assert ba_get(1150, "note:b")?.0 == 404 && ba_get(1150, "note:a")?.1.contains("Theirs")
+        assert ba_post(1200, "k2", "", "${fresh},{\"op\":\"patch\",\"entity_id\":\"note:a\",\"if_match\":\"v:2\",\"data\":{\"title\":\"Mine\"}}")?.0 == 200
+    }
+}
 
-        let prog = parse_tsv_batch(tsv, dict)
-        let ctx = BatchContext.simple("PL", "offer", 500, "ania")
-        ctx.rules = [
-            ApprovalRule {
-                id: "cfo_drop_15",
-                version: 1,
-                actions: ["publish"],
-                selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["price"] },
-                condition: .Some(RuleCondition.PctChange { path: "price", min_pct: 15, direction: PctDirection.Down }),
-                role: "cfo",
-            },
+test "BA-4: a malformed batch is refused before anything is read" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        let drop_a = "{\"op\":\"delete\",\"entity_id\":\"note:a\"}"
+        let bad: Vec<(str, str)> = [
+            ("", "1..1000 writes"),
+            ("${drop_a},${drop_a}", "twice"),
+            ("{\"op\":\"move\",\"entity_id\":\"note:a\"}", "'op' must be"),
+            ("{\"op\":\"delete\"}", "missing 'entity_id'"),
+            ("{\"op\":\"put\",\"entity_id\":\"note:a\"}", "missing 'data'"),
+            ("{\"op\":\"delete\",\"entity_id\":\"note:a\",\"if_match\":\"soon\"}", "'if_match' must look like"),
         ]
-
-        let plan = plan_batch_program(prog, ctx)?
-        assert plan.dto.ok
-        assert plan.dto.change_name == "ZGL-1024 Ceny zimowe"
-        assert plan.dto.summary_create == 1
-        assert plan.dto.summary_update == 3
-        assert plan.dto.summary_delete == 0
-        assert !plan.dto.warnings.is_empty()
-
-        let found_cfo = false
-        for i in 0..plan.dto.entities.len() {
-            if plan.dto.entities.get_view(i) is .Some(ep) {
-                if ep.entity_id == "offer:love-24" {
-                    assert ep.required_roles.contains("cfo")
-                    assert ep.preview_token.starts_with("pt1:")
-                    found_cfo = true
-                }
-            }
+        for i in 0..bad.len() {
+            let (status, body) = ba_post(1000, "k${i}", "", bad[i].0)?
+            assert status == 400 && body.contains("bad_batch") && body.contains(bad[i].1)
         }
-        assert found_cfo
-
-        // Gate check: plain Editor (and generic Reviewer!) cannot apply when `cfo` is required!
-        let blocked_req = BatchApplyRequest {
-            idempotency_key: "ZGL-1024",
-            expected_plan_hash: .Some(plan.dto.plan_hash.clone()),
-            caller: CallerIdentity.editor("ania"),
-            now: 500,
-            target_campaign_id: .None,
-        }
-        assert (try apply_batch_plan(plan, blocked_req)) is .Err(KernelError.ApprovalRejected { .. })
-
-        // Caller holding `editor` + `cfo` role applies cleanly; retry replays identically with zero duplicate revs!
-        let cfo_caller = CallerIdentity {
-            actor: PrincipalRef.internal("ania"),
-            on_behalf_of: .None,
-            roles: ["editor", "cfo"],
-            claims: Map.new(),
-        }
-        let ok_req = BatchApplyRequest {
-            idempotency_key: "ZGL-1024",
-            expected_plan_hash: .Some(plan.dto.plan_hash.clone()),
-            caller: cfo_caller,
-            now: 500,
-            target_campaign_id: .None,
-        }
-        let res1 = apply_batch_plan(plan, ok_req)?
-        assert !res1.replayed
-        assert res1.applied_count == 4
-
-        let res2 = apply_batch_plan(plan, ok_req)?
-        assert res2.replayed
-        assert res2.rev_ids == res1.rev_ids
-
-        // Verify materialized values in Storage!
-        let rctx = ReadContext.live(600, ["PL"])
-        let l24 = resolve_entity("offer:love-24", rctx)?
-        assert l24.fields.lookup("price") == .Some(b_money("80.00")?)
-        assert l24.fields.lookup("hero") == .Some(Val.Text("Promocja Zima"))
-        assert l24.fields.lookup("price:1-6.amount") == .Some(b_money("30")?)
-        assert l24.fields.lookup("price:7-24.amount") == .Some(b_money("80")?)
-
-        let l12 = resolve_entity("offer:love-12", rctx)?
-        assert l12.fields.lookup("price") == .Some(b_money("100.00")?)
-        assert l12.fields.lookup("hero") == .None
-
-        let n2g = resolve_entity("offer:net-2g", rctx)?
-        assert n2g.fields.lookup("name") == .Some(Val.Text("Internet 2 Gb/s"))
-        assert n2g.fields.lookup("price:1-6.amount") == .Some(b_money("50")?)
-        assert n2g.fields.lookup("price:1-6.unit") == .Some(Val.Text("zł/mies."))
-        let lold = resolve_entity("offer:love-old", rctx)?
-        assert l12.fields.lookup("order") == .Some(Val.Int(10))
-        assert l24.fields.lookup("order") == .Some(Val.Int(20))
-        assert n2g.fields.lookup("order") == .Some(Val.Int(30))
-        assert lold.fields.lookup("order") == .Some(Val.Int(40))
-
-        // Optimistic concurrency: stale plan generated BEFORE a concurrent edit is rejected with StaleToken!
-        let stale_prog = parse_tsv_batch("Oferty\tzmień\nKod oferty\tCena\nlove-24\t75,00\n", dict)
-        let stale_plan = plan_batch_program(stale_prog, BatchContext.simple("PL", "offer", 700, "ed"))?
-        let hf: Map<str, Val> = Map.new()
-        hf.insert("hero", Val.Text("Hotfix concurrent"))
-        let _ = publish_live_fields("offer:love-24", "PL", move hf, "ops", 710, "hotfix")?
-
-        let stale_apply = BatchApplyRequest {
-            idempotency_key: "ZGL-STALE",
-            expected_plan_hash: .Some(stale_plan.dto.plan_hash.clone()),
-            caller: CallerIdentity.editor("ed"),
-            now: 720,
-            target_campaign_id: .None,
-        }
-        assert (try apply_batch_plan(stale_plan, stale_apply)) is .Err(KernelError.StaleToken { .. })
     }
 }
 
-test "Batch Script (power-users): macros, like + stale-text warning, @other, conditionals, templates, pipe table, delete" {
-    provide { Storage.Memory } {
-        seed_batch_offers()?
-        let dict = demo_offer_batch_dictionary()
-
-        let script = "Zmiana: ZGL-2048 Skrypt Swiateczny\n"
-        script.push("$$swieta\n")
-        script.push("  haslo: Hit na swieta\n\n")
-        script.push("* if umowa = 24 and cena > 90\n")
-        script.push("  badge: VIP24\n\n")
-        script.push("love-24\n")
-        script.push("  $$swieta\n")
-        script.push("  cena: 99,99\n")
-        script.push("  cena_2 = cena + 20\n")
-        script.push("  dopisek: Tylko {cena} zl miesiecznie\n\n")
-        script.push("+love-36 like love-24\n")
-        script.push("  umowa: 36\n")
-        script.push("  cena = @love-24.cena - 10%\n")
-        script.push("  - haslo\n\n")
-        script.push("-love-old\n\n")
-        script.push("id | cena | haslo\n")
-        script.push("  love-12 | = @love-24.cena + 20 | Nowy hit\n")
-
-        let prog = parse_script_batch(script, dict)
-        let ctx = BatchContext.simple("PL", "offer", 800, "power-user")
-        let plan = plan_batch_program(prog, ctx)?
-        assert plan.dto.ok
-        assert plan.dto.summary_create == 1
-        assert plan.dto.summary_update == 2
-        assert plan.dto.summary_delete == 1
-
-        let saw_stale_like_warn = for i in 0..plan.dto.warnings.len() {
-            if plan.dto.warnings.get_view(i) is .Some(w) {
-                if w.entity_id == "offer:love-36" && w.field == "notice" && w.message.contains("24") {
-                    break true
-                }
-            }
-        } else {
-            false
-        }
-        assert saw_stale_like_warn
-
-        let res = apply_batch_plan(plan, BatchApplyRequest {
-            idempotency_key: "ZGL-2048",
-            expected_plan_hash: .None,
-            caller: CallerIdentity.editor("power-user"),
-            now: 800,
-            target_campaign_id: .None,
-        })?
-        assert res.applied_count == 4
-
-        let rctx = ReadContext.live(900, ["PL"])
-        let l24 = resolve_entity("offer:love-24", rctx)?
-        assert l24.fields.lookup("price") == .Some(b_money("99.99")?)
-        assert l24.fields.lookup("price_2") == .Some(b_money("119.99")?)
-        assert l24.fields.lookup("hero") == .Some(Val.Text("Hit na swieta"))
-        assert l24.fields.lookup("badge") == .Some(Val.Text("VIP24"))
-        assert l24.fields.lookup("notice") == .Some(Val.Text("Tylko 99.99 zl miesiecznie"))
-
-        let l36 = resolve_entity("offer:love-36", rctx)?
-        assert l36.fields.lookup("price") == .Some(b_money("89.99")?)
-        assert l36.fields.lookup("contract_months") == .Some(Val.Int(36))
-        assert l36.fields.lookup("hero") == .None
-
-        let l12 = resolve_entity("offer:love-12", rctx)?
-        assert l12.fields.lookup("price") == .Some(b_money("119.99")?)
-        assert l12.fields.lookup("hero") == .Some(Val.Text("Nowy hit"))
-
-        // Deleting in an import is the same as `DELETE`: off live, with its content and history kept.
-        let .Some(old) = Storage.get_head("offer:love-old", "PL")? else { fail KernelError.NotFound { what: "offer:love-old" } }
-        assert old.state == HeadState.Withdrawn
-        assert !old.fields.is_empty()
+test "BA-5: the same key answers again without a second write" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        let writes = "{\"op\":\"put\",\"entity_id\":\"note:a\",\"data\":{\"title\":\"One\"}}"
+        let first = ba_post(1000, "k", "", writes)?
+        let again = ba_post(1100, "k", "", writes)?
+        assert first.0 == 200 && again.0 == 200 && first.1 == again.1
+        assert Storage.list_timeline("note:a", "global", .None, 0)?.len() == 1
+        assert ba_post(1200, "k", "", "{\"op\":\"delete\",\"entity_id\":\"note:a\"}")?.0 == 409
     }
 }
 
-test "Batch Diagnostics: Levenshtein hints, overlapping tiers, dependency cycles, equal-rank conflict, and catalog Ref validation" {
-    provide { Storage.Memory } {
-        seed_batch_offers()?
-        let dict = demo_offer_batch_dictionary()
-
-        // 1. Multi-cell TSV errors collected together with Polish Levenshtein hints!
-        let bad_tsv = "Oferty\tzmień\nKod oferty\tCnea\tCena\tCeny\nlove-25\tx\tduzo\t1-6: 30; 5-12: 60\n"
-        let p_bad = plan_batch_program(parse_tsv_batch(bad_tsv, dict), BatchContext.simple("PL", "offer", 100, "ed"))?
-        assert !p_bad.dto.ok
-        assert p_bad.dto.problems.len() >= 4
-        let joined_errs = ""
-        for i in 0..p_bad.dto.problems.len() {
-            if p_bad.dto.problems.get_view(i) is .Some(pr) {
-                joined_errs.push("${pr.where_text}: ${pr.message}\n")
-            }
-        }
-        assert joined_errs.contains("czy chodziło o „Cena”")
-        assert joined_errs.contains("wartością dziesiętną")
-        assert joined_errs.contains("nachodzą na siebie")
-        assert joined_errs.contains("czy chodziło o „offer:love-24”")
-
-        // 2. Dependency cycle detection (`love-24.price -> love-12.price -> love-24.price`).
-        let cyc_script = "love-24\n  cena = @love-12.cena + 10\nlove-12\n  cena = @love-24.cena + 10\n"
-        let p_cyc = plan_batch_program(parse_script_batch(cyc_script, dict), BatchContext.simple("PL", "offer", 100, "ed"))?
-        assert !p_cyc.dto.ok
-        let saw_cycle = for i in 0..p_cyc.dto.problems.len() {
-            if p_cyc.dto.problems.get_view(i) is .Some(pr) {
-                if pr.message.contains("cykl zależności") { break true }
-            }
-        } else {
-            false
-        }
-        assert saw_cycle
-
-        // 3. Equal-rank conflicting writes report BOTH lines!
-        let conf_script = "love-24\n  cena: 50,00\nlove-24\n  cena: 60,00\n"
-        let p_conf = plan_batch_program(parse_script_batch(conf_script, dict), BatchContext.simple("PL", "offer", 100, "ed"))?
-        assert !p_conf.dto.ok
-        let saw_conflict = for i in 0..p_conf.dto.problems.len() {
-            if p_conf.dto.problems.get_view(i) is .Some(pr) {
-                if pr.message.contains("konflikt zapisu") && pr.message.contains("linia 2") && pr.message.contains("linia 4") {
-                    break true
-                }
-            }
-        } else {
-            false
-        }
-        assert saw_conflict
-
-        // 4. SchemaRegistry + catalog Ref check rejects dangling product code!
-        let reg = SchemaRegistry.new()
-        reg.register(CollectionSchema {
-            name: "product",
-            id_prefix: "prod:",
-            mode: CollectionMode.Versioned,
-            strict_fields: true,
-            groups: [],
-        keyed_maps: [],
-        block_groups: [],
-        audit: AuditPolicy.Default,
-            fields: [FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }],
-        })
-        reg.register(CollectionSchema {
-            name: "offer",
-            id_prefix: "offer:",
-            mode: CollectionMode.Versioned,
-            strict_fields: false,
-            groups: [],
-        keyed_maps: [],
-        block_groups: [],
-        audit: AuditPolicy.Default,
-            fields: [
-                FieldSpec { pattern: "product", field_type: FieldType.Ref { target_collection: "product" }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            ],
-        })
-        let bad_ref_tsv = "Oferty\tzmień\nKod oferty\tProdukt\nlove-24\tprod:missing-99\n"
-        let ctx_ref = BatchContext.simple("PL", "offer", 100, "ed")
-        ctx_ref.schema = .Some(reg)
-        let p_ref = plan_batch_program(parse_tsv_batch(bad_ref_tsv, dict), ctx_ref)?
-        assert !p_ref.dto.ok
-        let saw_ref_err = for i in 0..p_ref.dto.problems.len() {
-            if p_ref.dto.problems.get_view(i) is .Some(pr) {
-                if pr.message.contains("prod:missing-99") { break true }
-            }
-        } else {
-            false
-        }
-        assert saw_ref_err
+test "BA-6: a delete sees the references as the batch leaves them, wherever it stands in the list" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        wr_put(1000, "note:a", "{\"title\":\"A\"}")?
+        wr_put(1000, "note:b", "{\"title\":\"B\",\"next\":{\"kind\":\"ref\",\"ref_id\":\"note:a\"}}")?
+        let drop_a = "{\"op\":\"delete\",\"entity_id\":\"note:a\"}"
+        // A new entity that points at the deleted one is refused as well.
+        assert ba_post(1100, "k1", "", "${drop_a},{\"op\":\"patch\",\"entity_id\":\"note:b\",\"data\":{\"next\":null}},{\"op\":\"put\",\"entity_id\":\"note:c\",\"data\":{\"title\":\"C\",\"next\":{\"kind\":\"ref\",\"ref_id\":\"note:a\"}}}")?.1.contains("\"entity_id\":\"note:c\",\"scope_key\"")
+        assert ba_post(1200, "k2", "", "${drop_a},{\"op\":\"patch\",\"entity_id\":\"note:b\",\"data\":{\"next\":null}}")?.0 == 200
+        assert ba_get(1300, "note:a")?.0 == 404
     }
 }
-
-test "HTTP POST /v1/batch/plan and /v1/batch/apply: RBAC, UI JSON diff, idempotent retry, and immediate read" {
-    let cfg = ApiConfig.dev()
-    cfg.batch_registry = demo_offer_batch_registry()
-    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
-        seed_batch_offers()?
-
-        let tsv = "Zmiana\tZGL-HTTP-1\nOferty\tzmień\nKod oferty\tCena\tWyróżnienie\nlove-24\t79,99\tSuper Cena\n"
-
-        // Viewer denied (403).
-        let r_forbid = http.call(http.Method.Post, "/v1/batch/plan?format=tsv&scope=PL", "", tsv)
-        assert r_forbid.status == 403
-
-        // Editor plan -> 200 OK with structured JSON diff & plan_hash.
-        let r_plan = http.call(http.Method.Post, "/v1/batch/plan?format=tsv&scope=PL", "X-Role: Editor\r\n", tsv)
-        assert r_plan.status == 200
-        let plan_json = match (r_plan.body) { http.Body.Text(s) => s, _ => "" }
-        let plan_dto = std.json.decode<BatchPlanDto>(plan_json) catch { _ => fail KernelError.ChainRejected { reason: "bad plan json" } }
-        assert plan_dto.ok
-        assert plan_dto.summary_update == 1
-        assert plan_dto.plan_hash.starts_with("bp1:")
-
-        // Editor apply with X-Idempotency-Key + X-Expected-Plan-Hash -> 200 OK, applied_count=1.
-        let hdrs = "X-Role: Editor\r\nX-Idempotency-Key: http-key-1\r\nX-Expected-Plan-Hash: ${plan_dto.plan_hash}\r\n"
-        let r_app1 = http.call(http.Method.Post, "/v1/batch/apply?format=tsv&scope=PL", hdrs, tsv)
-        assert r_app1.status == 200
-        let app1_s = match (r_app1.body) { http.Body.Text(s) => s, _ => "" }
-        let app1 = std.json.decode<BatchApplyResultDto>(app1_s) catch { _ => fail KernelError.ChainRejected { reason: "bad apply json" } }
-        assert app1.applied_count == 1
-        assert !app1.replayed
-
-        // Retry with same idempotency key -> replayed: true!
-        let r_app2 = http.call(http.Method.Post, "/v1/batch/apply?format=tsv&scope=PL", hdrs, tsv)
-        assert r_app2.status == 200
-        let app2_s = match (r_app2.body) { http.Body.Text(s) => s, _ => "" }
-        let app2 = std.json.decode<BatchApplyResultDto>(app2_s) catch { _ => fail KernelError.ChainRejected { reason: "bad apply2 json" } }
-        assert app2.replayed
-
-        // Updated entity immediately visible via GET /v1/entities/offer:love-24!
-        let r_get = http.call(http.Method.Get, "/v1/entities/offer:love-24?scope=PL&now=1500")
-        assert r_get.status == 200
-        let get_s = match (r_get.body) { http.Body.Text(s) => s, _ => "" }
-        assert get_s.contains("79.99")
-        assert get_s.contains("Super Cena")
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Property-Based Law Test (ported from bloodpex `law_tests.blood`):
-// Permuting block order & statement order in random spreadsheet scripts
-// MUST produce the IDENTICAL `plan_hash` and final entity values!
-// ---------------------------------------------------------------------------
-
-priv fn shuffle_strs(mut t: std.Tape, items: [str]) -> Vec<str> {
-    let out: Vec<str> = []
-    for i in 0..items.len() { out.push(items[i].clone()) }
-    if out.len() <= 1 { return out }
-    let i = out.len() - 1
-    while i > 0 {
-        let j = t.pick(i + 1)
-        if i != j {
-            let tmp = out[i].clone()
-            if (try out.replace(i, out[j].clone())) is .Err(_) { () }
-            if (try out.replace(j, move tmp)) is .Err(_) { () }
-        }
-        i -= 1
-    }
-    out
-}
-
-priv fn check_batch_permutation_invariance_inner(mut t: std.Tape) -> bool fails { KernelError } {
-    let dict = demo_offer_batch_dictionary()
-    let p_base = 80 + t.pick(80)
-    let delta_1 = 5 + t.pick(25)
-    let pct_2 = 5 + t.pick(20)
-    let hero_macro = "Promo_${t.pick(5)}"
-    let hero_direct = "Direct_${t.pick(5)}"
-
-    let b_macro = "$$m1\n  haslo: ${hero_macro}\n"
-    let b_wild = "*\n  dopisek: Cena {cena} zl\n"
-    let b_cond = "* if umowa >= 24 AND cena > 70\n  badge: HIT24\n"
-    let lines_24 = shuffle_strs(mut t, [
-        "  $$m1",
-        "  cena: ${p_base},00",
-        "  cena_2 = cena + ${delta_1}",
-        "  ceny: 1-6: 30; 7-24: 80",
-    ])
-    let b_24 = "love-24\n${std.text.join(lines_24, "\n")}\n"
-
-    let lines_12 = shuffle_strs(mut t, [
-        "  cena = @love-24.cena + ${delta_1}",
-        "  haslo: ${hero_direct}",
-    ])
-    let b_12 = "love-12\n${std.text.join(lines_12, "\n")}\n"
-
-    let lines_36 = shuffle_strs(mut t, [
-        "  umowa: 36",
-        "  cena = @love-24.cena - ${pct_2}%",
-    ])
-    let b_36 = "+love-36 like love-24\n${std.text.join(lines_36, "\n")}\n"
-
-    let b_del = "-love-old\n"
-
-    let blocks_orig: Vec<str> = [b_macro, b_wild, b_cond, b_24, b_12, b_36, b_del]
-    let blocks_perm = shuffle_strs(mut t, blocks_orig.view_of())
-
-    let script_a = std.text.join(blocks_orig, "\n")
-    let script_b = std.text.join(blocks_perm, "\n")
-
-    provide { Storage.Memory } {
-        seed_batch_offers()?
-        let plan_a = plan_batch_program(parse_script_batch(script_a, dict), BatchContext.simple("PL", "offer", 1000, "pbt"))?
-        let plan_b = plan_batch_program(parse_script_batch(script_b, dict), BatchContext.simple("PL", "offer", 1000, "pbt"))?
-        plan_a.dto.ok && plan_b.dto.ok && plan_a.dto.plan_hash == plan_b.dto.plan_hash
-    }
-}
-
-priv fn check_batch_permutation_invariance(mut t: std.Tape) -> bool {
-    match (try check_batch_permutation_invariance_inner(mut t)) {
-        .Ok(ok) => ok,
-        .Err(_) => false,
-    }
-}
-
-test "PBT(Batch Spreadsheet Law): 150 random block & line permutations (incl. * if & ClearPrefix) yield identical plan_hash" {
-    verify.property(.{ name: "batch_permutation_invariance", seed: 20261228, trials: 150 }) { mut t =>
-        check_batch_permutation_invariance(mut t)
-    }
-}
-
-test "Batch P0/P1 regressions: collection isolation, * if fixpoint, chained like, ClearPrefix+formula, Pozycja, script typos, Storage tier overlap" {
-    provide { Storage.Memory } {
-        seed_batch_offers()?
-        // Seed an UNRELATED collection entity (`prod:fiber`) in the same scope PL!
-        let prod_m: Map<str, Val> = Map.new()
-        prod_m.insert("name", Val.Text("Fiber Unrelated"))
-        let _ = publish_live_fields("prod:fiber", "PL", move prod_m, "seed", 100, "prod")?
-
-        let dict = demo_offer_batch_dictionary()
-
-        // 1. Collection isolation: `*` and `Pozycja` on offers MUST NOT touch `prod:fiber`!
-        let iso_script = "*\n  haslo: Promo\nlove-12\n  pozycja: początek\n"
-        let p_iso = plan_batch_program(parse_script_batch(iso_script, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
-        assert p_iso.dto.ok
-        for i in 0..p_iso.dto.entities.len() {
-            if p_iso.dto.entities.get_view(i) is .Some(ep) {
-                assert ep.entity_id.starts_with("offer:")
-            }
-        }
-
-        // 2. Chained `* if` fixpoint is 100% order-independent (A->B vs B->A yield identical plan_hash) + `!=` on missing field!
-        let if_ab = "* if badge != TOP\n  haslo: Normal\n\n* if umowa >= 24 AND cena <= 100\n  badge: TOP\n"
-        let if_ba = "* if umowa >= 24 AND cena <= 100\n  badge: TOP\n\n* if badge != TOP\n  haslo: Normal\n"
-        let p_ab = plan_batch_program(parse_script_batch(if_ab, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
-        let p_ba = plan_batch_program(parse_script_batch(if_ba, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
-        assert p_ab.dto.ok && p_ba.dto.ok
-        assert p_ab.dto.plan_hash == p_ba.dto.plan_hash
-
-        // 3. Chained `+c like b`, `+b like a` inherits `b`'s batch fields!
-        let chain_like = "+c like b\n  cena: 50,00\n\n+b like love-24\n  nazwa: Plan B\n  haslo: Z B\n"
-        let p_cl = plan_batch_program(parse_script_batch(chain_like, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
-        assert p_cl.dto.ok
-        let c_patch = p_cl.entity_patches.lookup("offer:c") ?? Map.new()
-        assert c_patch.lookup("name") == .Some(Val.Text("Plan B"))
-        assert c_patch.lookup("hero") == .Some(Val.Text("Z B"))
-        assert c_patch.lookup("price") == .Some(b_money("50.00")?)
-
-        // 4. Script field typo rejected with Levenshtein hint; template typo `{cnea}` rejected; `{{cena}}` unescapes cleanly!
-        let bad_typo = "love-24\n  cnea: 50,00\n  opis: Brak {nieistniejace}\n"
-        let p_typo = plan_batch_program(parse_script_batch(bad_typo, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
-        assert !p_typo.dto.ok
-        assert p_typo.dto.problems.len() >= 2
-
-        let esc_script = "love-24\n  dopisek: Cena {{cena}} = {cena}\n"
-        let p_esc = plan_batch_program(parse_script_batch(esc_script, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
-        assert p_esc.dto.ok
-        let esc_p = p_esc.entity_patches.lookup("offer:love-24") ?? Map.new()
-        assert esc_p.lookup("notice") == .Some(Val.Text("Cena {cena} = 100.00"))
-
-        // 5. Keyed field arithmetic (`price:1-6.amount = price:1-6.amount - 10%`) & nested `$macro`!
-        let t_seed: Map<str, Val> = Map.new()
-        t_seed.insert("price:1-6.amount", b_money("50.00")?)
-        let _ = publish_live_fields("offer:love-24", "PL", move t_seed, "s", 150, "tier")?
-
-        let keyed_sc = "$$inner\n  badge: NESTED\n$$outer\n  $$inner\n  haslo: Outer\nlove-24\n  $$outer\n  price:1-6.amount = price:1-6.amount - 10%\n"
-        let p_keyed = plan_batch_program(parse_script_batch(keyed_sc, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
-        assert p_keyed.dto.ok
-        let kp = p_keyed.entity_patches.lookup("offer:love-24") ?? Map.new()
-        assert kp.lookup("price:1-6.amount") == .Some(b_money("45.00")?)
-        assert kp.lookup("badge") == .Some(Val.Text("NESTED"))
-
-        // 6. Storage tier overlap caught in Phase 7 (existing 1-6 in Storage + batch adding 4-12 -> rejected!).
-        let overlap_tsv = "Oferty › Ceny\tdodaj lub zmień\nKod oferty\tOd miesiąca\tDo miesiąca\tKwota\nlove-24\t4\t12\t60\n"
-        let p_ov = plan_batch_program(parse_tsv_batch(overlap_tsv, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
-        assert !p_ov.dto.ok
-
-        // 7. Pozycja duplicate First & cycle rejected!
-        let bad_ord = "love-24\n  pozycja: początek\nlove-12\n  pozycja: początek\n"
-        let p_ord = plan_batch_program(parse_script_batch(bad_ord, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
-        assert !p_ord.dto.ok
-        let cyc_ord = "love-24\n  pozycja: po:love-12\nlove-12\n  pozycja: po:love-24\n"
-        let p_cord = plan_batch_program(parse_script_batch(cyc_ord, dict), BatchContext.simple("PL", "offer", 200, "ed"))?
-        assert !p_cord.dto.ok
-    }
-}
-
-test "HTTP security & Rendered RFC 8259: ?now=2500 blocked, private /v1/mget, governed batch apply, control bytes & cycle guard" {
-    let cfg = ApiConfig.dev()
-    cfg.batch_registry = demo_offer_batch_registry()
-    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
-        let _ = seed_offer_table_scenario()?
-        seed_batch_offers()?
-
-        // 1. Client `?now=2500` as Viewer MUST NOT bypass RBAC or leak future May promo (`79.99`)!
-        let r_spoof = http.call(http.Method.Get, "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&now=2500")
-        assert r_spoof.status == 200
-        let spoof_s = match (r_spoof.body) { http.Body.Text(s) => s, _ => "" }
-        assert spoof_s.contains("99.99")
-        assert !spoof_s.contains("79.99")
-
-        // 2. POST /v1/mget ALWAYS emits `Cache-Control: private, no-store`!
-        let mget_body = std.json.encode(MgetRequestDto {
-            ids: ["offer:love-24"],
-            scope: ["PL"],
-            now: .Some(2500),
-            as_of: .None,
-            overlays: .None,
-            pins: .None,
-        })
-        let r_mget = http.call(http.Method.Post, "/v1/mget", "Content-Type: application/json\r\n", mget_body)
-        assert r_mget.status == 200
-        assert r_mget.header("Cache-Control") == .Some("private, no-store")
-
-        // 3. POST /v1/batch/apply requires explicit X-Idempotency-Key (400 if omitted) AND enforces >= 30% price-drop ApprovalRule!
-        let drop40_tsv = "Zmiana\tDROP40\nOferty\tzmień\nKod oferty\tCena\nlove-24\t50,00\n"
-        let r_nokey = http.call(http.Method.Post, "/v1/batch/apply?format=tsv&scope=PL&collection=offers", "X-Role: Editor\r\n", drop40_tsv)
-        assert r_nokey.status == 400
-        let r_blocked = http.call(
-            http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
-            "X-Role: Editor\r\nX-Idempotency-Key: drop40-key\r\n",
-            drop40_tsv,
-        )
-        assert r_blocked.status == 409
-        // Generic `X-Role: Reviewer` MUST NOT forge custom `"pricing"` role!
-        let r_rev_denied = http.call(
-            http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
-            "X-Role: Reviewer\r\nX-Idempotency-Key: drop40-key\r\n",
-            drop40_tsv,
-        )
-        assert r_rev_denied.status == 409
-        // Explicit `X-Roles: editor,pricing` satisfies `"pricing"` rule; re-using the same key with a DIFFERENT body fails with 409 idempotency_conflict!
-        let r_pricing = http.call(
-            http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
-            "X-Roles: editor,pricing\r\nX-Idempotency-Key: drop40-key\r\n",
-            drop40_tsv,
-        )
-        assert r_pricing.status == 200
-        let diff_tsv = "Zmiana\tDIFF\nOferty\tzmień\nKod oferty\tCena\nlove-24\t55,00\n"
-        let r_conflict = http.call(
-            http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
-            "X-Roles: editor,pricing\r\nX-Idempotency-Key: drop40-key\r\n",
-            diff_tsv,
-        )
-        assert r_conflict.status == 409
-
-        // 4. Rendered RFC 8259 control-byte escaping + Tombstone skip + cyclic ref guard!
-        let p_ctrl: Map<str, Val> = Map.new()
-        p_ctrl.insert("ctrl", Val.Text("a\x01\x08\x0cb"))
-        p_ctrl.insert("gone", Val.Tombstone)
-        p_ctrl.insert("self_ref", Val.Ref("doc:cyc"))
-        let _ = publish_live_fields("doc:cyc", "PL", move p_ctrl, "ed", 100, "ctrl")?
-        let r_cyc = http.call(http.Method.Get, "/v1/rendered/doc:cyc?scope=PL")
-        assert r_cyc.status == 200
-        let cyc_s = match (r_cyc.body) {
-            http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of())?,
-            http.Body.Text(s) => s,
-            _ => "",
-        }
-        assert cyc_s.contains("a\\u0001\\b\\fb")
-        assert !cyc_s.contains("\"gone\"")
-        assert cyc_s.contains("doc:cyc")
-    }
-}
-
-priv fn logistics_shipping_zones_profile() -> BatchProfile {
-    let d = BatchDictionary.new("zone:")
-    d.id_column_label = "Kod strefy"
-    d.list_label = "Strefy"
-    d.add_column("Nazwa", "label", BatchColumnKind.Text)
-    d.add_column("Limit kg", "max_kg", BatchColumnKind.Int)
-    d.add_column("Ekspres", "express", BatchColumnKind.Bool)
-    d.add_column("Stawki", "rates", BatchColumnKind.RangeSeries)
-    d.add_column("Pozycja", "order", BatchColumnKind.OrderPos)
-    d.add_range_series(RangeSeriesSpec {
-        field: "rates",
-        subtable_label: "Strefy › Stawki",
-        subtable_short_label: "Stawki",
-        key_prefix: "rate:",
-        value_sub_field: "cost",
-        meta_sub_field: "currency",
-        value_kind: BatchColumnKind.Int,
-        from_col_label: "Od km",
-        to_col_label: "Do km",
-        value_col_label: "Stawka",
-        meta_col_label: "Waluta",
-        default_meta: "PLN",
-    })
-    let reg = SchemaRegistry.new()
-    reg.register(CollectionSchema {
-        name: "shipping_zone",
-        id_prefix: "zone:",
-        mode: CollectionMode.Versioned,
-        strict_fields: false,
-        groups: [],
-        keyed_maps: [],
-        block_groups: [],
-        audit: AuditPolicy.Default,
-        fields: [
-            FieldSpec { pattern: "label", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec { pattern: "max_kg", field_type: FieldType.Int { min: 1, max: 50000 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec { pattern: "express", field_type: FieldType.Bool, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec { pattern: "rate:*.cost", field_type: FieldType.Int { min: 0, max: 100000 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-        ],
-    })
-    BatchProfile {
-        name: "shipping_zones",
-        entity_type: "shipping_zone",
-        dict: move d,
-        schema: .Some(move reg),
-        validators: [ContentValidator.IntRange { field: "max_kg", min: 1, max: 50000 }],
-        rules: [],
-    }
-}
-
-test "Batch domain-agnostic proof: Logistics Shipping Zones (RangeSeries Int, ?collection=shipping_zones, 404 on unknown/empty)" {
-    // 1. Default `BdApi(ApiConfig.dev())` has ZERO hardcoded collections -> returns 404 on `/v1/batch/plan`!
-    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
-        let r_empty = http.call(
-            http.Method.Post,
-            "/v1/batch/plan?format=tsv&scope=PL",
-            "X-Role: Editor\r\n",
-            "Strefy\tdodaj\nKod strefy\tNazwa\neu-north\tPółnoc\n",
-        )
-        assert r_empty.status == 404
-    }
-
-    // 2. Registering a completely non-telecom Logistics profile works end-to-end with ZERO core changes!
-    let reg = BatchRegistry.new()
-    reg.register(logistics_shipping_zones_profile())
-    let cfg = ApiConfig.dev()
-    cfg.batch_registry = move reg
-    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
-        // Unknown ?collection=offers -> 404 (not hardcoded anywhere in api_http.blood!).
-        let r_unk = http.call(
-            http.Method.Post,
-            "/v1/batch/plan?format=tsv&scope=PL&collection=offers",
-            "X-Role: Editor\r\n",
-            "Oferty\tdodaj\nKod oferty\tCena\nx\t10\n",
-        )
-        assert r_unk.status == 404
-
-        // Valid TSV with inline RangeSeries (Int) + subtable `Strefy › Stawki` + default_meta `"PLN"`!
-        let tsv = "Zmiana\tLOG-42 Taryfy kurierskie\n\n"
-        tsv.push("Strefy\tdodaj lub zmień\n")
-        tsv.push("Kod strefy\tNazwa\tLimit kg\tEkspres\tStawki\tPozycja\n")
-        tsv.push("eu-north\tEuropa Północna\t30\ttak\t0-50: 15; 51-200: 29\tpoczątek\n")
-        tsv.push("eu-south\tEuropa Południowa\t25\tnie\t\tpo:eu-north\n\n")
-        tsv.push("Strefy › Stawki\tzastąp\n")
-        tsv.push("Kod strefy\tOd km\tDo km\tStawka\n")
-        tsv.push("eu-south\t0\t100\t22\n")
-        tsv.push("eu-south\t101\t500\t45\n")
-
-        let r_apply = http.call(
-            http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL&collection=shipping_zones",
-            "X-Role: Editor\r\nX-Idempotency-Key: LOG-42\r\n",
-            tsv,
-        )
-        assert r_apply.status == 200
-
-        // Script using arbitrary keyed namespace `rate:0-50.cost = rate:0-50.cost + 3`!
-        let sc = "Zmiana: LOG-43 Korekta paliwowa\neu-north\n  rate:0-50.cost = rate:0-50.cost + 3\n"
-        let r_sc = http.call(
-            http.Method.Post,
-            "/v1/batch/apply?format=script&scope=PL&collection=shipping_zones",
-            "X-Role: Editor\r\nX-Idempotency-Key: LOG-43\r\n",
-            sc,
-        )
-        assert r_sc.status == 200
-
-        let rctx = ReadContext.live(1500, ["PL"])
-        let zn = resolve_entity("zone:eu-north", rctx)?
-        assert zn.fields.lookup("label") == .Some(Val.Text("Europa Północna"))
-        assert zn.fields.lookup("max_kg") == .Some(Val.Int(30))
-        assert zn.fields.lookup("express") == .Some(Val.Bool(true))
-        assert zn.fields.lookup("rate:0-50.cost") == .Some(Val.Int(18))
-        assert zn.fields.lookup("rate:51-200.cost") == .Some(Val.Int(29))
-
-        let zs = resolve_entity("zone:eu-south", rctx)?
-        assert zs.fields.lookup("rate:0-100.cost") == .Some(Val.Int(22))
-        assert zs.fields.lookup("rate:0-100.currency") == .Some(Val.Text("PLN"))
-        assert zs.fields.lookup("rate:101-500.cost") == .Some(Val.Int(45))
-
-        // Overlapping range in Storage caught generically by Phase 7a (`rate:0-50` + `rate:40-100`)!
-        let bad_ov = "Strefy › Stawki\tdodaj lub zmień\nKod strefy\tOd km\tDo km\tStawka\neu-north\t40\t100\t19\n"
-        let r_ov = http.call(
-            http.Method.Post,
-            "/v1/batch/plan?format=tsv&scope=PL&collection=shipping_zones",
-            "X-Role: Editor\r\n",
-            bad_ov,
-        )
-        assert r_ov.status == 422
-        let ov_s = match (r_ov.body) { http.Body.Text(s) => s, _ => "" }
-        let ov_dto = std.json.decode<BatchPlanDto>(ov_s) catch { _ => fail KernelError.ChainRejected { reason: "bad ov json" } }
-        assert !ov_dto.ok
-    }
-}
-

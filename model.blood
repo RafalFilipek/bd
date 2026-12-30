@@ -131,7 +131,7 @@ pub fn CallerIdentity.can_audit(c: CallerIdentity) -> bool {
     c.is_admin() || c.has_role("reviewer") || c.has_role("auditor")
 }
 
-/// True iff caller ONLY has the public `"viewer"` role (no editorial, admin, or domain approver roles like `cfo`/`legal`).
+/// True iff caller ONLY has the public `"viewer"` role (no other role, approvers included).
 pub fn CallerIdentity.is_viewer_only(c: CallerIdentity) -> bool {
     for i in 0..c.roles.len() {
         if c.roles[i] != "viewer" {
@@ -309,7 +309,7 @@ pub enum ReleaseStatus {
     Revoked,
     /// Was live until `effective_until`; its fields went back to what they were before it entered.
     Ended,
-    /// Never went live: `effective_until` passed while it still waited for approval or for its campaign.
+    /// Never went live: `effective_until` passed while it still waited for approval or for its release group.
     Expired,
 }
 
@@ -333,8 +333,8 @@ pub struct ReleaseRecord {
     pub author_sub: str,
     pub entered_base_rev_id: Option<u64>,
     pub entered_rev_id: Option<u64>,
-    /// Optional multi-entity Campaign ID (R3 ready).
-    pub campaign_id: Option<str>,
+    /// Optional multi-entity Release group ID (R3 ready).
+    pub release_group_id: Option<str>,
     /// Optional end of the release: at this moment the fields it changed go back (see `lifecycle.blood`).
     pub effective_until: Option<u64> = .None,
     /// Values the release replaced when it entered. A field of `armed_patch` missing here did not exist before.
@@ -387,36 +387,36 @@ pub struct DraftKey {
     pub draft_name: str,
 }
 
-/// Multi-entity Campaign promotion policy (`R3`):
-/// - `Atomic`: all campaign members enter together ONLY when EVERY member release is `Armed` & conflict-free.
+/// Multi-entity Release group promotion policy (`R3`):
+/// - `Atomic`: all release group members enter together ONLY when EVERY member release is `Armed` & conflict-free.
 /// - `Partial`: each armed member release enters independently at `effective_at` while unapproved members wait.
 @derive(Eq, Copy, std.Json)
-pub enum CampaignPolicy {
+pub enum ReleaseGroupPolicy {
     Atomic,
     Partial,
 }
 
-pub fn campaign_policy_to_str(p: CampaignPolicy) -> str {
+pub fn release_group_policy_to_str(p: ReleaseGroupPolicy) -> str {
     match (p) {
-        CampaignPolicy.Atomic => "atomic",
-        CampaignPolicy.Partial => "partial",
+        ReleaseGroupPolicy.Atomic => "atomic",
+        ReleaseGroupPolicy.Partial => "partial",
     }
 }
 
-pub fn campaign_policy_from_str(raw: str) -> CampaignPolicy fails { KernelError } {
+pub fn release_group_policy_from_str(raw: str) -> ReleaseGroupPolicy fails { KernelError } {
     let low = std.text.lower(raw.trim())
     if low == "atomic" {
-        CampaignPolicy.Atomic
+        ReleaseGroupPolicy.Atomic
     } else if low == "partial" {
-        CampaignPolicy.Partial
+        ReleaseGroupPolicy.Partial
     } else {
-        fail KernelError.InvalidSchedule { reason: "unknown campaign policy '${raw}' (expected atomic|partial)" }
+        fail KernelError.InvalidSchedule { reason: "unknown release group policy '${raw}' (expected atomic|partial)" }
     }
 }
 
-/// Lifecycle status of a multi-entity `CampaignRecord`.
+/// Lifecycle status of a multi-entity `ReleaseGroupRecord`.
 @derive(Eq, Copy, std.Json)
-pub enum CampaignStatus {
+pub enum ReleaseGroupStatus {
     Open,
     Armed,
     Promoted,
@@ -426,38 +426,38 @@ pub enum CampaignStatus {
     Ended,
 }
 
-pub fn campaign_status_to_str(s: CampaignStatus) -> str {
+pub fn release_group_status_to_str(s: ReleaseGroupStatus) -> str {
     match (s) {
-        CampaignStatus.Open => "open",
-        CampaignStatus.Armed => "armed",
-        CampaignStatus.Promoted => "promoted",
-        CampaignStatus.PartiallyPromoted => "partially_promoted",
-        CampaignStatus.Revoked => "revoked",
-        CampaignStatus.Ended => "ended",
+        ReleaseGroupStatus.Open => "open",
+        ReleaseGroupStatus.Armed => "armed",
+        ReleaseGroupStatus.Promoted => "promoted",
+        ReleaseGroupStatus.PartiallyPromoted => "partially_promoted",
+        ReleaseGroupStatus.Revoked => "revoked",
+        ReleaseGroupStatus.Ended => "ended",
     }
 }
 
-/// Reference to one entity release belonging to a multi-entity `CampaignRecord`.
+/// Reference to one entity release belonging to a multi-entity `ReleaseGroupRecord`.
 @derive(Eq, std.Json)
-pub struct CampaignMember {
+pub struct ReleaseGroupMember {
     pub entity_id: str,
     pub scope_key: str,
     pub release_id: str,
 }
 
-/// Normalized multi-entity campaign grouping scheduled releases across multiple entities/collections.
+/// Normalized multi-entity release group grouping scheduled releases across multiple entities/collections.
 @derive(Eq, std.Json)
-pub struct CampaignRecord {
-    pub campaign_id: str,
+pub struct ReleaseGroupRecord {
+    pub release_group_id: str,
     pub name: str,
     pub effective_at: u64,
-    pub policy: CampaignPolicy,
-    pub status: CampaignStatus,
-    pub members: Vec<CampaignMember>,
+    pub policy: ReleaseGroupPolicy,
+    pub status: ReleaseGroupStatus,
+    pub members: Vec<ReleaseGroupMember>,
     pub author_sub: str,
     pub created_at: u64,
     pub updated_at: u64,
-    /// Optional end of the campaign, copied to every member release.
+    /// Optional end of the release group, copied to every member release.
     @std.Json(omit_empty: true)
     pub effective_until: Option<u64> = .None,
     /// Grows by one with every write. `Storage.commit` refuses a put that is not exactly one ahead of
@@ -466,16 +466,16 @@ pub struct CampaignRecord {
     pub version: Option<u64> = .None,
 }
 
-/// The record a writer puts after changing `camp` (every campaign write except the first goes through here).
-pub fn CampaignRecord.next(camp: CampaignRecord, now: u64) -> CampaignRecord {
-    let out = camp.clone()
-    out.version = .Some((camp.version ?? 0) + 1)
+/// The record a writer puts after changing `group` (every release group write except the first goes through here).
+pub fn ReleaseGroupRecord.next(group: ReleaseGroupRecord, now: u64) -> ReleaseGroupRecord {
+    let out = group.clone()
+    out.version = .Some((group.version ?? 0) + 1)
     out.updated_at = now
     out
 }
 
-/// True when `put` directly follows what is stored (`stored` is `.None` for a new campaign).
-pub fn CampaignRecord.follows(put: CampaignRecord, stored: Option<CampaignRecord>) -> bool {
+/// True when `put` directly follows what is stored (`stored` is `.None` for a new release group).
+pub fn ReleaseGroupRecord.follows(put: ReleaseGroupRecord, stored: Option<ReleaseGroupRecord>) -> bool {
     let prev: u64 = match (stored) {
         .Some(s) => s.version ?? 0,
         .None => 0,
@@ -523,8 +523,8 @@ pub struct ReadContext {
     pub overlays: Vec<str>,
     pub pins: Map<str, u64>,
     pub caller: CallerIdentity,
-    /// Shows this campaign as if every member were already approved (preview before approval).
-    pub campaign: Option<str> = .None,
+    /// Shows this release group as if every member were already approved (preview before approval).
+    pub release_group: Option<str> = .None,
 }
 
 pub fn ReadContext.live(now: u64, move scope_chain: Vec<str>) -> ReadContext {
@@ -539,7 +539,7 @@ pub fn ReadContext.live(now: u64, move scope_chain: Vec<str>) -> ReadContext {
 }
 
 pub fn ReadContext.is_preview(ctx: ReadContext) -> bool {
-    ctx.as_of != ctx.now || !ctx.overlays.is_empty() || !ctx.pins.is_empty() || ctx.campaign.is_some()
+    ctx.as_of != ctx.now || !ctx.overlays.is_empty() || !ctx.pins.is_empty() || ctx.release_group.is_some()
 }
 
 /// Provenance for a single resolved field (including exact `release:<id>` when applied by a release).
@@ -840,7 +840,7 @@ pub struct MgetRequestDto {
     @std.Json(omit_empty: true)
     pub as_of: Option<u64>,
     @std.Json(omit_empty: true)
-    pub campaign: Option<str> = .None,
+    pub release_group: Option<str> = .None,
     @std.Json(omit_empty: true)
     pub overlays: Option<Vec<str>>,
     @std.Json(omit_empty: true)
@@ -1166,7 +1166,7 @@ pub struct ReleaseRecordDto {
     @std.Json(omit_empty: true)
     pub entered_rev_id: Option<u64>,
     @std.Json(omit_empty: true)
-    pub campaign_id: Option<str>,
+    pub release_group_id: Option<str>,
     @std.Json(omit_empty: true)
     pub effective_until: Option<u64>,
     @std.Json(omit_empty: true)
@@ -1239,7 +1239,7 @@ pub fn ReleaseRecord.to_dto(r: ReleaseRecord) -> ReleaseRecordDto {
         author_sub: r.author_sub.clone(),
         entered_base_rev_id: r.entered_base_rev_id,
         entered_rev_id: r.entered_rev_id,
-        campaign_id: r.campaign_id.clone(),
+        release_group_id: r.release_group_id.clone(),
         effective_until: r.effective_until,
         undo_patch: match (r.undo_patch) {
             .Some(m) => .Some(map_to_patch_entries(m)),
@@ -1289,7 +1289,7 @@ pub fn ReleaseRecord.from_dto(dto: ReleaseRecordDto) -> ReleaseRecord fails { Ke
         author_sub: dto.author_sub.clone(),
         entered_base_rev_id: dto.entered_base_rev_id,
         entered_rev_id: dto.entered_rev_id,
-        campaign_id: dto.campaign_id.clone(),
+        release_group_id: dto.release_group_id.clone(),
         effective_until: dto.effective_until,
         undo_patch: match (dto.undo_patch) {
             .Some(es) => .Some(patch_entries_to_map(es.view_of())?),

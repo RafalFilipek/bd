@@ -152,7 +152,7 @@ test "time-travel future preview, TimeOverlay window, ref propagation, exact pin
         tx.overlay_puts.push(TimeOverlayRecord {
             entity_id: "prod:fiber",
             scope_key: "PL",
-            overlay_id: "may-campaign",
+            overlay_id: "may",
             from_ts: 2000,
             to_ts: 3000,
             priority: 10,

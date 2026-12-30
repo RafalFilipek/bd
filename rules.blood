@@ -1,7 +1,6 @@
 namespace cms_poc
 
-/// Version constants for canonical hashing, delta encoding, and preview tokens
-/// (adapted from uber-cms `canonical.ts`, `delta.ts`, `token.ts`, `rules.ts`).
+/// Version constants for canonical hashing, delta encoding, and preview tokens.
 pub const DELTA_VERSION: u64 = 1
 pub const PREVIEW_TOKEN_VERSION: u64 = 1
 

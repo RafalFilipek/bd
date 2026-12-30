@@ -15,7 +15,7 @@ namespace cms_poc
 //   4. UI Workflow: `POST /v1/entities/{id}/drafts` (`publish_blockers`),
 //      `PATCH /v1/entities/{id}/releases/{rid}` (in-place edit + epoch bump +
 //      approval invalidation + `"release.edit"` audit), and `changes` diff array.
-//   5. Unified 1:1 nested TS/Zod `QueryService` + `ReadCache` invalidation across
+//   5. Unified nested JSON `QueryService` + `ReadCache` invalidation across
 //      `GET /entities`, `GET /rendered`, `POST /mget` (+ `?format=flat` fallback).
 //   6. `IdentityMode.Strict` (`401`), RBAC (`403`), multi-role, & 4-eyes across
 //      all doors + cryptographic SHA-256 audit chain integrity.
@@ -388,7 +388,7 @@ test "R2 Matrix 3: ETag + If-Match CAS across ALL read (MISS & HIT) and write do
         assert r2_hdr(g2, "X-Materialized-Cache") == .Some("HIT")
         assert r2_hdr(g2, "ETag") == .Some("\"v:1\"")
 
-        let gr = http.call(http.Method.Get, "/v1/rendered/offer:cas1?scope=PL", "", "")
+        let gr = http.call(http.Method.Get, "/v1/entities/offer:cas1?scope=PL&include=*", "", "")
         assert gr.status == 200
         assert r2_hdr(gr, "ETag") == .Some("\"v:1\"")
 
@@ -591,7 +591,7 @@ test "R2 Matrix 4: UI Workflow — POST /drafts (blockers) + PATCH /releases/{ri
     }
 }
 
-test "R2 Matrix 5: Unified 1:1 nested TS/Zod QueryService + ReadCache across GET /entities, GET /rendered, POST /mget (+ ?format=flat)" {
+test "R2 Matrix 5: Unified nested JSON QueryService + ReadCache across GET /entities and POST /mget (+ ?format=flat)" {
     let cfg = ApiConfig.strict(1500)
     cfg.schema = .Some(r2_schema())
 
@@ -612,14 +612,14 @@ test "R2 Matrix 5: Unified 1:1 nested TS/Zod QueryService + ReadCache across GET
         assert r2_hdr(e2, "X-Materialized-Cache") == .Some("HIT")
         assert r2_hdr(e2, "ETag") == .Some("\"v:1\"")
 
-        // 2. GET /v1/rendered/{id} -> 1:1 nested JSON + nested refs, MISS -> HIT
-        let r1 = http.call(http.Method.Get, "/v1/rendered/page:p1?scope=PL", "", "")
+        // 2. GET /v1/entities/{id}?include=* -> 1:1 nested JSON + nested refs, MISS -> HIT
+        let r1 = http.call(http.Method.Get, "/v1/entities/page:p1?scope=PL&include=*", "", "")
         assert r1.status == 200
         assert r2_hdr(r1, "X-Materialized-Cache") == .Some("MISS")
         let r1_b = r2_body(r1)?
         assert r1_b.contains("\"data\":{\"title\":\"Home Page\",\"hero_ref\":{\"kind\":\"ref\",\"ref_id\":\"banner:b1\"}}")
         assert r1_b.contains("\"refs\":{\"banner:b1\":{\"headline\":\"Spring Promo\"}}")
-        let r2 = http.call(http.Method.Get, "/v1/rendered/page:p1?scope=PL", "", "")
+        let r2 = http.call(http.Method.Get, "/v1/entities/page:p1?scope=PL&include=*", "", "")
         assert r2_hdr(r2, "X-Materialized-Cache") == .Some("HIT")
 
         // 3. POST /v1/mget -> 1:1 nested JSON + ReadCache MISS -> HIT!
@@ -644,7 +644,7 @@ test "R2 Matrix 5: Unified 1:1 nested TS/Zod QueryService + ReadCache across GET
         assert r2_hdr(e3, "ETag") == .Some("\"v:2\"")
         assert r2_body(e3)?.contains("Updated Home")
 
-        let r3 = http.call(http.Method.Get, "/v1/rendered/page:p1?scope=PL", "", "")
+        let r3 = http.call(http.Method.Get, "/v1/entities/page:p1?scope=PL&include=*", "", "")
         assert r2_hdr(r3, "X-Materialized-Cache") == .Some("MISS")
         assert r2_body(r3)?.contains("Updated Home")
 
@@ -654,7 +654,7 @@ test "R2 Matrix 5: Unified 1:1 nested TS/Zod QueryService + ReadCache across GET
 
         // 5. `?format=flat` fallback on all three doors!
         assert r2_body(http.call(http.Method.Get, "/v1/entities/page:p1?scope=PL&format=flat", "", ""))?.contains("\"fields\":[")
-        assert r2_body(http.call(http.Method.Get, "/v1/rendered/page:p1?scope=PL&format=flat", "", ""))?.contains("\"fields\":[")
+        assert r2_body(http.call(http.Method.Get, "/v1/entities/page:p1?scope=PL&format=flat&include=*", "", ""))?.contains("\"fields\":[")
         assert r2_body(http.call(http.Method.Post, "/v1/mget?format=flat", "", mget_body))?.contains("\"fields\":[")
     }
 }

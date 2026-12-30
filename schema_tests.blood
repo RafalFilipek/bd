@@ -191,10 +191,10 @@ test "3 generic collection modes enforce strict mode isolation and persist acros
 
         // Cold reopen from disk: verify MutableFast latest state AND full AppendOnly immutable history!
         provide { Storage.Kv(db_dir) } {
-            let st_now = get_fast("stock:sku1", "PL")?
+            let st_now = Storage.get_head("stock:sku1", "PL")?
             if st_now is .Some(m) {
-                assert m.lookup("available") == .Some(Val.Int(487))
-                assert m.lookup("reserved") == .Some(Val.Int(13))
+                assert m.fields.lookup("available") == .Some(Val.Int(487))
+                assert m.fields.lookup("reserved") == .Some(Val.Int(13))
             } else {
                 assert false
             }

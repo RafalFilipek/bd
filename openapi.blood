@@ -4,10 +4,10 @@ namespace cms_poc
 // Automatic OpenAPI 3.1.0 Specification Generator (`openapi.blood`) — M4
 // ---------------------------------------------------------------------------
 // Single Source of Truth:
-//   - Declarative `bd_route_specs()` covers ALL 44 `bd` HTTP endpoints.
+//   - Declarative `bd_route_specs()` covers every HTTP endpoint.
 //   - Auto-generates OpenAPI 3.1 JSON Schema definitions directly from
 //     `SchemaRegistry` (full `${PascalName}` + sparse `${PascalName}Patch`,
-//     `UiFieldMeta` title/description, `enum`, numeric/length bounds,
+//     `enum`, numeric/length bounds,
 //     `BlockGroupSchema` `oneOf` + `discriminator`, and block `sublists`).
 //   - Exposed at `GET /v1/openapi.json` and `GET /v1/schema?format=openapi`.
 // ---------------------------------------------------------------------------
@@ -106,7 +106,7 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
                 scope_q.clone(),
                 oa_query_param("scope_chain", "Comma-separated scope inheritance chain"),
                 oa_query_param("as_of", "Preview timestamp (requires Preview permission)"),
-                oa_query_param("campaign", "Preview this campaign as if all its members were approved (requires Preview permission)"),
+                oa_query_param("release_group", "Preview this release group as if all its members were approved (requires Preview permission)"),
                 oa_query_param("sort", "Indexed sort field and direction (e.g. updated_at:desc)"),
                 limit_q.clone(),
                 cursor_q.clone(),
@@ -128,7 +128,7 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
                 oa_query_param("include", "Comma-separated relation fields or '*' to embed"),
                 oa_query_param("overlay", "Comma-separated draft overlay names (preview)"),
                 oa_query_param("as_of", "Unix timestamp for temporal preview"),
-                oa_query_param("campaign", "Preview this campaign as if all its members were approved (requires Preview permission)"),
+                oa_query_param("release_group", "Preview this release group as if all its members were approved (requires Preview permission)"),
                 oa_query_param("pin", "Comma-separated entity:rev pins (preview)"),
                 oa_query_param("format", "Output format: nested (default) or flat"),
                 oa_query_param("meta", "Optional metadata flags (e.g. origins)"),
@@ -202,30 +202,11 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
             requires_auth: true,
         },
         RouteSpec {
-            method: "get",
-            path: "/v1/rendered/{id}",
-            operation_id: "getRenderedEntity",
-            tag: "Entities",
-            summary: "Resolve root entity and full referenced dependency graph in one request",
-            params: [
-                oa_path_param("id", "Entity identifier"),
-                oa_query_param("scope", "Comma-separated scope chain"),
-                oa_query_param("as_of", "Optional temporal preview timestamp"),
-                oa_query_param("campaign", "Preview this campaign as if all its members were approved (requires Preview permission)"),
-                oa_query_param("overlay", "Optional comma-separated draft overlays"),
-                oa_query_param("pin", "Optional comma-separated entity:rev pins"),
-            ],
-            request_schema: .None,
-            response_status: 200,
-            response_schema: "EntityResponse",
-            requires_auth: false,
-        },
-        RouteSpec {
             method: "post",
             path: "/v1/mget",
             operation_id: "mgetEntities",
             tag: "Entities",
-            summary: "Batch read up to 200 entities in a single request",
+            summary: "Batch read up to 500 entities in a single request",
             params: [oa_query_param("format", "Output format: nested (default) or flat")],
             request_schema: .Some("MgetRequest"),
             response_status: 200,
@@ -346,7 +327,7 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
             path: "/v1/entities/{id}/used-by",
             operation_id: "getEntityUsedBy",
             tag: "History",
-            summary: "O(log N + K) reverse-reference lookup across Ref, RefList, and RichText ref_link",
+            summary: "O(log N + K) reverse-reference lookup across Ref, RefList and Json fields",
             params: [oa_path_param("id", "Target entity identifier"), limit_q.clone()],
             request_schema: .None,
             response_status: 200,
@@ -370,7 +351,7 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
             path: "/v1/entities/{id}/releases",
             operation_id: "createEntityRelease",
             tag: "Releases",
-            summary: "Schedule a future sparse-delta release (optionally linked to a campaign)",
+            summary: "Schedule a future sparse-delta release (optionally linked to a release group)",
             params: [
                 oa_path_param("id", "Entity identifier"),
                 scope_q.clone(),
@@ -582,97 +563,79 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
         },
         RouteSpec {
             method: "post",
-            path: "/v1/campaigns",
-            operation_id: "createCampaign",
-            tag: "Campaigns",
-            summary: "Create a multi-entity release campaign (atomic or partial policy)",
+            path: "/v1/release-groups",
+            operation_id: "createReleaseGroup",
+            tag: "Release groups",
+            summary: "Create a multi-entity release group (atomic or partial policy)",
             params: [idem_h.clone()],
-            request_schema: .Some("CampaignCreateRequest"),
+            request_schema: .Some("ReleaseGroupCreateRequest"),
             response_status: 201,
-            response_schema: "CampaignDetail",
+            response_schema: "ReleaseGroupDetail",
             requires_auth: true,
         },
         RouteSpec {
             method: "get",
-            path: "/v1/campaigns",
-            operation_id: "listCampaigns",
-            tag: "Campaigns",
-            summary: "List multi-entity release campaigns",
+            path: "/v1/release-groups",
+            operation_id: "listReleaseGroups",
+            tag: "Release groups",
+            summary: "List multi-entity release groups",
             params: [limit_q.clone()],
             request_schema: .None,
             response_status: 200,
-            response_schema: "CampaignListResponse",
+            response_schema: "ReleaseGroupListResponse",
             requires_auth: true,
         },
         RouteSpec {
             method: "get",
-            path: "/v1/campaigns/{cid}",
-            operation_id: "getCampaign",
-            tag: "Campaigns",
-            summary: "Get campaign details and live per-member approval/conflict readiness",
-            params: [oa_path_param("cid", "Campaign identifier")],
+            path: "/v1/release-groups/{cid}",
+            operation_id: "getReleaseGroup",
+            tag: "Release groups",
+            summary: "Get release group details and live per-member approval/conflict readiness",
+            params: [oa_path_param("cid", "Release group identifier")],
             request_schema: .None,
             response_status: 200,
-            response_schema: "CampaignDetail",
+            response_schema: "ReleaseGroupDetail",
             requires_auth: true,
         },
         RouteSpec {
             method: "patch",
-            path: "/v1/campaigns/{cid}",
-            operation_id: "updateCampaign",
-            tag: "Campaigns",
-            summary: "Rename a campaign or move its start and end, together with every member release",
-            params: [oa_path_param("cid", "Campaign identifier"), idem_h.clone()],
-            request_schema: .Some("CampaignPatchRequest"),
+            path: "/v1/release-groups/{cid}",
+            operation_id: "updateReleaseGroup",
+            tag: "Release groups",
+            summary: "Rename a release group or move its start and end, together with every member release",
+            params: [oa_path_param("cid", "Release group identifier"), idem_h.clone()],
+            request_schema: .Some("ReleaseGroupPatchRequest"),
             response_status: 200,
-            response_schema: "CampaignPatchResponse",
+            response_schema: "ReleaseGroupPatchResponse",
             requires_auth: true,
         },
         RouteSpec {
             method: "post",
-            path: "/v1/campaigns/{cid}/revoke",
-            operation_id: "revokeCampaign",
-            tag: "Campaigns",
-            summary: "Call a campaign off atomically: disarm waiting members and roll back members that are already live",
-            params: [oa_path_param("cid", "Campaign identifier"), idem_h.clone()],
+            path: "/v1/release-groups/{cid}/revoke",
+            operation_id: "revokeReleaseGroup",
+            tag: "Release groups",
+            summary: "Call a release group off atomically: disarm waiting members and roll back members that are already live",
+            params: [oa_path_param("cid", "Release group identifier"), idem_h.clone()],
             request_schema: .None,
             response_status: 200,
-            response_schema: "CampaignRevokeResponse",
+            response_schema: "ReleaseGroupRevokeResponse",
             requires_auth: true,
         },
         RouteSpec {
             method: "post",
-            path: "/v1/batch/plan",
-            operation_id: "planBatch",
-            tag: "Batch",
-            summary: "Dry-run order-independent TSV or script batch program and compute plan_hash",
+            path: "/v1/batch",
+            operation_id: "writeBatch",
+            tag: "Entities",
+            summary: "Change many entities of one scope at once, all of them or none",
             params: [
                 scope_q.clone(),
-                oa_query_param("format", "Input format: tsv (default) or script"),
-                oa_query_param("collection", "Registered batch profile collection name"),
+                oa_query_param("dry_run", "Set to true to check everything and store nothing"),
+                oa_query_param("force", "Set to true to withdraw entities others still refer to"),
+                idem_h.clone(),
             ],
-            request_schema: .Some("PlainText"),
+            request_schema: .Some("BatchRequest"),
             response_status: 200,
-            response_schema: "BatchPlanResponse",
-            requires_auth: true,
-        },
-        RouteSpec {
-            method: "post",
-            path: "/v1/batch/apply",
-            operation_id: "applyBatch",
-            tag: "Batch",
-            summary: "Atomically apply a TSV/script batch live or stage into a target campaign_id",
-            params: [
-                scope_q.clone(),
-                oa_query_param("format", "Input format: tsv (default) or script"),
-                oa_query_param("collection", "Registered batch profile collection name"),
-                oa_query_param("campaign_id", "Optional campaign id to stage batch changes as scheduled releases"),
-                oa_header_param("X-Idempotency-Key", "Required idempotency key"),
-                oa_header_param("X-Expected-Plan-Hash", "Optional plan_hash lock from /v1/batch/plan"),
-            ],
-            request_schema: .Some("PlainText"),
-            response_status: 200,
-            response_schema: "BatchApplyResult",
+            response_schema: "BatchResponse",
             requires_auth: true,
         },
         RouteSpec {
@@ -766,82 +729,6 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
             response_schema: "AuditQueryResponse",
             requires_auth: true,
         },
-        RouteSpec {
-            method: "get",
-            path: "/v1/audit/payload/{id}",
-            operation_id: "getAuditPayload",
-            tag: "Audit",
-            summary: "Retrieve archived immutable batch TSV/script source payload",
-            params: [oa_path_param("id", "Archived audit payload identifier")],
-            request_schema: .None,
-            response_status: 200,
-            response_schema: "PlainText",
-            requires_auth: true,
-        },
-        RouteSpec {
-            method: "post",
-            path: "/v1/media/uploads",
-            operation_id: "uploadMedia",
-            tag: "Media",
-            summary: "Upload binary or base64 JSON media asset into BlobStore and commit media:* metadata head",
-            params: [
-                scope_q.clone(),
-                idem_h.clone(),
-                oa_header_param("X-Media-Id", "Optional custom media asset id (media:<slug> or <slug>)"),
-                oa_header_param("X-Media-Mime", "Optional MIME override when uploading octet-stream"),
-                oa_header_param("X-Media-Filename", "Optional original filename"),
-                oa_header_param("X-Media-Alt", "Optional alt text (global or scoped via ?scope=...)"),
-            ],
-            request_schema: .Some("BinaryPayload"),
-            response_status: 201,
-            response_schema: "MediaUploadResponse",
-            requires_auth: true,
-        },
-        RouteSpec {
-            method: "post",
-            path: "/v1/media/presign",
-            operation_id: "presignMediaUpload",
-            tag: "Media",
-            summary: "Generate a presigned upload URL for direct client-to-object-store media upload",
-            params: [],
-            request_schema: .Some("MediaPresignRequest"),
-            response_status: 200,
-            response_schema: "MediaPresignResponse",
-            requires_auth: true,
-        },
-        RouteSpec {
-            method: "get",
-            path: "/v1/media/{id}",
-            operation_id: "getMedia",
-            tag: "Media",
-            summary: "Retrieve media metadata JSON, optional presigned URL (?presign=1), or raw immutable bytes (?download=1)",
-            params: [
-                oa_path_param("id", "Media asset slug or full media:<slug> id"),
-                scope_q,
-                oa_query_param("download", "Set to 1/true to return raw binary bytes with Content-Type and ETag"),
-                oa_query_param("presign", "Set to 1/true to include presigned download URL in metadata JSON"),
-            ],
-            request_schema: .None,
-            response_status: 200,
-            response_schema: "MediaMetadataResponse",
-            requires_auth: false,
-        },
-        RouteSpec {
-            method: "delete",
-            path: "/v1/media/{id}",
-            operation_id: "deleteMedia",
-            tag: "Media",
-            summary: "Delete a media asset (returns 409 Conflict if referenced by live entities unless ?force=true)",
-            params: [
-                oa_path_param("id", "Media asset slug or full media:<slug> id"),
-                oa_query_param("force", "Set to true to delete even when referenced by live entities"),
-                idem_h,
-            ],
-            request_schema: .None,
-            response_status: 200,
-            response_schema: "MediaDeleteResponse",
-            requires_auth: true,
-        },
     ]
 }
 
@@ -849,25 +736,29 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
 // JSON Schema (OpenAPI 3.1) Emitters for SchemaRegistry Types
 // ---------------------------------------------------------------------------
 
+priv fn pascal_case(raw: str) -> str {
+    let out = ""
+    let cap_next = true
+    for i in 0..raw.len() {
+        let s = raw[i..(i + 1)]
+        if s == "_" || s == "-" || s == ":" || s == "." || s == " " {
+            cap_next = true
+        } else if cap_next {
+            out.push(std.text.upper(s))
+            cap_next = false
+        } else {
+            out.push(s)
+        }
+    }
+    if out.is_empty() { "Unnamed" } else { out }
+}
+
 priv fn oa_push_str(mut out: std.bytes.Bytes, s: str) {
     push_json_str_val(mut out, s)
 }
 
 priv fn oa_push_i64(mut out: std.bytes.Bytes, v: i64) {
     out.push_str("${v}")
-}
-
-priv fn oa_push_ui_meta(mut out: std.bytes.Bytes, reg: SchemaRegistry, col_name: str, field_path: str) {
-    if lookup_ui_meta(reg, col_name, field_path) is .Some(u) {
-        if !u.label.is_empty() {
-            out.push_str(",\"title\":")
-            oa_push_str(mut out, u.label)
-        }
-        if !u.description.is_empty() {
-            out.push_str(",\"description\":")
-            oa_push_str(mut out, u.description)
-        }
-    }
 }
 
 priv fn oa_push_field_schema(
@@ -962,15 +853,15 @@ priv fn oa_push_field_schema(
                 out.push_u64(max_items)
             }
         },
-        FieldType.RichText { max_nodes, allowed_ref_collections } => {
+        FieldType.Json { max_objects, allowed_ref_collections } => {
             if nullable {
-                out.push_str("\"oneOf\":[{\"$$ref\":\"#/components/schemas/RichTextDocument\"},{\"type\":\"null\"}]")
+                out.push_str("\"oneOf\":[{\"$$ref\":\"#/components/schemas/JsonValue\"},{\"type\":\"null\"}]")
             } else {
-                out.push_str("\"$$ref\":\"#/components/schemas/RichTextDocument\"")
+                out.push_str("\"$$ref\":\"#/components/schemas/JsonValue\"")
             }
-            if max_nodes > 0 {
+            if max_objects > 0 {
                 out.push_str(",\"x-bd-max-nodes\":")
-                out.push_u64(max_nodes)
+                out.push_u64(max_objects)
             }
             if !allowed_ref_collections.is_empty() {
                 out.push_str(",\"x-bd-allowed-ref-collections\":[")
@@ -979,25 +870,6 @@ priv fn oa_push_field_schema(
                     oa_push_str(mut out, allowed_ref_collections[ci])
                 }
                 out.push_byte(93u8)
-            }
-        },
-        FieldType.Media { allowed_mimes, max_bytes } => {
-            if nullable {
-                out.push_str("\"oneOf\":[{\"$$ref\":\"#/components/schemas/MediaRef\"},{\"type\":\"null\"}]")
-            } else {
-                out.push_str("\"$$ref\":\"#/components/schemas/MediaRef\"")
-            }
-            if !allowed_mimes.is_empty() {
-                out.push_str(",\"x-bd-allowed-mimes\":[")
-                for mi in 0..allowed_mimes.len() {
-                    if mi > 0 { out.push_byte(44u8) }
-                    oa_push_str(mut out, allowed_mimes[mi])
-                }
-                out.push_byte(93u8)
-            }
-            if max_bytes > 0 {
-                out.push_str(",\"x-bd-max-bytes\":")
-                out.push_u64(max_bytes)
             }
         },
         FieldType.Enum { values } => {
@@ -1033,7 +905,6 @@ priv fn oa_push_field_schema(
             }
         },
     }
-    oa_push_ui_meta(mut out, reg, col_name, field_path)
     out.push_byte(125u8)
 }
 
@@ -1163,7 +1034,6 @@ priv fn oa_push_collection_doc_schema(
     oa_push_str(mut out, schema_name)
     out.push_str(":{\"type\":\"object\"")
     if !patch_mode {
-        oa_push_ui_meta(mut out, reg, col.name, "")
     }
     out.push_str(",\"properties\":{")
     let reqs: Vec<str> = []
@@ -1263,7 +1133,6 @@ priv fn oa_push_collection_doc_schema(
 
 priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str("\"JsonObject\":{\"type\":\"object\",\"additionalProperties\":true}")
-    out.push_str(",\"PlainText\":{\"type\":\"string\"}")
     out.push_str(",\"OpenApiDocument\":{\"type\":\"object\",\"additionalProperties\":true}")
     out.push_str(",\"Health\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"}},\"required\":[\"status\"]}")
     out.push_str(",\"ApiError\":{\"type\":\"object\",\"properties\":{\"error\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"error\",\"message\"]}")
@@ -1273,12 +1142,11 @@ priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str(",\"IsoDateTime\":{\"type\":\"string\",\"format\":\"date-time\",\"examples\":[\"2026-12-31T23:59:59Z\"]}")
     out.push_str(",\"TimeRule\":{\"type\":\"object\",\"properties\":{\"from\":{\"$$ref\":\"#/components/schemas/IsoDateTime\"},\"until\":{\"$$ref\":\"#/components/schemas/IsoDateTime\"},\"time_zone\":{\"type\":\"string\",\"examples\":[\"Europe/Warsaw\"]},\"weekly\":{\"type\":\"array\",\"maxItems\":32,\"items\":{\"type\":\"object\",\"properties\":{\"days\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\",\"enum\":[\"mon\",\"tue\",\"wed\",\"thu\",\"fri\",\"sat\",\"sun\"]}},\"from\":{\"type\":\"string\",\"examples\":[\"08:00\"]},\"to\":{\"type\":\"string\",\"examples\":[\"18:00\"]}},\"required\":[\"days\",\"from\",\"to\"],\"additionalProperties\":false}}},\"additionalProperties\":false}")
     out.push_str(",\"TimeRuleAnswers\":{\"type\":\"object\",\"description\":\"entity id, then field\",\"additionalProperties\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\"},\"changes_at\":{\"type\":\"integer\"}},\"required\":[\"active\"]}}}")
-    out.push_str(",\"RichTextNode\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"level\":{\"type\":\"integer\"},\"target\":{\"type\":\"string\"},\"href\":{\"type\":\"string\"},\"ref_id\":{\"type\":\"string\"},\"field\":{\"type\":\"string\"},\"marks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"children\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/RichTextNode\"}}},\"required\":[\"type\"]}")
-    out.push_str(",\"RichTextDocument\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/RichTextNode\"}}")
+    out.push_str(",\"JsonValue\":{\"type\":[\"object\",\"array\"],\"description\":\"Free JSON. An object with ref_id refers to an entity, with field next to it to one value of that entity.\"}")
     out.push_str(",\"BlockPatchOp\":{\"type\":\"object\",\"properties\":{\"upsert\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":true}},\"remove\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"order\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}")
     out.push_str(",\"EntityResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_chain\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"as_of\":{\"type\":\"integer\"},\"data\":{\"$$ref\":\"#/components/schemas/JsonObject\"},\"included\":{\"type\":\"object\",\"additionalProperties\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"time_rules\":{\"$$ref\":\"#/components/schemas/TimeRuleAnswers\"},\"active_revs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"required\":[\"entity_id\",\"scope_chain\",\"data\"]}")
     out.push_str(",\"EntityWriteAck\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"rev_id\":{\"type\":\"integer\"},\"version\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"published\":{\"type\":\"boolean\"},\"overlay\":{\"type\":[\"string\",\"null\"]},\"changed_fields_count\":{\"type\":\"integer\"},\"publish_blockers\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"collection\",\"scope_key\",\"rev_id\",\"version\",\"published\"]}")
-    out.push_str(",\"MgetRequest\":{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"scope\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"as_of\":{\"type\":\"integer\"},\"campaign\":{\"type\":\"string\"},\"overlays\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"ids\"]}")
+    out.push_str(",\"MgetRequest\":{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"scope\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"as_of\":{\"type\":\"integer\"},\"release_group\":{\"type\":\"string\"},\"overlays\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"ids\"]}")
     out.push_str(",\"MgetResponse\":{\"type\":\"object\",\"properties\":{\"entities\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/EntityResponse\"}}},\"required\":[\"entities\"]}")
     out.push_str(",\"CollectionListResponse\":{\"type\":\"object\",\"properties\":{\"collection\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"next_cursor\":{\"type\":\"string\"},\"items\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/EntityResponse\"}}},\"required\":[\"collection\",\"scope_key\",\"count\",\"items\"]}")
     out.push_str(",\"DraftSaveRequest\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"},\"data\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}}")
@@ -1291,12 +1159,12 @@ priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str(",\"UsedByResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"referenced_by\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"count\",\"referenced_by\"]}")
     out.push_str(",\"Withdrawal\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"temporary\",\"permanent\",\"urgent\"]},\"redirect_hint\":{\"type\":\"string\"}}}")
     out.push_str(",\"EntityWithdrawResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"version\":{\"type\":\"integer\"},\"withdrawal\":{\"$$ref\":\"#/components/schemas/Withdrawal\"},\"referenced_by\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"version\",\"withdrawal\",\"referenced_by\"]}")
-    out.push_str(",\"UpcomingResponse\":{\"type\":\"object\",\"properties\":{\"now\":{\"type\":\"integer\"},\"until\":{\"type\":\"integer\"},\"count\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"},\"changes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"at\":{\"type\":\"integer\"},\"change\":{\"type\":\"string\",\"enum\":[\"release_start\",\"release_end\",\"overlay_start\",\"overlay_end\"]},\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"item_id\":{\"type\":\"string\"},\"ready\":{\"type\":\"boolean\"},\"overdue\":{\"type\":\"boolean\"},\"brings_live\":{\"type\":\"boolean\"},\"withdraws\":{\"type\":\"boolean\"},\"campaign_id\":{\"type\":\"string\"}},\"required\":[\"at\",\"change\",\"entity_id\",\"scope_key\",\"collection\",\"item_id\",\"ready\",\"overdue\",\"brings_live\",\"withdraws\"]}}},\"required\":[\"now\",\"until\",\"count\",\"truncated\",\"changes\"]}")
+    out.push_str(",\"UpcomingResponse\":{\"type\":\"object\",\"properties\":{\"now\":{\"type\":\"integer\"},\"until\":{\"type\":\"integer\"},\"count\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"},\"changes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"at\":{\"type\":\"integer\"},\"change\":{\"type\":\"string\",\"enum\":[\"release_start\",\"release_end\",\"overlay_start\",\"overlay_end\"]},\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"item_id\":{\"type\":\"string\"},\"ready\":{\"type\":\"boolean\"},\"overdue\":{\"type\":\"boolean\"},\"brings_live\":{\"type\":\"boolean\"},\"withdraws\":{\"type\":\"boolean\"},\"release_group_id\":{\"type\":\"string\"}},\"required\":[\"at\",\"change\",\"entity_id\",\"scope_key\",\"collection\",\"item_id\",\"ready\",\"overdue\",\"brings_live\",\"withdraws\"]}}},\"required\":[\"now\",\"until\",\"count\",\"truncated\",\"changes\"]}")
     out.push_str(",\"PlanProblem\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"at\":{\"type\":\"integer\"},\"until\":{\"type\":\"integer\"},\"causes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"release_start\",\"release_end\",\"overlay_start\",\"overlay_end\",\"now\"]},\"id\":{\"type\":\"string\"}},\"required\":[\"kind\",\"id\"]}},\"path\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"params\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"key\",\"value\"]}}},\"required\":[\"entity_id\",\"scope_key\",\"at\",\"causes\",\"path\",\"code\",\"message\"]}")
     out.push_str(",\"InconsistentPlan\":{\"type\":\"object\",\"properties\":{\"error\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"problems\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/PlanProblem\"}},\"accept\":{\"type\":\"string\"}},\"required\":[\"error\",\"message\",\"problems\"]}")
     out.push_str(",\"ProblemsResponse\":{\"type\":\"object\",\"properties\":{\"now\":{\"type\":\"integer\"},\"checked\":{\"type\":\"integer\"},\"problems\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/PlanProblem\"}},\"next_cursor\":{\"type\":\"string\"}},\"required\":[\"now\",\"checked\",\"problems\"]}")
     out.push_str(",\"OutboxResponse\":{\"type\":\"object\",\"properties\":{\"next_after_seq\":{\"type\":\"integer\"},\"count\":{\"type\":\"integer\"},\"events\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"seq\":{\"type\":\"integer\"},\"event_type\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"rev_id\":{\"type\":\"integer\"},\"occurred_at\":{\"type\":\"integer\"}},\"required\":[\"seq\",\"event_type\",\"collection\",\"entity_id\",\"scope_key\",\"occurred_at\"]}}},\"required\":[\"next_after_seq\",\"count\",\"events\"]}")
-    out.push_str(",\"ReleaseCreateRequest\":{\"type\":\"object\",\"description\":\"Exactly one of patch and withdraw. When the entity is not live at effective_at, patch must hold the whole document.\",\"properties\":{\"release_id\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"campaign_id\":{\"type\":\"string\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"},\"withdraw\":{\"oneOf\":[{\"type\":\"boolean\"},{\"$$ref\":\"#/components/schemas/Withdrawal\"}]}},\"required\":[\"release_id\"]}")
+    out.push_str(",\"ReleaseCreateRequest\":{\"type\":\"object\",\"description\":\"Exactly one of patch and withdraw. When the entity is not live at effective_at, patch must hold the whole document.\",\"properties\":{\"release_id\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"release_group_id\":{\"type\":\"string\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"},\"withdraw\":{\"oneOf\":[{\"type\":\"boolean\"},{\"$$ref\":\"#/components/schemas/Withdrawal\"}]}},\"required\":[\"release_id\"]}")
     out.push_str(",\"ReleasePatchRequest\":{\"type\":\"object\",\"properties\":{\"effective_at\":{\"type\":\"integer\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}}")
     out.push_str(",\"ReleasePreview\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"release_id\":{\"type\":\"string\"},\"token\":{\"type\":\"string\"},\"delta_hash\":{\"type\":\"string\"},\"armed\":{\"type\":\"boolean\"},\"has_conflict\":{\"type\":\"boolean\"},\"missing_roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"conflicts\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"changes\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"problems\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/PlanProblem\"}}},\"required\":[\"entity_id\",\"scope_key\",\"release_id\",\"token\",\"armed\"]}")
     out.push_str(",\"ReleaseListResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"epoch\":{\"type\":\"integer\"},\"state\":{\"type\":\"string\"},\"seen_head\":{\"type\":\"string\"},\"next_transition\":{\"type\":\"integer\"},\"releases\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"overlays\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"problems\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/PlanProblem\"}}},\"required\":[\"entity_id\",\"scope_key\",\"releases\",\"overlays\"]}")
@@ -1308,32 +1176,25 @@ priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str(",\"OverlayCreateResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"overlay_id\":{\"type\":\"string\"},\"from_ts\":{\"type\":\"integer\"},\"to_ts\":{\"type\":\"integer\"},\"priority\":{\"type\":\"integer\"},\"approved\":{\"type\":\"boolean\"},\"token\":{\"type\":\"string\"},\"missing_roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"entity_id\",\"scope_key\",\"overlay_id\",\"approved\",\"token\"]}")
     out.push_str(",\"OverlayApproveRequest\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"token\":{\"type\":\"string\"}},\"required\":[\"role\"]}")
     out.push_str(",\"ApprovalsInboxResponse\":{\"type\":\"object\",\"properties\":{\"actor\":{\"type\":\"string\"},\"roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"count\":{\"type\":\"integer\"},\"items\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"actor\",\"roles\",\"count\",\"items\"]}")
-    out.push_str(",\"CampaignCreateRequest\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":\"integer\"},\"policy\":{\"type\":\"string\",\"enum\":[\"atomic\",\"partial\"]}},\"required\":[\"campaign_id\",\"effective_at\"]}")
-    out.push_str(",\"CampaignDetail\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":\"integer\"},\"policy\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"ready_to_promote\":{\"type\":\"boolean\"},\"members\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"campaign_id\",\"status\",\"members\"]}")
-    out.push_str(",\"CampaignListResponse\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"},\"campaigns\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"count\",\"campaigns\"]}")
-    out.push_str(",\"CampaignRevokeResponse\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"revoked_releases\":{\"type\":\"integer\"},\"rolled_back_releases\":{\"type\":\"integer\"},\"collisions\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"campaign_id\",\"status\",\"revoked_releases\",\"rolled_back_releases\",\"collisions\"]}")
-    out.push_str(",\"CampaignPatchRequest\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":[\"integer\",\"null\"]}}}")
-    out.push_str(",\"CampaignPatchResponse\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":\"integer\"},\"status\":{\"type\":\"string\"},\"rescheduled_releases\":{\"type\":\"integer\"}},\"required\":[\"campaign_id\",\"name\",\"effective_at\",\"status\",\"rescheduled_releases\"]}")
-    out.push_str(",\"BatchPlanResponse\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"plan_hash\":{\"type\":\"string\"},\"entities\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"diagnostics\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"ok\",\"plan_hash\"]}")
-    out.push_str(",\"BatchApplyResult\":{\"type\":\"object\",\"properties\":{\"change_name\":{\"type\":\"string\"},\"idempotency_key\":{\"type\":\"string\"},\"plan_hash\":{\"type\":\"string\"},\"applied_count\":{\"type\":\"integer\"},\"replayed\":{\"type\":\"boolean\"},\"rev_ids\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"required\":[\"idempotency_key\",\"plan_hash\",\"applied_count\",\"replayed\"]}")
+    out.push_str(",\"ReleaseGroupCreateRequest\":{\"type\":\"object\",\"properties\":{\"release_group_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":\"integer\"},\"policy\":{\"type\":\"string\",\"enum\":[\"atomic\",\"partial\"]}},\"required\":[\"release_group_id\",\"effective_at\"]}")
+    out.push_str(",\"ReleaseGroupDetail\":{\"type\":\"object\",\"properties\":{\"release_group_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":\"integer\"},\"policy\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"ready_to_promote\":{\"type\":\"boolean\"},\"members\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"release_group_id\",\"status\",\"members\"]}")
+    out.push_str(",\"ReleaseGroupListResponse\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"},\"release_groups\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"count\",\"release_groups\"]}")
+    out.push_str(",\"ReleaseGroupRevokeResponse\":{\"type\":\"object\",\"properties\":{\"release_group_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"revoked_releases\":{\"type\":\"integer\"},\"rolled_back_releases\":{\"type\":\"integer\"},\"collisions\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"release_group_id\",\"status\",\"revoked_releases\",\"rolled_back_releases\",\"collisions\"]}")
+    out.push_str(",\"ReleaseGroupPatchRequest\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":[\"integer\",\"null\"]}}}")
+    out.push_str(",\"ReleaseGroupPatchResponse\":{\"type\":\"object\",\"properties\":{\"release_group_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":\"integer\"},\"status\":{\"type\":\"string\"},\"rescheduled_releases\":{\"type\":\"integer\"}},\"required\":[\"release_group_id\",\"name\",\"effective_at\",\"status\",\"rescheduled_releases\"]}")
+    out.push_str(",\"BatchRequest\":{\"type\":\"object\",\"properties\":{\"writes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"put\",\"patch\",\"delete\"]},\"entity_id\":{\"type\":\"string\"},\"if_match\":{\"type\":\"string\",\"description\":\"Version the caller saw, such as v:3\"},\"data\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"required\":[\"op\",\"entity_id\"]}}},\"required\":[\"writes\"]}")
+    out.push_str(",\"BatchResponse\":{\"type\":\"object\",\"properties\":{\"scope_key\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"writes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"entity_id\":{\"type\":\"string\"},\"version_before\":{\"type\":\"string\"},\"version\":{\"type\":\"string\"},\"changes\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"op\",\"entity_id\",\"version_before\",\"version\",\"changes\"]}}},\"required\":[\"scope_key\",\"dry_run\",\"writes\"]}")
     out.push_str(",\"FastWriteAck\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"changed_fields_count\":{\"type\":\"integer\"}},\"required\":[\"entity_id\",\"collection\",\"scope_key\"]}")
     out.push_str(",\"LedgerAppendRequest\":{\"type\":\"object\",\"properties\":{\"content_rev_ref\":{\"type\":[\"integer\",\"null\"]},\"data\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}}")
     out.push_str(",\"LedgerAppendResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"seq\":{\"type\":\"integer\"},\"actor\":{\"type\":\"string\"},\"on_behalf_of\":{\"type\":[\"string\",\"null\"]},\"at\":{\"type\":\"integer\"}},\"required\":[\"entity_id\",\"seq\",\"actor\",\"at\"]}")
     out.push_str(",\"LedgerReadResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"next_cursor\":{\"type\":\"integer\"},\"entries\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"count\",\"entries\"]}")
     out.push_str(",\"AuditQueryResponse\":{\"type\":\"object\",\"properties\":{\"events\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"total\":{\"type\":\"integer\"},\"next_cursor_seq\":{\"type\":\"integer\"},\"verification\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"required\":[\"events\",\"total\"]}")
     out.push_str(",\"SchemaIntrospection\":{\"type\":\"object\",\"properties\":{\"schema_version\":{\"type\":\"string\"},\"collections\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"schema_version\",\"collections\"]}")
-    out.push_str(",\"BinaryPayload\":{\"type\":\"string\",\"format\":\"binary\"}")
-    out.push_str(",\"MediaRef\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"const\":\"media\"},\"media_id\":{\"type\":\"string\",\"pattern\":\"^media:\"},\"url\":{\"type\":\"string\"}},\"required\":[\"kind\",\"media_id\"]}")
-    out.push_str(",\"MediaUploadResponse\":{\"type\":\"object\",\"properties\":{\"media_id\":{\"type\":\"string\"},\"storage_key\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"mime\":{\"type\":\"string\"},\"bytes\":{\"type\":\"integer\"},\"url\":{\"type\":\"string\"},\"filename\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"alt\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"version\":{\"type\":\"integer\"}},\"required\":[\"media_id\",\"storage_key\",\"sha256\",\"mime\",\"bytes\",\"url\"]}")
-    out.push_str(",\"MediaMetadataResponse\":{\"type\":\"object\",\"properties\":{\"media_id\":{\"type\":\"string\"},\"storage_key\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"mime\":{\"type\":\"string\"},\"bytes\":{\"type\":\"integer\"},\"url\":{\"type\":\"string\"},\"filename\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"alt\":{\"type\":\"string\"},\"presigned_url\":{\"type\":\"string\"},\"presigned_expires_in_secs\":{\"type\":\"integer\"}},\"required\":[\"media_id\",\"storage_key\",\"sha256\",\"mime\",\"bytes\",\"url\"]}")
-    out.push_str(",\"MediaPresignRequest\":{\"type\":\"object\",\"properties\":{\"storage_key\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"max_bytes\":{\"type\":\"integer\"},\"ttl_secs\":{\"type\":\"integer\"}},\"required\":[\"storage_key\",\"content_type\"]}")
-    out.push_str(",\"MediaPresignResponse\":{\"type\":\"object\",\"properties\":{\"method\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"headers\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"expires_in_secs\":{\"type\":\"integer\"}},\"required\":[\"method\",\"url\",\"headers\",\"expires_in_secs\"]}")
-    out.push_str(",\"MediaDeleteResponse\":{\"type\":\"object\",\"properties\":{\"media_id\":{\"type\":\"string\"},\"storage_key\":{\"type\":\"string\"},\"blob_deleted\":{\"type\":\"boolean\"},\"forced\":{\"type\":\"boolean\"}},\"required\":[\"media_id\",\"storage_key\",\"blob_deleted\",\"forced\"]}")
 }
 
 /// Whether the route writes content or its schedule, which `keep_consistent` checks.
 priv fn oa_changes_plan(r: RouteSpec) -> bool {
-    r.method != "get" && (r.path.starts_with("/v1/entities") || r.path.starts_with("/v1/campaigns") || r.path == "/v1/batch/apply")
+    r.method != "get" && (r.path.starts_with("/v1/entities") || r.path.starts_with("/v1/release-groups") || r.path == "/v1/batch")
 }
 
 priv fn oa_push_operation(mut out: std.bytes.Bytes, r: RouteSpec) {
@@ -1373,15 +1234,7 @@ priv fn oa_push_operation(mut out: std.bytes.Bytes, r: RouteSpec) {
     }
 
     if r.request_schema is .Some(req_s) {
-        let content_type = if req_s == "PlainText" {
-            "text/plain"
-        } else if req_s == "BinaryPayload" {
-            "application/octet-stream"
-        } else {
-            "application/json"
-        }
-        out.push_str(",\"requestBody\":{\"required\":true,\"content\":{")
-        oa_push_str(mut out, content_type)
+        out.push_str(",\"requestBody\":{\"required\":true,\"content\":{\"application/json\"")
         out.push_str(":{\"schema\":{\"$$ref\":\"#/components/schemas/")
         out.push_str(req_s)
         out.push_str("\"}}}}")

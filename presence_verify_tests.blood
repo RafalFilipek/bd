@@ -259,10 +259,10 @@ test "PV-2: a model with a rule removed is caught" {
 priv fn there_seed(cfg: ApiConfig) needs { Storage, ReadCache } fails { KernelError } {
     let post = http.Method.Post
     let releases = "/v1/entities/doc:1/releases"
-    let _ = life_must(life_call(cfg, 1, post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"cn\",\"name\":\"N\",\"effective_at\":100,\"effective_until\":300,\"policy\":\"partial\"}")?, "campaign n")?
-    let _ = life_must(life_call(cfg, 2, post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"cw\",\"name\":\"W\",\"effective_at\":200,\"effective_until\":400,\"policy\":\"partial\"}")?, "campaign w")?
-    let _ = life_must(life_call(cfg, 3, post, releases, CL_ED, "{\"release_id\":\"n\",\"campaign_id\":\"cn\",\"patch\":{\"f0\":1,\"f1\":0,\"f2\":0}}")?, "release n")?
-    let _ = life_must(life_call(cfg, 4, post, releases, CL_ED, "{\"release_id\":\"w\",\"campaign_id\":\"cw\",\"withdraw\":true}")?, "release w")?
+    let _ = life_must(life_call(cfg, 1, post, "/v1/release-groups", CL_ED, "{\"release_group_id\":\"cn\",\"name\":\"N\",\"effective_at\":100,\"effective_until\":300,\"policy\":\"partial\"}")?, "release group n")?
+    let _ = life_must(life_call(cfg, 2, post, "/v1/release-groups", CL_ED, "{\"release_group_id\":\"cw\",\"name\":\"W\",\"effective_at\":200,\"effective_until\":400,\"policy\":\"partial\"}")?, "release group w")?
+    let _ = life_must(life_call(cfg, 3, post, releases, CL_ED, "{\"release_id\":\"n\",\"release_group_id\":\"cn\",\"patch\":{\"f0\":1,\"f1\":0,\"f2\":0}}")?, "release n")?
+    let _ = life_must(life_call(cfg, 4, post, releases, CL_ED, "{\"release_id\":\"w\",\"release_group_id\":\"cw\",\"withdraw\":true}")?, "release w")?
 }
 
 priv fn there_do(cfg: ApiConfig, now: u64, a: ThereAct) -> bool needs { Storage, ReadCache } fails { KernelError } {

@@ -9,7 +9,7 @@ namespace cms_poc
 //   2. `AccessPolicy` check with a denial in the audit log
 //   3. Multi-error structured `422` validation (`errors: [{ path, code, message, params }]`)
 //   4. Live `ApprovalRule` & 4-eyes `GovernanceOptions` enforcement
-//   5. Unified 1:1 nested TS/Zod `QueryService` with `ReadCache` across GET/rendered/mget
+//   5. Unified 1:1 nested `QueryService` with `ReadCache` across GET and mget
 // ---------------------------------------------------------------------------
 
 /// Structured multi-error HTTP `422` payload returned by ALL write doors.
@@ -307,12 +307,12 @@ pub fn gw_enforce_4eyes(
 }
 
 // ---------------------------------------------------------------------------
-// Unified QueryService (`GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `POST /v1/mget`)
+// Unified QueryService (`GET /v1/entities/{id}`, `POST /v1/mget`)
 // ---------------------------------------------------------------------------
 
 /// Renders a single entity graph through the unified `QueryService` + `ReadCache` with `ETag: "v:<n>"`.
-/// Used identically by BOTH `GET /v1/entities/{id}` AND `GET /v1/rendered/{id}` (1:1 nested TS/Zod JSON
-/// whenever `cfg.schema` resolves the collection, or flat `GraphResponseDto` fallback when schemaless).
+/// Behind `GET /v1/entities/{id}`: nested JSON
+/// when `cfg.schema` resolves the collection, or flat `GraphResponseDto` without a schema.
 priv fn qs_render_entity_graph(
     entity_id: str,
     includes: [str],
@@ -346,7 +346,7 @@ priv fn qs_render_entity_graph(
 }
 
 /// Unified DataLoader batch fetch (`POST /v1/mget`):
-/// - When `cfg.schema` is present and `!want_flat`: renders each matched entity as 1:1 nested TS/Zod JSON
+/// - When `cfg.schema` is present and `!want_flat`: renders each matched entity as 1:1 nested JSON
 ///   (reusing `ReadCache` for live non-preview requests!).
 /// - When `cfg.schema` is `.None` or `want_flat`: returns flat `MgetResponseDto`.
 priv fn qs_render_mget(

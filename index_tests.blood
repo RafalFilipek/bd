@@ -76,22 +76,7 @@ priv fn idx_test_cfg() -> ApiConfig {
     let schema = idx_test_schema()
     let cfg = ApiConfig.dev()
     cfg.server_now = 1500
-    cfg.schema = .Some(schema.clone())
-
-    // Register a BatchProfile for `product` using the exact same schema!
-    let prod_col = schema.find_by_name("product") ?? CollectionSchema.new("product", "prod:", CollectionMode.Versioned)
-    let d = BatchDictionary.new("prod:")
-    d.register_schema_fields(prod_col)
-    let breg = BatchRegistry.new()
-    breg.register(BatchProfile {
-        name: "product",
-        entity_type: "product",
-        dict: move d,
-        schema: .Some(move schema),
-        validators: [],
-        rules: [],
-    })
-    cfg.batch_registry = move breg
+    cfg.schema = .Some(move schema)
     cfg
 }
 
@@ -240,20 +225,20 @@ test "M3 atomic unique constraints (global, per-scope, update/release, fast, and
         assert f_cur.is_none()
 
         // 7. Batch atomic unique enforcement: intra-batch collision -> 409; atomic SWAP of slugs -> 200; delete releases slug!
-        let dup_batch = "Zmiana: Batch dup\n+x1\n  sku: SKU-X1\n  slug: /dup-batch\n  title: X1\n+x2\n  sku: SKU-X2\n  slug: /dup-batch\n  title: X2\n"
+        let dup_batch = "{\"writes\":[{\"op\":\"put\",\"entity_id\":\"prod:x1\",\"data\":{\"sku\":\"SKU-X1\",\"slug\":\"/dup-batch\",\"title\":\"X1\"}},{\"op\":\"put\",\"entity_id\":\"prod:x2\",\"data\":{\"sku\":\"SKU-X2\",\"slug\":\"/dup-batch\",\"title\":\"X2\"}}]}"
         let r_bdup = http.call(
             http.Method.Post,
-            "/v1/batch/apply?format=script&scope=PL&collection=product",
+            "/v1/batch?scope=PL",
             "${ed}X-Idempotency-Key: b-dup-1\r\n",
             dup_batch,
         )
         assert r_bdup.status == 409
 
         // Atomic swap: prod:a (/fiber -> /promo) AND prod:c (/promo -> /fiber) in ONE transaction!
-        let swap_batch = "Zmiana: Swap slugs\na\n  slug: /promo\nc\n  slug: /fiber\n"
+        let swap_batch = "{\"writes\":[{\"op\":\"patch\",\"entity_id\":\"prod:a\",\"data\":{\"slug\":\"/promo\"}},{\"op\":\"patch\",\"entity_id\":\"prod:c\",\"data\":{\"slug\":\"/fiber\"}}]}"
         let r_bswap = http.call(
             http.Method.Post,
-            "/v1/batch/apply?format=script&scope=PL&collection=product",
+            "/v1/batch?scope=PL",
             "${ed}X-Idempotency-Key: b-swap-1\r\n",
             swap_batch,
         )
@@ -266,10 +251,10 @@ test "M3 atomic unique constraints (global, per-scope, update/release, fast, and
         assert swapped_ids == ["prod:c"]
 
         // Batch delete prod:c -> releases /fiber and SKU-1!
-        let del_batch = "Zmiana: Delete prod:c\n-c\n"
+        let del_batch = "{\"writes\":[{\"op\":\"delete\",\"entity_id\":\"prod:c\"}]}"
         let r_bdel = http.call(
             http.Method.Post,
-            "/v1/batch/apply?format=script&scope=PL&collection=product",
+            "/v1/batch?scope=PL",
             "${ed}X-Idempotency-Key: b-del-1\r\n",
             del_batch,
         )

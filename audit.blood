@@ -4,9 +4,7 @@ namespace cms_poc
 // Enterprise Audit Trail & External Identity Binding (`PrincipalRef`, `AuditContext`,
 // Cryptographic SHA-256 Per-Stream Hash-Chained `AuditEvent`, Cursor-Paginated Queries).
 //
-// 100% generic — zero domain-specific types (works identically for CMS edits,
-// publication/approval trails, Batch/ImpEx imports, CRM events, and delegated
-// call-center actions such as revoking a customer's consent on their behalf).
+// Knows nothing about the domain: an event names a target, an action and who did it for whom.
 //
 // Hash chaining is scoped per `target_id` stream (using FIPS 180-4 `std.crypto.sha256`),
 // eliminating the single global `meta:audit_head` write bottleneck in PostgreSQL & MongoDB
@@ -66,7 +64,7 @@ pub fn sha256_hex(input: str) -> str {
 
 /// Full execution context carried into every audited mutation:
 /// supports BOTH direct actions (`on_behalf_of: .None`) AND delegated actions
-/// (`actor` = call-center consultant, `on_behalf_of` = `.Some(customer)` + `ticket_ref` = call recording ID).
+/// (`actor` did it, `on_behalf_of` is whose will it was, `ticket_ref` is the evidence).
 @derive(std.Json, Eq)
 pub struct AuditContext {
     pub actor: PrincipalRef,
@@ -75,11 +73,11 @@ pub struct AuditContext {
     pub actor_role: str,
     /// Authentication & verification evidence (e.g. `"oidc:jwt:mfa"`, `"corp-oidc:mfa+voice-otp"`, `"ciam:sms-mfa"`).
     pub auth_context: str,
-    /// Execution channel (e.g. `"cms-ui"`, `"call-center"`, `"self-service-web"`, `"batch-tsv"`, `"api"`, `"internal"`).
+    /// Execution channel (e.g. `"admin-ui"`, `"importer"`, `"api"`, `"internal"`).
     pub channel: str,
     /// Trace / request ID tying multi-entity or multi-step operations together.
     pub correlation_id: str,
-    /// Optional external business/evidence reference (e.g. `"ZGL-1024"`, `"call-rec:20261229-99182"`).
+    /// Optional external reference (e.g. `"TICKET-1024"`).
     @std.Json(omit_empty: true)
     pub ticket_ref: Option<str>,
     /// Human-readable reason explaining WHY the change was performed.
@@ -146,14 +144,7 @@ pub struct AuditEvent {
     @std.Json(omit_empty: true)
     pub content_rev_ref: Option<u64>,
     @std.Json(omit_empty: true)
-    pub payload_ref: Option<str>,
     pub detail: str,
-}
-
-/// Optional archived immutable payload (e.g. raw Batch TSV/script source) stored atomically in `Storage.commit`.
-pub struct AuditPayloadPut {
-    pub payload_id: str,
-    pub body: str,
 }
 
 /// Event-specific details passed into `build_audit_event`.
@@ -165,7 +156,6 @@ pub struct AuditEventMeta {
     pub before_ref: Option<str>,
     pub after_ref: Option<str>,
     pub content_rev_ref: Option<u64>,
-    pub payload_ref: Option<str>,
     pub detail: str,
 }
 
@@ -190,7 +180,6 @@ pub fn build_audit_event(ctx: AuditContext, meta: AuditEventMeta) -> AuditEvent 
         before_ref: meta.before_ref.clone(),
         after_ref: meta.after_ref.clone(),
         content_rev_ref: meta.content_rev_ref,
-        payload_ref: meta.payload_ref.clone(),
         detail: meta.detail.clone(),
     }
 }
@@ -243,7 +232,6 @@ pub fn compute_audit_event_hash(ev: AuditEvent) -> str {
         .Some(rid) => buf.push("|1:${rid}"),
         .None => buf.push("|0"),
     }
-    push_lp_opt(mut buf, ev.payload_ref)
     push_lp(mut buf, ev.detail)
     "sha256:${sha256_hex(buf)}"
 }
@@ -270,7 +258,6 @@ pub fn seal_audit_event(move ev: AuditEvent, seq: u64, prev_hash: str) -> AuditE
         before_ref: ev.before_ref,
         after_ref: ev.after_ref,
         content_rev_ref: ev.content_rev_ref,
-        payload_ref: ev.payload_ref,
         detail: ev.detail,
     }
     let h = compute_audit_event_hash(staged)
@@ -294,7 +281,6 @@ pub fn seal_audit_event(move ev: AuditEvent, seq: u64, prev_hash: str) -> AuditE
         before_ref: staged.before_ref,
         after_ref: staged.after_ref,
         content_rev_ref: staged.content_rev_ref,
-        payload_ref: staged.payload_ref,
         detail: staged.detail,
     }
 }

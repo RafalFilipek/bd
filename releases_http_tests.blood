@@ -319,14 +319,14 @@ test "M2 Hotfix Propagation (K2-2), Conflict Resolution (seen_pred), and Pre/Pos
     }
 }
 
-test "HTTP GET /v1/rendered/{id} resolves root + all refs via ReadCache for live, future, and missing refs" {
+test "HTTP GET /v1/entities/{id}?include=* resolves root + all refs via ReadCache for live, future, and missing refs" {
     provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
         let _ = seed_offer_table_scenario()?
 
         // Live render of offer:table -> includes prod:fiber with quoted decimal price "99.99"!
         let r_live = http.call(
             http.Method.Get,
-            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=*",
         )
         assert r_live.status == 200
         assert r_live.header("Cache-Tag") == .Some("entity:offer:table,entity:prod:fiber")
@@ -338,7 +338,7 @@ test "HTTP GET /v1/rendered/{id} resolves root + all refs via ReadCache for live
         // Second live render hits decoupled ReadCache!
         let r_live2 = http.call(
             http.Method.Get,
-            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=*",
         )
         assert r_live2.status == 200
         assert r_live2.header("X-Materialized-Cache") == .Some("HIT")
@@ -346,7 +346,7 @@ test "HTTP GET /v1/rendered/{id} resolves root + all refs via ReadCache for live
         // Future render as Editor at t=2500 -> includes prod:fiber with May promo price "79.99"!
         let r_may = http.call(
             http.Method.Get,
-            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&as_of=2500",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&as_of=2500&include=*",
             "X-Role: Editor\r\n",
             "",
         )
@@ -359,7 +359,7 @@ test "HTTP GET /v1/rendered/{id} resolves root + all refs via ReadCache for live
         let p_ghost: Map<str, Val> = Map.new()
         p_ghost.insert("slot:0", Val.Ref("prod:withdrawn"))
         let _ = publish_live_fields("page:ghost", "PL", move p_ghost, "ed", 100, "ghost")?
-        let r_ghost = http.call(http.Method.Get, "/v1/rendered/page:ghost?scope=PL")
+        let r_ghost = http.call(http.Method.Get, "/v1/entities/page:ghost?scope=PL&include=*")
         assert r_ghost.status == 200
         assert body_text(r_ghost)?.contains("\"refs\":[]")
     }

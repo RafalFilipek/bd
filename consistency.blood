@@ -138,18 +138,18 @@ priv fn plan_rules(cfg: ApiConfig, head: EntityHead, scope_chain: Option<str>, n
     }
 }
 
-/// Campaigns decide together when their members enter, so the plan is played twice: once with every campaign
+/// Release groups decide together when their members enter, so the plan is played twice: once with every release group
 /// going ahead (`go`) and once with atomic ones held back, which one unapproved member anywhere can do.
-priv fn campaign_guess(releases: [ReleaseRecord], changed: [CampaignRecord], go: bool) -> Map<str, Option<u64>> needs { Storage } fails { KernelError } {
+priv fn release_group_guess(releases: [ReleaseRecord], changed: [ReleaseGroupRecord], go: bool) -> Map<str, Option<u64>> needs { Storage } fails { KernelError } {
     let out: Map<str, Option<u64>> = Map.new()
     for i in 0..releases.len() {
-        let .Some(cid) = releases[i].campaign_id else { continue }
+        let .Some(cid) = releases[i].release_group_id else { continue }
         if out.contains(cid) { continue }
-        let camp: Option<CampaignRecord> = Storage.get_campaign(cid)?
+        let group: Option<ReleaseGroupRecord> = Storage.get_release_group(cid)?
         for j in 0..changed.len() {
-            if changed[j].campaign_id == cid { camp = .Some(changed[j].clone()) }
+            if changed[j].release_group_id == cid { group = .Some(changed[j].clone()) }
         }
-        let atomic = match (camp) { .Some(c) => c.policy == CampaignPolicy.Atomic, .None => false }
+        let atomic = match (group) { .Some(c) => c.policy == ReleaseGroupPolicy.Atomic, .None => false }
         if !atomic {
             out.insert(cid.clone(), .Some(0))
         } else if !go {
@@ -158,7 +158,7 @@ priv fn campaign_guess(releases: [ReleaseRecord], changed: [CampaignRecord], go:
             let latest: u64 = 0
             for j in 0..releases.len() {
                 let waits = releases[j].status == ReleaseStatus.Pending || releases[j].status == ReleaseStatus.Armed
-                if releases[j].campaign_id == .Some(cid.clone()) && waits {
+                if releases[j].release_group_id == .Some(cid.clone()) && waits {
                     latest = later_of(latest, later_of(releases[j].effective_at, releases[j].armed_at))
                 }
             }
@@ -170,7 +170,7 @@ priv fn campaign_guess(releases: [ReleaseRecord], changed: [CampaignRecord], go:
 
 /// Every moment from `now` on at which the content changes, with the content from then on. Uses the steps of
 /// `lifecycle.blood`, so it is what readers will really get.
-priv fn play_plan(p: EntityPlan, now: u64, mut campaigns: Map<str, Option<u64>>) -> Vec<PlanMoment> needs { Storage } fails { KernelError } {
+priv fn play_plan(p: EntityPlan, now: u64, mut release_groups: Map<str, Option<u64>>) -> Vec<PlanMoment> needs { Storage } fails { KernelError } {
     let live = LiveScope.from_head(p.head, p.releases)
     let edges: Vec<u64> = []
     for i in 0..p.overlays.len() {
@@ -184,7 +184,7 @@ priv fn play_plan(p: EntityPlan, now: u64, mut campaigns: Map<str, Option<u64>>)
     let at = now
     while true {
         let causes: Vec<PlanCauseDto> = []
-        while next_release_step(live.state, live.releases.view_of(), at, .None, mut campaigns)? is .Some(step) {
+        while next_release_step(live.state, live.releases.view_of(), at, .None, mut release_groups)? is .Some(step) {
             let id = live.releases[step.index].release_id.clone()
             let _ = live.apply_step(step, [])
             match (step.kind) {
@@ -210,7 +210,7 @@ priv fn play_plan(p: EntityPlan, now: u64, mut campaigns: Map<str, Option<u64>>)
 
         let next: Option<u64> = .None
         for i in 0..edges.len() { if edges[i] > at { next = earliest_ts(next, edges[i]) } }
-        if next_release_step(live.state, live.releases.view_of(), END_OF_TIME, .None, mut campaigns)? is .Some(step) {
+        if next_release_step(live.state, live.releases.view_of(), END_OF_TIME, .None, mut release_groups)? is .Some(step) {
             next = earliest_ts(next, step.at)
         }
         let .Some(t) = next else { return out }
@@ -250,19 +250,19 @@ priv fn has_problem(problems: [PlanProblemDto], p: PlanProblemDto) -> bool {
     false
 }
 
-/// Rules the plan breaks, each where it starts to be broken. `changed`: campaigns about to be stored.
-priv fn plan_problems(p: EntityPlan, r: PlanRules, changed: [CampaignRecord]) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
+/// Rules the plan breaks, each where it starts to be broken. `changed`: release groups about to be stored.
+priv fn plan_problems(p: EntityPlan, r: PlanRules, changed: [ReleaseGroupRecord]) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
     let out: Vec<PlanProblemDto> = []
     let guesses: Vec<bool> = [true, false]
     for g in 0..guesses.len() {
-        let campaigns = campaign_guess(p.releases.view_of(), changed, guesses[g])?
+        let release_groups = release_group_guess(p.releases.view_of(), changed, guesses[g])?
         if !guesses[g] {
             let held = false
-            let cids = campaigns.keys_view()
-            for i in 0..cids.len() { if campaigns.lookup(cids[i]) == .Some(.None) { held = true } }
+            let cids = release_groups.keys_view()
+            for i in 0..cids.len() { if release_groups.lookup(cids[i]) == .Some(.None) { held = true } }
             if !held { break }
         }
-        let moments = play_plan(p, r.now, mut campaigns)?
+        let moments = play_plan(p, r.now, mut release_groups)?
         let open: Vec<PlanProblemDto> = []
         for i in 0..moments.len() {
             let m = moments[i].clone()
@@ -364,7 +364,7 @@ pub fn keep_consistent(mut tx: StorageCommit, cfg: ApiConfig, who: PlanCaller) -
     let kept = KeptPlan { held: [], accepted: 0 }
     let asked: Vec<PlanProblemDto> = []
     let may_accept = true
-    let campaigns = tx.campaign_puts.clone()
+    let release_groups = tx.release_group_puts.clone()
     for hi in 0..tx.head_puts.len() {
         let head = tx.head_puts[hi].head.clone()
         if head.mode != CollectionMode.Versioned { continue }
@@ -394,7 +394,7 @@ pub fn keep_consistent(mut tx: StorageCommit, cfg: ApiConfig, who: PlanCaller) -
         let saved = tx.head_puts[hi].live_rev_index.is_some() && head.source_release_id.is_none() && !revokes(before, after)
         if saved { written = [] }
         let first = after.releases.clone()
-        settle_plan(mut after, rules, campaigns.view_of(), known.view_of(), written.view_of())?
+        settle_plan(mut after, rules, release_groups.view_of(), known.view_of(), written.view_of())?
         for i in 0..after.releases.len() {
             let r = after.releases[i].clone()
             if r == first[i] { continue }
@@ -410,7 +410,7 @@ pub fn keep_consistent(mut tx: StorageCommit, cfg: ApiConfig, who: PlanCaller) -
         next.next_transition_at = compute_next_transition(who.now, after.releases.view_of(), after.overlays.view_of())
         tx.head_puts[hi].head = move next
 
-        let left = added_problems(plan_problems(after, rules, campaigns.view_of())?, known.view_of())
+        let left = added_problems(plan_problems(after, rules, release_groups.view_of())?, known.view_of())
         for i in 0..left.len() {
             // What a save shows right now was checked by the save itself.
             if saved && left[i].at <= who.now { continue }
@@ -471,7 +471,7 @@ priv fn put_release(mut tx: StorageCommit, r: ReleaseRecord) {
 
 /// Holds armed releases that cause a problem not in `known`, then arms the ones only a problem held back.
 /// Releases in `written` are the caller's own: those stay as they are.
-priv fn settle_plan(mut p: EntityPlan, rules: PlanRules, changed: [CampaignRecord], known: [PlanProblemDto], written: [str]) needs { Storage } fails { KernelError } {
+priv fn settle_plan(mut p: EntityPlan, rules: PlanRules, changed: [ReleaseGroupRecord], known: [PlanProblemDto], written: [str]) needs { Storage } fails { KernelError } {
     let tried: Vec<str> = written.to_vec()
     while true {
         let added = added_problems(plan_problems(p, rules, changed)?, known)

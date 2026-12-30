@@ -101,7 +101,6 @@ priv fn r1_cfo_price_rules() -> Vec<ApprovalRule> {
 test "R1 Issue #1 #1 & #2: Unified EntityHead — Batch & PATCH read active due ReleaseRecord (zero split-brain) and propagate K2-2" {
     let cfg = ApiConfig.strict(1500)
     cfg.schema = .Some(r1_offer_schema())
-    cfg.batch_registry = demo_offer_batch_registry()
 
     let ed = "X-Role: Editor\r\nX-Actor-Idp: corp\r\nX-Actor-Sub: ed-1\r\n"
 
@@ -146,7 +145,7 @@ test "R1 Issue #1 #1 & #2: Unified EntityHead — Batch & PATCH read active due 
             author_sub: "corp:ed-1",
             entered_base_rev_id: .None,
             entered_rev_id: .None,
-            campaign_id: .None,
+            release_group_id: .None,
         })
         tx.release_puts.push(ReleaseRecord {
             entity_id: "offer:love-24",
@@ -164,7 +163,7 @@ test "R1 Issue #1 #1 & #2: Unified EntityHead — Batch & PATCH read active due 
             author_sub: "corp:ed-1",
             entered_base_rev_id: .None,
             entered_rev_id: .None,
-            campaign_id: .None,
+            release_group_id: .None,
         })
         let h_due = EntityHead {
             entity_id: h0.entity_id,
@@ -185,27 +184,13 @@ test "R1 Issue #1 #1 & #2: Unified EntityHead — Batch & PATCH read active due 
         tx.head_puts.push(HeadPut { head: move h_due, live_rev_index: .None, checkpoint_rev_index: .None })
         let _ = Storage.commit(move tx)?
 
-        // 3. Batch plan at now=1500 MUST see price=85.00 from due release (NOT stale 100.00!)
-        //    so `cena = cena - 5` yields 80.00 (proving zero split-brain between Batch and Releases!).
-        let script = "Zmiana: R1-BATCH-1\nlove-24\n  cena = cena - 5\n"
-        let r_plan = http.call(
-            http.Method.Post,
-            "/v1/batch/plan?format=script&scope=PL&collection=offers",
-            ed,
-            script,
-        )
+        // 3. A batch at now=1500 starts from the due release (85.00, not the stale 100.00) and keeps `rel-fut-3000`.
+        let batch = "{\"writes\":[{\"op\":\"patch\",\"entity_id\":\"offer:love-24\",\"data\":{\"price\":\"80.00\"}}]}"
+        let r_plan = http.call(http.Method.Post, "/v1/batch?scope=PL&dry_run=true", "${ed}X-Idempotency-Key: r1-dry\r\n", batch)
         assert r_plan.status == 200
         let plan_s = r1_body(r_plan)?
         assert plan_s.contains("85.00") && plan_s.contains("80.00")
-
-        // Apply batch -> writes 80.00 AND keeps `rel-fut-3000` cleanly armed (K2-2 propagation)!
-        let r_apply = http.call(
-            http.Method.Post,
-            "/v1/batch/apply?format=script&scope=PL&collection=offers",
-            "${ed}X-Idempotency-Key: r1-batch-1\r\n",
-            script,
-        )
-        assert r_apply.status == 200
+        assert http.call(http.Method.Post, "/v1/batch?scope=PL", "${ed}X-Idempotency-Key: r1-batch-1\r\n", batch).status == 200
 
         // 4. Sparse PATCH on `name` MUST preserve `hero: "Released Hero"` AND `price: "80.00"` (no silent rollback!),
         //    and at `as_of=3500`, `rel-fut-3000` adds `cta: "Future CTA"` on top!

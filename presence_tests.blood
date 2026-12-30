@@ -3,14 +3,13 @@ namespace cms_poc
 // ---------------------------------------------------------------------------
 // Presence Tests (`presence_tests.blood`): releases that bring an entity live or take it off
 // ---------------------------------------------------------------------------
-//   PR-1: a campaign publishes an entity that did not exist and takes it away at its end
+//   PR-1: a release group publishes an entity that did not exist and takes it away at its end
 //   PR-2: a release that only changes fields waits for the entity, and never shows a withdrawn one
-//   PR-3: a withdrawal inside a campaign gives the entity back at the campaign's end
+//   PR-3: a withdrawal inside a release group gives the entity back at the release group's end
 //   PR-4: overlapping withdrawals hand over instead of showing the entity too early
 //   PR-5: `DELETE /v1/entities/{id}`: in-use guard, rules, restore
 //   PR-6: a child scope can plan its own version, or hide what it inherits
 //   PR-7: a page cached without its target shows the target once it goes live
-//   PR-8: a batch staged into a campaign creates and withdraws entities
 // PR-1 and PR-3 run on `Storage.Memory` and `Storage.Kv`, each with and without the scheduler.
 // ---------------------------------------------------------------------------
 
@@ -26,25 +25,25 @@ priv fn pr_post(now: u64, path: str, body: str, want: u16) -> str needs { Storag
     got.1
 }
 
-priv fn pr_campaign(id: str, from: u64, until: u64) needs { Storage, ReadCache } fails { KernelError } {
-    let _ = pr_post(1000, "/v1/campaigns", "{\"campaign_id\":\"${id}\",\"name\":\"${id}\",\"effective_at\":${from},\"effective_until\":${until},\"policy\":\"atomic\"}", 201)?
+priv fn pr_release_group(id: str, from: u64, until: u64) needs { Storage, ReadCache } fails { KernelError } {
+    let _ = pr_post(1000, "/v1/release-groups", "{\"release_group_id\":\"${id}\",\"name\":\"${id}\",\"effective_at\":${from},\"effective_until\":${until},\"policy\":\"atomic\"}", 201)?
 }
 
 priv fn pr_new_entity_scenario(tick: bool) needs { Storage, ReadCache } fails { KernelError } {
-    pr_campaign("c", 2000, 3000)?
+    pr_release_group("c", 2000, 3000)?
     let rel = "/v1/entities/offer:new/releases"
     // The document has to be whole: nothing else would supply the missing name.
-    let bad = pr_post(1000, rel, "{\"campaign_id\":\"c\",\"release_id\":\"r\",\"patch\":{\"hero\":\"New\"}}", 422)?
+    let bad = pr_post(1000, rel, "{\"release_group_id\":\"c\",\"release_id\":\"r\",\"patch\":{\"hero\":\"New\"}}", 422)?
     assert bad.contains("name")
-    let created = pr_post(1000, rel, "{\"campaign_id\":\"c\",\"release_id\":\"r\",\"patch\":{\"name\":\"New offer\",\"hero\":\"New\"}}", 201)?
+    let created = pr_post(1000, rel, "{\"release_group_id\":\"c\",\"release_id\":\"r\",\"patch\":{\"name\":\"New offer\",\"hero\":\"New\"}}", 201)?
     assert created.contains("\"brings_live\":true")
 
-    // Before the campaign: nobody sees it, an editor can look ahead.
+    // Before the release group: nobody sees it, an editor can look ahead.
     assert pr_seen(1500, tick, "/v1/entities/offer:new")?.0 == 404
     assert !pr_seen(1500, tick, "/v1/collections/offer/entities")?.1.contains("offer:new")
     assert cl_get(1500, rel)?.contains("\"state\":\"planned\"")
     assert cl_get(1500, "/v1/entities/offer:new?as_of=2500")?.contains("New offer")
-    assert cl_get(1500, "/v1/entities/offer:new?campaign=c")?.contains("New offer")
+    assert cl_get(1500, "/v1/entities/offer:new?release_group=c")?.contains("New offer")
 
     // Live, then an editor corrects it.
     assert pr_seen(2500, tick, "/v1/entities/offer:new")?.1.contains("New offer")
@@ -63,10 +62,10 @@ priv fn pr_new_entity_scenario(tick: bool) needs { Storage, ReadCache } fails { 
     assert after.1.contains("By hand") && !after.1.contains("hero")
     assert cl_at(3300, http.Method.Get, "/v1/entities/offer:new?as_of=3050", CL_ED, "")?.0 == 404
     assert !pr_seen(3300, tick, "/v1/collections/offer/entities")?.1.contains("Newer offer")
-    assert cl_get(3300, "/v1/campaigns/c")?.contains("\"status\":\"ended\"") || !tick
+    assert cl_get(3300, "/v1/release-groups/c")?.contains("\"status\":\"ended\"") || !tick
 }
 
-test "PR-1: a campaign publishes an entity that did not exist and takes it away at its end" {
+test "PR-1: a release group publishes an entity that did not exist and takes it away at its end" {
     provide { Storage.Memory, ReadCache.Memory(64) } { pr_new_entity_scenario(false)? }
     provide { Storage.Memory, ReadCache.Memory(64) } { pr_new_entity_scenario(true)? }
     provide { std.sim.SimDisk(), std.sys.SimFs } {
@@ -125,11 +124,11 @@ test "PR-2: a release that only changes fields waits for the entity and never sh
 
 priv fn pr_withdraw_scenario(tick: bool) needs { Storage, ReadCache } fails { KernelError } {
     cl_seed_offers()?
-    pr_campaign("c", 2000, 3000)?
+    pr_release_group("c", 2000, 3000)?
     let rel = "/v1/entities/offer:a/releases"
-    let _ = pr_post(1000, rel, "{\"campaign_id\":\"c\",\"release_id\":\"w\",\"withdraw\":true,\"patch\":{}}", 400)?
-    let _ = pr_post(1000, "/v1/entities/offer:none/releases", "{\"campaign_id\":\"c\",\"release_id\":\"w\",\"withdraw\":true}", 404)?
-    let made = pr_post(1000, rel, "{\"campaign_id\":\"c\",\"release_id\":\"w\",\"withdraw\":{\"kind\":\"temporary\",\"redirect_hint\":\"offer:b\"}}", 201)?
+    let _ = pr_post(1000, rel, "{\"release_group_id\":\"c\",\"release_id\":\"w\",\"withdraw\":true,\"patch\":{}}", 400)?
+    let _ = pr_post(1000, "/v1/entities/offer:none/releases", "{\"release_group_id\":\"c\",\"release_id\":\"w\",\"withdraw\":true}", 404)?
+    let made = pr_post(1000, rel, "{\"release_group_id\":\"c\",\"release_id\":\"w\",\"withdraw\":{\"kind\":\"temporary\",\"redirect_hint\":\"offer:b\"}}", 201)?
     // Taking the offer off live removes its guarded price too.
     assert made.contains("\"missing_roles\":[\"cfo\"]")
     // An edit of the offer meanwhile does not void the approval: the decision does not depend on it.
@@ -147,7 +146,7 @@ priv fn pr_withdraw_scenario(tick: bool) needs { Storage, ReadCache } fails { Ke
     assert cl_at(3100, http.Method.Get, "/v1/entities/offer:a?as_of=2500", CL_ED, "")?.0 == 404
 }
 
-test "PR-3: a withdrawal inside a campaign gives the entity back at the campaign's end" {
+test "PR-3: a withdrawal inside a release group gives the entity back at the release group's end" {
     provide { Storage.Memory, ReadCache.Memory(64) } { pr_withdraw_scenario(false)? }
     provide { Storage.Memory, ReadCache.Memory(64) } { pr_withdraw_scenario(true)? }
     provide { std.sim.SimDisk(), std.sys.SimFs } {
@@ -159,12 +158,12 @@ test "PR-3: a withdrawal inside a campaign gives the entity back at the campaign
 test "PR-4: overlapping withdrawals hand over instead of showing the entity too early" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/offer:x", CL_ED, "{\"name\":\"Offer X\"}")?, 201)?
-        pr_campaign("early", 2000, 3000)?
-        pr_campaign("late", 2500, 4000)?
+        pr_release_group("early", 2000, 3000)?
+        pr_release_group("late", 2500, 4000)?
         let rel = "/v1/entities/offer:x/releases"
-        let _ = pr_post(1000, rel, "{\"campaign_id\":\"early\",\"release_id\":\"w1\",\"withdraw\":true}", 201)?
+        let _ = pr_post(1000, rel, "{\"release_group_id\":\"early\",\"release_id\":\"w1\",\"withdraw\":true}", 201)?
         // Planned while `early` already hides the offer at that time.
-        let _ = pr_post(1000, rel, "{\"campaign_id\":\"late\",\"release_id\":\"w2\",\"withdraw\":true}", 404)?
+        let _ = pr_post(1000, rel, "{\"release_group_id\":\"late\",\"release_id\":\"w2\",\"withdraw\":true}", 404)?
         // Moving it there afterwards is allowed.
         let _ = pr_post(1000, rel, "{\"release_id\":\"w2\",\"effective_at\":1500,\"withdraw\":true}", 201)?
         cl_ok(cl_at(1100, http.Method.Patch, "${rel}/w2", CL_ED, "{\"effective_at\":2500}")?, 200)?
@@ -232,21 +231,5 @@ test "PR-7: a page cached without its target shows the target once it goes live"
         let _ = pr_post(1200, "/v1/entities/offer:new/releases", "{\"release_id\":\"r\",\"effective_at\":2000,\"patch\":{\"name\":\"Soon here\"}}", 201)?
         assert !pr_seen(1900, false, page)?.1.contains("Soon")
         assert pr_seen(2100, false, page)?.1.contains("Soon here")
-    }
-}
-
-test "PR-8: a batch staged into a campaign creates and withdraws entities" {
-    provide { Storage.Memory, ReadCache.Memory(64) } {
-        cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/offer:old", CL_ED, "{\"name\":\"Old offer\",\"hero\":\"Old\"}")?, 201)?
-        pr_campaign("c", 2000, 3000)?
-        let hdr = "X-Roles: editor\r\nX-Actor-Sub: editor1\r\nX-Idempotency-Key: b1\r\n"
-        let script = "Zmiana: Wymiana oferty\n+fresh\n  nazwa: Fresh offer\n  haslo: Fresh\n-old\n"
-        cl_ok(cl_at(1000, http.Method.Post, "/v1/batch/apply?profile=offers&scope=global&format=script&campaign_id=c", hdr, script)?, 200)?
-        assert pr_seen(1500, true, "/v1/entities/offer:old")?.0 == 200
-        assert pr_seen(1500, true, "/v1/entities/offer:fresh")?.0 == 404
-        assert pr_seen(2100, true, "/v1/entities/offer:old")?.0 == 404
-        assert pr_seen(2100, true, "/v1/entities/offer:fresh")?.1.contains("Fresh offer")
-        assert pr_seen(3100, true, "/v1/entities/offer:old")?.1.contains("Old offer")
-        assert pr_seen(3100, true, "/v1/entities/offer:fresh")?.0 == 404
     }
 }

@@ -382,67 +382,26 @@ test "audit: dual-identity GDPR/consent timeline — Day 1 customer self-service
     }
 }
 
-test "audit: BdApi strict mode rejects anonymous writes (401), archives raw Batch TSV, and serves GET /v1/audit/payload/{id}" {
+test "audit: strict mode takes a batch only from a verified caller and records every entity in it" {
+    let reg = SchemaRegistry.new()
+    let offer = CollectionSchema.new("offer", "offer:", CollectionMode.Versioned)
+    offer.fields = [FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }]
+    reg.register(move offer)
     let cfg = ApiConfig.strict(1500)
-    cfg.batch_registry = demo_offer_batch_registry()
+    cfg.schema = .Some(move reg)
     provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
-        let p0: Map<str, Val> = Map.new()
-        p0.insert("name", Val.Text("Love 24"))
-        p0.insert("price", audit_test_money("100.00")?)
-        p0.insert("contract_months", Val.Int(24))
-        let _ = publish_live_fields("offer:love-24", "PL", move p0, "seed", 100, "init")?
+        let body = "{\"writes\":[{\"op\":\"put\",\"entity_id\":\"offer:a\",\"data\":{\"price\":\"90.00\"}},{\"op\":\"put\",\"entity_id\":\"offer:b\",\"data\":{\"price\":\"80.00\"}}]}"
+        let who = "X-Role: Editor\r\nX-Idempotency-Key: ZGL-9001\r\n"
+        assert http.call(http.Method.Post, "/v1/batch?scope=PL", who, body).status == 401
+        let half = "${who}X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: emp-101\r\nX-On-Behalf-Sub: cust-1\r\n"
+        assert http.call(http.Method.Post, "/v1/batch?scope=PL", half, body).status == 400
+        assert Storage.get_head("offer:a", "PL")?.is_none()
 
-        let tsv = "Zmiana\tZGL-9001 Korekta zimowa\nOferty\tzmień\nKod oferty\tCena\nlove-24\t= -10%\n"
-
-        // 1. Missing verified IdP headers in IdentityMode.Strict -> 401 Unauthorized!
-        let r_anon = http.call(
-            http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
-            "X-Role: Editor\r\nX-Idempotency-Key: ZGL-9001\r\n",
-            tsv,
-        )
-        assert r_anon.status == 401
-
-        // 2. Half-bound X-On-Behalf-Sub without X-On-Behalf-Idp -> 400 Bad Request!
-        let r_half = http.call(
-            http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
-            "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: emp-101\r\nX-On-Behalf-Sub: cust-1\r\nX-Idempotency-Key: ZGL-9001\r\n",
-            tsv,
-        )
-        assert r_half.status == 400
-
-        // 3. Verified gateway identity -> 200 OK + exact raw TSV archived atomically!
-        let h_ok = "X-Role: Editor\r\n"
-        h_ok.push("X-Actor-Idp: corp-oidc\r\n")
-        h_ok.push("X-Actor-Sub: emp-101\r\n")
-        h_ok.push("X-Actor-Display: Janina Oferty\r\n")
-        h_ok.push("X-Ticket-Ref: ZGL-9001\r\n")
-        h_ok.push("X-Correlation-Id: trace-9001\r\n")
-        h_ok.push("X-Idempotency-Key: ZGL-9001\r\n")
-        let r_ok = http.call(http.Method.Post, "/v1/batch/apply?format=tsv&scope=PL&collection=offers", h_ok, tsv)
-        assert r_ok.status == 200
-
-        // 4. Editor cannot fetch archived payload (403); verified Admin retrieves exact byte-for-byte TSV (200)!
-        let r_pay_forbid = http.call(
-            http.Method.Get,
-            "/v1/audit/payload/batch:ZGL-9001",
-            "X-Role: Editor\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: emp-101\r\n",
-            "",
-        )
-        assert r_pay_forbid.status == 403
-
-        let r_pay_ok = http.call(
-            http.Method.Get,
-            "/v1/audit/payload/batch:ZGL-9001",
-            "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: sec-admin\r\n",
-            "",
-        )
-        assert r_pay_ok.status == 200
-        assert audit_body_str(r_pay_ok)? == tsv
-
-        let ver = verify_audit_chain()?
-        assert ver.valid && ver.event_count >= 4
+        let ok = "${who}X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: emp-101\r\nX-Ticket-Ref: ZGL-9001\r\n"
+        assert http.call(http.Method.Post, "/v1/batch?scope=PL", ok, body).status == 200
+        let log = audit_body_str(http.call(http.Method.Get, "/v1/audit", "X-Role: Admin\r\nX-Actor-Idp: corp-oidc\r\nX-Actor-Sub: sec-admin\r\n", ""))?
+        assert log.contains("\"offer:a\"") && log.contains("\"offer:b\"") && log.contains("ZGL-9001")
+        assert verify_audit_chain()?.valid
     }
 }
 
@@ -480,31 +439,9 @@ test "audit: Storage.Kv + SimFs power-loss crash preserves per-stream SHA-256 ch
                 entry_kind: EntryKind.Initial,
             })?
 
-            let dict = demo_offer_batch_dictionary()
-            let tsv = "Zmiana\tZGL-78 Disk Audit\nOferty\tzmień\nKod oferty\tCena\na\t90\n"
-            let prog = parse_tsv_batch(tsv, dict)
-            let bctx = BatchContext.simple("PL", "offer", 1010, "emp-2")
-            let plan = plan_batch_program(prog, bctx)?
-            let emp2 = PrincipalRef { idp: "corp-oidc", subject: "emp-2", display: "Emp 2", kind: "human" }
-            let req = BatchApplyRequest {
-                idempotency_key: "kv-aud-1",
-                expected_plan_hash: .Some(plan.dto.plan_hash.clone()),
-                caller: CallerIdentity { actor: emp2.clone(), on_behalf_of: .None, roles: ["editor"], claims: Map.new() },
-                now: 1010,
-                target_campaign_id: .None,
-            }
-            let actx = AuditContext {
-                actor: emp2,
-                on_behalf_of: .None,
-                actor_role: "editor",
-                auth_context: "oidc:jwt:mfa",
-                channel: "batch-tsv",
-                correlation_id: "kv-c2",
-                ticket_ref: .Some("ZGL-78"),
-                reason: "Batch price update",
-                at: 1010,
-            }
-            let _ = apply_batch_plan_audited(plan, req, plan.dto.plan_hash, actx, .Some(tsv))?
+            let p1: Map<str, Val> = Map.new()
+            p1.insert("price", audit_test_money("90.00")?)
+            let _ = publish_live_fields("offer:a", "PL", move p1, "emp-2", 1010, "Price update")?
         }
 
         std.sim.Disk.crash(42)
@@ -512,8 +449,6 @@ test "audit: Storage.Kv + SimFs power-loss crash preserves per-stream SHA-256 ch
         provide { Storage.Kv(dir) } {
             let ver = verify_audit_chain()?
             assert ver.valid && ver.event_count == 2 && ver.head_seq == 2
-            let raw_opt = Storage.get_audit_payload("batch:kv-aud-1")?
-            assert raw_opt is .Some(raw) && raw.contains("ZGL-78 Disk Audit")
         }
 
         // Simulate rogue DBA tampering with audit event #1 directly on disk!
