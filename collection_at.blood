@@ -1,0 +1,66 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Lists that depend on the plan
+// ---------------------------------------------------------------------------
+// The indexes describe what is live now. A list for another moment, or with a release group before approval,
+// is counted from the plan instead, so filters, order and pages agree with the content the list shows.
+
+priv const HEADS_AT_ONCE: u64 = 200
+/// Planned changes looked at to date one public list. With more of them the list is not cached at all.
+priv const MAX_CLOSE_CHANGES: u64 = 500
+
+/// `Storage.query_collection` as it would answer at `ctx.as_of`. Reads every entity of the collection, which a
+/// preview can afford; live lists stay on the indexes.
+pub fn query_collection_at(col: CollectionSchema, q: IndexQuery, ctx: ReadContext) -> IndexPage needs { Storage } fails { KernelError } {
+    let pairs: Vec<SortPair> = []
+    let after: Option<ScopeEntityKey> = .None
+    while true {
+        let heads = Storage.list_heads(col.id_prefix, after, HEADS_AT_ONCE)?
+        if heads.is_empty() { break }
+        for i in 0..heads.len() {
+            let h = heads[i]
+            if h.scope_key != q.scope_key || h.collection != q.collection { continue }
+            let .Some(eff) = compute_effective_scope_in(h.entity_id, h.scope_key, ctx.as_of, ctx.now, ctx.release_group)? else { continue }
+            if eff.state != HeadState.Visible { continue }
+            let entries = extract_entity_index_update(col, h.entity_id, h.scope_key, eff.fields).entries
+            if list_place(q, h.entity_id, entries.view_of()) is .Some(key) {
+                pairs.push(SortPair { sort_key: move key, entity_id: h.entity_id.clone() })
+            }
+        }
+        let last = heads[heads.len() - 1].clone()
+        after = .Some(ScopeEntityKey { entity_id: last.entity_id, scope_key: last.scope_key })
+    }
+    paginate_index_pairs(mut pairs, q.sort_desc, q.cursor, q.limit)?
+}
+
+/// The sort key of an entity in the list `q`; `.None` when a filter leaves it out or it has nothing to sort by.
+priv fn list_place(q: IndexQuery, entity_id: str, entries: [IndexFieldEntry]) -> Option<str> {
+    for fi in 0..q.filters.len() {
+        let met = false
+        for i in 0..entries.len() {
+            if entries[i].field == q.filters[fi].field && entries[i].sort_val == q.filters[fi].sort_val { met = true }
+        }
+        if !met { return .None }
+    }
+    let .Some(by) = q.sort_field else { return .Some(entity_id.clone()) }
+    for i in 0..entries.len() {
+        if entries[i].field == by { return .Some("${entries[i].sort_val}\x1f${entity_id}") }
+    }
+    .None
+}
+
+/// The first planned change of any entity of the collection, close enough to matter for a cached list.
+pub fn next_list_change(reg: SchemaRegistry, collection: str, scope_chain: [str], now: u64) -> Option<u64> needs { Storage } fails { KernelError } {
+    let close = Storage.list_due_transitions(now + LONGEST_SERVED, MAX_CLOSE_CHANGES)?
+    if close.len() >= MAX_CLOSE_CHANGES { return .Some(now) }
+    let chain = scope_chain.to_vec()
+    let ids: Vec<str> = []
+    for i in 0..close.len() {
+        if !chain.contains(close[i].scope_key) || ids.contains(close[i].entity_id) { continue }
+        if (try reg.resolve_collection(close[i].entity_id)) is .Ok(c) && c.name == collection {
+            ids.push(close[i].entity_id.clone())
+        }
+    }
+    next_scheduled_transition(ids.view_of(), scope_chain, now)?
+}

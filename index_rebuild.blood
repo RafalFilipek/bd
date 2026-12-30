@@ -43,7 +43,7 @@ pub fn ensure_indexes(now: u64, schema_opt: Option<SchemaRegistry>) -> IndexRebu
     Storage.clear_indexes()?
     let after: Option<ScopeEntityKey> = .None
     while true {
-        let heads = Storage.list_heads(after, REBUILD_BATCH)?
+        let heads = Storage.list_heads("", after, REBUILD_BATCH)?
         if heads.is_empty() { break }
         let updates: Vec<EntityIndexUpdate> = []
         for i in 0..heads.len() {

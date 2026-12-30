@@ -16,7 +16,7 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 
 - **Decyzja:** Odczyt zwraca same ID odnośników. Na żądanie (`include=`) dokłada wskazane encje raz, w osobnej mapie `refs`, a `Cache-Tag` wymienia wszystkie. `POST /v1/mget` pobiera wiele encji naraz.
 - **Dlaczego:** Rozwijanie w głąb powiela te same obiekty, tworzy cykle i sprawia, że zmiana jednej ceny unieważnia całą stronę. Klient sam dzieli dane na wolnozmienne (`include`) i szybkozmienne (`mget`).
-- **Koszt:** Klient łączy `data` z `refs` sam. `include=*` dołącza cały graf naraz.
+- **Koszt:** Klient łączy `data` z `refs` sam. `include=*` dołącza jeden poziom: to, co wymienia czytana encja.
 
 ## ADR-004: Baza za wąskim `service Storage` z jednym `commit`
 

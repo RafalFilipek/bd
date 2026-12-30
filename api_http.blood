@@ -177,23 +177,22 @@ priv fn parse_pins_csv(raw: str) -> Map<str, u64> fails { std.Malformed, std.Ove
     out
 }
 
+/// Seconds a cache may serve a public answer: 60 fresh and 300 more while it asks for a new one.
+priv const LONGEST_SERVED: u64 = 360
+
 /// Computes dynamic CDN `Cache-Control` bounded by exact `valid_until - server_now` (`K3-1`).
 priv fn cache_control_header(cacheable: bool, server_now: u64, valid_until: Option<u64>) -> str {
     if !cacheable {
         return "private, no-store"
     }
-    let max_age: u64 = match (valid_until) {
-        .Some(vu) => {
-            if vu <= server_now {
-                0
-            } else {
-                let rem = vu - server_now
-                if rem < 60 { rem } else { 60 }
-            }
-        },
-        .None => 60,
+    // A planned change bounds the whole time a cache may serve this answer, not only the fresh part.
+    let left: u64 = match (valid_until) {
+        .Some(vu) => if vu <= server_now { 0 } else { vu - server_now },
+        .None => LONGEST_SERVED,
     }
-    "public, max-age=${max_age}, stale-while-revalidate=300"
+    let max_age: u64 = if left < 60 { left } else { 60 }
+    let stale: u64 = if left < LONGEST_SERVED { left - max_age } else { LONGEST_SERVED - max_age }
+    "public, max-age=${max_age}, stale-while-revalidate=${stale}"
 }
 
 priv fn kernel_error_response(err: KernelError) -> http.Response {
@@ -787,7 +786,7 @@ priv fn handle_get_entity(req: http.Request, cfg: ApiConfig, server_now: u64) ->
         .None => false,
     }
 
-    qs_render_entity_graph(entity_id, includes.view_of(), ctx, cfg, server_now, include_origins, want_flat)
+    qs_render_entity_graph(req, entity_id, includes.view_of(), ctx, cfg, server_now, include_origins, want_flat)
 }
 
 priv fn handle_post_mget(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
@@ -1870,7 +1869,7 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         .None => .None,
     }
 
-    let page = Storage.query_collection(IndexQuery {
+    let query = IndexQuery {
         collection: col.name.clone(),
         scope_key: scope_key.clone(),
         filters: move filters,
@@ -1878,7 +1877,15 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         sort_desc,
         cursor: move cursor_opt,
         limit,
-    }) catch {
+    }
+    // Fast data has no plan, so a list of it is always about now.
+    let page = try {
+        if is_preview && col.mode != CollectionMode.MutableFast {
+            query_collection_at(col, query, list_ctx)?
+        } else {
+            Storage.query_collection(query)?
+        }
+    } catch {
         err => return kernel_error_response(err),
     }
 
@@ -1923,7 +1930,8 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
             let eid = page.entity_ids[i]
             let ctx = list_ctx.clone()
             ctx.caller = eff_caller.clone()
-            if (try resolve_entity(eid, ctx)) is .Ok(resolved) {
+            let found = resolve_if_live(eid, ctx) catch { err => return kernel_error_response(err) }
+            if found is .Some(resolved) {
                 if returned_count > 0 { items_buf.push_byte(44u8) }
                 items_buf.push_str("{\"entity_id\":")
                 push_json_str_val(mut items_buf, resolved.entity_id)
@@ -1979,7 +1987,11 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         let valid_until = next_scheduled_transition(returned_ids.view_of(), scope_chain.view_of(), server_now) catch {
             err => return kernel_error_response(err),
         }
-        cache_control_header(true, server_now, earlier_of(valid_until, next_change))
+        // Also what is not on this page yet: a planned change can bring it in.
+        let joins_at = next_list_change(reg, col.name, scope_chain.view_of(), server_now) catch {
+            err => return kernel_error_response(err),
+        }
+        cache_control_header(true, server_now, earlier_of(earlier_of(valid_until, joins_at), next_change))
     }
     http.Response.text(200, move body)
         .with_content_type("application/json; charset=utf-8")

@@ -170,8 +170,8 @@ pub service Storage {
     // --- Rebuilding indexes (`index_rebuild.blood`) ---
     /// The value of the last `StorageCommit.index_built_for`; `.None` after `clear_indexes`.
     fn index_built_for() -> Option<str> fails { KernelError }
-    /// Heads in key order, starting after `after`.
-    fn list_heads(after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError }
+    /// Heads of entities whose id starts with `id_prefix` (`""` = all), in key order, starting after `after`.
+    fn list_heads(id_prefix: str, after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError }
     /// Drops every index entry, unique claim, collection entry and reverse reference. Content stays.
     fn clear_indexes() fails { KernelError }
 
@@ -1354,14 +1354,14 @@ pub layer Storage.Memory: Storage {
         std.sync.Mutex.with(m, { mut s => s.index_built_for.clone() })
     }
 
-    fn list_heads(after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError } {
+    fn list_heads(id_prefix: str, after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError } {
         let from: Option<str> = match (after) { .Some(k) => .Some(head_key(k.entity_id, k.scope_key)), .None => .None }
         std.sync.Mutex.with(m, { mut s =>
             let ks: Vec<str> = []
             let all = s.heads.keys_view()
             for i in 0..all.len() {
                 let later = match (from) { .Some(f) => all[i] > f, .None => true }
-                if later { ks.push(all[i].clone()) }
+                if later && all[i].starts_with(id_prefix) { ks.push(all[i].clone()) }
             }
             ks.sort()
             let out: Vec<EntityHead> = []
@@ -2917,14 +2917,14 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
         }
     }
 
-    fn list_heads(after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError } {
+    fn list_heads(id_prefix: str, after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError } {
         // `\x00` is the smallest byte: the scan starts right behind `after`.
         let from_s = match (after) {
             .Some(k) => "head:${head_key(k.entity_id, k.scope_key)}\x00",
-            .None => "head:",
+            .None => "head:${id_prefix}",
         }
         let from_b = std.bytes.of_str(from_s)
-        let to_buf: Vec<u8> = prefix_upper_bound("head:") ?? []
+        let to_buf: Vec<u8> = prefix_upper_bound("head:${id_prefix}") ?? []
         let raw_list: Vec<Vec<u8>> = []
         std.sync.Mutex.with(m, { mut h =>
             h.must_be_open()?

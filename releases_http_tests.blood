@@ -116,7 +116,7 @@ test "M2 Unified Temporal Model: GET /v1/entities/{id}?as_of= shows scheduled re
         // 3. Live GET /v1/entities/page:fiber at now=2000 has exact CDN Cache-Control bounded to max-age=30!
         let r_live = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=PL")
         assert r_live.status == 200
-        assert r_live.header("Cache-Control") == .Some("public, max-age=30, stale-while-revalidate=300")
+        assert r_live.header("Cache-Control") == .Some("public, max-age=30, stale-while-revalidate=0")
         let live_body = m2_body(r_live)?
         assert live_body.contains("Winter 1Gb") && live_body.contains("\"price\":\"99.99\"")
 

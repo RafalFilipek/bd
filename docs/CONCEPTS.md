@@ -100,11 +100,15 @@ Import z arkusza i skrypty obsługuje osobna paczka [`script/`](../script/README
 
 Pliki: [`gateway.blood`](../gateway.blood), [`temporal.blood`](../temporal.blood), [`read_cache.blood`](../read_cache.blood)
 
-- **`GET /v1/entities/{id}`** oddaje treść i same ID odnośników. `include=pole1,pole2` dokłada wskazane encje raz, w mapie `refs`, a `include=*` wszystkie po kolei w głąb.
+- **`GET /v1/entities/{id}`** oddaje treść i same ID odnośników. `include=pole1,pole2` dokłada wskazane encje raz, w mapie `refs`, a `include=*` wszystkie, które wymienia czytana encja. Dołączona encja oddaje swoje odnośniki jako same ID: kolejny poziom pobierz przez `mget`.
 - **`POST /v1/mget`** pobiera do 500 encji naraz i wymienia brakujące w `missing`.
 - **`GET /v1/fast/{id}`** oddaje bieżącą wartość z kolekcji `MutableFast`.
 - **`GET /v1/ledger/{id}`** oddaje wpisy z kolekcji `AppendOnly`, a z `?latest=true` tylko ostatni. Wymaga roli, która może pisać, albo `Reviewer`, `Admin` lub `Auditor`.
 - **Dowolna chwila:** `as_of` pokazuje przeszłość i przyszłość, a `overlay`, `pin` i `release_group` dokładają szkic, konkretną rewizję albo grupę wydań przed zgodą. Ten sam wybór obejmuje dołączone encje. Taki podgląd wymaga uprawnienia i nie trafia do cache.
+- **Lista na wybraną chwilę** filtruje, sortuje i stronicuje według stanu z tej chwili ([`collection_at.blood`](../collection_at.blood)). Czyta przy tym całą kolekcję, więc jest do podglądu, nie do ruchu. Lista bez `as_of` korzysta z indeksów, które zegar dogania do sekundy po terminie.
+- **`ETag`** to `"v:3-9f86d081884c7d65"`. Druga część zmienia się z każdą zmianą odpowiedzi, także w dołączonej encji i w zakresie nadrzędnym. Odesłana w `If-None-Match` daje `304`. Pierwsza to wersja najbardziej szczegółowego zakresu z `scope`, więc cały `ETag` nadaje się na `If-Match` przy zapisie do niego. `v:0` znaczy, że ten zakres nie ma jeszcze własnej treści.
+- **`Cache-Control`** pozwala trzymać odpowiedź minutę i podawać starą przez kolejne pięć w trakcie odświeżania. Zaplanowana zmiana skraca cały ten czas. Dla listy liczy się każda zmiana w kolekcji, także encji, której na liście jeszcze nie ma.
+- **Błąd odczytu** dołączonej encji albo pozycji listy kończy całą odpowiedź błędem. Pomijana jest tylko encja, której nie widać na żywo.
 - **Skąd pochodzi pole:** `?meta=origins` podaje zakres, źródło i rewizję każdego pola.
 - **Kto na to wskazuje:** `GET /v1/entities/{id}/used-by`.
 - **Cache:** gotowa odpowiedź pamięta encje, z których powstała, i chwilę, do której jest ważna, więc zmiana dowolnej z nich ją unieważnia. `Cache-Control` kończy się najpóźniej przy następnej zaplanowanej zmianie, a `Cache-Tag` wymienia encje dla CDN.

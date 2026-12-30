@@ -164,7 +164,7 @@ pub layer Storage.Rehearsal: Storage needs { Storage } {
     fn get_idempotency(key: str) -> Option<IdempotencyRecord> fails { KernelError } { Storage.get_idempotency(key)? }
     fn poll_outbox(after_seq: u64, limit: u64) -> Vec<OutboxEvent> fails { KernelError } { Storage.poll_outbox(after_seq, limit)? }
     fn index_built_for() -> Option<str> fails { KernelError } { Storage.index_built_for()? }
-    fn list_heads(after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError } { Storage.list_heads(after, limit)? }
+    fn list_heads(id_prefix: str, after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError } { Storage.list_heads(id_prefix, after, limit)? }
     fn clear_indexes() fails { KernelError } { fail KernelError.StorageError { detail: "a rehearsal has no indexes" } }
     fn is_ready() -> bool { Storage.is_ready() }
     fn recover() -> bool { Storage.recover() }
