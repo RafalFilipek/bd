@@ -65,7 +65,7 @@ Edytor zmieniający tytuł 1 banera na stronie o wadze **600 KB** nie może wysy
     }
     ```
   - **`KeyedMapSchema` (np. `tiers`)**: `"tiers": { "b2b": { "price": "249.00" }, "old_tier": null }`.
-  - **Walidacja cross-field po stronie serwera:** serwer w RAM-ie nakłada małą deltę na aktualny zmaterializowany stan encji (wraz z dziedziczeniem scope'ów) i uruchamia **pełną walidację na stanie wynikowym** (wszystkie `FieldSpec`, `BlockGroupSchema`, cross-field `ContentValidator` oraz reguły warunkowe `conditions` w stylu PayloadCMS — np. `RequiredIf`, `PriceAtMost`). Do `Storage` zapisywana jest **wyłącznie mała delta** (np. 300 B), nie kopia 600 KB!
+  - **Walidacja cross-field po stronie serwera:** serwer w RAM-ie nakłada małą deltę na aktualny zmaterializowany stan encji (wraz z dziedziczeniem scope'ów) i uruchamia **pełną walidację na stanie wynikowym** (wszystkie `FieldSpec`, `BlockGroupSchema`, cross-field `ContentValidator` oraz reguły warunkowe `conditions` w stylu PayloadCMS — np. `RequiredIf`, `Rule`). Do `Storage` zapisywana jest **wyłącznie mała delta** (np. 300 B), nie kopia 600 KB!
 - **`PUT /v1/entities/{id}?scope=PL`** — pełne zastąpienie stanu encji w danym scope kompletnym obiektem zgodnym 1:1 z TS/Zod (wygodne dla małych encji, importów i klientów REST).
 
 ### 2.3. Walidacja: `draft` (szkic) vs `strict` (publikacja)
@@ -177,7 +177,7 @@ Docelowa powierzchnia `BdApi(cfg: ApiConfig)` (każdy endpoint udokumentowany au
 | :--- | :--- |
 | **System & Kontrakty** | `GET /health`, `GET /v1/schema?format=json\|ts\|zod\|openapi`, `GET /v1/openapi.json` |
 | **Odczyt encji & Listy** | `GET /v1/entities/{id}`, `GET /v1/rendered/{id}`, `POST /v1/mget`, `GET /v1/collections/{col}/entities`, `GET /v1/entities/{id}/used-by` |
-| **Zapis & Workflow (`Versioned`)** | `PUT /v1/entities/{id}`, `PATCH /v1/entities/{id}`, `DELETE /v1/entities/{id}`, `GET/POST/DELETE /v1/entities/{id}/drafts`, `GET /v1/entities/{id}/history`, `GET /v1/entities/{id}/diff`, `POST /v1/entities/{id}/restore`, `GET/POST /v1/entities/{id}/releases`, `PATCH /v1/entities/{id}/releases/{rid}`, `GET /v1/entities/{id}/releases/{rid}/preview`, `POST /v1/entities/{id}/releases/{rid}/approve`, `POST /v1/entities/{id}/releases/{rid}/revoke`, `POST /v1/entities/{id}/releases/{rid}/resolve-conflict`, `POST /v1/entities/{id}/hotfix`, `POST /v1/entities/{id}/overlays`, `POST /v1/entities/{id}/overlays/{oid}/approve`, `GET /v1/approvals/inbox`, `GET /v1/upcoming` |
+| **Zapis & Workflow (`Versioned`)** | `PUT /v1/entities/{id}`, `PATCH /v1/entities/{id}`, `DELETE /v1/entities/{id}`, `GET/POST/DELETE /v1/entities/{id}/drafts`, `GET /v1/entities/{id}/history`, `GET /v1/entities/{id}/diff`, `POST /v1/entities/{id}/restore`, `GET/POST /v1/entities/{id}/releases`, `PATCH /v1/entities/{id}/releases/{rid}`, `GET /v1/entities/{id}/releases/{rid}/preview`, `POST /v1/entities/{id}/releases/{rid}/approve`, `POST /v1/entities/{id}/releases/{rid}/revoke`, `POST /v1/entities/{id}/releases/{rid}/resolve-conflict`, `POST /v1/entities/{id}/hotfix`, `POST /v1/entities/{id}/overlays`, `POST /v1/entities/{id}/overlays/{oid}/approve`, `GET /v1/approvals/inbox`, `GET /v1/upcoming`, `GET /v1/problems` |
 | **Kampanie wieloencyjne** | `POST /v1/campaigns`, `GET /v1/campaigns`, `GET /v1/campaigns/{cid}`, `PATCH /v1/campaigns/{cid}` (nazwa, `effective_at`, `effective_until`), `POST /v1/campaigns/{cid}/revoke`; wydanie dodaje się do kampanii przez `POST /v1/entities/{id}/releases` z `campaign_id`, a wprowadza je zegar serwera |
 | **Szybkie dane (`MutableFast`)** | `GET /v1/fast/{id}`, `PUT /v1/fast/{id}`, `PATCH /v1/fast/{id}` |
 | **Ledger (`AppendOnly`)** | `POST /v1/ledger/{id}`, `GET /v1/ledger/{id}` (historia + `?latest=true`) |
@@ -240,5 +240,7 @@ Każdy kamień milowy jest pionowym, kompletnym przyrostem kończonym pełną br
   - Wszystkie zapisy HTTP przechodzą przez [`writes.blood`](../writes.blood), a import i zegar używają tych samych funkcji `stage_*`. Zasady: [ADR-019](DECISIONS.md), testy: [`writes_tests.blood`](../writes_tests.blood).
 - **M5.4 — Model formalny na prawdziwym kodzie** — ✅ **ZREALIZOWANE (`129/129` testów, `0` lintów)**
   - Model w [`lifecycle_verify_tests.blood`](../lifecycle_verify_tests.blood) sprawdza API HTTP, a nieużywany agregat `ReleaseChain` został usunięty. Zasady: [ADR-020](DECISIONS.md), opis: [`CONCEPTS.md`, sekcja 7](CONCEPTS.md).
+- **M5.5 — Spójność w całym planie** — ✅ **ZREALIZOWANE (`144/144` testów, `0` lintów)**
+  - Zapis sprawdza schemat i walidatory w każdej zaplanowanej chwili, problemy mają jeden opis, a surowość ustawia się per kolekcja. Zasady: [ADR-021](DECISIONS.md), opis: [`CONCEPTS.md`, sekcja 7](CONCEPTS.md), testy: [`consistency_tests.blood`](../consistency_tests.blood), [`presence_verify_tests.blood`](../presence_verify_tests.blood).
 - **M6 — Transakcyjny Outbox i Migracje między środowiskami (`DEV → STAGE → PROD`)**
   - `ChangeBundle` (`export` / `plan` / `apply` z `schema_fingerprint`, wykrywaniem konfliktów i idempotentnością).

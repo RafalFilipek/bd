@@ -169,8 +169,40 @@ Na jednej encji może czekać wiele zmian naraz (*Poniedziałek → Black Weeken
 | **`K2-4` / `K3-3` (koniec i cofnięcie)** | Znikają tylko wartości tego wydania. Poprawka zrobiona ręcznie i treść późniejszego wydania zostają. |
 | **`K2-4.2` (przeszłość)** | Odczyt przeszłej chwili nigdy się nie zmienia. Wydanie zatwierdzone po terminie wchodzi w chwili zgody, nie wstecz. |
 | **`K3-1` (zegar)** | Odczyt pokazuje to samo przed przebiegiem zegara i po nim, a `next_transition` mówi, do kiedy odpowiedź jest ważna. |
+| **`K2-5` (ręka wygrywa)** | Ręczne wycofanie encji albo jej ręczny powrót kończy wydania, które na niej leżały. Ich koniec nie przywróci skasowanej treści ani nie ruszy nowej. |
 
-Cofnięcie i koniec wydania nie uruchamiają walidatorów. Jeśli ktoś w międzyczasie ręcznie podniósł `promo_price`, powrót niższej ceny `price` może dać dokument, którego zapis by nie przeszedł.
+### Spójność w całym planie
+
+Plik: [`consistency.blood`](../consistency.blood), testy: [`consistency_tests.blood`](../consistency_tests.blood)
+
+Treść zmienia się także wtedy, gdy nikt nie siedzi przy ekranie: wydania i nakładki zaczynają się i kończą. Dlatego każdy zapis encji, która ma coś zaplanowane, odtwarza jej plan do końca i sprawdza schemat oraz walidatory w każdej chwili, w której treść się zmieni. Silnik nie wie, czego dotyczą reguły: może to być cena, liczba miejsc albo wymagany link.
+
+1. **Zapis nie może dodać nowego problemu.** Problemy, które już były, go nie blokują, więc zepsutą treść da się poprawiać krok po kroku.
+2. **Czekające wydanie, które przestało pasować, zostaje wstrzymane.** Zapis przechodzi i wymienia je w nagłówku `X-Held-Releases`, a w `GET /v1/outbox` pojawia się `release.held`. Zapis, który usunie przyczynę, zatwierdza je z powrotem bez nowych zgód. Jeśli jego termin w tym czasie minął, nie wejdzie samo z opóźnieniem: trzeba mu podać nową datę.
+3. **Każdy inny problem wraca do osoby, która zapisuje,** jako `422 inconsistent_plan`. Dotyczy to końca działającego wydania, cofnięcia, zgody i nakładki.
+
+```json
+{
+  "error": "inconsistent_plan",
+  "message": "'event:a' would break a rule at 300, release_end of 'big': booked: 80 booked, but only 50 seats: raise seats or lower booked",
+  "problems": [{
+    "entity_id": "event:a", "scope_key": "global", "at": 300,
+    "causes": [{ "kind": "release_end", "id": "big" }],
+    "path": "booked", "code": "validator_failed",
+    "message": "80 booked, but only 50 seats: raise seats or lower booked",
+    "params": [{ "key": "rule", "value": "booked_within_seats" }, { "key": "field:booked", "value": "80" }, { "key": "field:seats", "value": "50" }]
+  }],
+  "accept": "ap1:…"
+}
+```
+
+`at` mówi kiedy, `causes` przez co, `path` i `params` co poprawić. `until` pojawia się, gdy późniejsza zaplanowana zmiana sama usuwa problem.
+
+O tym, czy można zapisać mimo problemu, decyduje kolekcja: `cfg.set_problem_policy("event", ProblemPolicy.Refuse)` nie pozwala nigdy, a domyślne `Confirm` pozwala powtórzyć zapis z nagłówkiem `X-Accept-Problems` i kodem z `accept`. Kod pasuje tylko do tych problemów, które ktoś widział. Zgoda trafia do audytu.
+
+**Koniec wydania nigdy nie jest blokowany**, bo stara treść zostałaby na żywo. Zaakceptowane problemy, a także treść, która przestała pasować po zmianie reguł, pokazują `GET /v1/problems?collection=...`, lista wydań i podgląd wydania. Lista wydań mówi też w `waits_for`, na co czeka każde z nich.
+
+Ograniczenia: plan wsadowy (`POST /v1/batch/plan`) sprawdza tylko stan po zapisie, a późniejsze chwile dopiero `apply`. Zmiana w scopie nadrzędnym nie sprawdza podrzędnych, a scope podrzędny jest sprawdzany razem z odziedziczoną treścią tylko przy `?scope_chain=`, według jej stanu z chwili zapisu. Dla kampanii `Atomic` plan jest liczony dwa razy: gdy wchodzi w terminie i gdy nie wchodzi wcale.
 
 ---
 
@@ -180,7 +212,8 @@ Pliki: [`rules.blood`](../rules.blood), [`validators.blood`](../validators.blood
 
 - **Reguły akceptacji napędzane danymi (`ApprovalRule`):** zero reguł pasujących do delty = zero wymaganych zgód. Selektor wspiera `types`, `elements`, `tags` oraz wzorce ścieżek z wieloma wildcardami (`seo.*`, `row:*.price`). Warunki: `Changed`, dokładny `PctChange` (arytmetyka krzyżowa na `decimal.Decimal` bez zaokrągleń, ścisłe kierunki `Up`/`Down`/`Any`, fail-closed przy przepełnieniu), `AfterEquals`, `All` (`All([]) == false`), `Any`.
 - **Kanoniczny `PreviewToken` (`pt1:...`):** jedna funkcja `compute_preview_token` (z prefiksowaniem długości pól — brak kolizji sklejania!) wiąże `item_id`, `delta_hash`, `base_hash`, `epoch` oraz pełny `config_hash` wszystkich reguł i walidatorów. Zmiana wydania, bazy albo reguł unieważnia otwarty podgląd (`StaleToken`).
-- **Deklaratywne walidatory treści (`ContentValidator`):** `RequiredField`, `RequiredIf`, `TextMinLen` / `TextMaxLen` (liczone po znakach UTF-8), `NonNegativeMoney`, `PriceAtMost` (cross-field), `IntRange`, `AllowedValues`. Walidatory działają przy każdym zapisie i przy planowaniu wydania. Gdy zapis sprawi, że czekające wydanie dałoby niepoprawny dokument, traci ono zatwierdzenie.
+- **Deklaratywne walidatory treści (`ContentValidator`):** `RequiredField`, `RequiredIf`, `TextMinLen` / `TextMaxLen` (liczone po znakach UTF-8), `NonNegativeMoney`, `IntRange`, `AllowedValues` oraz ogólna `Rule`. Działają przy każdym zapisie i w każdej zaplanowanej chwili (sekcja 7).
+- **Własna reguła (`ContentRule`):** `when` mówi, kiedy obowiązuje, `must`, co ma być prawdą, a `field`, które pole pokazać redaktorowi. Warunki to `Present`, `Equals`, `Compare` (pole z polem albo z wartością, także daty i kwoty), `All`, `Any` i `Not`. W `message` można wstawić wartości pól: `{booked} booked, but only {seats} seats`. Porównanie pomija brakujące pole, bo o wymagalności mówi schemat.
 - **Obowiązkowa idempotentność (`Storage.get_idempotency` + `Storage.commit`):** wymaga niepustego `idempotency_key` oraz `request_hash`, zgłasza `IdempotencyConflict` dla innego payloadu pod tym samym kluczem, a przy błędzie nie zostawia żadnego śladu (`P1b`). Dla zapisów wsadowych rekord idempotentności zapisuje się **trwale i atomowo** w tej samej transakcji `Storage.commit`.
 
 > Zobacz przykład: `blood run -- example 07` ([`example_releases.blood`](../example_releases.blood)).
@@ -271,6 +304,7 @@ Wydanie przechodzi `Pending → Armed → Entered → Ended`. Jeśli jego koniec
 | Wycofanie w wybranym dniu | `POST /v1/entities/{id}/releases` z `withdraw` (`true` albo `{kind, redirect_hint}`) zamiast `patch` | z `effective_until` encja sama wraca |
 | Wycofanie od razu | `DELETE /v1/entities/{id}` | `409 entity_in_use`, gdy wskazują na nią inne żywe encje; `?force=true` to pomija |
 | Co się wkrótce zmieni | `GET /v1/upcoming` (`until`, `limit`) | wszystkie starty i końce wydań oraz nakładek po czasie; `ready: false` znaczy, że zmiana czeka na akceptację albo rozwiązanie konfliktu |
+| Co jest albo będzie niespójne | `GET /v1/problems` (`collection`, `scope`, `limit`, `cursor`) | reguły łamane teraz lub w zaplanowanej chwili, z przyczyną i wartościami pól |
 | Co się zmieniło, dla innych systemów | `GET /v1/outbox` (`after_seq`, `limit`) | zdarzenia w kolejności zapisu; odbiorca pamięta ostatni `seq`; rola `Reviewer` lub `Admin` |
 
 Te same zasady obejmują każdą encję. Rdzeń nie wie, czym jest strona: adresy, drzewo i przekierowania należą do aplikacji, a `redirect_hint` tylko dla niej przechowuje.

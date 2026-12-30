@@ -361,19 +361,6 @@ pub fn withdrawal_approvals(
     out
 }
 
-/// Whether the document `r` leaves live passes the collection's validators. A withdrawal leaves none, and a
-/// release waiting for an entity that does not exist was checked against the plan when it was scheduled.
-pub fn release_passes_validators(
-    col_name: str,
-    validators: [ContentValidator],
-    state: HeadState,
-    live: Map<str, Val>,
-    r: ReleaseRecord,
-) -> bool {
-    if r.withdraw.is_some() || (state == HeadState.Planned && !r.brings_live) { return true }
-    (try run_validators(col_name, validators, release_target(live, r))).is_ok()
-}
-
 /// Requirements no approval covers. An approval counts only for the change, version and rules it was given to.
 pub fn unsigned_requirements(
     reqs: [ApprovalRequirement],
@@ -475,10 +462,15 @@ priv fn stays_signed(r: ReleaseRecord, old_live: Map<str, Val>, new_live: Map<st
     true
 }
 
+/// A release that was held past its moment. Going live late is somebody's decision, not a side effect of a write.
+priv fn missed_its_moment(r: ReleaseRecord, now: u64) -> bool {
+    r.status == ReleaseStatus.Pending && r.effective_at <= now
+}
+
 /// Carries every waiting (`Pending`/`Armed`) release over a write that changed Live (`K2-2`):
 /// - A write to other fields leaves an armed release armed, also when an earlier release has gone live since
-///   its approval and the difference to Live is no longer the one that was signed. Only changed rules or a
-///   document that would fail its validators call for the editor again.
+///   its approval and the difference to Live is no longer the one that was signed. Only changed rules call for the
+///   editor again. Whether the release still fits the content is checked by `keep_consistent`.
 /// - A write to a field the release also sets marks a `FieldConflict` and disarms the release.
 /// The patch itself never changes here. It is what the editor scheduled, so a field that happens to equal
 /// Live today must stay in it: an earlier release may change that field before this one enters.
@@ -519,8 +511,7 @@ pub fn propagate_delta_to_releases(
         next_r.conflicts = move conflicts
         let (missing, _, _, cfg_hash) = compute_release_missing(col_name, entity_id, new_live, next_r, rules, validators)
         let signed = missing.is_empty() || (r.status == ReleaseStatus.Armed && stays_signed(r, old_live, new_live, cfg_hash))
-        let val_ok = release_passes_validators(col_name, validators, HeadState.Visible, new_live, r)
-        if signed && val_ok && next_r.conflicts.is_empty() {
+        if signed && next_r.conflicts.is_empty() && !missed_its_moment(r, now) {
             next_r.armed_patch = .Some(next_r.candidate_patch.clone())
             next_r.status = ReleaseStatus.Armed
             if next_r.armed_at == 0 {

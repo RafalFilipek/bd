@@ -1,7 +1,7 @@
 # 10. Audyt Enterprise, podwójna tożsamość (`actor` + `on_behalf_of`) i łańcuch hashy
 
 > **Uruchom:** `blood run -- example 10` *(lub `blood run -- example audit`)*  
-> **Kod:** [`example_10_enterprise_audit_and_delegated_identity`](../../examples.blood#L785-L836)
+> **Kod:** [`example_10_enterprise_audit_and_delegated_identity`](../../examples.blood#L642-L694)
 
 ---
 
@@ -81,7 +81,7 @@ GET /v1/audit?principal_sub=cust-7781&verify=true: status=200, chain_valid=true,
 
 ## Gdzie szukać w kodzie
 
-- Scenariusz: [`example_10_enterprise_audit_and_delegated_identity`](../../examples.blood#L785-L836)
+- Scenariusz: [`example_10_enterprise_audit_and_delegated_identity`](../../examples.blood#L642-L694)
 - `PrincipalRef`, `AuditContext`, `AuditEvent`, `verify_audit_chain`, `query_audit`: [`audit.blood`](../../audit.blood)
 - Atomowy zapis zmiany razem z audytem (`Storage.commit`): [`storage.blood`](../../storage.blood)
 - `BdApi`, `ApiConfig.strict`, `POST /v1/ledger/{id}`, `GET /v1/audit`, `GET /v1/audit/payload/{id}`: [`api_http.blood`](../../api_http.blood)

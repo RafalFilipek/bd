@@ -21,6 +21,7 @@ namespace cms_poc
 // - The end of a release gives back only fields that still hold the value the release put there.
 // - Only two kinds of release change whether the entity is live: `brings_live` and `withdraw`. Their end
 //   restores the state from before. When that is "no entity", the whole entity leaves, later edits included.
+// - Taking the entity off live by hand, or bringing it back, ends the releases that were live on it.
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Copy)
@@ -328,6 +329,19 @@ priv fn LiveScope.leave(mut live: LiveScope, status: ReleaseStatus) -> FieldsCha
     FieldsChange { patch: Map.new(), removed: true, collisions: [], state_changed: true }
 }
 
+/// Somebody took the entity off live by hand, or brought it back: releases that were live on the old one are
+/// over. Their end must neither bring back what was deleted nor touch what was written anew.
+priv fn LiveScope.detach(mut live: LiveScope) {
+    for i in 0..live.releases.len() {
+        if live.releases[i].status == ReleaseStatus.Entered {
+            let r = live.releases[i].clone()
+            r.status = ReleaseStatus.Ended
+            r.armed_patch = .None
+            live.releases[i] = move r
+        }
+    }
+}
+
 /// Takes an entered release off the live fields and gives it `status`:
 /// - a field that still holds the release's value goes back to the value from before,
 /// - a field covered by a later release stays, and that release now gives back what this one replaced,
@@ -561,6 +575,7 @@ priv fn stage_live_write(
     live.state = HeadState.Visible
     live.withdrawal = .None
     live.source_release_id = .None
+    if head.state != HeadState.Visible { live.detach() }
     let conflicted: Vec<str> = []
     let carried = propagate_delta_to_releases(
         head.collection,
@@ -1127,6 +1142,7 @@ priv fn stage_withdrawal(
     live.state = HeadState.Withdrawn
     live.withdrawal = .Some(info.clone())
     live.source_release_id = .None
+    live.detach()
     let change = FieldsChange { patch: Map.new(), removed: false, collisions: [], state_changed: true }
     stage_scope_write(mut tx, head, releases.view_of(), live, change, resolve_col_opt(schema_opt, head.entity_id), ScopeWrite {
         kind: EntryKind.Withdrawal,

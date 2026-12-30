@@ -159,6 +159,7 @@ pub enum RuleCondition {
 }
 
 /// Selector targeting types, specific elements, tags, and/or path patterns (`seo.*`, `row:*.price`).
+@derive(Eq)
 pub struct RuleSelector {
     pub types: Vec<str>,
     pub elements: Vec<str>,
@@ -167,6 +168,7 @@ pub struct RuleSelector {
 }
 
 /// One declarative approval rule. Zero matching rules = zero required approvals!
+@derive(Eq)
 pub struct ApprovalRule {
     pub id: str,
     pub version: u64,

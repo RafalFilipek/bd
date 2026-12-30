@@ -1,7 +1,7 @@
 # 05. Schema-as-Code i 3 generyczne tryby kolekcji (`Versioned`, `MutableFast`, `AppendOnly`)
 
 > **Uruchom:** `blood run -- example 05` *(lub `blood run -- example schema`)*  
-> **Kod:** [`example_05_schema_and_three_modes`](../../examples.blood#L254-L371)
+> **Kod:** [`example_05_schema_and_three_modes`](../../examples.blood#L251-L385)
 
 ---
 
@@ -64,7 +64,7 @@ Mode isolation blocked put_fast on ledger:   true
 
 ## Gdzie szukać w kodzie
 
-- Scenariusz: [`example_05_schema_and_three_modes`](../../examples.blood#L254-L371)
+- Scenariusz: [`example_05_schema_and_three_modes`](../../examples.blood#L251-L385)
 - `SchemaRegistry`, `CollectionSchema`, `FieldSpec`, `CollectionMode`: [`schema.blood`](../../schema.blood)
 - Pełna audytowalność zgód i BOK przez HTTP: zobacz [10. Audyt Enterprise](10-audit-and-identity.md)
 

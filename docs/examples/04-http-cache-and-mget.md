@@ -1,7 +1,7 @@
 # 04. HTTP API, znormalizowane referencje, materializowany cache i DataLoader (`/v1/mget`)
 
 > **Uruchom:** `blood run -- example 04` *(lub `blood run -- example http`)*  
-> **Kod:** [`example_04_http_refs_mget_and_cache`](../../examples.blood#L198-L250)
+> **Kod:** [`example_04_http_refs_mget_and_cache`](../../examples.blood#L201-L249)
 
 ---
 
@@ -72,7 +72,7 @@ POST /v1/mget body: {"entities":[{"entity_id":"prod:fiber", ... "price":"84.99" 
 
 ## Gdzie szukać w kodzie
 
-- Scenariusz: [`example_04_http_refs_mget_and_cache`](../../examples.blood#L198-L250)
+- Scenariusz: [`example_04_http_refs_mget_and_cache`](../../examples.blood#L201-L249)
 - `resolve_graph`, `resolve_graph_json`, `resolve_mget`: [`engine.blood`](../../engine.blood)
 - Endpointy `GET /v1/entities/{id}` i `POST /v1/mget`: [`api_http.blood`](../../api_http.blood)
 

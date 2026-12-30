@@ -549,6 +549,24 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
         },
         RouteSpec {
             method: "get",
+            path: "/v1/problems",
+            operation_id: "listProblems",
+            tag: "Releases",
+            summary: "Content rules one collection breaks now or will break at a planned moment, entity by entity",
+            params: [
+                oa_query_param("collection", "Collection to check (required)"),
+                oa_query_param("scope", "Scope key (default global)"),
+                oa_query_param("scope_chain", "Scopes the scope inherits from, most general first"),
+                oa_query_param("cursor", "next_cursor of the previous page"),
+                limit_q.clone(),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "ProblemsResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
             path: "/v1/outbox",
             operation_id: "readOutbox",
             tag: "Audit",
@@ -1274,11 +1292,14 @@ priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str(",\"Withdrawal\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"temporary\",\"permanent\",\"urgent\"]},\"redirect_hint\":{\"type\":\"string\"}}}")
     out.push_str(",\"EntityWithdrawResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"version\":{\"type\":\"integer\"},\"withdrawal\":{\"$$ref\":\"#/components/schemas/Withdrawal\"},\"referenced_by\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"version\",\"withdrawal\",\"referenced_by\"]}")
     out.push_str(",\"UpcomingResponse\":{\"type\":\"object\",\"properties\":{\"now\":{\"type\":\"integer\"},\"until\":{\"type\":\"integer\"},\"count\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"},\"changes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"at\":{\"type\":\"integer\"},\"change\":{\"type\":\"string\",\"enum\":[\"release_start\",\"release_end\",\"overlay_start\",\"overlay_end\"]},\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"item_id\":{\"type\":\"string\"},\"ready\":{\"type\":\"boolean\"},\"overdue\":{\"type\":\"boolean\"},\"brings_live\":{\"type\":\"boolean\"},\"withdraws\":{\"type\":\"boolean\"},\"campaign_id\":{\"type\":\"string\"}},\"required\":[\"at\",\"change\",\"entity_id\",\"scope_key\",\"collection\",\"item_id\",\"ready\",\"overdue\",\"brings_live\",\"withdraws\"]}}},\"required\":[\"now\",\"until\",\"count\",\"truncated\",\"changes\"]}")
+    out.push_str(",\"PlanProblem\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"at\":{\"type\":\"integer\"},\"until\":{\"type\":\"integer\"},\"causes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"release_start\",\"release_end\",\"overlay_start\",\"overlay_end\",\"now\"]},\"id\":{\"type\":\"string\"}},\"required\":[\"kind\",\"id\"]}},\"path\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"params\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"key\",\"value\"]}}},\"required\":[\"entity_id\",\"scope_key\",\"at\",\"causes\",\"path\",\"code\",\"message\"]}")
+    out.push_str(",\"InconsistentPlan\":{\"type\":\"object\",\"properties\":{\"error\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"problems\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/PlanProblem\"}},\"accept\":{\"type\":\"string\"}},\"required\":[\"error\",\"message\",\"problems\"]}")
+    out.push_str(",\"ProblemsResponse\":{\"type\":\"object\",\"properties\":{\"now\":{\"type\":\"integer\"},\"checked\":{\"type\":\"integer\"},\"problems\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/PlanProblem\"}},\"next_cursor\":{\"type\":\"string\"}},\"required\":[\"now\",\"checked\",\"problems\"]}")
     out.push_str(",\"OutboxResponse\":{\"type\":\"object\",\"properties\":{\"next_after_seq\":{\"type\":\"integer\"},\"count\":{\"type\":\"integer\"},\"events\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"seq\":{\"type\":\"integer\"},\"event_type\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"rev_id\":{\"type\":\"integer\"},\"occurred_at\":{\"type\":\"integer\"}},\"required\":[\"seq\",\"event_type\",\"collection\",\"entity_id\",\"scope_key\",\"occurred_at\"]}}},\"required\":[\"next_after_seq\",\"count\",\"events\"]}")
     out.push_str(",\"ReleaseCreateRequest\":{\"type\":\"object\",\"description\":\"Exactly one of patch and withdraw. When the entity is not live at effective_at, patch must hold the whole document.\",\"properties\":{\"release_id\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"campaign_id\":{\"type\":\"string\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"},\"withdraw\":{\"oneOf\":[{\"type\":\"boolean\"},{\"$$ref\":\"#/components/schemas/Withdrawal\"}]}},\"required\":[\"release_id\"]}")
     out.push_str(",\"ReleasePatchRequest\":{\"type\":\"object\",\"properties\":{\"effective_at\":{\"type\":\"integer\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}}")
-    out.push_str(",\"ReleasePreview\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"release_id\":{\"type\":\"string\"},\"token\":{\"type\":\"string\"},\"delta_hash\":{\"type\":\"string\"},\"armed\":{\"type\":\"boolean\"},\"has_conflict\":{\"type\":\"boolean\"},\"missing_roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"conflicts\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"changes\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"release_id\",\"token\",\"armed\"]}")
-    out.push_str(",\"ReleaseListResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"epoch\":{\"type\":\"integer\"},\"state\":{\"type\":\"string\"},\"seen_head\":{\"type\":\"string\"},\"next_transition\":{\"type\":\"integer\"},\"releases\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"overlays\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"releases\",\"overlays\"]}")
+    out.push_str(",\"ReleasePreview\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"release_id\":{\"type\":\"string\"},\"token\":{\"type\":\"string\"},\"delta_hash\":{\"type\":\"string\"},\"armed\":{\"type\":\"boolean\"},\"has_conflict\":{\"type\":\"boolean\"},\"missing_roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"conflicts\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"changes\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"problems\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/PlanProblem\"}}},\"required\":[\"entity_id\",\"scope_key\",\"release_id\",\"token\",\"armed\"]}")
+    out.push_str(",\"ReleaseListResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"epoch\":{\"type\":\"integer\"},\"state\":{\"type\":\"string\"},\"seen_head\":{\"type\":\"string\"},\"next_transition\":{\"type\":\"integer\"},\"releases\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"overlays\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"problems\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/PlanProblem\"}}},\"required\":[\"entity_id\",\"scope_key\",\"releases\",\"overlays\"]}")
     out.push_str(",\"ReleaseApproveRequest\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"token\":{\"type\":\"string\"}},\"required\":[\"role\",\"token\"]}")
     out.push_str(",\"ReleaseRevokeResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"release_id\":{\"type\":\"string\"},\"outcome\":{\"type\":\"string\"},\"collisions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"entity_id\",\"scope_key\",\"release_id\",\"outcome\"]}")
     out.push_str(",\"HotfixRequest\":{\"type\":\"object\",\"properties\":{\"seen_head\":{\"type\":\"string\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"required\":[\"patch\"]}")
@@ -1310,6 +1331,11 @@ priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str(",\"MediaDeleteResponse\":{\"type\":\"object\",\"properties\":{\"media_id\":{\"type\":\"string\"},\"storage_key\":{\"type\":\"string\"},\"blob_deleted\":{\"type\":\"boolean\"},\"forced\":{\"type\":\"boolean\"}},\"required\":[\"media_id\",\"storage_key\",\"blob_deleted\",\"forced\"]}")
 }
 
+/// Whether the route writes content or its schedule, which `keep_consistent` checks.
+priv fn oa_changes_plan(r: RouteSpec) -> bool {
+    r.method != "get" && (r.path.starts_with("/v1/entities") || r.path.starts_with("/v1/campaigns") || r.path == "/v1/batch/apply")
+}
+
 priv fn oa_push_operation(mut out: std.bytes.Bytes, r: RouteSpec) {
     out.push_str("{\"operationId\":")
     oa_push_str(mut out, r.operation_id)
@@ -1318,10 +1344,15 @@ priv fn oa_push_operation(mut out: std.bytes.Bytes, r: RouteSpec) {
     out.push_str("],\"summary\":")
     oa_push_str(mut out, r.summary)
 
-    if !r.params.is_empty() {
+    let changes_plan = oa_changes_plan(r)
+    let params = r.params.clone()
+    if changes_plan {
+        params.push(oa_header_param("X-Accept-Problems", "The 'accept' code of an 'inconsistent_plan' refusal, to save anyway"))
+    }
+    if !params.is_empty() {
         out.push_str(",\"parameters\":[")
-        for pi in 0..r.params.len() {
-            if r.params.get_view(pi) is .Some(p) {
+        for pi in 0..params.len() {
+            if params.get_view(pi) is .Some(p) {
                 if pi > 0 { out.push_byte(44u8) }
                 out.push_str("{\"name\":")
                 oa_push_str(mut out, p.name)
@@ -1371,7 +1402,12 @@ priv fn oa_push_operation(mut out: std.bytes.Bytes, r: RouteSpec) {
     }
     if r.method == "put" || r.method == "patch" || r.method == "post" {
         out.push_str(",\"409\":{\"description\":\"Conflict (CAS, Idempotency, or Approval Required)\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ApiError\"}}}}")
-        out.push_str(",\"422\":{\"description\":\"Schema Validation Error\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ApiValidationError\"}}}}")
+        if !changes_plan {
+            out.push_str(",\"422\":{\"description\":\"Schema Validation Error\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ApiValidationError\"}}}}")
+        }
+    }
+    if changes_plan {
+        out.push_str(",\"422\":{\"description\":\"Broken schema or content rule; 'inconsistent_plan' when it would break at a planned moment\",\"content\":{\"application/json\":{\"schema\":{\"oneOf\":[{\"$$ref\":\"#/components/schemas/ApiValidationError\"},{\"$$ref\":\"#/components/schemas/InconsistentPlan\"}]}}}}")
     }
     out.push_str("}}")
 }

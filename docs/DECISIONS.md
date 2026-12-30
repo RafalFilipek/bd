@@ -92,14 +92,14 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 
 - **Kontekst:** Wiele kampanii i pilnych poprawek dotyka tego samego elementu w różnych terminach.
 - **Decyzja (nieaktualna):** Jeden agregat trzymał całą oś czasu elementu i pełną treść każdego przyszłego wydania. Dziś wydania są osobnymi rekordami z rzadką łatą, a ich stan zmienia tylko [`lifecycle.blood`](../lifecycle.blood).
-- **Co zostało:** zasady `K2-1`..`K3-3`, opisane w [`CONCEPTS.md`, sekcja 7](CONCEPTS.md). Nie została `K2-5` (cofnięcie, które łamie walidatory, wycofywało element), a w `K2-1` późniejsze wydanie nie czeka już na wcześniejsze.
+- **Co zostało:** zasady `K2-1`..`K3-3`, opisane w [`CONCEPTS.md`, sekcja 7](CONCEPTS.md). Dawna `K2-5` (cofnięcie, które łamie walidatory, wycofywało element) nie została, a w `K2-1` późniejsze wydanie nie czeka już na wcześniejsze.
 
 ---
 
 ## ADR-009: Deklaratywne reguły akceptacji (`ApprovalRule`), kanoniczny `PreviewToken` i `ContentValidator`
 
 - **Kontekst:** Stała liczba akceptacji (np. "zawsze 2 recenzentów") nie odpowiada realnym procesom biznesowym (zmiana ceny o >10% wymaga CFO, zmiana `seo.*` wymaga SEO, a literówka w opisie nie wymaga żadnej akceptacji). Równocześnie okno przeglądarki recenzenta mogło zostać otwarte przed zmianą bazy lub konfiguracji reguł.
-- **Decyzja:** W [`rules.blood`](../rules.blood) wprowadziliśmy reguły akceptacji ewaluowane wyłącznie na różnicy pól (`FieldDiff` — zero kodu użytkownika w regułach), pełny `config_hash` reguł i walidatorów oraz jedną funkcję `compute_preview_token` (`pt1:...`, z prefiksowaniem długości pól). W [`validators.blood`](../validators.blood) dodaliśmy 8 deklaratywnych walidatorów UTF-8 (`RequiredField`, `RequiredIf`, `TextMinLen`, `TextMaxLen`, `NonNegativeMoney`, `PriceAtMost`, `IntRange`, `AllowedValues`) sprawdzanych przy zapisie i propagacji.
+- **Decyzja:** W [`rules.blood`](../rules.blood) wprowadziliśmy reguły akceptacji ewaluowane wyłącznie na różnicy pól (`FieldDiff` — zero kodu użytkownika w regułach), pełny `config_hash` reguł i walidatorów oraz jedną funkcję `compute_preview_token` (`pt1:...`, z prefiksowaniem długości pól). W [`validators.blood`](../validators.blood) dodaliśmy 8 deklaratywnych walidatorów UTF-8 (`RequiredField`, `RequiredIf`, `TextMinLen`, `TextMaxLen`, `NonNegativeMoney`, `IntRange`, `AllowedValues` i ogólna `Rule`) sprawdzanych przy zapisie i w całym planie (ADR-021).
 - **Konsekwencje:**
   - `+` Zero pasujących reguł = zero narzutu i natychmiastowe uzbrojenie wydania.
   - `+` Nieaktualny preview (`base_hash`, `epoch`, `config_hash`) jest twardo odrzucany.
@@ -254,8 +254,33 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
   - Zatwierdzone wydanie pokazywało, że czeka na podpis, i przyjmowało kolejny.
 - **Konsekwencje:**
   - `+` Zmiana zasad wydań zaczyna się od modelu, a rozjazd z kodem zatrzymuje `blood test`.
-  - `−` Model obejmuje dwa wydania, jedną nakładkę i do dwóch ręcznych zapisów na ścieżkę. Dłuższe historie sprawdzają próby losowe. Wydania wprowadzające i wycofujące encję mają tylko zwykłe testy.
+  - `−` Model obejmuje dwa wydania, jedną nakładkę i do dwóch ręcznych zapisów na ścieżkę. Dłuższe historie sprawdzają próby losowe. Wydania wprowadzające i wycofujące encję mają osobny, mniejszy model (ADR-021).
   - `−` Podgląd pobrany w chwili, gdy coś jest już należne, a zegar jeszcze nie przebiegł, daje przy zgodzie `409`. Trzeba go odświeżyć. Zegar w `serve` działa co sekundę.
+
+---
+
+## ADR-021: Dane są spójne w całym planie, nie tylko w chwili zapisu
+
+- **Kontekst:** Reguły treści sprawdzał tylko zapis. Koniec wydania, cofnięcie albo nakładka mogły potem pokazać dokument, którego nikt by nie zapisał. Zatwierdzone wydanie, które przestało pasować, traciło zatwierdzenie i nie mówiło dlaczego. Rdzeń miał też regułę napisaną pod ceny (`PriceAtMost`).
+- **Decyzja:**
+  1. **Zapis sprawdza cały plan** ([`consistency.blood`](../consistency.blood)). Plan odtwarzają te same funkcje, które wprowadzają wydania, więc sprawdzane jest to, co naprawdę zobaczy czytelnik.
+  2. **Człowiek dostaje problem wtedy, gdy może coś z nim zrobić:** przy zapisie, zgodzie, cofnięciu. Zegar niczego nie blokuje, bo o tej porze nikt nie odpowie, a stara treść nie może zostać na żywo.
+  3. **Jeden opis problemu wszędzie:** kiedy, przez co, które pole, jaka reguła i jakie wartości.
+  4. **Reguły i surowość są konfiguracją kolekcji.** `ContentRule` składa się z ogólnych warunków, a `ProblemPolicy` mówi, czy wolno zapisać mimo problemu.
+  5. **Import nie omija reguł kolekcji.** Profil importu może dodać własne, ale nie może pominąć tych z `collection_validators` i `collection_rules`.
+  6. **Ręczna zmiana istnienia encji kończy wydania, które na niej leżały.**
+- **Jak to jest sprawdzone:**
+  - [`lifecycle_verify_tests.blood`](../lifecycle_verify_tests.blood) przechodzi wszystkie osiągalne stany prawdziwego silnika z trzema regułami (około 2500, z kampanią `Partial` i `Atomic`) i w każdym patrzy, co zobaczy czytelnik teraz i w każdej późniejszej chwili. To samo przeszukanie z akceptowaniem każdego problemu znajduje złamane reguły, więc nie jest puste.
+  - [`presence_verify_tests.blood`](../presence_verify_tests.blood) ma osobny model encji, którą wydania tworzą i wycofują, i porównuje go z API w każdym stanie.
+- **Co znalazły od razu:**
+  - Encja wprowadzona przez wydanie, skasowana ręcznie i zapisana od nowa, znikała razem z nową treścią, gdy kończyło się stare wydanie.
+  - Import z profilem bez walidatorów zapisywał treść, której `PATCH` by nie przyjął.
+  - Nakładka była sprawdzana z treścią z chwili zapisu, a nie z chwili, w której się zaczyna.
+  - Lista wydań pokazywała jako czekające wydanie, które już wygasło, dopóki nie przebiegł zegar.
+- **Konsekwencje:**
+  - `+` Nowa reguła działa od razu przy zapisie, w planie i na liście problemów.
+  - `−` Zapis encji z planem kosztuje odczyt jej wydań i nakładek oraz odtworzenie planu. Encja bez planu nie płaci nic poza tym odczytem.
+  - `−` Klient musi obsłużyć `422 inconsistent_plan` także przy cofnięciu i zgodzie.
 
 ---
 

@@ -34,7 +34,7 @@ Na koniec, już po starcie `may`, trzeba je cofnąć tak, żeby pilne poprawki z
 ```text
 === Example 07: Releases, ApprovalRules, PreviewToken & rollback ===
 t=27   june approved with the token from before its edit: 409
-t=30   may waits for: cfo (token pt1:8251585481913897708)
+t=30   may waits for: cfo (token pt1:13105726150915384503)
 t=110  still approved: may=true june=true
 t=1050 headline="Fiber 1Gb" price="80.00" badge="WEEKEND" promo_note="No hidden costs"
 t=1150 june collided on headline; approved again: false

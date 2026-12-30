@@ -78,7 +78,12 @@ test "ContentValidator: each kind refuses a document that breaks it and names th
         ContentValidator.TextMaxLen { field: "title", max_len: 12 },
         ContentValidator.AllowedValues { field: "tier", allowed: [Val.Text("standard"), Val.Text("promo")] },
         ContentValidator.RequiredIf { when_field: "tier", equals: Val.Text("promo"), requires_field: "disclaimer" },
-        ContentValidator.PriceAtMost { promo_field: "promo", base_field: "price" },
+        ContentValidator.Rule(ContentRule {
+            id: "promo_at_most_price",
+            field: "promo",
+            must: Condition.Compare { left: "promo", op: CompareOp.AtMost, right: Operand.Field("price") },
+            message: "promo {promo} is above price {price}",
+        }),
     ]
     let good: Map<str, Val> = Map.new()
     good.insert("title", Val.Text("Światłowód 1"))

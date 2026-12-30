@@ -541,7 +541,12 @@ pub fn demo_offer_batch_profile() -> BatchProfile {
         validators: [
             ContentValidator.NonNegativeMoney { field: "price" },
             ContentValidator.NonNegativeMoney { field: "base_price" },
-            ContentValidator.PriceAtMost { promo_field: "price", base_field: "base_price" },
+            ContentValidator.Rule(ContentRule {
+                id: "price_at_most_base_price",
+                field: "price",
+                must: Condition.Compare { left: "price", op: CompareOp.AtMost, right: Operand.Field("base_price") },
+                message: "price {price} is above base_price {base_price}",
+            }),
             ContentValidator.IntRange { field: "contract_months", min: 0, max: 120 },
         ],
         rules: [

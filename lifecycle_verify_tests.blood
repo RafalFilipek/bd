@@ -11,6 +11,7 @@ namespace cms_poc
 //   LV-1: no reachable state of the model breaks a rule listed in `life_judge`
 //   LV-2: every rule can fail: a model with one rule removed is caught
 //   LV-3, LV-4: the HTTP API over `Storage` answers like the model after every action, in every state
+//   LV-6 to LV-8: with rules on the content, no state of the engine shows or plans content that breaks one
 //   LV-5: longer random stories, with any number of releases and overlays, keep the past and the next change
 //
 // The world: entity `doc:1` with fields `f0`, `f1`, `f2`, all `0`.
@@ -138,7 +139,7 @@ priv fn LifeState.seen_f1(s: LifeState) -> u8 { if s.f1_b { 2 } else { s.f1_base
 
 priv fn LifeState.seen_f2(s: LifeState) -> u8 { if s.clock == 1 { 4 } else { s.f2_base } }
 
-priv fn LifeRelease.waits(r: LifeRelease) -> bool {
+pub fn LifeRelease.waits(r: LifeRelease) -> bool {
     r == LifeRelease.Pending || r == LifeRelease.Conflict || r == LifeRelease.Armed
 }
 
@@ -429,7 +430,9 @@ priv layer LifeApi(cfg: ApiConfig): http.App needs { Storage, ReadCache, BlobSto
         b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
         b.add(http.Method.Put, "/v1/entities/{id}", ROUTE_PUT_ENTITY)?
         b.add(http.Method.Patch, "/v1/entities/{id}", ROUTE_PATCH_ENTITY)?
+        b.add(http.Method.Delete, "/v1/entities/{id}", ROUTE_DELETE_ENTITY)?
         b.add(http.Method.Post, "/v1/entities/{id}/releases", ROUTE_POST_RELEASE)?
+        b.add(http.Method.Get, "/v1/entities/{id}/releases", ROUTE_GET_RELEASES)?
         b.add(http.Method.Get, "/v1/entities/{id}/releases/{rid}/preview", ROUTE_GET_RELEASE_PREVIEW)?
         b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/approve", ROUTE_POST_RELEASE_APPROVE)?
         b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/revoke", ROUTE_POST_RELEASE_REVOKE)?
@@ -449,6 +452,14 @@ priv fn life_call(cfg: ApiConfig, now: u64, method: http.Method, path: str, head
     at.server_now = now
     provide { BlobStore.Memory } { provide { LifeApi(at) } {
         let resp = http.call(method, path, headers, body)
+        if resp.status == 422 {
+            // `LV-8`: somebody who always clicks "save anyway", where the collection allows it.
+            let raw = r3_body(resp)?
+            let no: Option<InconsistentPlanDto> = match (try std.json.decode<InconsistentPlanDto>(raw)) { .Ok(d) => .Some(move d), .Err(_) => .None }
+            let .Some(d) = no else { return .None }
+            let .Some(code) = d.accept else { return .None }
+            resp = http.call(method, path, "${headers}X-Accept-Problems: ${code}\r\n", body)
+        }
         if resp.status >= 500 { fail KernelError.StorageError { detail: "${path} answered ${resp.status}" } }
         if resp.status >= 400 { return .None }
         .Some(r3_body(resp)?)
@@ -602,9 +613,16 @@ priv fn life_observe(cfg: ApiConfig, now: u64, clock: u8, settled: bool) -> Life
     s
 }
 
+/// See `life_inspect`.
+@derive(Eq)
+priv struct LifeFinding {
+    /// Bit 1: `a` is approved but held by a rule; bit 2: `b`.
+    pub held: u8,
+    pub complaint: str,
+}
+
 /// Replays `acts` on a fresh store; `.None` when the API refused the last one.
-priv fn life_replay(atomic: bool, acts: [LifeAct]) -> Option<LifeState> fails { KernelError } {
-    let cfg = life_cfg()
+priv fn life_replay(cfg: ApiConfig, atomic: bool, acts: [LifeAct]) -> Option<(LifeState, LifeFinding)> fails { KernelError } {
     provide { Storage.Memory, ReadCache.Memory(16) } {
         life_seed(cfg, atomic)?
         let clock: u8 = 0
@@ -619,7 +637,11 @@ priv fn life_replay(atomic: bool, acts: [LifeAct]) -> Option<LifeState> fails { 
             if !life_do(cfg, now, a)? && !(life_needs_preview(a) && life_do(cfg, now, a)?) { return .None }
             settled = a != LifeAct.Tick && a != LifeAct.ApproveA && a != LifeAct.ApproveB
         }
-        .Some(life_observe(cfg, clock.to_u64() * 100 + 50, clock, settled)?)
+        let shown = life_observe(cfg, clock.to_u64() * 100 + 50, clock, settled)?
+        // Last, because it looks at later clocks and time only goes forward.
+        let ruled = !cfg.problem_policies.is_empty()
+        let finding = if ruled { life_inspect(cfg, clock)? } else { LifeFinding { held: 0, complaint: "" } }
+        .Some((shown, move finding))
     }
 }
 
@@ -644,7 +666,10 @@ impl verify.Sut<LifeState, LifeAct> for LifeEngine {
         let got: Option<LifeState> = match (e.known.lookup(key)) {
             .Some(known) => known,
             .None => {
-                let fresh = match (try life_replay(e.atomic, e.acts.view_of())) { .Ok(s) => s, .Err(_) => .None }
+                let fresh = match (try life_replay(life_cfg(), e.atomic, e.acts.view_of())) {
+                    .Ok(got) => match (got) { .Some(pair) => .Some(pair.0), .None => .None },
+                    .Err(_) => .None,
+                }
                 e.known.insert(move key, fresh)
                 fresh
             },
@@ -669,6 +694,116 @@ test "LV-3: the engine answers like the model after every action in every state"
 
 test "LV-4: the engine answers like the model for an atomic campaign" {
     life_conform(true).assert_proved()
+}
+
+// ---------------------------------------------------------------------------
+// Content rules in every reachable state
+// ---------------------------------------------------------------------------
+// The same world with rules on its content. No model here: the search walks the real engine, action by action,
+// and looks at what readers get now and at every later clock.
+
+/// `f1=3` rules out `f0=1`, `f2=3` rules out `f0=0`, `f1=2` rules out `f0=3`. So the rules meet releases that
+/// enter, end and are revoked, and writes by hand.
+priv fn life_fits(f: (u8, u8, u8)) -> bool {
+    !(f.1 == 3 && f.0 == 1) && !(f.2 == 3 && f.0 == 0) && !(f.1 == 2 && f.0 == 3)
+}
+
+priv fn life_rule(when: str, is: i64, field: str, not: i64) -> ContentValidator {
+    ContentValidator.Rule(ContentRule {
+        id: "${when}_${is}",
+        field: field.clone(),
+        when: .Some(Condition.Equals { field: when.clone(), value: Val.Int(is) }),
+        must: Condition.Not([Condition.Equals { field: field.clone(), value: Val.Int(not) }]),
+        message: "{${field}} does not go with ${when} {${when}}",
+    })
+}
+
+priv fn life_ruled_cfg(policy: ProblemPolicy) -> ApiConfig {
+    let cfg = life_cfg()
+    cfg.add_validators("doc", [life_rule("f1", 3, "f0", 1), life_rule("f2", 3, "f0", 0), life_rule("f1", 2, "f0", 3)])
+    cfg.set_problem_policy("doc", policy)
+    cfg
+}
+
+priv struct LifeSearch {
+    pub states: u64,
+    /// States in which an approved release waits because of a rule.
+    pub held: u64,
+    /// What went wrong first, with the way there.
+    pub broken: Vec<str>,
+}
+
+/// A state is one path there plus what the engine shows after it. Each is checked once.
+priv fn life_search(atomic: bool, policy: ProblemPolicy) -> LifeSearch fails { KernelError } {
+    let cfg = life_ruled_cfg(policy)
+    let out = LifeSearch { states: 0, held: 0, broken: [] }
+    let seen: Set<(LifeState, u8)> = Set.new()
+    let queue: Vec<(LifeState, Vec<LifeAct>)> = [(life_start(), [])]
+    let _ = seen.insert((life_start(), 0))
+    let next = 0
+    while next < queue.len() {
+        let (s, path) = queue[next].clone()
+        next += 1
+        out.states += 1
+        for i in 0..LIFE_ACTS.len() {
+            let a = LIFE_ACTS[i]
+            if (LifeModel { atomic }).next(s, a).is_none() { continue }
+            let acts = path.clone()
+            acts.push(a)
+            let .Some(end) = life_replay(cfg, atomic, acts.view_of())? else { continue }
+            if !seen.insert((end.0, end.1.held)) { continue }
+            if end.1.held > 0 { out.held += 1 }
+            if end.1.complaint != "" {
+                let story = ""
+                for j in 0..acts.len() { story.push("${life_act_name(acts[j])} ") }
+                out.broken.push("${story}: ${end.1.complaint}")
+                return out
+            }
+            queue.push((end.0, move acts))
+        }
+    }
+    out
+}
+
+/// What is wrong with the state the store is in: content that breaks a rule now or at a later clock, or a
+/// release that waits without saying why.
+priv fn life_inspect(cfg: ApiConfig, clock: u8) -> LifeFinding needs { Storage, ReadCache } fails { KernelError } {
+    let found = LifeFinding { held: 0, complaint: "" }
+    let now = clock.to_u64() * 100 + 50
+    let raw = life_must(life_call(cfg, now, http.Method.Get, "/v1/entities/doc:1/releases", CL_ED, "")?, "list")?
+    let list = std.json.decode<ReleaseListResponseDto>(raw) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad list" },
+    }
+    for i in 0..list.releases.len() {
+        let r = list.releases[i].clone()
+        let waits = r.status == "pending" && r.missing_roles.is_empty() && !r.has_conflict
+        if waits { found.held += if r.release_id == "a" { 1 } else { 2 } }
+        if waits && r.problems.is_empty() && r.effective_at > now { found.complaint = "'${r.release_id}' waits without a reason" }
+    }
+    for c in clock.to_u64()..4 {
+        let at = if c == clock.to_u64() { now } else { c * 100 }
+        let f = life_read(cfg, at, at)?
+        if !life_fits(f) { found.complaint = "a reader sees ${f.0},${f.1},${f.2} at ${at}" }
+    }
+    found
+}
+
+priv fn life_first_broken(found: LifeSearch) -> str { if found.broken.is_empty() { "" } else { found.broken[0].clone() } }
+
+test "LV-6: no order of events shows content that breaks a rule, and a held release says why" {
+    let got = life_search(false, ProblemPolicy.Refuse)?
+    assert life_first_broken(got) == ""
+    assert got.states > 1000 && got.held > 50
+}
+
+test "LV-7: the same for an atomic campaign" {
+    let got = life_search(true, ProblemPolicy.Refuse)?
+    assert life_first_broken(got) == ""
+    assert got.states > 500 && got.held > 50
+}
+
+test "LV-8: the search does find broken content when somebody accepts every problem" {
+    assert life_search(false, ProblemPolicy.Confirm)?.broken.len() > 0
 }
 
 // ---------------------------------------------------------------------------

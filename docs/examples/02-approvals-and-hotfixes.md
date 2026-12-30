@@ -1,7 +1,7 @@
 # 02. Akceptacje, cofnięcia, draft na zaakceptowanej wersji i hotfix (`CAS` + `merge3`)
 
 > **Uruchom:** `blood run -- example 02` *(lub `blood run -- example workflow`)*  
-> **Kod:** [`example_02_workflow_and_merge`](../../examples.blood#L76-L136)
+> **Kod:** [`example_02_workflow_and_merge`](../../examples.blood#L68-L157)
 
 ---
 
@@ -69,7 +69,7 @@ Stale CAS publish rejected after hotfix:  true
 
 ## Gdzie szukać w kodzie
 
-- Scenariusz: [`example_02_workflow_and_merge`](../../examples.blood#L76-L136)
+- Scenariusz: [`example_02_workflow_and_merge`](../../examples.blood#L68-L157)
 - `approve_rev`, `revoke_rev`, `publish_live_cas`, `publish_hotfix`, `merge3`: [`engine.blood`](../../engine.blood)
 - Model formalny akceptacji i wydań: [`lifecycle_verify_tests.blood`](../../lifecycle_verify_tests.blood)
 

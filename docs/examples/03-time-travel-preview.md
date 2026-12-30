@@ -1,7 +1,7 @@
 # 03. Podgląd w przyszłości (`as_of`), wygasanie promocji i przypinanie wersji (`pins`)
 
 > **Uruchom:** `blood run -- example 03` *(lub `blood run -- example timetravel`)*  
-> **Kod:** [`example_03_time_travel_and_pins`](../../examples.blood#L140-L194)
+> **Kod:** [`example_03_time_travel_and_pins`](../../examples.blood#L159-L199)
 
 ---
 
@@ -67,7 +67,7 @@ Post-expiry t=3500 -> prod:fiber price=99.99 (promo ended at t=3000)
 
 ## Gdzie szukać w kodzie
 
-- Scenariusz: [`example_03_time_travel_and_pins`](../../examples.blood#L140-L194)
+- Scenariusz: [`example_03_time_travel_and_pins`](../../examples.blood#L159-L199)
 - `ReadContext`, `resolve_entity`, `resolve_graph`: [`engine.blood`](../../engine.blood)
 - Ochrona zegara serwera w HTTP (`?now=` ignorowane): [`api_http.blood`](../../api_http.blood)
 

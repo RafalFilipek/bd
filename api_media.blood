@@ -353,7 +353,7 @@ pub fn handle_post_media_upload(
         .None,
         "mime=${blob_meta.content_type};bytes=${blob_meta.byte_len};key=${blob_meta.storage_key}",
     )
-    w.commit(move tx, WriteDone {
+    w.commit(cfg, move tx, WriteDone {
         status: 201,
         etag: .Some("\"sha256:${blob_meta.sha256}\""),
         body: std.json.encode(MediaUploadResponseDto {
@@ -588,7 +588,7 @@ pub fn handle_delete_media(
         mh.live_rev_id,
         "key=${storage_key};forced=${force}",
     )
-    let resp = w.commit(move tx, WriteDone {
+    let resp = w.commit(cfg, move tx, WriteDone {
         status: 200,
         body: std.json.encode(MediaDeleteResponseDto {
             media_id: media_id.clone(),

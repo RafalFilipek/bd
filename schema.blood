@@ -1721,25 +1721,12 @@ pub fn collect_document_validation(
         verify_refs_exist,
         ref_scope,
     )?
-    for i in 0..validators.len() {
-        let single: Vec<ContentValidator> = [validators[i].clone()]
-        let res = try run_validators(col.name, single.view_of(), materialized)
-        if res is .Err(err) {
-            match (err) {
-                KernelError.SchemaViolation { field, reason, .. } => {
-                    if mode == ValidationMode.Strict {
-                        out.errors.push(FieldErrorDto {
-                            path: field.clone(),
-                            code: "validator_failed",
-                            message: reason.clone(),
-                            params: [],
-                        })
-                    } else {
-                        out.blockers.push(ValidationBlocker { field: field.clone(), reason: reason.clone() })
-                    }
-                },
-                other => fail other.clone(),
-            }
+    let broken = validator_errors(validators, materialized)
+    for i in 0..broken.len() {
+        if mode == ValidationMode.Strict {
+            out.errors.push(broken[i].clone())
+        } else {
+            out.blockers.push(ValidationBlocker { field: broken[i].path.clone(), reason: broken[i].message.clone() })
         }
     }
     out
@@ -1822,7 +1809,7 @@ pub fn validate_fields_delta_with_mode(
     validate_fields_core(reg, col, materialized, .Some(move touched), true, draft_only, verify_refs_exist, ref_scope)?
 }
 
-/// Evaluates cross-field `ContentValidator`s (`RequiredIf`, `PriceAtMost`, etc.) on a server-materialized state.
+/// Evaluates cross-field `ContentValidator`s  on a server-materialized state.
 /// In `Strict` mode fails `422` on the first violation; in `Draft` mode collects every violation as `ValidationBlocker`.
 pub fn check_content_validators_for_mode(
     collection: str,
@@ -1830,25 +1817,11 @@ pub fn check_content_validators_for_mode(
     content: Map<str, Val>,
     mode: ValidationMode,
 ) -> Vec<ValidationBlocker> fails { KernelError } {
+    if mode == ValidationMode.Strict { run_validators(collection, validators, content)? }
     let blockers: Vec<ValidationBlocker> = []
-    for i in 0..validators.len() {
-        let single: Vec<ContentValidator> = [validators[i].clone()]
-        let res = try run_validators(collection, single.view_of(), content)
-        if res is .Err(err) {
-            match (err) {
-                KernelError.SchemaViolation { field, reason, .. } => {
-                    if mode == ValidationMode.Strict {
-                        fail KernelError.SchemaViolation {
-                            collection: collection.clone(),
-                            field: field.clone(),
-                            reason: reason.clone(),
-                        }
-                    }
-                    blockers.push(ValidationBlocker { field: field.clone(), reason: reason.clone() })
-                },
-                other => fail other.clone(),
-            }
-        }
+    let broken = validator_errors(validators, content)
+    for i in 0..broken.len() {
+        blockers.push(ValidationBlocker { field: broken[i].path.clone(), reason: broken[i].message.clone() })
     }
     blockers
 }

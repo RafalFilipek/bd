@@ -55,7 +55,12 @@ priv fn ex07_config(now: u64) -> ApiConfig {
         },
     ])
     cfg.collection_validators.insert("offer", [
-        ContentValidator.PriceAtMost { promo_field: "promo_price", base_field: "price" },
+        ContentValidator.Rule(ContentRule {
+            id: "promo_price_at_most_price",
+            field: "promo_price",
+            must: Condition.Compare { left: "promo_price", op: CompareOp.AtMost, right: Operand.Field("price") },
+            message: "promo_price {promo_price} is above price {price}",
+        }),
     ])
     cfg
 }

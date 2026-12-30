@@ -1922,6 +1922,20 @@ pub struct BatchApplyRequest {
     /// Optional R3 multi-entity campaign ID: stages all touched batch entities as scheduled `ReleaseRecord`s
     /// attached to this campaign in ONE atomic `Storage.commit` (instead of mutating live immediately).
     pub target_campaign_id: Option<str>,
+    /// What to do when a change would break a content rule later (`consistency.blood`).
+    pub problem_policy: ProblemPolicy = ProblemPolicy.Confirm,
+    /// Code from the refusal, when the caller read what breaks and wants it anyway.
+    pub accept: Option<str> = .None,
+}
+
+/// The rules of this plan's profile in the shape `keep_consistent` reads.
+priv fn BatchPlan.rulebook(plan: BatchPlan, policy: ProblemPolicy) -> ApiConfig {
+    let cfg = ApiConfig.dev()
+    cfg.schema = plan.schema.clone()
+    cfg.add_validators(plan.collection_name, plan.validators.clone())
+    cfg.add_rules(plan.collection_name, plan.rules.clone())
+    cfg.set_problem_policy(plan.collection_name, policy)
+    cfg
 }
 
 /// Head the plan was made from.
@@ -2197,6 +2211,7 @@ pub fn apply_batch_plan_audited(
             payload_ref: move payload_ref,
             detail: "change='${plan.dto.change_name}' staged_releases=${staged_count}",
         }))
+        let _ = keep_consistent(mut tx, plan.rulebook(req.problem_policy), PlanCaller { accept: req.accept.clone(), now: req.now })?
         let _ = Storage.commit(move tx) catch {
             KernelError.CasConflict { key, .. } => fail KernelError.StaleToken {
                 reason: "concurrent modification detected on '${key}' since plan was generated",
@@ -2339,6 +2354,7 @@ pub fn apply_batch_plan_audited(
         result_json: move tmpl_json,
     })
 
+    let _ = keep_consistent(mut tx, plan.rulebook(req.problem_policy), PlanCaller { accept: req.accept.clone(), now: req.now })?
     let commit_res = Storage.commit(move tx) catch {
         KernelError.CasConflict { key, .. } => fail KernelError.StaleToken {
             reason: "concurrent modification detected on '${key}' since plan was generated",
