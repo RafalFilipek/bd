@@ -415,7 +415,8 @@ priv fn block_overlays(head: EntityHead, guilty: Vec<TimeOverlayRecord>, field: 
 // ---------------------------------------------------------------------------
 
 /// Whether nothing but the passing of time is left to write down on a scope with no due release step. While a
-/// release group holds a release back, `next_transition_at` stays in the past, and only an overlay counts.
+/// release group holds a release back, `next_transition_at` stays in the past, and only an overlay counts whose
+/// boundary is later than `updated_at`: what happened up to then is written down.
 priv fn is_boundary_due(head: EntityHead, releases: Vec<ReleaseRecord>, overlays: Vec<TimeOverlayRecord>, now: u64) -> bool {
     let held = for i in 0..releases.len() {
         if releases[i].status == ReleaseStatus.Armed && releases[i].effective_at <= now { break true }
@@ -425,7 +426,7 @@ priv fn is_boundary_due(head: EntityHead, releases: Vec<ReleaseRecord>, overlays
     if !held { return true }
     for i in 0..overlays.len() {
         let ov = overlays[i]
-        if ov.approved && ((ov.from_ts <= now && ov.from_ts >= head.updated_at) || (ov.to_ts <= now && ov.to_ts >= head.updated_at)) {
+        if ov.approved && ((ov.from_ts <= now && ov.from_ts > head.updated_at) || (ov.to_ts <= now && ov.to_ts > head.updated_at)) {
             return true
         }
     }

@@ -235,6 +235,7 @@ pub struct EntityHead {
     pub fields: Map<str, Val>,
     /// Earliest future transition timestamp (`effective_at` / `from_ts` / `to_ts`) across armed releases/overlays.
     pub next_transition_at: Option<u64>,
+    /// The moment the content and indexes stand for: overlays that started or ended by then are counted in.
     pub updated_at: u64,
     /// Release ID (if any) that last materialized this head (populates `FieldOrigin`).
     pub source_release_id: Option<str>,

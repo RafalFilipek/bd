@@ -355,3 +355,24 @@ test "EC-14: two atomic groups that wait for each other do not stop the clock" {
         assert ec_tick(2302)?.promoted == 0
     }
 }
+
+/// Two overlays start and end in the same second on an entity whose atomic group waits for a taken value.
+priv fn ec_overlay_under_held_group() needs { Storage, ReadCache } fails { KernelError } {
+    ec_put(1000, "item:a", "{\"title\":\"A\"}")?
+    ec_put(1000, "item:b", "{\"title\":\"B\"}")?
+    ec_group("", "{\"title\":\"A2\"}", "{\"slug\":\"taken\"}")?
+    ec_put(1100, "item:c", "{\"slug\":\"taken\"}")?
+    assert ec_tick(2000)?.failed.is_empty()
+    ec_overlay(2100, "item:a", "o1", 2500, 2600, "{\"slug\":\"sale\"}")?
+    ec_overlay(2100, "item:a", "o2", 2500, 2600, "{\"price\":\"1.00\"}")?
+    assert ec_tick(2500)?.promoted == 1 && ec_list(2500, "sale")? == "{title:A,slug:sale,price:1.00}"
+    let v = ec_version("item:a")?
+    assert ec_tick(2500)?.promoted == 0 && ec_tick(2501)?.promoted == 0 && ec_version("item:a")? == v
+    assert ec_tick(2600)?.promoted == 1 && ec_list(2600, "sale")? == ""
+    assert ec_tick(2600)?.promoted == 0
+}
+
+test "EC-15: an overlay that starts while an atomic group waits is written down once" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { ec_overlay_under_held_group()? }
+    provide { std.sim.SimDisk(), std.sys.SimFs } { provide { Storage.Kv("db"), ReadCache.Memory(64) } { ec_overlay_under_held_group()? } }
+}

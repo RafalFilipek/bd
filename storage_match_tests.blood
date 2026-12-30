@@ -85,6 +85,8 @@ priv fn sm_story(seed: u64) -> Vec<Vec<SmCall>> {
                 calls.push(SmCall { now, kind: "pass", method: get, path: "", body: "" })
             },
         }
+        // Often enough to hit the very second in which something is due.
+        if d[1] / 4 % 3 == 0 { calls.push(SmCall { now, kind: "pass", method: get, path: "", body: "" }) }
         calls.push(SmCall { now, kind: "read", method: get, path: entity.clone(), body: "" })
         calls.push(SmCall { now, kind: "read", method: get, path: "${entity}?scope=global,PL&include=*", body: "" })
         calls.push(SmCall { now, kind: "read", method: get, path: "${entity}/used-by", body: "" })

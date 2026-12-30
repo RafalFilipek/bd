@@ -705,7 +705,6 @@ priv fn stage_schedule_change(
     }
     let next = head.clone()
     next.version = head.version + 1
-    next.updated_at = now
     next.next_transition_at = compute_next_transition(now, releases.view_of(), overlays.view_of())
     tx.head_cas.push(HeadCasCheck {
         entity_id: head.entity_id.clone(),
@@ -714,6 +713,7 @@ priv fn stage_schedule_change(
     })
     if overlay_changed && head.state == HeadState.Visible && col_opt is .Some(col) {
         tx.index_updates.push(scope_index_update(col, head.entity_id, head.scope_key, head.fields, overlays.view_of(), now)?)
+        next.updated_at = now
     }
     tx.head_puts.push(HeadPut { head: next.clone(), live_rev_index: .None, checkpoint_rev_index: .None })
     next
