@@ -1,0 +1,463 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// What survives a failing disk, a changed schema and a changed program (ADR-023, ADR-024)
+// ---------------------------------------------------------------------------
+//   DU-1: a disk that fails at any one operation loses no confirmed write and stops no later one
+//   DU-2: a full disk refuses writes, keeps reads, says so in /health, and writes work once there is room
+//   DU-3: indexes rebuilt for a changed schema equal the ones built write by write
+//   DU-4: a rebuild cut short at any disk operation starts over, also under the schema from before
+//   DU-5: `unique` over repeated values refuses to start and names them; indexes are rebuilt only on a change
+//   DU-6: data of a newer format is refused untouched; data without a number is format 1
+//   DU-7: reopening the database may fail too: the next attempt brings it back
+//   DU-8: a scope keeps answering for inherited values after its overlay ends
+// ---------------------------------------------------------------------------
+
+/// `plain`: no index at all. Otherwise `title` is unique, `price` indexed.
+priv fn du_schema(plain: bool) -> SchemaRegistry {
+    let text = FieldType.Text { min_len: 0, max_len: 60 }
+    let title = wr_field("title", text, true, !plain)
+    title.unique = !plain
+    let note = CollectionSchema.new("note", "note:", CollectionMode.Versioned)
+    note.fields = [
+        title,
+        wr_field("price", FieldType.Int { min: 0, max: 1000 }, false, !plain),
+        wr_field("next", FieldType.Ref { target_collection: "note" }, false, false),
+    ]
+    let stock = CollectionSchema.new("stock", "stock:", CollectionMode.MutableFast)
+    stock.fields = [wr_field("price", FieldType.Int { min: 0, max: 1000 }, true, !plain)]
+    let reg = SchemaRegistry.new()
+    reg.register(move note)
+    reg.register(move stock)
+    reg
+}
+
+priv fn du_call(plain: bool, now: u64, method: http.Method, path: str, body: str) -> (u16, str) needs { Storage, ReadCache } fails { KernelError } {
+    let cfg = ApiConfig.dev()
+    cfg.server_now = now
+    cfg.schema = .Some(du_schema(plain))
+    provide { BdApi(cfg) } {
+        let resp = http.call(method, path, CL_ADMIN, body)
+        (resp.status, r3_body(resp)?)
+    }
+}
+
+priv fn du_note(i: u64) -> str { "{\"title\":\"t${i}\",\"price\":${i}}" }
+
+priv const DU_WRITES: u64 = 6
+
+/// Six new notes, one after another, each with its own idempotency key; the status of each.
+priv fn du_six_writes() -> Vec<u16> needs { Storage, ReadCache } fails { KernelError } {
+    let out: Vec<u16> = []
+    for i in 0..DU_WRITES { out.push(du_keyed_write(i)) }
+    out
+}
+
+priv fn du_keyed_write(i: u64) -> u16 needs { Storage, ReadCache } {
+    let cfg = ApiConfig.dev()
+    cfg.server_now = 100 + i
+    cfg.schema = .Some(du_schema(false))
+    provide { BdApi(cfg) } {
+        http.call(http.Method.Put, "/v1/entities/note:${i}", "${CL_ADMIN}X-Idempotency-Key: k${i}\r\n", du_note(i)).status
+    }
+}
+
+/// Which of the notes exist. Fails the test when one exists by halves, or a confirmed one does not.
+priv fn du_whole_or_absent(statuses: [u16]) -> Vec<bool> needs { Storage, ReadCache } fails { KernelError } {
+    let out: Vec<bool> = []
+    let there: u64 = 0
+    for i in 0..DU_WRITES {
+        let read = du_call(false, 200, .Get, "/v1/entities/note:${i}", "")?
+        let found = read.0 == 200
+        assert found || read.0 == 404
+        if found {
+            assert read.1.contains("\"title\":\"t${i}\"")
+            there += 1
+        }
+        if i < statuses.len() && statuses[i] == 201 { assert found }
+        let listed = du_call(false, 200, .Get, "/v1/collections/note/entities?filter[price]=${i}", "")?
+        assert listed.1.contains(if found { "\"count\":1" } else { "\"count\":0" })
+        out.push(found)
+    }
+    assert Storage.poll_outbox(0, 500)?.len() == there
+    assert wr_audit_count()? == there
+    out
+}
+
+/// The `n`th write, sync or truncate of the disk fails. `kind` 1 writes a part first, 2 loses what waited for the sync.
+priv fn du_fault(kind: u64, n: u64) -> std.sim.SimFsFaults {
+    match (kind) {
+        0 => std.sim.SimFsFaults { eio_at: n, space: 0 },
+        1 => std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: n },
+        _ => std.sim.SimFsFaults { eio_at: n, space: 0, drop_dirty_on_sync_eio: true },
+    }
+}
+
+priv fn du_no_fault() -> std.sim.SimFsFaults { std.sim.SimFsFaults { eio_at: 0, space: 0 } }
+
+test "DU-1: a disk that fails once, anywhere, loses no confirmed write and stops no later one" {
+    for kind in 0..3 {
+        let refused_writes: u64 = 0
+        let positions: u64 = 0
+        let quiet: u64 = 0
+        // Three positions in a row that hit nothing: the story is over before the fault.
+        while quiet < 3 {
+            positions += 1
+            provide { std.sim.SimDisk(), std.sys.SimFs } {
+                std.sim.Disk.faults(du_fault(kind, positions))
+                let statuses: Vec<u16> = []
+                let started = try {
+                    provide { Storage.Kv("/du1"), ReadCache.Memory(64) } {
+                        statuses = du_six_writes()?
+                        assert du_call(false, 199, .Get, "/health", "")?.0 == 200
+                        let _ = du_whole_or_absent(statuses.view_of())?
+                        // Whoever got no confirmation repeats the request: it counts once, saved before or not.
+                        for i in 0..DU_WRITES {
+                            if statuses[i] != 201 { assert du_keyed_write(i) == 201 }
+                        }
+                        assert Storage.poll_outbox(0, 500)?.len() == DU_WRITES
+                        // The fault may wait for this very write; the next one always works.
+                        let last = du_call(false, 201, .Put, "/v1/entities/note:9", "{\"title\":\"after\"}")?.0
+                        if last != 201 {
+                            let again = du_call(false, 201, .Put, "/v1/entities/note:9", "{\"title\":\"after\"}")?.0
+                            assert again == 201 || again == 200
+                        }
+                    }
+                    Result<(), KernelError>.Ok { value: () }
+                } catch { e => Result<(), KernelError>.Err(e) }
+                std.sim.Disk.faults(du_no_fault())
+                if started is .Err(_) {
+                    // The very first opening failed; nothing was promised.
+                    assert statuses.is_empty()
+                    quiet = 0
+                } else {
+                    let refused: u64 = 0
+                    for i in 0..statuses.len() {
+                        if statuses[i] != 201 {
+                            assert statuses[i] == 500
+                            refused += 1
+                        }
+                    }
+                    assert refused <= 1
+                    refused_writes += refused
+                    quiet = if refused == 0 { quiet + 1 } else { 0 }
+                }
+                std.sim.Disk.crash(positions * 7919 + kind)
+                provide { Storage.Kv("/du1"), ReadCache.Memory(64) } {
+                    if started is .Ok(_) {
+                        assert du_call(false, 202, .Get, "/v1/entities/note:9", "")?.0 == 200
+                        for i in 0..DU_WRITES {
+                            assert du_call(false, 203, .Get, "/v1/entities/note:${i}", "")?.0 == 200
+                        }
+                    }
+                }
+            }
+        }
+        assert refused_writes >= DU_WRITES
+    }
+}
+
+test "DU-2: a full disk refuses writes, keeps reads and heals by itself" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/du2"), ReadCache.Memory(64) } {
+            assert du_call(false, 100, .Put, "/v1/entities/note:0", du_note(0))?.0 == 201
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            assert du_call(false, 101, .Put, "/v1/entities/note:1", du_note(1))?.0 == 500
+            for i in 0..3 {
+                let refused = du_call(false, 102 + i, .Put, "/v1/entities/note:1", du_note(1))?
+                assert refused.0 == 503 && refused.1.contains("storage_unavailable")
+                assert du_call(false, 102 + i, .Get, "/health", "")? == (503, "{\"status\":\"storage_unavailable\"}")
+                assert (try scheduler_tick(102 + i, .Some(du_schema(false)))) is .Err(KernelError.StorageError { .. })
+                assert du_call(false, 102 + i, .Get, "/v1/entities/note:0", "")?.0 == 200
+                assert du_call(false, 102 + i, .Post, "/v1/mget", "{\"ids\":[\"note:0\"],\"scope\":[\"global\"]}")?.0 == 200
+            }
+            std.sim.Disk.faults(du_no_fault())
+            assert scheduler_tick(110, .Some(du_schema(false)))? == 0
+            assert du_call(false, 110, .Get, "/health", "")? == (200, "{\"status\":\"ok\"}")
+            assert du_call(false, 111, .Put, "/v1/entities/note:2", du_note(2))?.0 == 201
+            assert !std.sys.Fs.exists("/du2/WRITE_PROBE")?
+        }
+        std.sim.Disk.crash(5)
+        provide { Storage.Kv("/du2"), ReadCache.Memory(64) } {
+            assert du_call(false, 112, .Get, "/v1/entities/note:0", "")?.0 == 200
+            assert du_call(false, 112, .Get, "/v1/entities/note:2", "")?.0 == 200
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Indexes
+// ---------------------------------------------------------------------------
+
+priv const DU_END: u64 = 400
+
+/// Random writes under one schema: content, withdrawals, releases and overlays that start and end, a market
+/// that overrides a part, counters. Values never repeat where `unique` would refuse them.
+priv fn du_random_story(seed: u64, plain: bool) needs { Storage, ReadCache } fails { KernelError } {
+    let rng = std.rand.seeded(seed)
+    for step in 0..40 {
+        let now = 100 + step * 5
+        let _ = scheduler_tick(now, .Some(du_schema(plain)))?
+        let id = rng.below(8)
+        let price = rng.below(4)
+        let doc = "{\"title\":\"t${id}-${rng.below(3)}\",\"price\":${price},\"next\":\"note:${rng.below(8)}\"}"
+        let at = now + 1 + rng.below(120)
+        let _ = match (rng.below(6)) {
+            0 | 1 => du_call(plain, now, .Put, "/v1/entities/note:${id}", doc)?,
+            2 => du_call(plain, now, .Delete, "/v1/entities/note:${id}", "")?,
+            3 => du_call(plain, now, .Post, "/v1/entities/note:${id}/releases",
+                "{\"release_id\":\"r${step}\",\"start_ts\":${at},\"end_ts\":${at + 60},\"patch\":{\"price\":${price + 10}}}")?,
+            4 => du_call(plain, now, .Post, "/v1/entities/note:${id}/overlays",
+                "{\"overlay_id\":\"o${step}\",\"from_ts\":${at},\"to_ts\":${at + 60},\"patch\":{\"price\":${price + 20}}}")?,
+            _ => du_call(plain, now, .Put, "/v1/fast/stock:${id}", "{\"price\":${price}}")?,
+        }
+    }
+    let _ = scheduler_tick(DU_END - 10, .Some(du_schema(plain)))?
+    // The market comes last: what it inherits is looked up when the market or the schema changes.
+    for i in 0..5 {
+        let id = rng.below(8)
+        let patch = if rng.below(2) == 0 { "{\"title\":\"pl${id}-${i}\"}" } else { "{\"title\":\"pl${id}-${i}\",\"price\":${rng.below(4) + 30}}" }
+        let _ = du_call(plain, DU_END - 9 + i, .Put, "/v1/entities/note:${id}?scope=PL", patch)?
+    }
+}
+
+/// Everything the indexes answer: lists, filters, sorting and who points at whom.
+priv fn du_index_answers() -> str needs { Storage, ReadCache } fails { KernelError } {
+    let out = ""
+    let ask: Vec<str> = []
+    for si in 0..2 {
+        let scope = if si == 0 { "global" } else { "PL" }
+        for ci in 0..2 {
+            let col = if ci == 0 { "note" } else { "stock" }
+            let base = "/v1/collections/${col}/entities?scope=${scope}"
+            ask.push(base.clone())
+            ask.push("${base}&sort=price:desc")
+            for p in 0..36 { ask.push("${base}&filter[price]=${p}") }
+        }
+        for i in 0..8 {
+            for v in 0..5 {
+                ask.push("/v1/collections/note/entities?scope=${scope}&filter[title]=${if si == 0 { "t" } else { "pl" }}${i}-${v}")
+            }
+        }
+    }
+    for i in 0..8 { ask.push("/v1/entities/note:${i}/used-by") }
+    for i in 0..ask.len() {
+        let got = du_call(false, DU_END, .Get, ask[i], "")?
+        assert got.0 == 200
+        out.push("${ask[i]} ${got.1}\n")
+    }
+    out
+}
+
+test "DU-3: indexes rebuilt for a changed schema equal the ones built write by write" {
+    for seed in 1..13 {
+        let want = provide { Storage.Memory, ReadCache.Memory(64) } {
+            du_random_story(seed, false)?
+            du_index_answers()?
+        }
+        assert want.contains("\"count\":1")
+        let in_memory = provide { Storage.Memory, ReadCache.Memory(64) } {
+            du_random_story(seed, true)?
+            assert ensure_indexes(DU_END, .Some(du_schema(false)))?.conflicts.is_empty()
+            du_index_answers()?
+        }
+        assert in_memory == want
+        provide { std.sim.SimDisk(), std.sys.SimFs } {
+            provide { Storage.Kv("/du3"), ReadCache.Memory(64) } { du_random_story(seed, true)? }
+            provide { Storage.Kv("/du3"), ReadCache.Memory(64) } {
+                assert ensure_indexes(DU_END, .Some(du_schema(false)))?.rebuilt
+                assert du_index_answers()? == want
+                assert !ensure_indexes(DU_END, .Some(du_schema(false)))?.rebuilt
+            }
+        }
+    }
+}
+
+test "DU-4: a rebuild cut short at any disk operation starts over" {
+    let want = provide { Storage.Memory, ReadCache.Memory(64) } {
+        du_random_story(3, false)?
+        du_index_answers()?
+    }
+    let want_plain = provide { Storage.Memory, ReadCache.Memory(64) } {
+        du_random_story(3, true)?
+        du_plain_answers()?
+    }
+    let cut: u64 = 0
+    let n: u64 = 0
+    let finished = false
+    while !finished {
+        n += 1
+        provide { std.sim.SimDisk(), std.sys.SimFs } {
+            provide { Storage.Kv("/du4"), ReadCache.Memory(64) } {
+                du_random_story(3, true)?
+                let _ = ensure_indexes(DU_END, .Some(du_schema(true)))?
+            }
+            // The space runs out a little later each time.
+            let used = du_disk_bytes("/du4")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + n * 256 })
+            let tried = try {
+                provide { Storage.Kv("/du4") } { let _ = ensure_indexes(DU_END, .Some(du_schema(false)))? }
+                Result<(), KernelError>.Ok { value: () }
+            } catch { e => Result<(), KernelError>.Err(e) }
+            std.sim.Disk.faults(du_no_fault())
+            std.sim.Disk.crash(n)
+            finished = tried is .Ok(_)
+            if !finished { cut += 1 }
+            // Every other time somebody goes back to the previous schema first.
+            if n % 2 == 0 {
+                provide { Storage.Kv("/du4"), ReadCache.Memory(64) } {
+                    let _ = ensure_indexes(DU_END, .Some(du_schema(true)))?
+                    assert du_plain_answers()? == want_plain
+                }
+            }
+            provide { Storage.Kv("/du4"), ReadCache.Memory(64) } {
+                let _ = ensure_indexes(DU_END, .Some(du_schema(false)))?
+                assert du_index_answers()? == want
+            }
+        }
+    }
+    assert cut >= 5
+}
+
+/// What the indexes answer when the schema asks for no index: lists and who points at whom.
+priv fn du_plain_answers() -> str needs { Storage, ReadCache } fails { KernelError } {
+    let out = du_call(true, DU_END, .Get, "/v1/collections/note/entities", "")?.1
+    out.push(du_call(true, DU_END, .Get, "/v1/collections/note/entities?scope=PL", "")?.1)
+    for i in 0..8 { out.push(du_call(true, DU_END, .Get, "/v1/entities/note:${i}/used-by", "")?.1) }
+    out
+}
+
+priv fn du_disk_bytes(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = 0
+    let entries = std.sys.Fs.list(dir)?
+    for i in 0..entries.len() {
+        total += std.sys.Fs.read("${dir}/${entries[i].name}")?.len()
+    }
+    total
+}
+
+test "DU-5: unique over repeated values refuses to start and names them" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/du5"), ReadCache.Memory(64) } {
+            assert du_call(true, 100, .Put, "/v1/entities/note:1", "{\"title\":\"same\"}")?.0 == 201
+            assert du_call(true, 101, .Put, "/v1/entities/note:2", "{\"title\":\"same\"}")?.0 == 201
+            assert du_call(true, 102, .Put, "/v1/entities/note:3", "{\"title\":\"own\"}")?.0 == 201
+        }
+        for _ in 0..2 {
+            provide { Storage.Kv("/du5"), ReadCache.Memory(64) } {
+                match (try require_indexes(200, .Some(du_schema(false)))) {
+                    .Err(KernelError.StorageError { detail }) => assert detail.contains("note.title = 'same': note:1 and note:2 (scope global)"),
+                    _ => assert false,
+                }
+            }
+        }
+        provide { Storage.Kv("/du5"), ReadCache.Memory(64) } {
+            assert require_indexes(201, .Some(du_schema(true)))?.rebuilt
+            assert du_call(true, 202, .Put, "/v1/entities/note:2", "{\"title\":\"other\"}")?.0 == 200
+        }
+        provide { Storage.Kv("/du5"), ReadCache.Memory(64) } {
+            let res = require_indexes(203, .Some(du_schema(false)))?
+            assert res.rebuilt && res.scopes == 3
+            assert du_call(false, 204, .Put, "/v1/entities/note:4", "{\"title\":\"same\"}")?.0 == 409
+            assert !require_indexes(205, .Some(du_schema(false)))?.rebuilt
+        }
+    }
+}
+
+test "DU-6: data of a newer format is refused untouched, data without a number is format 1" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/du6"), ReadCache.Memory(64) } {
+            assert du_call(false, 100, .Put, "/v1/entities/note:0", du_note(0))?.0 == 201
+        }
+        let old: Option<str> = .None
+        du_set_format("/du6", old)?
+        provide { Storage.Kv("/du6"), ReadCache.Memory(64) } {
+            assert du_call(false, 101, .Get, "/v1/entities/note:0", "")?.0 == 200
+        }
+        assert du_get_format("/du6")? == "${DATA_FORMAT}"
+
+        du_set_format("/du6", .Some("${DATA_FORMAT + 1}"))?
+        let opened = try {
+            provide { Storage.Kv("/du6") } { assert false }
+            Result<(), KernelError>.Ok { value: () }
+        } catch { e => Result<(), KernelError>.Err(e) }
+        match (opened) {
+            .Err(KernelError.StorageError { detail }) => assert detail.contains("has format ${DATA_FORMAT + 1}, this bd reads format ${DATA_FORMAT}"),
+            _ => assert false,
+        }
+        assert du_get_format("/du6")? == "${DATA_FORMAT + 1}"
+
+        // The refusal let go of the directory, and nothing in it changed.
+        du_set_format("/du6", .Some("${DATA_FORMAT}"))?
+        provide { Storage.Kv("/du6"), ReadCache.Memory(64) } {
+            assert du_call(false, 102, .Get, "/v1/entities/note:0", "")?.0 == 200
+        }
+    }
+}
+
+priv fn du_set_format(dir: str, value: Option<str>) needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open(dir)?
+    let batch = kv.WriteBatch.new()
+    match (value) {
+        .Some(v) => batch.put(b"meta:format", std.bytes.of_str(v).view_of()),
+        .None => batch.delete(b"meta:format"),
+    }
+    let done = try db.write_batch(batch)
+    kv.KvDb.close(move db)?
+    if done is .Err(e) { fail e }
+}
+
+priv fn du_get_format(dir: str) -> str needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open(dir)?
+    let got = try db.get(b"meta:format")
+    kv.KvDb.close(move db)?
+    match (got) {
+        .Ok(.Some(bs)) => std.text.from_utf8_slice(bs.view_of()) ?? "?",
+        .Ok(.None) => "",
+        .Err(e) => fail e,
+    }
+}
+
+test "DU-7: reopening after a failure may fail as well, the next attempt works" {
+    for kind in 0..2 {
+        let failed_reopens: u64 = 0
+        for n in 1..80 {
+            provide { std.sim.SimDisk(), std.sys.SimFs } {
+                provide { Storage.Kv("/du7"), ReadCache.Memory(64) } {
+                    assert du_call(false, 100, .Put, "/v1/entities/note:0", du_note(0))?.0 == 201
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+                    assert du_call(false, 101, .Put, "/v1/entities/note:1", du_note(1))?.0 == 500
+                    std.sim.Disk.faults(if kind == 0 {
+                        std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: n }
+                    } else {
+                        std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: n }
+                    })
+                    let first = du_call(false, 102, .Get, "/health", "")?.0
+                    if first != 200 {
+                        assert first == 503
+                        failed_reopens += 1
+                        assert du_call(false, 103, .Get, "/health", "")?.0 == 200
+                    }
+                    std.sim.Disk.faults(du_no_fault())
+                    assert du_call(false, 104, .Get, "/v1/entities/note:0", "")?.0 == 200
+                    assert du_call(false, 105, .Put, "/v1/entities/note:2", du_note(2))?.0 == 201
+                }
+            }
+        }
+        assert failed_reopens > 0
+    }
+}
+
+test "DU-8: a scope keeps answering for inherited values after its overlay ends" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        assert du_call(false, 10, .Put, "/v1/entities/note:1", du_note(5))?.0 == 201
+        assert du_call(false, 11, .Patch, "/v1/entities/note:1?scope=PL&scope_chain=global,PL", "{\"title\":\"pl\"}")?.0 == 201
+        assert du_call(false, 12, .Post, "/v1/entities/note:1/overlays?scope=PL",
+            "{\"overlay_id\":\"o\",\"from_ts\":20,\"to_ts\":30,\"patch\":{\"title\":\"sale\"}}")?.0 == 201
+        for now in [15u64, 25, 35] {
+            let _ = scheduler_tick(now, .Some(du_schema(false)))?
+            let got = du_call(false, now, .Get, "/v1/collections/note/entities?scope=PL&filter[price]=5", "")?
+            assert got.1.contains("\"count\":1")
+        }
+    }
+}

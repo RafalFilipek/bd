@@ -71,6 +71,8 @@ curl -g "$H/v1/collections/product/entities?filter[status]=active&sort=price:asc
 
 Opcja `-g` jest potrzebna tylko w `curl`, żeby przyjął nawiasy kwadratowe. Następną stronę pobierzesz z parametrem `cursor` z odpowiedzi.
 
+`indexed` możesz dopisać także później, gdy dane już są. Serwer przy najbliższym starcie sam zbuduje indeks dla zapisanej treści ([szczegóły](CONCEPTS.md#2-schemat)).
+
 ## Własna reguła
 
 Schemat sprawdza pojedyncze pola. Regułę, która porównuje pola ze sobą, dodaj w `main.blood`, pod linią ze schematem. Tu cena promocyjna nie może przekroczyć zwykłej. Przykład zakłada, że produkt ma w schemacie nieobowiązkowe pole `promo_price` typu `Money`.

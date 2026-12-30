@@ -98,3 +98,15 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 - **Decyzja:** Zapis, który dodaje odnośnik do nieistniejącej encji, jest odrzucany. Sprawdza to jeden moduł na całym zatwierdzeniu, tuż przed zapisem. Dla wydań i nakładek brak encji jest kolejnym problemem planu (ADR-021). Tak samo oceniane jest zniknięcie encji: zaplanowane wycofanie sprawdza treść, która na nią wskazuje teraz albo ma wskazywać w przyszłości, i jest odrzucane w dniu planowania. Model tych zasad jest porównywany z API ([`references_verify_tests.blood`](../references_verify_tests.blood)).
 - **Dlaczego:** Usuwanie już pilnowało odnośników, a zapis nie, więc literówka w ID trafiała na żywo. Sprawdzanie pojedynczych pól przy zapisie nie pozwoliłoby utworzyć naraz encji, które wskazują na siebie.
 - **Koszt:** Dane trzeba tworzyć od wskazywanych encji albo w jednej paczce. Dwa równoległe żądania, z których jedno usuwa encję, a drugie dodaje do niej odnośnik, mogą się minąć; pokaże to `GET /v1/problems`. Wycofanie czyta plany wszystkich encji, które coś zaplanowały, bo indeks odnośników zna tylko treść na żywo.
+
+## ADR-023: Po awarii dysku serwer sam wraca do zapisu
+
+- **Decyzja:** Baza odrzuca zapisy po pierwszym nieudanym. Zanim serwer przyjmie następny zapis, odpowie na `/health` albo wykona krok zegara, sprawdza dysk małym plikiem i dopiero gdy się uda, otwiera bazę ponownie. Do tego czasu odczyt działa, a zapis dostaje `503`.
+- **Dlaczego:** Wcześniej po zwolnieniu miejsca zapisy dalej się nie udawały aż do restartu, a `/health` odpowiadał `ok`, więc nikt się o tym nie dowiadywał. Ponowne otwarcie bez sprawdzenia dysku mogłoby zabrać także odczyt.
+- **Koszt:** Ponowne otwarcie odtwarza dziennik i wstrzymuje na ten czas żądania. Zapis, który skończył się `500`, może się potem okazać zapisany, więc klient powtarza go z `X-Idempotency-Key`.
+
+## ADR-024: Indeksy buduje się od nowa przy każdej zmianie schematu
+
+- **Decyzja:** Baza trzyma skrót schematu, dla którego zbudowano indeksy. Gdy serwer startuje z innym, czyści wszystkie indeksy i buduje je z treści, zanim przyjmie żądanie ([`index_rebuild.blood`](../index_rebuild.blood)). Powtórzone wartości w polu `unique` zatrzymują start. Osobno zapisany jest numer formatu danych: nieznany numer też zatrzymuje start.
+- **Dlaczego:** Włączenie `indexed` na istniejących danych dawało pustą listę bez ostrzeżenia. Budowanie od zera daje ten sam wynik co indeksowanie zapis po zapisie i nie wymaga zgadywania, która zmiana schematu ma znaczenie.
+- **Koszt:** Start po zmianie schematu trwa tym dłużej, im więcej jest treści, także gdy zmiana nie dotyczyła indeksów (zmierzone: 4454 encje w około 0,1 s). Aplikacja, która osadza rdzeń bez `bd serve`, musi sama wywołać `require_indexes` przed pierwszym żądaniem.

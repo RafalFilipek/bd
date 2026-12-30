@@ -11,6 +11,12 @@ priv fn tick_error_text(err: KernelError) -> str {
     }
 }
 
+/// Data this program must not touch, or a schema the content breaks: the operator has to read why.
+priv fn stop_reason(detail: str) -> KernelError needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bd: ${detail}")
+    KernelError.StorageError { detail: detail.clone() }
+}
+
 pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malformed } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -31,6 +37,8 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
             api_cfg.use_system_clock = true
             let schema_for_promote = api_cfg.schema.clone()
             provide { Storage.Kv(db_dir), ReadCache.Memory(4096), BdApiLive(api_cfg) } {
+                let indexes = require_indexes(wall_unix_secs(), schema_for_promote)?
+                if indexes.rebuilt { std.sys.Stdio.eprintln("Indexes built for the current schema (${indexes.scopes} entity scopes)") }
                 let boot_promoted = scheduler_tick(wall_unix_secs(), schema_for_promote)?
                 std.sys.Stdio.eprintln("Serving bd on http://127.0.0.1:${port} (kv=${db_dir}, strict=${strict_mode}, boot_promoted=${boot_promoted})")
                 http.serve_with(port, http.ServeOptions { tick_ms: .Some(SCHEDULER_TICK_MS) }, |_ms: u64| -> http.TickAction {
@@ -40,13 +48,21 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
                     }
                     http.TickAction.Continue
                 })?
+            } catch {
+                KernelError.StorageError { detail } => fail stop_reason(detail),
+                e => fail e,
             }
         } else if args.len() > 0 && args[0] == "promote-due" {
             let db_dir = if args.len() > 1 { args[1].clone() } else { "./cms_data" }
             provide { Storage.Kv(db_dir) } {
                 // Same schema as `serve`, so unique and secondary indexes follow the promoted content.
-                let n = promote_due_transitions(wall_unix_secs(), 1000, ApiConfig.production().schema)?
+                let schema = ApiConfig.production().schema
+                let _ = require_indexes(wall_unix_secs(), schema)?
+                let n = promote_due_transitions(wall_unix_secs(), 1000, schema)?
                 std.sys.Stdio.write_out("promoted=${n}\n")?
+            } catch {
+                KernelError.StorageError { detail } => fail stop_reason(detail),
+                e => fail e,
             }
         } else if args.len() > 0 && (args[0] == "example" || args[0] == "examples") {
             let which = if args.len() > 1 { args[1].clone() } else { "all" }

@@ -49,7 +49,9 @@ Typy pól: `Text`, `Int`, `Money`, `Bool`, `Enum`, `StringList`, `DateTime`, `Re
 - **Struktury:** grupa pól (`GroupSchema`), mapa po kluczu (`KeyedMapSchema`) i uporządkowana lista bloków różnych rodzajów (`BlockGroupSchema`) z podlistami. Klient widzi zagnieżdżony JSON, a silnik trzyma płaskie klucze, więc warstwy, konflikty i reguły działają na pojedynczym polu także wewnątrz bloku.
 - **`Json`** to dowolny obiekt albo lista, do której silnik nie zagląda, z jednym wyjątkiem: obiekt z `ref_id` jest odnośnikiem do encji, a `field` obok wskazuje jedno jej pole. Takie odnośniki działają jak `Ref`: są w `used-by` i w `refs`. Co znaczy reszta, na przykład tekst z formatowaniem, wie aplikacja.
 - **Odnośnik** musi wskazywać dozwoloną kolekcję i encję, która jest na żywo (sekcja 6).
-- **`unique`** (globalnie albo w zakresie) i **`indexed`** działają w tej samej transakcji co zapis. Lista `GET /v1/collections/{col}/entities` filtruje i sortuje tylko po polach z indeksem.
+- **`unique`** (globalnie albo w zakresie) i **`indexed`** działają w tej samej transakcji co zapis. Lista `GET /v1/collections/{col}/entities` filtruje i sortuje tylko po polach z indeksem. Na rynku można szukać także po wartości odziedziczonej z `global`. Lista zna ją z chwili, gdy ostatnio zmienił się rynek, więc późniejsza zmiana w `global` nie poprawia listy rynku.
+- **Zmiana schematu** na istniejących danych: serwer pamięta, dla jakiego schematu zbudował indeksy. Przykład: masz 500 produktów i dopisujesz `indexed` do pola `name`. Przy następnym starcie, zanim przyjmie pierwsze żądanie, serwer czyta całą treść i buduje indeksy od nowa, więc filtr po `name` od razu widzi wszystkie 500. Przerwana budowa zaczyna się od początku. Gdy dopiszesz `unique`, a dwa produkty mają tę samą nazwę, serwer nie wystartuje i wypisze, które to encje. Wróć wtedy do poprzedniego schematu, popraw treść i spróbuj ponownie.
+- Inne zmiany schematu nie poprawiają zapisanej treści. Encje, które nie spełniają nowych reguł, na przykład nie mają nowego wymaganego pola, pokazuje `GET /v1/problems`.
 - `GET /v1/schema` oddaje schemat jako JSON, z którego aplikacja może zbudować typy albo formularz.
 
 ## 3. Zapis
@@ -243,13 +245,27 @@ Kod: [`time_rule.blood`](../time_rule.blood), testy: [`time_rule_tests.blood`](.
 
 ## 9. Baza i pewność działania
 
-Pliki: [`storage.blood`](../storage.blood), [`lifecycle_verify_tests.blood`](../lifecycle_verify_tests.blood)
+Pliki: [`storage.blood`](../storage.blood), [`index_rebuild.blood`](../index_rebuild.blood), [`durability_tests.blood`](../durability_tests.blood), [`lifecycle_verify_tests.blood`](../lifecycle_verify_tests.blood)
 
 Rdzeń zna bazę tylko przez `service Storage`. Są dwa adaptery: `Storage.Memory` i `Storage.Kv` (na dysku, z dziennikiem zapisów). Wszystko, co zmienia jedno żądanie, idzie w jednym `Storage.commit`.
 
+**Gdy dysk odmówi zapisu.** Przykład: o 12:00 kończy się miejsce, o 12:20 ktoś je zwalnia.
+
+| Kiedy | Zapis | Odczyt | `GET /health` |
+| :--- | :--- | :--- | :--- |
+| do 12:00 | działa | działa | `200`, `"status":"ok"` |
+| pierwszy zapis po 12:00 | `500 storage_error` | działa | |
+| do 12:20 | `503 storage_unavailable`, nic nie zapisano | działa | `503`, `"status":"storage_unavailable"` |
+| po 12:20 | działa, bez restartu | działa | `200`, `"status":"ok"` |
+
+Po `500` nie wiadomo, czy zapis się udał: zapisał się w całości albo wcale. Powtórz go z tym samym `X-Idempotency-Key`, wtedy na pewno wejdzie raz. Zapis potwierdzony odpowiedzią `2xx` przetrwa awarię.
+
+**Wersja danych.** Katalog z danymi ma numer formatu. `bd`, które nie zna tego numeru, nie uruchomi się i niczego w nim nie zmieni.
+
 - **Model formalny** sprawdza zasady wydań w każdym osiągalnym stanie i po każdej akcji porównuje się z prawdziwym API. Modele z usuniętą jedną zasadą pilnują, że sprawdzenie coś łapie.
 - **Losowe historie** sprawdzają scalanie zmian i długie ciągi wydań.
-- **Symulowany dysk** wstrzykuje pełny dysk, błąd zapisu i nagłą utratę zasilania.
+- **Symulowany dysk** wstrzykuje pełny dysk, błąd zapisu i nagłą utratę zasilania. Test psuje po kolei każdą operację zapisu na dysku, a potem odcina zasilanie i sprawdza, że nic potwierdzonego nie zginęło.
+- **Każdy pull request** przechodzi `blood check`, `blood lint` i `blood test` ([`ci.yml`](../.github/workflows/ci.yml)).
 
 ## 10. Czego tu nie ma
 

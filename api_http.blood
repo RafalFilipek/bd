@@ -1253,7 +1253,7 @@ priv fn stage_entity_write(
         let done = stage_live_write(mut tx, head, LiveWrite {
             delta: delta.clone(),
             fields: apply_scope_patch(own, delta),
-            indexed: .Some(next_shown.clone()),
+            indexed: if w.q.contains("scope_chain") { .Some(next_shown.clone()) } else { .None },
             rules,
             validators,
             kind: EntryKind.Hotfix,
@@ -1971,13 +1971,24 @@ priv fn is_entity_write_route(route: u32) -> bool {
 }
 
 priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> http.Response needs { Storage, ReadCache } {
+    let writes = req.method() != http.Method.Get && req.route_id() != ROUTE_POST_MGET
+    if writes && !ensure_storage_ready() {
+        return http.Response.json(503, ApiErrorDto {
+            error: "storage_unavailable",
+            message: "the disk refuses writes; nothing was saved, try again later",
+        })
+    }
     // Every write lands on top of what was already due (release group and batch writes settle their own members).
     if is_entity_write_route(req.route_id()) && req.param(0) is .Some(eid) {
         let scope = parse_query_map(req.query()).lookup("scope") ?? "global"
         settle_entity(eid, scope, now, cfg.schema) catch { err => return kernel_error_response(err) }
     }
     match (req.route_id()) {
-        ROUTE_HEALTH => http.Response.json(200, HealthDto { status: "ok" }),
+        ROUTE_HEALTH => if ensure_storage_ready() {
+            http.Response.json(200, HealthDto { status: "ok" })
+        } else {
+            http.Response.json(503, HealthDto { status: "storage_unavailable" })
+        },
         ROUTE_GET_ENTITY => handle_get_entity(req, cfg, now),
         ROUTE_PUT_ENTITY => handle_write_entity(req, cfg, now, WriteKind.Put),
         ROUTE_PATCH_ENTITY => handle_write_entity(req, cfg, now, WriteKind.Patch),

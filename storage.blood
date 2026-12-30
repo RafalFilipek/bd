@@ -55,6 +55,8 @@ pub struct StorageCommit {
     pub index_updates: Vec<EntityIndexUpdate>,
     pub audit_events: Vec<AuditEvent>,
     pub outbox_events: Vec<OutboxEvent>,
+    /// Set by the last commit of an index rebuild: what the indexes are now built for (`index_rebuild.blood`).
+    pub index_built_for: Option<str>,
 }
 
 /// Release group writes are compare-and-set in both backends (see `ReleaseGroupRecord.version`).
@@ -116,6 +118,7 @@ pub fn StorageCommit.empty() -> StorageCommit {
         index_updates: [],
         audit_events: [],
         outbox_events: [],
+        index_built_for: .None,
     }
 }
 
@@ -126,6 +129,10 @@ pub struct CommitResult {
     pub outbox_seqs: Vec<u64>,
     pub ledger_seqs: Vec<u64>,
 }
+
+/// Number of the on-disk data format. Raise it, with a migration in `kv_check_format`, when stored records
+/// change so that an older or newer program would misread them.
+pub const DATA_FORMAT: u64 = 1
 
 /// Backend-agnostic transactional storage effect.
 pub service Storage {
@@ -159,6 +166,21 @@ pub service Storage {
     fn query_audit(q: AuditQuery, cursor_seq: Option<u64>) -> AuditPage fails { KernelError }
     fn get_idempotency(key: str) -> Option<IdempotencyRecord> fails { KernelError }
     fn poll_outbox(after_seq: u64, limit: u64) -> Vec<OutboxEvent> fails { KernelError }
+
+    // --- Rebuilding indexes (`index_rebuild.blood`) ---
+    /// The value of the last `StorageCommit.index_built_for`; `.None` after `clear_indexes`.
+    fn index_built_for() -> Option<str> fails { KernelError }
+    /// Heads in key order, starting after `after`.
+    fn list_heads(after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError }
+    /// Drops every index entry, unique claim, collection entry and reverse reference. Content stays.
+    fn clear_indexes() fails { KernelError }
+
+    // --- Health ---
+    /// `false` when writes are refused since a disk failure.
+    fn is_ready() -> bool
+    /// Tries to take writes again after a disk failure and answers whether they work now. Content may
+    /// differ afterwards: a write that failed with an unclear result either exists or does not.
+    fn recover() -> bool
 }
 
 // ---------------------------------------------------------------------------
@@ -401,6 +423,7 @@ priv fn prefix_upper_bound(pfx: str) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 pub struct MemStore {
+    pub index_built_for: Option<str>,
     pub next_rev: u64,
     pub next_ledger_seq: u64,
     pub next_audit_seq: u64,
@@ -428,6 +451,7 @@ pub struct MemStore {
 
 pub fn MemStore.new() -> MemStore {
     MemStore {
+        index_built_for: .None,
         next_rev: 1,
         next_ledger_seq: 1,
         next_audit_seq: 1,
@@ -883,6 +907,7 @@ priv fn mem_commit(mut s: MemStore, move tx: StorageCommit) -> CommitResult fail
 
     // 6. Apply secondary, reverse-ref, & scope-safe unique index updates.
     mem_apply_index_updates_unchecked(mut s, dedup_idx.view_of())
+    if tx.index_built_for is .Some(built) { s.index_built_for = .Some(built.clone()) }
 
     // 7. Persist idempotency record, audit payloads, per-stream SHA-256 audit events, and outbox events.
     let ids = AllocatedIds.new(rev_ids, ledger_seqs)
@@ -1324,6 +1349,44 @@ pub layer Storage.Memory: Storage {
             out
         })
     }
+
+    fn index_built_for() -> Option<str> fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s => s.index_built_for.clone() })
+    }
+
+    fn list_heads(after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError } {
+        let from: Option<str> = match (after) { .Some(k) => .Some(head_key(k.entity_id, k.scope_key)), .None => .None }
+        std.sync.Mutex.with(m, { mut s =>
+            let ks: Vec<str> = []
+            let all = s.heads.keys_view()
+            for i in 0..all.len() {
+                let later = match (from) { .Some(f) => all[i] > f, .None => true }
+                if later { ks.push(all[i].clone()) }
+            }
+            ks.sort()
+            let out: Vec<EntityHead> = []
+            for i in 0..ks.len() {
+                if out.len() >= limit { break }
+                if s.heads.lookup(ks[i]) is .Some(h) { out.push(move h) }
+            }
+            out
+        })
+    }
+
+    fn clear_indexes() fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s =>
+            s.index_built_for = .None
+            s.col_entities = Map.new()
+            s.idx_entries = Map.new()
+            s.uniq_claims = Map.new()
+            s.ent_idx_state = Map.new()
+            s.revrefs = Map.new()
+        })
+    }
+
+    fn is_ready() -> bool { true }
+
+    fn recover() -> bool { true }
 }
 
 // ---------------------------------------------------------------------------
@@ -1855,24 +1918,471 @@ priv fn kv_query_collection(mut db: kv.KvDb, q: IndexQuery) -> IndexPage needs {
     paginate_index_pairs(mut pairs, q.sort_desc, q.cursor, q.limit)?
 }
 
-priv fn close_kv_mutex(move m: std.sync.Mutex<kv.KvDb>) needs { std.sys.Fs } {
-    let db = std.sync.Mutex.into_inner(move m)
-    kv.KvDb.close_quiet(move db)
+/// The open database of `Storage.Kv`. `dbs` holds one handle, or none when reopening after a disk failure
+/// did not work out yet: then every operation fails until `Storage.recover` succeeds.
+priv linear struct KvHandle {
+    pub dir: str,
+    pub dbs: Vec<kv.KvDb>,
 }
 
-priv fn open_kv_mutex(dir: str) -> std.sync.Mutex<kv.KvDb> needs { std.sys.Fs } fails { KernelError } {
+priv fn KvHandle.must_be_open(h: KvHandle) fails { KernelError } {
+    if h.dbs.len_linear() == 0 {
+        fail KernelError.StorageError { detail: "kv '${h.dir}' is closed after a disk failure" }
+    }
+}
+
+/// `true` when the next write has a chance: kv refuses every write after a failed one until it is reopened.
+priv fn KvHandle.is_ready(h: KvHandle) -> bool {
+    h.dbs.len_linear() > 0 && !h.dbs[0].is_poisoned()
+}
+
+/// Closes the refused handle and opens the directory again, which replays the log up to the last whole write.
+/// Asks the disk first, so reads keep working for as long as it refuses writes.
+priv fn KvHandle.reopen(mut h: KvHandle) -> bool needs { std.sys.Fs } {
+    if !kv_disk_takes_writes(h.dir) { return false }
+    if (try h.dbs.pop_linear<kv.KvDb>()) is .Ok(old) { kv.KvDb.close_quiet(move old) }
+    match (try kv_open_checked(h.dir)) {
+        .Ok(db) => {
+            h.dbs.push_linear(move db)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+priv const KV_PROBE_BYTES: u64 = 65536
+
+/// Whether the disk takes a small synced file.
+priv fn kv_disk_takes_writes(dir: str) -> bool needs { std.sys.Fs } {
+    let path = "${dir}/WRITE_PROBE"
+    let written = (try kv_write_probe(path)).is_ok()
+    let removed = (try std.sys.Fs.remove(path)).is_ok()
+    written && removed
+}
+
+priv fn kv_write_probe(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    let zeros: Vec<u8> = Vec.filled<u8>(KV_PROBE_BYTES, 0u8)
+    let written = try std.sys.Fs.write_all(fd, zeros.view_of())
+    let synced = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e }
+    if synced is .Err(e) { fail e }
+}
+
+priv const KV_FORMAT_KEY: str = "meta:format"
+
+/// Opens `dir` and checks that this program knows its data.
+priv fn kv_open_checked(dir: str) -> kv.KvDb needs { std.sys.Fs } fails { KernelError } {
     let db = kv.KvDb.open(dir) catch { e => fail kv_err("open kv '${dir}'", e) }
-    std.sync.Mutex.new<kv.KvDb>(move db)
+    if (try kv_check_format(mut db, dir)) is .Err(e) {
+        kv.KvDb.close_quiet(move db)
+        fail e
+    }
+    db
+}
+
+/// A directory without a number is new or from before the number existed; both are format 1.
+priv fn kv_check_format(mut db: kv.KvDb, dir: str) needs { std.sys.Fs } fails { KernelError } {
+    let kb = std.bytes.of_str(KV_FORMAT_KEY)
+    if (db.get(kb.view_of()) catch { e => fail kv_err("get data format", e) }) is .Some(bs) {
+        let stored = decode_u64_bytes(bs.view_of())?
+        if stored != DATA_FORMAT {
+            fail KernelError.StorageError {
+                detail: "data in '${dir}' has format ${stored}, this bd reads format ${DATA_FORMAT}: use the bd version that wrote it",
+            }
+        }
+        return
+    }
+    let batch = kv.WriteBatch.new()
+    let vb = std.bytes.of_str("${DATA_FORMAT}")
+    batch.put(kb.view_of(), vb.view_of())
+    db.write_batch(batch) catch { e => fail kv_err("set data format", e) }
+}
+
+priv const KV_INDEX_BUILT_FOR_KEY: str = "meta:index_built_for"
+/// Keys removed per write in `kv_clear_indexes`.
+priv const KV_CLEAR_CHUNK: u64 = 2000
+
+/// The mark goes first: a rebuild cut short anywhere after it starts over on the next start.
+priv fn kv_clear_indexes(mut db: kv.KvDb) needs { std.sys.Fs } fails { KernelError } {
+    let mark = kv.WriteBatch.new()
+    let bk = std.bytes.of_str(KV_INDEX_BUILT_FOR_KEY)
+    mark.delete(bk.view_of())
+    db.write_batch(mark) catch { e => fail kv_err("clear index_built_for", e) }
+    let prefixes = ["idx:", "uniq:", "entidx:", "colent:", "revref:"]
+    for pi in 0..prefixes.len() {
+        let from_b = std.bytes.of_str(prefixes[pi])
+        let to_buf: Vec<u8> = prefix_upper_bound(prefixes[pi]) ?? []
+        while true {
+            let keys: Vec<Vec<u8>> = []
+            let _ = db.scan_each_while(.Some(from_b.view_of()), .Some(to_buf.view_of()), { k_bs, _v =>
+                let k: Vec<u8> = Vec.with_capacity(k_bs.len())
+                for j in 0..k_bs.len() { k.push(k_bs[j]) }
+                keys.push(move k)
+                keys.len() < KV_CLEAR_CHUNK
+            }) catch { e => fail kv_err("scan indexes", e) }
+            if keys.is_empty() { break }
+            let batch = kv.WriteBatch.new()
+            for i in 0..keys.len() {
+                if keys.get_view(i) is .Some(k) { batch.delete(k.view_of()) }
+            }
+            db.write_batch(batch) catch { e => fail kv_err("clear indexes", e) }
+        }
+    }
+}
+
+priv fn close_kv_mutex(move m: std.sync.Mutex<KvHandle>) needs { std.sys.Fs } {
+    match (std.sync.Mutex.into_inner(move m)) {
+        KvHandle { dir: _, dbs } => {
+            for db in move dbs { kv.KvDb.close_quiet(move db) }
+        },
+    }
+}
+
+priv fn open_kv_mutex(dir: str) -> std.sync.Mutex<KvHandle> needs { std.sys.Fs } fails { KernelError } {
+    let db = kv_open_checked(dir)?
+    let dbs: Vec<kv.KvDb> = Vec.new_linear<kv.KvDb>()
+    dbs.push_linear(move db)
+    std.sync.Mutex.new<KvHandle>(KvHandle { dir: dir.clone(), dbs: move dbs })
+}
+
+priv fn kv_commit(mut db: kv.KvDb, move tx: StorageCommit) -> CommitResult needs { std.sys.Fs } fails { KernelError } {
+    let dedup_idx = dedup_index_updates(tx.index_updates.view_of())
+    // 0. Atomic idempotency check BEFORE any CAS or mutation.
+    if tx.idempotency_key is .Some(ik) {
+        if tx.idempotency_record is .Some(irec) {
+            let idk = std.bytes.of_str("idem:${ik}")
+            if (db.get(idk.view_of()) catch { e => fail kv_err("commit idem check", e) }) is .Some(bs) {
+                let s = std.text.from_utf8_slice(bs.view_of()) catch {
+                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 idem" },
+                }
+                let existing = std.json.decode<IdempotencyRecord>(s) catch {
+                    std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json idem" },
+                }
+                if existing.request_hash != irec.request_hash || existing.audit_label != irec.audit_label {
+                    fail KernelError.IdempotencyConflict { key: ik.clone() }
+                }
+                return CommitResult { replayed: true, rev_ids: [], outbox_seqs: [], ledger_seqs: [] }
+            }
+        }
+    }
+
+    // 1. Validate per-entity head CAS preconditions BEFORE staging anything!
+    for i in 0..tx.head_cas.len() {
+        let cc = tx.head_cas[i]
+        let hk = head_key(cc.entity_id, cc.scope_key)
+        let actual: Option<u64> = match (kv_read_head_opt(mut db, hk)?) {
+            .Some(h) => .Some(h.version),
+            .None => .None,
+        }
+        if actual != cc.expected_version {
+            fail KernelError.CasConflict {
+                key: "${cc.entity_id}@${cc.scope_key}",
+                expected: cc.expected_version,
+                actual,
+            }
+        }
+    }
+
+    for i in 0..tx.release_group_puts.len() {
+        if tx.release_group_puts.get_view(i) is .Some(c) {
+            check_release_group_put(c, kv_read_release_group_opt(mut db, c.release_group_id)?)?
+        }
+    }
+    for i in 0..tx.draft_puts.len() {
+        if tx.draft_puts.get_view(i) is .Some(dp) {
+            check_draft_put(dp, kv_read_draft_opt(mut db, dp.draft.entity_id, dp.draft.scope_key, dp.draft.draft_name)?)?
+        }
+    }
+
+    let batch = kv.WriteBatch.new()
+
+    // 2. Scope-safe unique pre-check & secondary index staging in the SAME WriteBatch!
+    kv_stage_index_updates(mut db, mut batch, dedup_idx.view_of())?
+
+    // 3. Stage revisions.
+    let base_rev = kv_read_counter(mut db, "meta:next_rev")?
+    let rev_ids: Vec<u64> = Vec.with_capacity(tx.revs.len())
+    for i in 0..tx.revs.len() {
+        let id = base_rev + i
+        rev_ids.push(id)
+        if tx.revs.get_view(i) is .Some(r) {
+            let dto = Revision.to_dto(r.to_owned())
+            dto.id = id
+            let rk = std.bytes.of_str("rev:${pad_seq(id)}")
+            let rv = std.bytes.of_str(std.json.encode(dto))
+            batch.put(rk.view_of(), rv.view_of())
+        }
+    }
+    if !tx.revs.is_empty() {
+        let ck = std.bytes.of_str("meta:next_rev")
+        let cv = std.bytes.of_str("${base_rev + tx.revs.len()}")
+        batch.put(ck.view_of(), cv.view_of())
+    }
+
+    // 4. Stage EntityHead puts (and maintain `due:` & `colent:` indexes).
+    let empty_v = std.bytes.of_str("")
+    for i in 0..tx.head_puts.len() {
+        if tx.head_puts.get_view(i) is .Some(hp_v) {
+            let hp = hp_v.to_owned()
+            let hk = head_key(hp.head.entity_id, hp.head.scope_key)
+            if kv_read_head_opt(mut db, hk)? is .Some(old_h) {
+                if old_h.next_transition_at is .Some(old_ts) {
+                    let old_dk = std.bytes.of_str("due:${due_key(old_ts, old_h.entity_id, old_h.scope_key)}")
+                    batch.delete(old_dk.view_of())
+                }
+            }
+            let live_rid: Option<u64> = match (resolve_rev_idx(hp.live_rev_index, rev_ids.view_of())?) {
+                .Some(id) => .Some(id),
+                .None => hp.head.live_rev_id,
+            }
+            let ckpt_rid: Option<u64> = match (resolve_rev_idx(hp.checkpoint_rev_index, rev_ids.view_of())?) {
+                .Some(id) => .Some(id),
+                .None => hp.head.last_checkpoint_rev_id,
+            }
+            if hp.head.next_transition_at is .Some(new_ts) {
+                let new_dk = std.bytes.of_str("due:${due_key(new_ts, hp.head.entity_id, hp.head.scope_key)}")
+                batch.put(new_dk.view_of(), empty_v.view_of())
+            }
+            if !hp.head.collection.is_empty() {
+                let col_ck = std.bytes.of_str("colent:${make_entidx_key(hp.head.collection, hp.head.scope_key, hp.head.entity_id)}")
+                if hp.head.state != HeadState.Visible {
+                    batch.delete(col_ck.view_of())
+                } else {
+                    batch.put(col_ck.view_of(), empty_v.view_of())
+                }
+            }
+            let updated = EntityHead {
+                entity_id: hp.head.entity_id,
+                scope_key: hp.head.scope_key,
+                collection: hp.head.collection,
+                mode: hp.head.mode,
+                version: hp.head.version,
+                state: hp.head.state,
+                withdrawal: hp.head.withdrawal,
+                live_rev_id: live_rid,
+                last_checkpoint_rev_id: ckpt_rid,
+                delta_depth: hp.head.delta_depth,
+                fields: hp.head.fields,
+                next_transition_at: hp.head.next_transition_at,
+                updated_at: hp.head.updated_at,
+                source_release_id: hp.head.source_release_id,
+            }
+            let hkb = std.bytes.of_str("head:${hk}")
+            let hvb = std.bytes.of_str(std.json.encode(EntityHead.to_dto(updated)))
+            batch.put(hkb.view_of(), hvb.view_of())
+        }
+    }
+
+    // 5. Stage normalized timeline, release, overlay, and draft records.
+    for i in 0..tx.timeline_puts.len() {
+        if tx.timeline_puts.get_view(i) is .Some(tp_v) {
+            let tp = tp_v.to_owned()
+            let rid: Option<u64> = match (resolve_rev_idx(tp.rev_index, rev_ids.view_of())?) {
+                .Some(id) => .Some(id),
+                .None => tp.event.rev_id,
+            }
+            let rec = TimelineEventRecord {
+                entity_id: tp.event.entity_id,
+                scope_key: tp.event.scope_key,
+                seq: tp.event.seq,
+                at: tp.event.at,
+                kind: tp.event.kind,
+                rev_id: rid,
+                withdrawal: tp.event.withdrawal,
+                source_release_id: tp.event.source_release_id,
+            }
+            let tk = std.bytes.of_str("tl:${head_key(rec.entity_id, rec.scope_key)}|${pad_seq(rec.seq)}")
+            let tv = std.bytes.of_str(std.json.encode(TimelineEventRecord.to_dto(rec)))
+            batch.put(tk.view_of(), tv.view_of())
+        }
+    }
+    for i in 0..tx.release_puts.len() {
+        if tx.release_puts.get_view(i) is .Some(rr_v) {
+            let rr = rr_v.to_owned()
+            let pk = std.bytes.of_str("pend:${make_pend_rel_key(rr.entity_id, rr.scope_key, rr.release_id)}")
+            if rr.status == ReleaseStatus.Pending {
+                let pv = std.bytes.of_str(std.json.encode(PendingApprovalRef {
+                    kind: "release",
+                    entity_id: rr.entity_id.clone(),
+                    scope_key: rr.scope_key.clone(),
+                    item_id: rr.release_id.clone(),
+                }))
+                batch.put(pk.view_of(), pv.view_of())
+            } else {
+                batch.delete(pk.view_of())
+            }
+            let rk = std.bytes.of_str("rel:${head_key(rr.entity_id, rr.scope_key)}|${rr.release_id}")
+            let rv = std.bytes.of_str(std.json.encode(ReleaseRecord.to_dto(rr)))
+            batch.put(rk.view_of(), rv.view_of())
+        }
+    }
+    for i in 0..tx.overlay_puts.len() {
+        if tx.overlay_puts.get_view(i) is .Some(ov_v) {
+            let ov = ov_v.to_owned()
+            let pk = std.bytes.of_str("pend:${make_pend_ov_key(ov.entity_id, ov.scope_key, ov.overlay_id)}")
+            if !ov.approved {
+                let pv = std.bytes.of_str(std.json.encode(PendingApprovalRef {
+                    kind: "overlay",
+                    entity_id: ov.entity_id.clone(),
+                    scope_key: ov.scope_key.clone(),
+                    item_id: ov.overlay_id.clone(),
+                }))
+                batch.put(pk.view_of(), pv.view_of())
+            } else {
+                batch.delete(pk.view_of())
+            }
+            let ok = std.bytes.of_str("ov:${head_key(ov.entity_id, ov.scope_key)}|${ov.overlay_id}")
+            let ovb = std.bytes.of_str(std.json.encode(TimeOverlayRecord.to_dto(ov)))
+            batch.put(ok.view_of(), ovb.view_of())
+        }
+    }
+    for i in 0..tx.draft_puts.len() {
+        if tx.draft_puts.get_view(i) is .Some(dp_v) {
+            let dp = dp_v.to_owned()
+            let rid = match (resolve_rev_idx(dp.rev_index, rev_ids.view_of())?) {
+                .Some(id) => id,
+                .None => dp.draft.rev_id,
+            }
+            let rec = DraftRecord {
+                entity_id: dp.draft.entity_id,
+                scope_key: dp.draft.scope_key,
+                draft_name: dp.draft.draft_name,
+                rev_id: rid,
+                author: dp.draft.author,
+                updated_at: dp.draft.updated_at,
+            }
+            let dk = std.bytes.of_str("draft:${head_key(rec.entity_id, rec.scope_key)}|${rec.draft_name}")
+            let dv = std.bytes.of_str(std.json.encode(rec))
+            batch.put(dk.view_of(), dv.view_of())
+        }
+    }
+    for i in 0..tx.draft_deletes.len() {
+        let d = tx.draft_deletes[i]
+        let dk = std.bytes.of_str("draft:${head_key(d.entity_id, d.scope_key)}|${d.draft_name}")
+        batch.delete(dk.view_of())
+    }
+    for i in 0..tx.release_group_puts.len() {
+        if tx.release_group_puts.get_view(i) is .Some(cv) {
+            let c = cv.to_owned()
+            let ck = std.bytes.of_str("group:${c.release_group_id}")
+            let cvb = std.bytes.of_str(std.json.encode(c))
+            batch.put(ck.view_of(), cvb.view_of())
+        }
+    }
+    let ledger_seqs: Vec<u64> = []
+    if !tx.ledger_puts.is_empty() {
+        let lseq = kv_read_counter(mut db, "meta:next_ledger")?
+        for i in 0..tx.ledger_puts.len() {
+            if tx.ledger_puts.get_view(i) is .Some(lp) {
+                let entry = lp.to_owned()
+                entry.seq = lseq
+                let lk = std.bytes.of_str("ledger:${entry.entity_id}|${pad_seq(lseq)}")
+                let lv = std.bytes.of_str(std.json.encode(LedgerEntry.to_dto(entry)))
+                batch.put(lk.view_of(), lv.view_of())
+                ledger_seqs.push(lseq)
+                lseq += 1
+            }
+        }
+        let lck = std.bytes.of_str("meta:next_ledger")
+        let lcv = std.bytes.of_str("${lseq}")
+        batch.put(lck.view_of(), lcv.view_of())
+    }
+
+    // 6. Stage idempotency record, audit payloads, per-stream SHA-256 audit events, and outbox events.
+    let ids = AllocatedIds.new(rev_ids, ledger_seqs)
+    if tx.idempotency_key is .Some(ik) {
+        if tx.idempotency_record is .Some(irec) {
+            let idk = std.bytes.of_str("idem:${ik}")
+            let idv = std.bytes.of_str(std.json.encode(ids.fill_record(irec)))
+            batch.put(idk.view_of(), idv.view_of())
+        }
+    }
+    if !tx.audit_events.is_empty() {
+        let aseq = kv_read_counter(mut db, "meta:next_audit")?
+        let stream_heads: Map<str, str> = Map.new()
+        for i in 0..tx.audit_events.len() {
+            if tx.audit_events.get_view(i) is .Some(ev_v) {
+                let patched = patch_audit_after_ref(ev_v.to_owned(), ids)
+                let sk = patched.target_id.clone()
+                let prev_h = match (stream_heads.lookup(sk)) {
+                    .Some(h) => h,
+                    .None => kv_read_stream_audit_head(mut db, sk)?,
+                }
+                let sealed = seal_audit_event(move patched, aseq, prev_h)
+                stream_heads.insert(sk.clone(), sealed.event_hash.clone())
+                let ak = std.bytes.of_str("audit:${pad_seq(aseq)}")
+                let av = std.bytes.of_str(std.json.encode(sealed))
+                batch.put(ak.view_of(), av.view_of())
+                aseq += 1
+            }
+        }
+        let ack = std.bytes.of_str("meta:next_audit")
+        let acv = std.bytes.of_str("${aseq}")
+        batch.put(ack.view_of(), acv.view_of())
+        let sh_ks = stream_heads.keys_view()
+        for si in 0..sh_ks.len() {
+            let sk = sh_ks[si]
+            if stream_heads.lookup(sk) is .Some(h) {
+                let ahk = std.bytes.of_str("ahead:${sk}")
+                let ahv = std.bytes.of_str(h)
+                batch.put(ahk.view_of(), ahv.view_of())
+            }
+        }
+    }
+
+    let outbox_seqs: Vec<u64> = []
+    if !tx.outbox_events.is_empty() {
+        let oseq = kv_read_counter(mut db, "meta:next_outbox")?
+        for i in 0..tx.outbox_events.len() {
+            if tx.outbox_events.get_view(i) is .Some(ob_v) {
+                let ob = ob_v.to_owned()
+                let stored = OutboxEvent {
+                    seq: oseq,
+                    event_type: ob.event_type,
+                    collection: ob.collection,
+                    entity_id: ob.entity_id,
+                    scope_key: ob.scope_key,
+                    rev_id: ob.rev_id,
+                    occurred_at: ob.occurred_at,
+                }
+                let ok = std.bytes.of_str("outbox:${pad_seq(oseq)}")
+                let ov = std.bytes.of_str(std.json.encode(stored))
+                batch.put(ok.view_of(), ov.view_of())
+                outbox_seqs.push(oseq)
+                oseq += 1
+            }
+        }
+        let ock = std.bytes.of_str("meta:next_outbox")
+        let ocv = std.bytes.of_str("${oseq}")
+        batch.put(ock.view_of(), ocv.view_of())
+    }
+
+    if tx.index_built_for is .Some(built) {
+        let bk = std.bytes.of_str(KV_INDEX_BUILT_FOR_KEY)
+        let bv = std.bytes.of_str(built)
+        batch.put(bk.view_of(), bv.view_of())
+    }
+
+    db.write_batch(batch) catch { e => fail kv_err("commit", e) }
+    CommitResult {
+        replayed: false,
+        rev_ids: move rev_ids,
+        outbox_seqs: move outbox_seqs,
+        ledger_seqs: move ledger_seqs,
+    }
 }
 
 pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError } {
-    let m: std.sync.Mutex<kv.KvDb> = open_kv_mutex(dir)?
+    let m: std.sync.Mutex<KvHandle> = open_kv_mutex(dir)?
     defer close_kv_mutex(move m)
 
     fn get_head(entity_id: str, scope_key: str) -> Option<EntityHead> fails { KernelError } {
         let kb = std.bytes.of_str("head:${head_key(entity_id, scope_key)}")
-        let raw = std.sync.Mutex.with(m, { mut db =>
-            db.get(kb.view_of()) catch { e => fail kv_err("get_head", e) }
+        let raw = std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            h.dbs[0].get(kb.view_of()) catch { e => fail kv_err("get_head", e) }
         })
         match (raw) {
             .None => .None,
@@ -1881,11 +2391,12 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
     }
 
     fn mget_heads(keys: [ScopeEntityKey]) -> Vec<EntityHead> fails { KernelError } {
-        let raw_list: Vec<Vec<u8>> = std.sync.Mutex.with(m, { mut db =>
+        let raw_list: Vec<Vec<u8>> = std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
             let bufs: Vec<Vec<u8>> = Vec.with_capacity(keys.len())
             for i in 0..keys.len() {
                 let kb = std.bytes.of_str("head:${head_key(keys[i].entity_id, keys[i].scope_key)}")
-                if (db.get(kb.view_of()) catch { e => fail kv_err("mget_heads", e) }) is .Some(bs) {
+                if (h.dbs[0].get(kb.view_of()) catch { e => fail kv_err("mget_heads", e) }) is .Some(bs) {
                     bufs.push(move bs)
                 }
             }
@@ -1902,8 +2413,9 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
 
     fn get_revision(rev_id: u64) -> Option<Revision> fails { KernelError } {
         let kb = std.bytes.of_str("rev:${pad_seq(rev_id)}")
-        let raw = std.sync.Mutex.with(m, { mut db =>
-            db.get(kb.view_of()) catch { e => fail kv_err("get_revision", e) }
+        let raw = std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            h.dbs[0].get(kb.view_of()) catch { e => fail kv_err("get_revision", e) }
         })
         match (raw) {
             .None => .None,
@@ -1922,8 +2434,9 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
     fn list_timeline(entity_id: str, scope_key: str, max_at: Option<u64>, limit: u64) -> Vec<TimelineEventRecord> fails { KernelError } {
         let pfx = "tl:${head_key(entity_id, scope_key)}|"
         let pb = std.bytes.of_str(pfx)
-        let entries = std.sync.Mutex.with(m, { mut db =>
-            db.scan_prefix(pb.view_of()) catch { e => fail kv_err("list_timeline", e) }
+        let entries = std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            h.dbs[0].scan_prefix(pb.view_of()) catch { e => fail kv_err("list_timeline", e) }
         })
         let filtered: Vec<TimelineEventRecord> = []
         for i in 0..entries.len() {
@@ -1960,8 +2473,9 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
     fn list_releases(entity_id: str, scope_key: str) -> Vec<ReleaseRecord> fails { KernelError } {
         let pfx = "rel:${head_key(entity_id, scope_key)}|"
         let pb = std.bytes.of_str(pfx)
-        let entries = std.sync.Mutex.with(m, { mut db =>
-            db.scan_prefix(pb.view_of()) catch { e => fail kv_err("list_releases", e) }
+        let entries = std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            h.dbs[0].scan_prefix(pb.view_of()) catch { e => fail kv_err("list_releases", e) }
         })
         let out: Vec<ReleaseRecord> = []
         for i in 0..entries.len() {
@@ -1988,8 +2502,9 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
     fn list_overlays(entity_id: str, scope_key: str) -> Vec<TimeOverlayRecord> fails { KernelError } {
         let pfx = "ov:${head_key(entity_id, scope_key)}|"
         let pb = std.bytes.of_str(pfx)
-        let entries = std.sync.Mutex.with(m, { mut db =>
-            db.scan_prefix(pb.view_of()) catch { e => fail kv_err("list_overlays", e) }
+        let entries = std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            h.dbs[0].scan_prefix(pb.view_of()) catch { e => fail kv_err("list_overlays", e) }
         })
         let out: Vec<TimeOverlayRecord> = []
         for i in 0..entries.len() {
@@ -2007,14 +2522,18 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
     }
 
     fn get_draft(entity_id: str, scope_key: str, draft_name: str) -> Option<DraftRecord> fails { KernelError } {
-        std.sync.Mutex.with(m, { mut db => kv_read_draft_opt(mut db, entity_id, scope_key, draft_name)? })
+        std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            kv_read_draft_opt(mut h.dbs[0], entity_id, scope_key, draft_name)?
+        })
     }
 
     fn list_drafts(entity_id: str, scope_key: str) -> Vec<DraftRecord> fails { KernelError } {
         let pfx = "draft:${head_key(entity_id, scope_key)}|"
         let pb = std.bytes.of_str(pfx)
-        let entries = std.sync.Mutex.with(m, { mut db =>
-            db.scan_prefix(pb.view_of()) catch { e => fail kv_err("list_drafts", e) }
+        let entries = std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            h.dbs[0].scan_prefix(pb.view_of()) catch { e => fail kv_err("list_drafts", e) }
         })
         let out: Vec<DraftRecord> = []
         for i in 0..entries.len() {
@@ -2032,330 +2551,17 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
     }
 
     fn commit(move tx: StorageCommit) -> CommitResult fails { KernelError } {
-        let dedup_idx = dedup_index_updates(tx.index_updates.view_of())
-        std.sync.Mutex.with(m, { mut db =>
-            // 0. Atomic idempotency check BEFORE any CAS or mutation.
-            if tx.idempotency_key is .Some(ik) {
-                if tx.idempotency_record is .Some(irec) {
-                    let idk = std.bytes.of_str("idem:${ik}")
-                    if (db.get(idk.view_of()) catch { e => fail kv_err("commit idem check", e) }) is .Some(bs) {
-                        let s = std.text.from_utf8_slice(bs.view_of()) catch {
-                            std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 idem" },
-                        }
-                        let existing = std.json.decode<IdempotencyRecord>(s) catch {
-                            std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json idem" },
-                        }
-                        if existing.request_hash != irec.request_hash || existing.audit_label != irec.audit_label {
-                            fail KernelError.IdempotencyConflict { key: ik.clone() }
-                        }
-                        return CommitResult { replayed: true, rev_ids: [], outbox_seqs: [], ledger_seqs: [] }
-                    }
-                }
-            }
-
-            // 1. Validate per-entity head CAS preconditions BEFORE staging anything!
-            for i in 0..tx.head_cas.len() {
-                let cc = tx.head_cas[i]
-                let hk = head_key(cc.entity_id, cc.scope_key)
-                let actual: Option<u64> = match (kv_read_head_opt(mut db, hk)?) {
-                    .Some(h) => .Some(h.version),
-                    .None => .None,
-                }
-                if actual != cc.expected_version {
-                    fail KernelError.CasConflict {
-                        key: "${cc.entity_id}@${cc.scope_key}",
-                        expected: cc.expected_version,
-                        actual,
-                    }
-                }
-            }
-
-            for i in 0..tx.release_group_puts.len() {
-                if tx.release_group_puts.get_view(i) is .Some(c) {
-                    check_release_group_put(c, kv_read_release_group_opt(mut db, c.release_group_id)?)?
-                }
-            }
-            for i in 0..tx.draft_puts.len() {
-                if tx.draft_puts.get_view(i) is .Some(dp) {
-                    check_draft_put(dp, kv_read_draft_opt(mut db, dp.draft.entity_id, dp.draft.scope_key, dp.draft.draft_name)?)?
-                }
-            }
-
-            let batch = kv.WriteBatch.new()
-
-            // 2. Scope-safe unique pre-check & secondary index staging in the SAME WriteBatch!
-            kv_stage_index_updates(mut db, mut batch, dedup_idx.view_of())?
-
-            // 3. Stage revisions.
-            let base_rev = kv_read_counter(mut db, "meta:next_rev")?
-            let rev_ids: Vec<u64> = Vec.with_capacity(tx.revs.len())
-            for i in 0..tx.revs.len() {
-                let id = base_rev + i
-                rev_ids.push(id)
-                if tx.revs.get_view(i) is .Some(r) {
-                    let dto = Revision.to_dto(r.to_owned())
-                    dto.id = id
-                    let rk = std.bytes.of_str("rev:${pad_seq(id)}")
-                    let rv = std.bytes.of_str(std.json.encode(dto))
-                    batch.put(rk.view_of(), rv.view_of())
-                }
-            }
-            if !tx.revs.is_empty() {
-                let ck = std.bytes.of_str("meta:next_rev")
-                let cv = std.bytes.of_str("${base_rev + tx.revs.len()}")
-                batch.put(ck.view_of(), cv.view_of())
-            }
-
-            // 4. Stage EntityHead puts (and maintain `due:` & `colent:` indexes).
-            let empty_v = std.bytes.of_str("")
-            for i in 0..tx.head_puts.len() {
-                if tx.head_puts.get_view(i) is .Some(hp_v) {
-                    let hp = hp_v.to_owned()
-                    let hk = head_key(hp.head.entity_id, hp.head.scope_key)
-                    if kv_read_head_opt(mut db, hk)? is .Some(old_h) {
-                        if old_h.next_transition_at is .Some(old_ts) {
-                            let old_dk = std.bytes.of_str("due:${due_key(old_ts, old_h.entity_id, old_h.scope_key)}")
-                            batch.delete(old_dk.view_of())
-                        }
-                    }
-                    let live_rid: Option<u64> = match (resolve_rev_idx(hp.live_rev_index, rev_ids.view_of())?) {
-                        .Some(id) => .Some(id),
-                        .None => hp.head.live_rev_id,
-                    }
-                    let ckpt_rid: Option<u64> = match (resolve_rev_idx(hp.checkpoint_rev_index, rev_ids.view_of())?) {
-                        .Some(id) => .Some(id),
-                        .None => hp.head.last_checkpoint_rev_id,
-                    }
-                    if hp.head.next_transition_at is .Some(new_ts) {
-                        let new_dk = std.bytes.of_str("due:${due_key(new_ts, hp.head.entity_id, hp.head.scope_key)}")
-                        batch.put(new_dk.view_of(), empty_v.view_of())
-                    }
-                    if !hp.head.collection.is_empty() {
-                        let col_ck = std.bytes.of_str("colent:${make_entidx_key(hp.head.collection, hp.head.scope_key, hp.head.entity_id)}")
-                        if hp.head.state != HeadState.Visible {
-                            batch.delete(col_ck.view_of())
-                        } else {
-                            batch.put(col_ck.view_of(), empty_v.view_of())
-                        }
-                    }
-                    let updated = EntityHead {
-                        entity_id: hp.head.entity_id,
-                        scope_key: hp.head.scope_key,
-                        collection: hp.head.collection,
-                        mode: hp.head.mode,
-                        version: hp.head.version,
-                        state: hp.head.state,
-                        withdrawal: hp.head.withdrawal,
-                        live_rev_id: live_rid,
-                        last_checkpoint_rev_id: ckpt_rid,
-                        delta_depth: hp.head.delta_depth,
-                        fields: hp.head.fields,
-                        next_transition_at: hp.head.next_transition_at,
-                        updated_at: hp.head.updated_at,
-                        source_release_id: hp.head.source_release_id,
-                    }
-                    let hkb = std.bytes.of_str("head:${hk}")
-                    let hvb = std.bytes.of_str(std.json.encode(EntityHead.to_dto(updated)))
-                    batch.put(hkb.view_of(), hvb.view_of())
-                }
-            }
-
-            // 5. Stage normalized timeline, release, overlay, and draft records.
-            for i in 0..tx.timeline_puts.len() {
-                if tx.timeline_puts.get_view(i) is .Some(tp_v) {
-                    let tp = tp_v.to_owned()
-                    let rid: Option<u64> = match (resolve_rev_idx(tp.rev_index, rev_ids.view_of())?) {
-                        .Some(id) => .Some(id),
-                        .None => tp.event.rev_id,
-                    }
-                    let rec = TimelineEventRecord {
-                        entity_id: tp.event.entity_id,
-                        scope_key: tp.event.scope_key,
-                        seq: tp.event.seq,
-                        at: tp.event.at,
-                        kind: tp.event.kind,
-                        rev_id: rid,
-                        withdrawal: tp.event.withdrawal,
-                        source_release_id: tp.event.source_release_id,
-                    }
-                    let tk = std.bytes.of_str("tl:${head_key(rec.entity_id, rec.scope_key)}|${pad_seq(rec.seq)}")
-                    let tv = std.bytes.of_str(std.json.encode(TimelineEventRecord.to_dto(rec)))
-                    batch.put(tk.view_of(), tv.view_of())
-                }
-            }
-            for i in 0..tx.release_puts.len() {
-                if tx.release_puts.get_view(i) is .Some(rr_v) {
-                    let rr = rr_v.to_owned()
-                    let pk = std.bytes.of_str("pend:${make_pend_rel_key(rr.entity_id, rr.scope_key, rr.release_id)}")
-                    if rr.status == ReleaseStatus.Pending {
-                        let pv = std.bytes.of_str(std.json.encode(PendingApprovalRef {
-                            kind: "release",
-                            entity_id: rr.entity_id.clone(),
-                            scope_key: rr.scope_key.clone(),
-                            item_id: rr.release_id.clone(),
-                        }))
-                        batch.put(pk.view_of(), pv.view_of())
-                    } else {
-                        batch.delete(pk.view_of())
-                    }
-                    let rk = std.bytes.of_str("rel:${head_key(rr.entity_id, rr.scope_key)}|${rr.release_id}")
-                    let rv = std.bytes.of_str(std.json.encode(ReleaseRecord.to_dto(rr)))
-                    batch.put(rk.view_of(), rv.view_of())
-                }
-            }
-            for i in 0..tx.overlay_puts.len() {
-                if tx.overlay_puts.get_view(i) is .Some(ov_v) {
-                    let ov = ov_v.to_owned()
-                    let pk = std.bytes.of_str("pend:${make_pend_ov_key(ov.entity_id, ov.scope_key, ov.overlay_id)}")
-                    if !ov.approved {
-                        let pv = std.bytes.of_str(std.json.encode(PendingApprovalRef {
-                            kind: "overlay",
-                            entity_id: ov.entity_id.clone(),
-                            scope_key: ov.scope_key.clone(),
-                            item_id: ov.overlay_id.clone(),
-                        }))
-                        batch.put(pk.view_of(), pv.view_of())
-                    } else {
-                        batch.delete(pk.view_of())
-                    }
-                    let ok = std.bytes.of_str("ov:${head_key(ov.entity_id, ov.scope_key)}|${ov.overlay_id}")
-                    let ovb = std.bytes.of_str(std.json.encode(TimeOverlayRecord.to_dto(ov)))
-                    batch.put(ok.view_of(), ovb.view_of())
-                }
-            }
-            for i in 0..tx.draft_puts.len() {
-                if tx.draft_puts.get_view(i) is .Some(dp_v) {
-                    let dp = dp_v.to_owned()
-                    let rid = match (resolve_rev_idx(dp.rev_index, rev_ids.view_of())?) {
-                        .Some(id) => id,
-                        .None => dp.draft.rev_id,
-                    }
-                    let rec = DraftRecord {
-                        entity_id: dp.draft.entity_id,
-                        scope_key: dp.draft.scope_key,
-                        draft_name: dp.draft.draft_name,
-                        rev_id: rid,
-                        author: dp.draft.author,
-                        updated_at: dp.draft.updated_at,
-                    }
-                    let dk = std.bytes.of_str("draft:${head_key(rec.entity_id, rec.scope_key)}|${rec.draft_name}")
-                    let dv = std.bytes.of_str(std.json.encode(rec))
-                    batch.put(dk.view_of(), dv.view_of())
-                }
-            }
-            for i in 0..tx.draft_deletes.len() {
-                let d = tx.draft_deletes[i]
-                let dk = std.bytes.of_str("draft:${head_key(d.entity_id, d.scope_key)}|${d.draft_name}")
-                batch.delete(dk.view_of())
-            }
-            for i in 0..tx.release_group_puts.len() {
-                if tx.release_group_puts.get_view(i) is .Some(cv) {
-                    let c = cv.to_owned()
-                    let ck = std.bytes.of_str("group:${c.release_group_id}")
-                    let cvb = std.bytes.of_str(std.json.encode(c))
-                    batch.put(ck.view_of(), cvb.view_of())
-                }
-            }
-            let ledger_seqs: Vec<u64> = []
-            if !tx.ledger_puts.is_empty() {
-                let lseq = kv_read_counter(mut db, "meta:next_ledger")?
-                for i in 0..tx.ledger_puts.len() {
-                    if tx.ledger_puts.get_view(i) is .Some(lp) {
-                        let entry = lp.to_owned()
-                        entry.seq = lseq
-                        let lk = std.bytes.of_str("ledger:${entry.entity_id}|${pad_seq(lseq)}")
-                        let lv = std.bytes.of_str(std.json.encode(LedgerEntry.to_dto(entry)))
-                        batch.put(lk.view_of(), lv.view_of())
-                        ledger_seqs.push(lseq)
-                        lseq += 1
-                    }
-                }
-                let lck = std.bytes.of_str("meta:next_ledger")
-                let lcv = std.bytes.of_str("${lseq}")
-                batch.put(lck.view_of(), lcv.view_of())
-            }
-
-            // 6. Stage idempotency record, audit payloads, per-stream SHA-256 audit events, and outbox events.
-            let ids = AllocatedIds.new(rev_ids, ledger_seqs)
-            if tx.idempotency_key is .Some(ik) {
-                if tx.idempotency_record is .Some(irec) {
-                    let idk = std.bytes.of_str("idem:${ik}")
-                    let idv = std.bytes.of_str(std.json.encode(ids.fill_record(irec)))
-                    batch.put(idk.view_of(), idv.view_of())
-                }
-            }
-            if !tx.audit_events.is_empty() {
-                let aseq = kv_read_counter(mut db, "meta:next_audit")?
-                let stream_heads: Map<str, str> = Map.new()
-                for i in 0..tx.audit_events.len() {
-                    if tx.audit_events.get_view(i) is .Some(ev_v) {
-                        let patched = patch_audit_after_ref(ev_v.to_owned(), ids)
-                        let sk = patched.target_id.clone()
-                        let prev_h = match (stream_heads.lookup(sk)) {
-                            .Some(h) => h,
-                            .None => kv_read_stream_audit_head(mut db, sk)?,
-                        }
-                        let sealed = seal_audit_event(move patched, aseq, prev_h)
-                        stream_heads.insert(sk.clone(), sealed.event_hash.clone())
-                        let ak = std.bytes.of_str("audit:${pad_seq(aseq)}")
-                        let av = std.bytes.of_str(std.json.encode(sealed))
-                        batch.put(ak.view_of(), av.view_of())
-                        aseq += 1
-                    }
-                }
-                let ack = std.bytes.of_str("meta:next_audit")
-                let acv = std.bytes.of_str("${aseq}")
-                batch.put(ack.view_of(), acv.view_of())
-                let sh_ks = stream_heads.keys_view()
-                for si in 0..sh_ks.len() {
-                    let sk = sh_ks[si]
-                    if stream_heads.lookup(sk) is .Some(h) {
-                        let ahk = std.bytes.of_str("ahead:${sk}")
-                        let ahv = std.bytes.of_str(h)
-                        batch.put(ahk.view_of(), ahv.view_of())
-                    }
-                }
-            }
-
-            let outbox_seqs: Vec<u64> = []
-            if !tx.outbox_events.is_empty() {
-                let oseq = kv_read_counter(mut db, "meta:next_outbox")?
-                for i in 0..tx.outbox_events.len() {
-                    if tx.outbox_events.get_view(i) is .Some(ob_v) {
-                        let ob = ob_v.to_owned()
-                        let stored = OutboxEvent {
-                            seq: oseq,
-                            event_type: ob.event_type,
-                            collection: ob.collection,
-                            entity_id: ob.entity_id,
-                            scope_key: ob.scope_key,
-                            rev_id: ob.rev_id,
-                            occurred_at: ob.occurred_at,
-                        }
-                        let ok = std.bytes.of_str("outbox:${pad_seq(oseq)}")
-                        let ov = std.bytes.of_str(std.json.encode(stored))
-                        batch.put(ok.view_of(), ov.view_of())
-                        outbox_seqs.push(oseq)
-                        oseq += 1
-                    }
-                }
-                let ock = std.bytes.of_str("meta:next_outbox")
-                let ocv = std.bytes.of_str("${oseq}")
-                batch.put(ock.view_of(), ocv.view_of())
-            }
-
-            db.write_batch(batch) catch { e => fail kv_err("commit", e) }
-            CommitResult {
-                replayed: false,
-                rev_ids: move rev_ids,
-                outbox_seqs: move outbox_seqs,
-                ledger_seqs: move ledger_seqs,
-            }
+        std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            kv_commit(mut h.dbs[0], move tx)?
         })
     }
 
     fn query_collection(q: IndexQuery) -> IndexPage fails { KernelError } {
-        std.sync.Mutex.with(m, { mut db => kv_query_collection(mut db, q)? })
+        std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            kv_query_collection(mut h.dbs[0], q)?
+        })
     }
 
     fn list_due_transitions(now: u64, limit: u64) -> Vec<ScopeEntityKey> fails { KernelError } {
@@ -2363,8 +2569,9 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
         let from_b = std.bytes.of_str("due:")
         let to_b = std.bytes.of_str("due:${pad_seq(now)}}")
         let out: Vec<ScopeEntityKey> = []
-        std.sync.Mutex.with(m, { mut db =>
-            let _ = db.scan_each_while(.Some(from_b.view_of()), .Some(to_b.view_of()), { k_bs, _v_bs =>
+        std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            let _ = h.dbs[0].scan_each_while(.Some(from_b.view_of()), .Some(to_b.view_of()), { k_bs, _v_bs =>
                 if out.len() >= cap {
                     return false
                 }
@@ -2389,7 +2596,10 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
     }
 
     fn get_release_group(release_group_id: str) -> Option<ReleaseGroupRecord> fails { KernelError } {
-        std.sync.Mutex.with(m, { mut db => kv_read_release_group_opt(mut db, release_group_id)? })
+        std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            kv_read_release_group_opt(mut h.dbs[0], release_group_id)?
+        })
     }
 
     fn list_release_groups(limit: u64) -> Vec<ReleaseGroupRecord> fails { KernelError } {
@@ -2400,9 +2610,10 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             .None => [],
         }
         let raw_list: Vec<Vec<u8>> = []
-        std.sync.Mutex.with(m, { mut db =>
+        std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
             let to_slice: Option<[u8]> = if to_buf.is_empty() { .None } else { .Some(to_buf.view_of()) }
-            let _ = db.scan_each_while(.Some(from_b.view_of()), to_slice, { _k, v_bs =>
+            let _ = h.dbs[0].scan_each_while(.Some(from_b.view_of()), to_slice, { _k, v_bs =>
                 let v: Vec<u8> = Vec.with_capacity(v_bs.len())
                 for j in 0..v_bs.len() { v.push(v_bs[j]) }
                 raw_list.push(move v)
@@ -2434,9 +2645,10 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             .None => [],
         }
         let out: Vec<ScopeEntityKey> = []
-        std.sync.Mutex.with(m, { mut db =>
+        std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
             let to_slice: Option<[u8]> = if to_buf.is_empty() { .None } else { .Some(to_buf.view_of()) }
-            let _ = db.scan_each_while(.Some(from_b.view_of()), to_slice, { k_bs, _v_bs =>
+            let _ = h.dbs[0].scan_each_while(.Some(from_b.view_of()), to_slice, { k_bs, _v_bs =>
                 if out.len() >= cap {
                     return false
                 }
@@ -2467,9 +2679,10 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             .None => [],
         }
         let raw_list: Vec<Vec<u8>> = []
-        std.sync.Mutex.with(m, { mut db =>
+        std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
             let to_slice: Option<[u8]> = if to_buf.is_empty() { .None } else { .Some(to_buf.view_of()) }
-            let _ = db.scan_each_while(.Some(from_b.view_of()), to_slice, { _k, v_bs =>
+            let _ = h.dbs[0].scan_each_while(.Some(from_b.view_of()), to_slice, { _k, v_bs =>
                 let v: Vec<u8> = Vec.with_capacity(v_bs.len())
                 for j in 0..v_bs.len() { v.push(v_bs[j]) }
                 raw_list.push(move v)
@@ -2495,7 +2708,8 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
         let cap = if limit == 0 || limit > 2000 { 2000 } else { limit }
         let pfx = "ledger:${entity_id}|"
         let pb = std.bytes.of_str(pfx)
-        let raw_entries = std.sync.Mutex.with(m, { mut db =>
+        let raw_entries = std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
             if !desc {
                 let collected: Vec<Vec<u8>> = []
                 let from_s = match (cursor_seq) {
@@ -2512,7 +2726,7 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                 } else {
                     .Some(to_buf.view_of())
                 }
-                let _ = db.scan_each_while(.Some(fb.view_of()), to_slice, { _k, v_bs =>
+                let _ = h.dbs[0].scan_each_while(.Some(fb.view_of()), to_slice, { _k, v_bs =>
                     let v: Vec<u8> = Vec.with_capacity(v_bs.len())
                     for j in 0..v_bs.len() { v.push(v_bs[j]) }
                     collected.push(move v)
@@ -2520,7 +2734,7 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                 }) catch { e => fail kv_err("query_ledger asc", e) }
                 collected
             } else {
-                let all_e = db.scan_prefix(pb.view_of()) catch { e => fail kv_err("query_ledger desc", e) }
+                let all_e = h.dbs[0].scan_prefix(pb.view_of()) catch { e => fail kv_err("query_ledger desc", e) }
                 let collected: Vec<Vec<u8>> = []
                 let idx = all_e.len()
                 while idx > 0 {
@@ -2587,13 +2801,14 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
         let has_more = false
         let decode_err: Option<str> = .None
 
-        std.sync.Mutex.with(m, { mut db =>
+        std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
             let to_slice: Option<[u8]> = if to_buf.is_empty() {
                 .None
             } else {
                 .Some(to_buf.view_of())
             }
-            let _ = db.scan_each_while(.Some(from_b.view_of()), to_slice, { _k, v_bs =>
+            let _ = h.dbs[0].scan_each_while(.Some(from_b.view_of()), to_slice, { _k, v_bs =>
                 let s = std.text.from_utf8_slice(v_bs) catch {
                     std.Malformed { .. } => {
                         decode_err = .Some("corrupt utf8 audit")
@@ -2633,8 +2848,9 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
 
     fn get_idempotency(key: str) -> Option<IdempotencyRecord> fails { KernelError } {
         let kb = std.bytes.of_str("idem:${key}")
-        let raw = std.sync.Mutex.with(m, { mut db =>
-            db.get(kb.view_of()) catch { e => fail kv_err("get_idempotency", e) }
+        let raw = std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            h.dbs[0].get(kb.view_of()) catch { e => fail kv_err("get_idempotency", e) }
         })
         match (raw) {
             .None => .None,
@@ -2658,13 +2874,14 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             .None => [],
         }
         let raw_list: Vec<Vec<u8>> = []
-        std.sync.Mutex.with(m, { mut db =>
+        std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
             let to_slice: Option<[u8]> = if to_buf.is_empty() {
                 .None
             } else {
                 .Some(to_buf.view_of())
             }
-            let _ = db.scan_each_while(.Some(from_b.view_of()), to_slice, { _k, v_bs =>
+            let _ = h.dbs[0].scan_each_while(.Some(from_b.view_of()), to_slice, { _k, v_bs =>
                 let v: Vec<u8> = Vec.with_capacity(v_bs.len())
                 for j in 0..v_bs.len() { v.push(v_bs[j]) }
                 raw_list.push(move v)
@@ -2684,5 +2901,60 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             }
         }
         out
+    }
+
+    fn index_built_for() -> Option<str> fails { KernelError } {
+        let kb = std.bytes.of_str(KV_INDEX_BUILT_FOR_KEY)
+        let raw = std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            h.dbs[0].get(kb.view_of()) catch { e => fail kv_err("index_built_for", e) }
+        })
+        match (raw) {
+            .None => .None,
+            .Some(bs) => .Some(std.text.from_utf8_slice(bs.view_of()) catch {
+                std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 index_built_for" },
+            }),
+        }
+    }
+
+    fn list_heads(after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError } {
+        // `\x00` is the smallest byte: the scan starts right behind `after`.
+        let from_s = match (after) {
+            .Some(k) => "head:${head_key(k.entity_id, k.scope_key)}\x00",
+            .None => "head:",
+        }
+        let from_b = std.bytes.of_str(from_s)
+        let to_buf: Vec<u8> = prefix_upper_bound("head:") ?? []
+        let raw_list: Vec<Vec<u8>> = []
+        std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            let _ = h.dbs[0].scan_each_while(.Some(from_b.view_of()), .Some(to_buf.view_of()), { _k, v_bs =>
+                if raw_list.len() >= limit { return false }
+                let v: Vec<u8> = Vec.with_capacity(v_bs.len())
+                for j in 0..v_bs.len() { v.push(v_bs[j]) }
+                raw_list.push(move v)
+                raw_list.len() < limit
+            }) catch { e => fail kv_err("list_heads", e) }
+        })
+        let out: Vec<EntityHead> = Vec.with_capacity(raw_list.len())
+        for i in 0..raw_list.len() {
+            if raw_list.get_view(i) is .Some(bs) { out.push(kv_decode_head_bytes(bs.view_of())?) }
+        }
+        out
+    }
+
+    fn clear_indexes() fails { KernelError } {
+        std.sync.Mutex.with(m, { mut h =>
+            h.must_be_open()?
+            kv_clear_indexes(mut h.dbs[0])?
+        })
+    }
+
+    fn is_ready() -> bool {
+        std.sync.Mutex.with(m, { mut h => h.is_ready() })
+    }
+
+    fn recover() -> bool {
+        std.sync.Mutex.with(m, { mut h => h.is_ready() || h.reopen() })
     }
 }
