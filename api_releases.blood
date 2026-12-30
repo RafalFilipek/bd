@@ -824,12 +824,14 @@ priv fn handle_patch_release(req: http.Request, cfg: ApiConfig, server_now: u64)
 
     let prev_target = apply_patch_map(head.fields, r.candidate_patch)
     let edited_fields: Vec<str> = []
+    let new_patch = r.candidate_patch.clone()
     let next_target = match (rel_jget(jv, "patch")) {
         .Some(patch_jv) => {
             let edit_delta = dehydrate_patch_json(col, patch_jv, prev_target) catch {
                 err => return kernel_error_response(err),
             }
             edited_fields = gw_map_keys(edit_delta)
+            new_patch = merge_patch_maps(r.candidate_patch, edit_delta)
             apply_patch_map(prev_target, edit_delta)
         },
         .None => prev_target,
@@ -847,7 +849,6 @@ priv fn handle_patch_release(req: http.Request, cfg: ApiConfig, server_now: u64)
         return resp
     }
 
-    let new_patch = compute_put_delta(head.fields, next_target)
     r.effective_at = new_effective_at
     r.candidate_patch = move new_patch
     let (missing_after, new_dhash, _, _) = compute_release_missing(
@@ -1394,8 +1395,7 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
         .Err(resp) => return resp,
     }
 
-    let new_patch = compute_put_delta(head.fields, resolved_target)
-    r.candidate_patch = move new_patch
+    r.candidate_patch = merge_patch_maps(r.candidate_patch, res_delta)
     r.conflicts = []
     r.approvals = []
     r.epoch += 1

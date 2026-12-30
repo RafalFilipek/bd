@@ -404,3 +404,50 @@ test "CL-12: a page cached between a due release and its promotion still changes
         assert cl_get(3000, "/v1/entities/offer:a")?.contains("R2")
     }
 }
+
+test "CL-13: an unrelated write keeps a scheduled return to today's value" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_seed_offers()?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_id\":\"r1\",\"effective_at\":2000,\"patch\":{\"hero\":\"Mid\"}}")?, 201)?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_id\":\"back\",\"effective_at\":3000,\"patch\":{\"hero\":\"Old A\"}}")?, 201)?
+        cl_ok(cl_at(1500, http.Method.Patch, "/v1/entities/offer:a", CL_ED, "{\"name\":\"Typo fixed\"}")?, 200)?
+        assert cl_get(2500, "/v1/entities/offer:a")?.contains("Mid")
+        assert cl_get(3500, "/v1/entities/offer:a")?.contains("Old A")
+    }
+}
+test "CL-14: moving a release keeps its fields" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_seed_offers()?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_id\":\"r1\",\"effective_at\":2000,\"patch\":{\"hero\":\"Mid\"}}")?, 201)?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_id\":\"back\",\"effective_at\":3000,\"patch\":{\"hero\":\"Old A\"}}")?, 201)?
+        cl_ok(cl_at(1500, http.Method.Patch, "/v1/entities/offer:a/releases/back", CL_ED, "{\"effective_at\":3100}")?, 200)?
+        assert cl_get(3500, "/v1/entities/offer:a")?.contains("Old A")
+    }
+}
+test "CL-15: an earlier release going live leaves the later one as scheduled" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_seed_offers()?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_id\":\"r1\",\"effective_at\":2000,\"patch\":{\"hero\":\"Mid\"}}")?, 201)?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_id\":\"back\",\"effective_at\":3000,\"patch\":{\"hero\":\"Old A\"}}")?, 201)?
+        cl_ok(cl_at(2100, http.Method.Patch, "/v1/entities/offer:a", CL_ED, "{\"name\":\"Typo fixed\"}")?, 200)?
+        assert cl_get(3500, "/v1/entities/offer:a")?.contains("Old A")
+    }
+}
+
+test "CL-16: a write to a field a release returns to today's value asks the editor instead of losing it" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_seed_offers()?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_id\":\"back\",\"effective_at\":3000,\"patch\":{\"hero\":\"Old A\"}}")?, 201)?
+        cl_ok(cl_at(1500, http.Method.Patch, "/v1/entities/offer:a", CL_ED, "{\"hero\":\"New A\"}")?, 200)?
+        let raw = cl_get(1500, "/v1/entities/offer:a/releases/back/preview")?
+        let preview = std.json.decode<ReleasePreviewResponseDto>(raw) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad preview" },
+        }
+        assert preview.has_conflict
+        assert !preview.armed
+        assert cl_get(3500, "/v1/entities/offer:a")?.contains("New A")
+        let seen = preview.seen_pred ?? ""
+        cl_ok(cl_at(1600, http.Method.Post, "/v1/entities/offer:a/releases/back/resolve-conflict", CL_ED, "{\"seen_pred\":\"${seen}\",\"patch\":{\"hero\":\"Old A\"}}")?, 200)?
+        assert cl_get(3500, "/v1/entities/offer:a")?.contains("Old A")
+    }
+}
