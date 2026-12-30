@@ -1,0 +1,463 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Formal model of a batch into a release group (`batch_verify_tests.blood`), ADR-012, ADR-020
+// ---------------------------------------------------------------------------
+// `BatchModel` says what readers and editors must see around `POST /v1/batch?release_group=c`; the HTTP API is
+// then compared with it after every action, in every state the model can reach.
+//
+//   BV-1: no reachable state of the model breaks a rule listed in `batch_judge`
+//   BV-2: every rule can fail: a model with one rule removed is caught
+//   BV-3: the HTTP API over `Storage` answers like the model after every action in every state
+//
+// The world: `doc:1` and `doc:2` are live, `doc:3` does not exist. The atomic release group `c` runs from 100 to
+// 200. The batch changes `doc:1`, withdraws `doc:2` and creates `doc:3`; each of the three needs a
+// lead's approval. The clock stands at 0, 100 or 200.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum BatchMember {
+    /// No release of this entity in the group.
+    Absent,
+    Pending,
+    Armed,
+    Entered,
+    /// Ended or expired.
+    Over,
+    Revoked,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum BatchBreach {
+    None,
+    HalfStored,
+    HalfShown,
+    UnapprovedLive,
+    MemberUnlisted,
+    LateMember,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct BatchState {
+    pub clock: u8,
+    pub m1: BatchMember,
+    pub m2: BatchMember,
+    pub m3: BatchMember,
+    /// Members the group lists.
+    pub listed: u8,
+    /// What readers get: `doc:1` changed, `doc:2` gone, `doc:3` there.
+    pub new1: bool,
+    pub new2: bool,
+    pub new3: bool,
+    /// The group was called off.
+    pub off: bool,
+    pub breach: BatchBreach,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum BatchAct {
+    /// All three writes at once.
+    Batch,
+    /// The same, but `doc:3` breaks the schema.
+    BadBatch,
+    /// The same, but `doc:2` was seen in another version.
+    StaleBatch,
+    /// Everything checked, nothing stored.
+    DryRun,
+    /// Only `doc:1`, by `POST /v1/entities/doc:1/releases`.
+    AddOne,
+    Approve1,
+    Approve2,
+    Approve3,
+    Revoke,
+    Tick,
+}
+
+/// Each flag removes one rule (`BV-2`).
+@derive(Copy)
+pub struct BatchModel {
+    pub stores_good_writes: bool = false,
+    pub enters_alone: bool = false,
+    pub enters_unapproved: bool = false,
+    pub forgets_member: bool = false,
+    pub joins_started_group: bool = false,
+}
+
+priv const BATCH_ACTS: [BatchAct; 10] = [
+    BatchAct.Batch,
+    BatchAct.BadBatch,
+    BatchAct.StaleBatch,
+    BatchAct.DryRun,
+    BatchAct.AddOne,
+    BatchAct.Approve1,
+    BatchAct.Approve2,
+    BatchAct.Approve3,
+    BatchAct.Revoke,
+    BatchAct.Tick,
+]
+
+impl verify.Named<BatchAct> for BatchModel {
+    fn action_name(_m: Self, a: BatchAct) -> str { batch_act_name(a) }
+}
+
+priv fn batch_act_name(a: BatchAct) -> str {
+    match (a) {
+        BatchAct.Batch => "batch",
+        BatchAct.BadBatch => "bad_batch",
+        BatchAct.StaleBatch => "stale_batch",
+        BatchAct.DryRun => "dry_run",
+        BatchAct.AddOne => "add_one",
+        BatchAct.Approve1 => "approve_1",
+        BatchAct.Approve2 => "approve_2",
+        BatchAct.Approve3 => "approve_3",
+        BatchAct.Revoke => "revoke",
+        BatchAct.Tick => "tick",
+    }
+}
+
+priv fn batch_start() -> BatchState {
+    BatchState {
+        clock: 0,
+        m1: BatchMember.Absent,
+        m2: BatchMember.Absent,
+        m3: BatchMember.Absent,
+        listed: 0,
+        new1: false,
+        new2: false,
+        new3: false,
+        off: false,
+        breach: BatchBreach.None,
+    }
+}
+
+pub fn BatchMember.holds_back(m: BatchMember) -> bool { m == BatchMember.Pending }
+
+priv fn batch_enter(m: BatchMember) -> BatchMember { if m == BatchMember.Armed || m == BatchMember.Pending { BatchMember.Entered } else { m } }
+
+priv fn batch_leave(m: BatchMember, to: BatchMember) -> BatchMember { if m == BatchMember.Absent { m } else { to } }
+
+/// Everything due at the clock of `s`.
+priv fn BatchModel.due(m: BatchModel, s: BatchState) -> BatchState {
+    let n = s
+    if n.off { return n }
+    if n.clock == 1 {
+        let held = n.m1.holds_back() || n.m2.holds_back() || n.m3.holds_back()
+        if !held || m.enters_unapproved {
+            n.m1 = batch_enter(n.m1)
+            n.m2 = batch_enter(n.m2)
+            n.m3 = batch_enter(n.m3)
+        } else if m.enters_alone {
+            if n.m1 == BatchMember.Armed { n.m1 = BatchMember.Entered }
+            if n.m2 == BatchMember.Armed { n.m2 = BatchMember.Entered }
+            if n.m3 == BatchMember.Armed { n.m3 = BatchMember.Entered }
+        }
+    }
+    if n.clock >= 2 {
+        n.m1 = batch_leave(n.m1, BatchMember.Over)
+        n.m2 = batch_leave(n.m2, BatchMember.Over)
+        n.m3 = batch_leave(n.m3, BatchMember.Over)
+    }
+    n.new1 = n.m1 == BatchMember.Entered
+    n.new2 = n.m2 == BatchMember.Entered
+    n.new3 = n.m3 == BatchMember.Entered
+    n
+}
+
+/// The state after `a`, or `.None` when the API must refuse it and change nothing.
+priv fn BatchModel.next(m: BatchModel, s: BatchState, a: BatchAct) -> Option<BatchState> {
+    let n = s
+    let open = !s.off && (s.clock == 0 || (m.joins_started_group && s.clock == 1))
+    match (a) {
+        BatchAct.Batch => {
+            if !open || s.m1 != BatchMember.Absent { return .None }
+            n.m1 = BatchMember.Pending
+            n.m2 = BatchMember.Pending
+            n.m3 = BatchMember.Pending
+            n.listed = if m.forgets_member { 2 } else { 3 }
+        },
+        BatchAct.BadBatch => {
+            if !m.stores_good_writes || !open || s.m1 != BatchMember.Absent { return .None }
+            n.m1 = BatchMember.Pending
+            n.m2 = BatchMember.Pending
+            n.listed = 2
+        },
+        BatchAct.StaleBatch => return .None,
+        BatchAct.DryRun => {
+            if !open || s.m1 != BatchMember.Absent { return .None }
+        },
+        BatchAct.AddOne => {
+            if s.off || s.clock != 0 || s.m1 != BatchMember.Absent { return .None }
+            n.m1 = BatchMember.Pending
+            n.listed = 1
+        },
+        BatchAct.Approve1 => {
+            if s.m1 != BatchMember.Pending { return .None }
+            n.m1 = BatchMember.Armed
+            n = m.due(n)
+        },
+        BatchAct.Approve2 => {
+            if s.m2 != BatchMember.Pending { return .None }
+            n.m2 = BatchMember.Armed
+            n = m.due(n)
+        },
+        BatchAct.Approve3 => {
+            if s.m3 != BatchMember.Pending { return .None }
+            n.m3 = BatchMember.Armed
+            n = m.due(n)
+        },
+        BatchAct.Revoke => {
+            if s.off || s.clock >= 2 { return .None }
+            n.off = true
+            n.m1 = batch_leave(n.m1, BatchMember.Revoked)
+            n.m2 = batch_leave(n.m2, BatchMember.Revoked)
+            n.m3 = batch_leave(n.m3, BatchMember.Revoked)
+            n.new1 = false
+            n.new2 = false
+            n.new3 = false
+        },
+        BatchAct.Tick => {
+            if s.clock >= 2 { return .None }
+            n.clock += 1
+            n = m.due(n)
+        },
+    }
+    if n.breach == BatchBreach.None { n.breach = batch_judge(s, a, n) }
+    .Some(n)
+}
+
+priv fn batch_unasked(before: BatchMember, after: BatchMember, approved_now: bool) -> bool {
+    after == BatchMember.Entered && before == BatchMember.Pending && !approved_now
+}
+
+/// The rules, checked on every step without looking at how the model made it.
+priv fn batch_judge(s: BatchState, a: BatchAct, n: BatchState) -> BatchBreach {
+    let members: u8 = (if n.m1 == BatchMember.Absent { 0 } else { 1 }) + (if n.m2 == BatchMember.Absent { 0 } else { 1 }) + (if n.m3 == BatchMember.Absent { 0 } else { 1 })
+    // `doc:2` and `doc:3` only ever come with a batch, so either all three are there or neither of those two.
+    if (n.m2 == BatchMember.Absent) != (n.m3 == BatchMember.Absent) { return BatchBreach.HalfStored }
+    if n.m2 != BatchMember.Absent && n.m1 == BatchMember.Absent { return BatchBreach.HalfStored }
+    if batch_unasked(s.m1, n.m1, a == BatchAct.Approve1) || batch_unasked(s.m2, n.m2, a == BatchAct.Approve2) || batch_unasked(s.m3, n.m3, a == BatchAct.Approve3) {
+        return BatchBreach.UnapprovedLive
+    }
+    // A reader never meets half of the batch.
+    if n.m2 != BatchMember.Absent && (n.new1 != n.new2 || n.new2 != n.new3) { return BatchBreach.HalfShown }
+    if n.listed != members { return BatchBreach.MemberUnlisted }
+    if s.m2 == BatchMember.Absent && n.m2 != BatchMember.Absent && s.clock > 0 { return BatchBreach.LateMember }
+    BatchBreach.None
+}
+
+impl verify.Model<BatchState, BatchAct> for BatchModel {
+    fn init(_m: Self, mut out: Vec<BatchState>) { out.push(batch_start()) }
+
+    /// Every action in every state: the ones the model refuses are there for `BV-3` to see the API refuse them.
+    /// (Calling off a group that is off or over is not refused and changes nothing here, so it is left out.)
+    fn actions(_m: Self, s: BatchState, mut out: Vec<BatchAct>) {
+        for i in 0..BATCH_ACTS.len() {
+            let a = BATCH_ACTS[i]
+            if a == BatchAct.Tick && s.clock >= 2 { continue }
+            if a == BatchAct.Revoke && (s.off || s.clock >= 2) { continue }
+            out.push(a)
+        }
+    }
+
+    fn step(m: Self, s: BatchState, a: BatchAct) -> Option<BatchState> { m.next(s, a) }
+
+    fn check(_m: Self, s: BatchState, mut broken: Vec<verify.FailureId>) {
+        let what = match (s.breach) {
+            BatchBreach.None => return,
+            BatchBreach.HalfStored => "half-stored",
+            BatchBreach.HalfShown => "half-shown",
+            BatchBreach.UnapprovedLive => "unapproved-live",
+            BatchBreach.MemberUnlisted => "member-unlisted",
+            BatchBreach.LateMember => "late-member",
+        }
+        broken.push(verify.FailureId.invariant("batch", verify.FailureKind.Custom(what)))
+    }
+}
+
+priv fn batch_verdict(m: BatchModel, name: str) -> verify.Proof<BatchAct> {
+    verify.spec<BatchModel, BatchState, BatchAct>(m).try_explore(.{ name: name.clone() }).verdict
+}
+
+test "BV-1: every reachable state of the batch model keeps the rules" {
+    assert batch_verdict(BatchModel {}, "batch") is verify.Proof.Proved { stats: .Graph { states: n, .. } } && n > 15
+}
+
+priv fn batch_breaks(kind: str, m: BatchModel) -> verify.BreakVerdict {
+    verify.breaks(kind, batch_verdict(m, kind), op: .Some("batch"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "BV-2: a batch model with any one rule removed is caught" {
+    verify.assert_all_break([
+        batch_breaks("half-stored", BatchModel { stores_good_writes: true }),
+        batch_breaks("half-shown", BatchModel { enters_alone: true }),
+        batch_breaks("unapproved-live", BatchModel { enters_unapproved: true }),
+        batch_breaks("member-unlisted", BatchModel { forgets_member: true }),
+        batch_breaks("late-member", BatchModel { joins_started_group: true }),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// The real engine under the model
+// ---------------------------------------------------------------------------
+
+/// One request; `.None` when refused. A refusal must be a clean one, so `5xx` fails the test.
+priv fn batch_call(now: u64, method: http.Method, path: str, headers: str, body: str) -> Option<str> needs { Storage, ReadCache } fails { KernelError } {
+    let cfg = life_cfg()
+    cfg.server_now = now
+    provide { BdApi(cfg) } {
+        let resp = http.call(method, path, headers, body)
+        if resp.status >= 500 { fail KernelError.StorageError { detail: "${path} answered ${resp.status}: ${r3_body(resp)?}" } }
+        if resp.status >= 400 { return .None }
+        .Some(r3_body(resp)?)
+    }
+}
+
+priv fn batch_seed() needs { Storage, ReadCache } fails { KernelError } {
+    let _ = life_must(batch_call(1, http.Method.Put, "/v1/entities/doc:1", CL_ADMIN, "{\"f0\":0,\"f1\":0,\"f2\":0}")?, "doc 1")?
+    let _ = life_must(batch_call(1, http.Method.Put, "/v1/entities/doc:2", CL_ADMIN, "{\"f0\":0,\"f1\":0,\"f2\":0}")?, "doc 2")?
+    let _ = life_must(batch_call(2, http.Method.Post, "/v1/release-groups", CL_ED, "{\"release_group_id\":\"c\",\"effective_at\":100,\"effective_until\":200}")?, "group")?
+}
+
+priv fn batch_body(seen2: str, f0_of_3: str) -> str {
+    "{\"writes\":[{\"op\":\"patch\",\"entity_id\":\"doc:1\",\"data\":{\"f0\":1}},{\"op\":\"delete\",\"entity_id\":\"doc:2\"${seen2}},{\"op\":\"put\",\"entity_id\":\"doc:3\",\"data\":{\"f0\":${f0_of_3},\"f1\":0,\"f2\":0}}]}"
+}
+
+priv fn batch_approve(now: u64, id: str) -> Option<str> needs { Storage, ReadCache } fails { KernelError } {
+    let at = "/v1/entities/${id}/releases/c"
+    let .Some(raw) = batch_call(now, http.Method.Get, "${at}/preview", CL_ED, "")? else { return .None }
+    let p = std.json.decode<ReleasePreviewResponseDto>(raw) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad preview" },
+    }
+    batch_call(now, http.Method.Post, "${at}/approve", LIFE_LEAD, "{\"role\":\"lead\",\"token\":\"${p.token}\"}")?
+}
+
+/// Does `a` through the API; `false` when it is refused.
+priv fn batch_do(now: u64, a: BatchAct) -> bool needs { Storage, ReadCache } fails { KernelError } {
+    let batch = "/v1/batch?release_group=c"
+    let post = http.Method.Post
+    let done: Option<str> = match (a) {
+        BatchAct.Batch => batch_call(now, post, batch, CL_ADMIN, batch_body("", "1"))?,
+        BatchAct.BadBatch => batch_call(now, post, batch, CL_ADMIN, batch_body("", "99"))?,
+        BatchAct.StaleBatch => batch_call(now, post, batch, CL_ADMIN, batch_body(",\"if_match\":\"v:7\"", "1"))?,
+        BatchAct.DryRun => batch_call(now, post, "${batch}&dry_run=true", CL_ADMIN, batch_body("", "1"))?,
+        BatchAct.AddOne => batch_call(now, post, "/v1/entities/doc:1/releases", CL_ED, "{\"release_id\":\"c\",\"release_group_id\":\"c\",\"patch\":{\"f0\":1}}")?,
+        BatchAct.Approve1 => batch_approve(now, "doc:1")?,
+        BatchAct.Approve2 => batch_approve(now, "doc:2")?,
+        BatchAct.Approve3 => batch_approve(now, "doc:3")?,
+        BatchAct.Revoke => batch_call(now, post, "/v1/release-groups/c/revoke", CL_ADMIN, "")?,
+        BatchAct.Tick => .Some(""),
+    }
+    done.is_some()
+}
+
+priv fn batch_member(now: u64, id: str) -> BatchMember needs { Storage, ReadCache } fails { KernelError } {
+    let .Some(raw) = batch_call(now, http.Method.Get, "/v1/entities/${id}/releases", CL_ED, "")? else { return BatchMember.Absent }
+    if raw.contains("\"releases\":[]") { return BatchMember.Absent }
+    if raw.contains("\"status\":\"pending\"") { return BatchMember.Pending }
+    if raw.contains("\"status\":\"armed\"") { return BatchMember.Armed }
+    if raw.contains("\"status\":\"entered\"") { return BatchMember.Entered }
+    if raw.contains("\"status\":\"revoked\"") { return BatchMember.Revoked }
+    if raw.contains("\"status\":\"ended\"") || raw.contains("\"status\":\"expired\"") { return BatchMember.Over }
+    fail KernelError.StorageError { detail: "no status in ${raw}" }
+}
+
+/// Everything a reader and an editor can see, through the API only.
+priv fn batch_observe(now: u64, clock: u8) -> BatchState needs { Storage, ReadCache } fails { KernelError } {
+    let group = life_must(batch_call(now, http.Method.Get, "/v1/release-groups/c", CL_ED, "")?, "group")?
+    let listed: u8 = 0
+    for i in 1..4 { if group.contains("\"entity_id\":\"doc:${i}\"") { listed += 1 } }
+    let d1 = life_must(batch_call(now, http.Method.Get, "/v1/entities/doc:1", CL_VIEWER, "")?, "doc 1")?
+    BatchState {
+        clock,
+        m1: batch_member(now, "doc:1")?,
+        m2: batch_member(now, "doc:2")?,
+        m3: batch_member(now, "doc:3")?,
+        listed,
+        new1: d1.contains("\"f0\":1"),
+        new2: batch_call(now, http.Method.Get, "/v1/entities/doc:2", CL_VIEWER, "")?.is_none(),
+        new3: batch_call(now, http.Method.Get, "/v1/entities/doc:3", CL_VIEWER, "")?.is_some(),
+        off: group.contains("\"status\":\"revoked\",\"author\""),
+        breach: BatchBreach.None,
+    }
+}
+
+/// Everything stored, to see that a refused request leaves no trace.
+priv fn batch_trace() -> str needs { Storage } fails { KernelError } {
+    let out = ""
+    for i in 1..4 {
+        let version = match (Storage.get_head("doc:${i}", "global")?) { .Some(h) => h.version, .None => 0 }
+        out.push("${version}/${Storage.list_timeline("doc:${i}", "global", .None, 0)?.len()}/${Storage.list_releases("doc:${i}", "global")?.len()};")
+    }
+    let group = match (Storage.get_release_group("c")?) { .Some(g) => g.version ?? 0, .None => 0 }
+    "${out}${group}"
+}
+
+/// Replays `acts` on a fresh store; `.None` when the API refused the last one.
+priv fn batch_replay(acts: [BatchAct]) -> Option<BatchState> fails { KernelError } {
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        batch_seed()?
+        let clock: u8 = 0
+        for i in 0..acts.len() {
+            let a = acts[i]
+            if a == BatchAct.Tick { clock += 1 }
+            let now = clock.to_u64() * 100 + (if clock == 0 { 10 } else { 0 }) + (if a == BatchAct.Tick { 0 } else { i + 1 })
+            // What is due is stored first, so that `trace` shows only what `a` does.
+            let _ = scheduler_tick(now, life_cfg().schema)?
+            let trace = batch_trace()?
+            let done = batch_do(now, a)?
+            if (!done || a == BatchAct.DryRun) && batch_trace()? != trace {
+                fail KernelError.StorageError { detail: "${batch_act_name(a)} stored something it should not" }
+            }
+            if !done { return .None }
+        }
+        .Some(batch_observe(clock.to_u64() * 100 + 50, clock)?)
+    }
+}
+
+/// The engine as a system under test. Paths share their beginnings, so each one runs only once.
+priv struct BatchEngine {
+    pub acts: Vec<BatchAct>,
+    pub now: BatchState,
+    pub known: Map<str, Option<BatchState>>,
+    pub trouble: str,
+}
+
+impl verify.Sut<BatchState, BatchAct> for BatchEngine {
+    fn reset(mut e: Self) {
+        e.acts.clear()
+        e.now = batch_start()
+    }
+
+    fn apply(mut e: Self, a: BatchAct) fails { verify.Refused } {
+        e.acts.push(a)
+        let key = ""
+        for i in 0..e.acts.len() { key.push("${batch_act_name(e.acts[i])} ") }
+        let got: Option<BatchState> = match (e.known.lookup(key)) {
+            .Some(known) => known,
+            .None => {
+                let fresh: Option<BatchState> = match (try batch_replay(e.acts.view_of())) {
+                    .Ok(got) => got,
+                    .Err(err) => {
+                        if e.trouble.is_empty() { e.trouble = "${key}: ${kernel_error_response(err).status}" }
+                        .None
+                    },
+                }
+                e.known.insert(move key, fresh)
+                fresh
+            },
+        }
+        let .Some(s) = got else { fail verify.Refused {} }
+        e.now = s
+    }
+
+    fn observe(e: Self) -> BatchState { e.now }
+}
+
+test "BV-3: the engine answers like the batch model after every action in every state" {
+    let sp = verify.spec<BatchModel, BatchState, BatchAct>(BatchModel {})
+    let space = sp.explore(.{ name: "batch_space" })
+    let engine = BatchEngine { acts: [], now: batch_start(), known: Map.new(), trouble: "" }
+    sp.try_conform(space, mut engine, .{ name: "batch_engine" }).assert_proved()
+    // A refusal the model expects must be a refusal, not a crash.
+    assert engine.trouble == ""
+}

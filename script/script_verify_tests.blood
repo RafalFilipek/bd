@@ -1,0 +1,541 @@
+namespace bd_script
+
+// ---------------------------------------------------------------------------
+// What must hold for every script (`script_verify_tests.blood`), ADR-012, ADR-020
+// ---------------------------------------------------------------------------
+//   SV-1: no order of steps, somebody else's writes and lost answers breaks a rule listed in `run_judge`
+//   SV-2: every rule can fail: a run with one precaution removed is caught
+//   SV-3: the real code against the real engine, with every pair of disturbances at every pair of requests
+//   SV-4: what the plan says is what the engine stores, for every change between two documents of a small world
+//         with every shape of content: field, group, map, blocks and a list inside a block
+//   SV-5: the same for random documents and mixed changes
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// One run as a model
+// ---------------------------------------------------------------------------
+// The file says `price = price - 15%`. Somebody else may set the price to another value once, at any moment.
+// Any answer may be lost, and whoever runs the file runs it again until it is told that the change is stored.
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum RunPhase {
+    Start,
+    /// Has the content the plan is made from.
+    Read,
+    /// Has the version from the dry run.
+    Judged,
+    /// Has compared the content again.
+    Compared,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum RunBreach {
+    None,
+    /// The other person's price disappeared without anybody seeing it.
+    LostUpdate,
+    StoredTwice,
+    /// The run says the change is stored and it is not.
+    FalseDone,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct RunState {
+    pub phase: RunPhase,
+    /// Which content is stored: 0 at first, 1 the other person's.
+    pub base: u8,
+    /// How many times the script lowered `base`.
+    pub lowered: u8,
+    pub version: u8,
+    pub other_done: bool,
+    /// The content and version this run saw.
+    pub plan_base: u8,
+    pub plan_lowered: u8,
+    pub plan_version: u8,
+    /// The key is stored, with which body (the plan it was made from).
+    pub key_used: bool,
+    pub key_base: u8,
+    pub key_lowered: u8,
+    pub key_version: u8,
+    pub stored: u8,
+    pub breach: RunBreach,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum RunAct {
+    ReadContent,
+    DryRun,
+    Compare,
+    Store,
+    /// Stored, or refused, but the answer never came.
+    StoreAnswerLost,
+    /// The program is stopped and the same file is run from the start.
+    RunAgain,
+    Other,
+}
+
+/// Each flag removes one precaution (`SV-2`).
+@derive(Copy)
+pub struct RunModel {
+    pub no_versions: bool = false,
+    pub no_second_look: bool = false,
+    pub no_key: bool = false,
+    pub trusts_silence: bool = false,
+}
+
+priv const RUN_ACTS: [RunAct; 7] = [RunAct.ReadContent, RunAct.DryRun, RunAct.Compare, RunAct.Store, RunAct.StoreAnswerLost, RunAct.RunAgain, RunAct.Other]
+
+impl verify.Named<RunAct> for RunModel {
+    fn action_name(_m: Self, a: RunAct) -> str {
+        match (a) {
+            RunAct.ReadContent => "read",
+            RunAct.DryRun => "dry_run",
+            RunAct.Compare => "compare",
+            RunAct.Store => "store",
+            RunAct.StoreAnswerLost => "store_answer_lost",
+            RunAct.RunAgain => "run_again",
+            RunAct.Other => "other",
+        }
+    }
+}
+
+priv fn run_start() -> RunState {
+    RunState { phase: RunPhase.Start, base: 0, lowered: 0, version: 1, other_done: false, plan_base: 0, plan_lowered: 0, plan_version: 0, key_used: false, key_base: 0, key_lowered: 0, key_version: 0, stored: 0, breach: RunBreach.None }
+}
+
+/// The engine gets the batch; `heard`: the answer arrives.
+priv fn RunModel.store(m: RunModel, s: RunState, heard: bool) -> RunState {
+    let n = s
+    let same_body = s.key_base == s.plan_base && s.key_lowered == s.plan_lowered && s.key_version == s.plan_version
+    if s.key_used && !m.no_key {
+        // The same body is answered again, another one is told that the key is taken. Both mean: it is stored.
+        let _ = same_body
+        if heard { n.phase = RunPhase.Done }
+    } else if s.version != s.plan_version && !m.no_versions {
+        if heard { n.phase = RunPhase.Start }
+    } else {
+        n.base = s.plan_base
+        n.lowered = s.plan_lowered + 1
+        n.version = s.version + 1
+        n.stored = s.stored + 1
+        n.key_used = true
+        n.key_base = s.plan_base
+        n.key_lowered = s.plan_lowered
+        n.key_version = s.plan_version
+        if heard { n.phase = RunPhase.Done }
+    }
+    if !heard && m.trusts_silence { n.phase = RunPhase.Done }
+    n
+}
+
+priv fn RunModel.next(m: RunModel, s: RunState, a: RunAct) -> Option<RunState> {
+    let n = s
+    match (a) {
+        RunAct.ReadContent => {
+            if s.phase != RunPhase.Start { return .None }
+            n.phase = RunPhase.Read
+            n.plan_base = s.base
+            n.plan_lowered = s.lowered
+        },
+        RunAct.DryRun => {
+            if s.phase != RunPhase.Read { return .None }
+            n.phase = RunPhase.Judged
+            n.plan_version = s.version
+        },
+        RunAct.Compare => {
+            if s.phase != RunPhase.Judged { return .None }
+            let same = s.base == s.plan_base && s.lowered == s.plan_lowered
+            n.phase = if same || m.no_second_look { RunPhase.Compared } else { RunPhase.Start }
+        },
+        RunAct.Store => {
+            if s.phase != RunPhase.Compared { return .None }
+            n = m.store(s, true)
+        },
+        RunAct.StoreAnswerLost => {
+            if s.phase != RunPhase.Compared || s.stored >= 3 { return .None }
+            n = m.store(s, false)
+        },
+        RunAct.RunAgain => {
+            if s.phase == RunPhase.Start || s.phase == RunPhase.Done { return .None }
+            n.phase = RunPhase.Start
+        },
+        RunAct.Other => {
+            if s.other_done { return .None }
+            n.other_done = true
+            n.base = 1
+            n.lowered = 0
+            n.version = s.version + 1
+        },
+    }
+    if n.breach == RunBreach.None { n.breach = run_judge(s, n) }
+    .Some(n)
+}
+
+priv fn run_judge(s: RunState, n: RunState) -> RunBreach {
+    if n.other_done && n.base == 0 { return RunBreach.LostUpdate }
+    if n.stored > 1 { return RunBreach.StoredTwice }
+    if s.phase != RunPhase.Done && n.phase == RunPhase.Done && n.stored == 0 { return RunBreach.FalseDone }
+    RunBreach.None
+}
+
+impl verify.Model<RunState, RunAct> for RunModel {
+    fn init(_m: Self, mut out: Vec<RunState>) { out.push(run_start()) }
+
+    fn actions(m: Self, s: RunState, mut out: Vec<RunAct>) {
+        if s.breach != RunBreach.None { return }
+        for i in 0..RUN_ACTS.len() { if m.next(s, RUN_ACTS[i]).is_some() { out.push(RUN_ACTS[i]) } }
+    }
+
+    fn step(m: Self, s: RunState, a: RunAct) -> Option<RunState> { m.next(s, a) }
+
+    fn check(_m: Self, s: RunState, mut broken: Vec<verify.FailureId>) {
+        let what = match (s.breach) {
+            RunBreach.None => return,
+            RunBreach.LostUpdate => "lost-update",
+            RunBreach.StoredTwice => "stored-twice",
+            RunBreach.FalseDone => "false-done",
+        }
+        broken.push(verify.FailureId.invariant("run", verify.FailureKind.Custom(what)))
+    }
+}
+
+priv fn run_verdict(m: RunModel, name: str) -> verify.Proof<RunAct> {
+    verify.spec<RunModel, RunState, RunAct>(m).try_explore(.{ name: name.clone() }).verdict
+}
+
+test "SV-1: a run never loses somebody's change, never stores twice and never lies" {
+    assert run_verdict(RunModel {}, "script_run") is verify.Proof.Proved { stats: .Graph { states: n, .. } } && n > 30
+}
+
+priv fn run_breaks(name: str, kind: str, m: RunModel) -> verify.BreakVerdict {
+    verify.breaks(name, run_verdict(m, name), op: .Some("run"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "SV-2: a run without any one precaution is caught" {
+    verify.assert_all_break([
+        run_breaks("no-versions", "lost-update", RunModel { no_versions: true }),
+        run_breaks("no-second-look", "lost-update", RunModel { no_second_look: true }),
+        run_breaks("no-key", "stored-twice", RunModel { no_key: true }),
+        run_breaks("trusts-silence", "false-done", RunModel { trusts_silence: true }),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// The real run, disturbed at every request
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum Disturbance {
+    None,
+    /// Somebody sets the price to 200 just before this request.
+    OtherWrites,
+    RequestLost,
+    AnswerLost,
+}
+
+/// One disturbance at request `at1` and one at `at2`, counted from 0.
+priv layer Disturbed(at1: u64, what1: Disturbance, at2: u64, what2: Disturbance): http.Call needs { http.Call } {
+    let count: std.cell.Cell<u64> = std.cell.Cell.new(0)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let here = count.get()
+        count.set(here + 1)
+        let what = if here == at1 { what1 } else if here == at2 { what2 } else { Disturbance.None }
+        if what == Disturbance.OtherWrites {
+            let hand = http.ClientRequest.patch("http://bd.test/v1/entities/offer:a?scope=PL").with_json_body("{\"price\":\"200.00\"}")
+            let _ = http.Call.execute((move hand).with_header("X-Roles", "admin,cfo") catch { _ => return http.Call.open(req)? })?
+        }
+        let lost = http.ClientError.Request { method: req.method, url: req.url.clone(), kind: http.RequestError.Transport { detail: "lost" } }
+        if what == Disturbance.RequestLost { fail lost }
+        if what == Disturbance.AnswerLost {
+            let _ = http.Call.execute(req)?
+            fail lost
+        }
+        http.Call.open(req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Call.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Call.close_body(move handle)? }
+}
+
+priv const RUN_REQUESTS: u64 = 7
+
+/// Runs the file until it says the change is stored; returns what is wrong, or "".
+priv fn disturbed_run(at1: u64, what1: Disturbance, at2: u64, what2: Disturbance) -> str fails { ScriptError } {
+    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(16), cms_poc.BdApi(t_offer_cfg()), http.Call.Loopback } {
+        t_send(http.Method.Put, "/v1/entities/offer:a?scope=PL", "{\"name\":\"A\",\"price\":\"100.00\"}")?
+        let t = t_target("offer", "editor,cfo")
+        let source = "a\n  price = price - 15%\n"
+        let done = false
+        let said = ""
+        provide { Disturbed(at1, what1, at2, what2) } {
+            for _again in 0..6 {
+                let got: Result<StoredPlan, ScriptError> = try {
+                    let checked = check_source(t, source, SourceFormat.Script, ColumnsFile.empty(), .None)?
+                    store_plan(t, checked)?
+                }
+                match (got) {
+                    .Ok(_) => { done = true },
+                    .Err(ScriptError.AlreadyApplied { .. }) => { done = true },
+                    .Err(e) => { said = e.message() },
+                }
+                if done { break }
+            }
+        }
+        if !done { return "never stored: ${said}" }
+        // Every stored change is a revision: the first save, ours once, and theirs when it happened.
+        let price = match (t_doc("offer:a")?.lookup("price")) { .Some(Val.Money(d)) => d.to_str(), _ => "none" }
+        let revisions = match (try cms_poc.Storage.list_timeline("offer:a", "PL", .None, 0)) { .Ok(l) => l.len(), .Err(_) => 0 }
+        let others: u64 = revisions - 2
+        if others == 0 && price != "85.00" { return "alone, price ${price}" }
+        // One write of theirs: before ours (170) or after it (200).
+        if others > 0 && price != "170.00" && price != "200.00" { return "their write is lost, price ${price}" }
+        if others > 2 { return "stored ${revisions} times" }
+        ""
+    }
+}
+
+test "SV-3: with any two disturbances at any requests the file is stored once and nobody's change is lost" {
+    let kinds: Vec<Disturbance> = [Disturbance.OtherWrites, Disturbance.RequestLost, Disturbance.AnswerLost]
+    let tried: u64 = 0
+    // A second run starts after a lost request, so places past the first run count as well.
+    for at1 in 0..RUN_REQUESTS {
+        for at2 in (at1 + 1)..(2 * RUN_REQUESTS) {
+            for k1 in 0..kinds.len() {
+                for k2 in 0..kinds.len() {
+                    // Theirs happens at most once, so that the price tells the order.
+                    if kinds[k1] == Disturbance.OtherWrites && kinds[k2] == Disturbance.OtherWrites { continue }
+                    let wrong = disturbed_run(at1, kinds[k1], at2, kinds[k2])?
+                    std.test.assert_eq("${at1}/${k1} ${at2}/${k2}: ${wrong}", wrong.is_empty(), true)
+                    tried += 1
+                }
+            }
+        }
+    }
+    assert tried > 500
+}
+
+// ---------------------------------------------------------------------------
+// The plan is what gets stored
+// ---------------------------------------------------------------------------
+
+priv fn page_cfg() -> cms_poc.ApiConfig {
+    let reg = cms_poc.SchemaRegistry.new()
+    let page = cms_poc.CollectionSchema.new("page", "page:", cms_poc.CollectionMode.Versioned)
+    page.fields.push(t_field("title", t_text()))
+    page.fields.push(t_field("tags", cms_poc.FieldType.StringList { delimiter: "|", min_items: 1, max_items: 5 }))
+    page.fields.push(t_field("extra", cms_poc.FieldType.Json { max_objects: 0, allowed_ref_collections: [] }))
+    page.fields.push(t_field("related", cms_poc.FieldType.RefList { target_collection: "page", min_items: 1, max_items: 5 }))
+    page.fields.push(t_field("layout_order", t_text()))
+    page.groups.push(cms_poc.GroupSchema { name: "seo", required: false, strict_fields: true, fields: [t_field("title", t_text()), t_field("index", cms_poc.FieldType.Bool)] })
+    page.keyed_maps.push(cms_poc.KeyedMapSchema { name: "prices", key_prefix: "price:", strict_fields: true, fields: [t_field("amount", t_money()), t_field("unit", t_text())] })
+    page.block_groups.push(cms_poc.BlockGroupSchema {
+        name: "layout",
+        key_prefix: "comp:",
+        order_field: "layout_order",
+        allowed_blocks: [
+            cms_poc.BlockSchema { block_type: "hero", strict_fields: true, fields: [t_field("title", t_text())], sublists: [] },
+            cms_poc.BlockSchema {
+                block_type: "carousel",
+                strict_fields: true,
+                fields: [t_field("title", t_text())],
+                sublists: [cms_poc.KeyedMapSchema { name: "slides", key_prefix: "slide:", strict_fields: true, fields: [t_field("caption", t_text())] }],
+            },
+        ],
+    })
+    reg.register(move page)
+    let cfg = cms_poc.ApiConfig.dev()
+    cfg.schema = .Some(move reg)
+    cfg
+}
+
+priv fn page_col() -> CollectionDto fails { ScriptError } {
+    let raw = std.json.encode(cms_poc.schema_to_dto(page_cfg().schema ?? cms_poc.SchemaRegistry.new()))
+    let schema = std.json.decode<SchemaDto>(raw) catch { std.json.Bad { .. } => fail ScriptError.Failed { message: "schema" } }
+    schema.collections[0].clone()
+}
+
+/// Documents of the parts that hold single values: 3 titles of `seo`, 5 states of a map entry, 2 lists.
+priv fn flat_docs() -> Vec<Map<str, Val>> {
+    let out: Vec<Map<str, Val>> = []
+    for seo in 0..3 {
+        for price in 0..5 {
+            for list in 0..2 {
+                let d: Map<str, Val> = Map.new()
+                d.insert("title", Val.Text("T"))
+                if seo > 0 { d.insert("seo.title", Val.Text("s${seo}")) }
+                if seo == 2 { d.insert("seo.index", Val.Bool(true)) }
+                if price > 0 { d.insert("price:1-6.amount", t_money_val(if price % 2 == 0 { "20.00" } else { "10.00" })) }
+                if price > 2 { d.insert("price:1-6.unit", Val.Text("zł")) }
+                if list == 1 {
+                    d.insert("tags", Val.Text("a|b"))
+                    d.insert("extra", Val.Text("{\"k\":[1,\"x\"]}"))
+                    d.insert("related", Val.Text("page:r1,page:r2"))
+                }
+                out.push(move d)
+            }
+        }
+    }
+    out
+}
+
+/// Documents of the parts with order: a hero, a carousel with up to two slides, in every order.
+priv fn block_docs() -> Vec<Map<str, Val>> {
+    let out: Vec<Map<str, Val>> = []
+    let orders: Vec<str> = ["", "h", "c", "h,c", "c,h"]
+    let slides: Vec<str> = ["", "s1", "s1,s2", "s2,s1"]
+    for i in 0..orders.len() {
+        for j in 0..slides.len() {
+            let with_carousel = orders[i].contains("c")
+            if !with_carousel && j > 0 { continue }
+            for text in 0..2 {
+                let d: Map<str, Val> = Map.new()
+                d.insert("title", Val.Text("T"))
+                if !orders[i].is_empty() { d.insert("layout_order", Val.Text(orders[i].clone())) }
+                if orders[i].contains("h") {
+                    d.insert("comp:h.type", Val.Text("hero"))
+                    d.insert("comp:h.title", Val.Text("h${text}"))
+                }
+                if with_carousel {
+                    d.insert("comp:c.type", Val.Text("carousel"))
+                    d.insert("comp:c.title", Val.Text("c${text}"))
+                    if j > 0 { d.insert("comp:c.slides_order", Val.Text(slides[j].clone())) }
+                    if slides[j].contains("s1") { d.insert("comp:c.slide:s1.caption", Val.Text("one ${text}")) }
+                    if slides[j].contains("s2") { d.insert("comp:c.slide:s2.caption", Val.Text("two")) }
+                }
+                if orders[i].is_empty() && text > 0 { continue }
+                out.push(move d)
+            }
+        }
+    }
+    out
+}
+
+priv fn write_of(id: str, before: Option<Map<str, Val>>, after: Map<str, Val>) -> BatchEntityPlan {
+    let old = before ?? Map.new()
+    BatchEntityPlan {
+        entity_id: id.clone(),
+        action: if before.is_some() { BatchEntityAction.Update } else { BatchEntityAction.Create },
+        loc: BatchLocation.script_line(1),
+        changes: compute_changes(old, after),
+        before: old.clone(),
+        after: after.clone(),
+    }
+}
+
+/// An order nobody can see (nothing to order) is the same as none.
+priv fn seen_doc(d: Map<str, Val>) -> Map<str, Val> {
+    let out: Map<str, Val> = Map.new()
+    let ks = d.keys_view()
+    for i in 0..ks.len() {
+        let .Some(v) = d.lookup(ks[i]) else { continue }
+        if ks[i].ends_with("_order") && v == Val.Text("") { continue }
+        out.insert(ks[i].clone(), move v)
+    }
+    out
+}
+
+priv fn doc_text(d: Map<str, Val>) -> str {
+    let lines: Vec<str> = []
+    let ks = d.keys_view()
+    for i in 0..ks.len() { lines.push("${ks[i]}=${shown(d.lookup(ks[i]))}") }
+    lines.sort()
+    std.text.join(lines, "; ")
+}
+
+/// Stores `before`, then the change to `after`, both only by what `entity_write_json` makes.
+priv fn check_transitions(t: ScriptTarget, col: CollectionDto, pairs: [(Map<str, Val>, Map<str, Val>)]) needs { http.Call, std.test.Asserts } fails { ScriptError } {
+    let creates: Vec<str> = []
+    let updates: Vec<str> = []
+    let ids: Vec<str> = []
+    for i in 0..pairs.len() {
+        let id = "page:p${i}"
+        ids.push(id.clone())
+        let create = match (entity_write_json(col, write_of(id, .None, pairs[i].0))) { .Ok(j) => j, .Err(bad) => fail ScriptError.Failed { message: bad.message } }
+        creates.push("{\"op\":\"put\",\"entity_id\":\"${id}\",\"data\":${create}}")
+        let update = match (entity_write_json(col, write_of(id, .Some(pairs[i].0.clone()), pairs[i].1))) { .Ok(j) => j, .Err(bad) => fail ScriptError.Failed { message: bad.message } }
+        updates.push("{\"op\":\"patch\",\"entity_id\":\"${id}\",\"data\":${update}}")
+    }
+    for round in 0..2 {
+        let writes = if round == 0 { creates.clone() } else { updates.clone() }
+        let r = t.post_batch("{\"writes\":[${std.text.join(writes, ",")}]}", false, "k${round}-${std.json.encode(ids).len()}-${doc_text(pairs[0].0)}".replace(" ", ""), "")?
+        if r.status != 200 { fail ScriptError.Failed { message: answer_text(r) } }
+        let docs = t.read_docs(ids.view_of(), .None)?
+        for i in 0..ids.len() {
+            let want = if round == 0 { pairs[i].0.clone() } else { pairs[i].1.clone() }
+            let got = docs.lookup(ids[i]) ?? Map.new()
+            if seen_doc(got) != seen_doc(want) {
+                std.test.assert_eq_str("from ${doc_text(pairs[i].0)} with ${updates[i]}", doc_text(got), doc_text(want))
+            }
+        }
+    }
+}
+
+priv fn check_all_pairs(docs: [Map<str, Val>]) needs { std.test.Asserts } fails { ScriptError } {
+    let col = page_col()?
+    let pairs: Vec<(Map<str, Val>, Map<str, Val>)> = []
+    for i in 0..docs.len() { for j in 0..docs.len() { pairs.push((docs[i].clone(), docs[j].clone())) } }
+    let from: u64 = 0
+    while from < pairs.len() {
+        let to = if from + 300 < pairs.len() { from + 300 } else { pairs.len() }
+        provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(16), cms_poc.BdApi(page_cfg()), http.Call.Loopback } {
+            let t = t_target("page", "editor")
+            t_send(http.Method.Put, "/v1/entities/page:r1?scope=PL", "{\"title\":\"R\"}")?
+            t_send(http.Method.Put, "/v1/entities/page:r2?scope=PL", "{\"title\":\"R\"}")?
+            check_transitions(t, col, pairs.view_of()[from..to])?
+        }
+        from = to
+    }
+}
+
+test "SV-4: every change between two documents of the small world is stored exactly as planned (values)" {
+    check_all_pairs(flat_docs().view_of())?
+}
+
+test "SV-4: every change between two documents of the small world is stored exactly as planned (blocks)" {
+    check_all_pairs(block_docs().view_of())?
+}
+
+priv fn mixed_doc(mut t: std.Tape, flat: [Map<str, Val>], blocks: [Map<str, Val>]) -> Map<str, Val> {
+    let out = flat[t.pick(flat.len())].clone()
+    let more = blocks[t.pick(blocks.len())].clone()
+    let ks = more.keys_view()
+    for i in 0..ks.len() { if more.lookup(ks[i]) is .Some(v) { out.insert(ks[i].clone(), move v) } }
+    out.insert("title", Val.Text("T${t.pick(3)}"))
+    out
+}
+
+priv fn mixed_holds(mut t: std.Tape) -> str fails { ScriptError } {
+    let flat = flat_docs()
+    let blocks = block_docs()
+    let a = mixed_doc(mut t, flat.view_of(), blocks.view_of())
+    let b = mixed_doc(mut t, flat.view_of(), blocks.view_of())
+    let col = page_col()?
+    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(16), cms_poc.BdApi(page_cfg()), http.Call.Loopback } {
+        let target = t_target("page", "editor")
+        t_send(http.Method.Put, "/v1/entities/page:r1?scope=PL", "{\"title\":\"R\"}")?
+        t_send(http.Method.Put, "/v1/entities/page:r2?scope=PL", "{\"title\":\"R\"}")?
+        let last: Option<Map<str, Val>> = .None
+        let docs: Vec<Map<str, Val>> = [move a, move b]
+        for i in 0..docs.len() {
+            let one = write_of("page:x", last, docs[i])
+            let plan = BatchPlan { change_name: "", entities: [one.clone()], warnings: [], problems: [] }
+            let body = match (batch_body(col, plan, Map.new(), .None)) { .Ok(j) => j, .Err(p) => return p.message }
+            let r = target.post_batch(body, false, "k${i}", "")?
+            if r.status != 200 { return answer_text(r) }
+            let got = t_doc("page:x")?
+            if seen_doc(got) != seen_doc(docs[i]) { return "stored ${doc_text(got)}, planned ${doc_text(docs[i])}" }
+            last = .Some(docs[i].clone())
+        }
+        ""
+    }
+}
+
+test "SV-5: random documents with every shape at once are stored exactly as planned" {
+    verify.property(.{ name: "script_stored_as_planned", seed: 20261230, trials: 400 }) { mut t =>
+        match (try mixed_holds(mut t)) { .Ok(wrong) => wrong.is_empty(), .Err(_) => false }
+    }
+}

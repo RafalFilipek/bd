@@ -42,11 +42,11 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 - **Dlaczego:** Cache w transakcji spowalniałby każdy zapis, a z bazą firmową i tak będzie osobnym systemem. Data ważności pozwala zmienić treść na czas bez czyszczenia o północy.
 - **Koszt:** Cache jest w pamięci jednego procesu. Przy kilku instancjach unieważnienie trzeba rozesłać, a tego jeszcze nie ma.
 
-## ADR-012: Wiele encji naraz to jedno żądanie, a nie język importu
+## ADR-012: Wiele encji naraz to jedno żądanie, a język zmian jest osobną paczką
 
-- **Decyzja:** `POST /v1/batch` zapisuje wiele encji jednego zakresu: wszystkie albo żadną. Każdy zapis przechodzi te same sprawdzenia, co osobne żądanie, a odmowa wymienia wszystkie błędy. `dry_run=true` pokazuje skutek bez zapisu. Silnik nie czyta arkuszy ani skryptów.
-- **Dlaczego:** Atomowości nie da się dorobić z zewnątrz, a format importu tak. Własny język w silniku trzeba by utrzymywać i miałby inne zasady niż reszta API.
-- **Koszt:** Klient sam zamienia arkusz na zapisy. Paczka obejmuje jeden zakres i do 1000 encji.
+- **Decyzja:** `POST /v1/batch` zapisuje wiele encji jednego zakresu: wszystkie albo żadną. Z `?release_group=ID` te same zmiany nie wchodzą od razu, tylko trafiają jako wydania do istniejącej grupy, też wszystkie albo żadna. Każdy zapis przechodzi te same sprawdzenia, co osobne żądanie, a odmowa wymienia wszystkie błędy. `dry_run=true` pokazuje skutek bez zapisu. Silnik nie czyta arkuszy ani skryptów: robi to paczka [`script/`](../script/README.md), która zna silnik tylko przez jego API HTTP.
+- **Dlaczego:** Atomowości nie da się dorobić z zewnątrz, a języka tak. Paczka nie ma skrótów do danych, więc skrypt nie ominie żadnej zasady silnika, a inna aplikacja może mieć własny język.
+- **Koszt:** Paczka obejmuje jeden zakres i do 1000 encji. Skrypt czyta dane przed zapisem, więc zapisuje z `if_match`; gdy ktoś zmieni rekord w międzyczasie, dostaje odmowę i trzeba uruchomić go jeszcze raz. Rekordów, do których skrypt tylko się odwołuje, `if_match` nie pilnuje: sprawdza je ponowny odczyt tuż przed zapisem. Zapis do grupy ma model formalny porównywany z API ([`batch_verify_tests.blood`](../batch_verify_tests.blood)), a skrypt model przerwań w trakcie zapisu ([`script_verify_tests.blood`](../script/script_verify_tests.blood)).
 
 ## ADR-014: Tożsamość z zewnątrz, audyt w tym samym zapisie
 

@@ -1,0 +1,726 @@
+namespace bd_script
+
+// ---------------------------------------------------------------------------
+// Power-User Spreadsheet Script Parser (compiles to unified `BatchProgram`)
+//
+// Syntax highlights (for technical editors who know what they're doing):
+//   Zmiana: ZGL-2048 Promocja świąteczna
+//   $święta
+//     haslo: Hit na święta
+//
+//   * if umowa = 24 and cena > 100
+//     badge: TOP
+//
+//   love-24
+//     $święta
+//     cena: 99,99
+//     cena_2 = cena + 20
+//     opis: Tylko {cena} zł miesięcznie
+//
+//   +love-36 like love-24
+//     umowa: 36
+//     cena = @love-24.cena - 10%
+//     - badge
+//
+//   -love-old
+//
+//   id | cena | haslo
+//     love-24 | 89,99 |
+//     +love-36 like love-24 | = @love-24.cena - 10% | -
+// ---------------------------------------------------------------------------
+
+priv fn is_indented(line: str) -> bool {
+    !line.is_empty() && (line.byte(0) == ' ' || line.byte(0) == '\t')
+}
+
+priv fn strip_comment(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("#") {
+        ""
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn validate_script_field(raw_lhs: str, resolved: str, dict: BatchDictionary, loc: BatchLocation, mut problems: Vec<BatchProblem>) -> bool {
+    if !dict.is_known_field(resolved) {
+        let known = dict.known_field_names()
+        let hint = suggest_closest(raw_lhs, known.view_of())
+        problems.push(make_problem(loc, "nieznane pole „${raw_lhs}”${hint}"))
+        return false
+    }
+    true
+}
+
+priv fn split_and_ci(raw: str) -> Vec<str> {
+    let low = std.text.lower(raw)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start <= raw.len() {
+        let rem = low[start..low.len()]
+        let found = rem.find(" and ") catch { NotFound { .. } => rem.len() }
+        if found < rem.len() {
+            out.push(raw[start..(start + found)].clone())
+            start = start + found + 5
+        } else {
+            out.push(raw[start..raw.len()].clone())
+            break
+        }
+    }
+    out
+}
+
+priv fn parse_single_cond(raw: str, dict: BatchDictionary) -> Result<BatchCond, str> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .Err("pusty warunek po „if”")
+    }
+    let lhs_raw = ""
+    let rhs = ""
+    let cmp = BatchCmp.Eq
+    let matched = false
+
+    if (try s.find("!=")) is .Ok(pos) {
+        lhs_raw = s[0..pos].trim()
+        rhs = s[(pos + 2)..s.len()].trim()
+        cmp = BatchCmp.Ne
+        matched = true
+    } else if (try s.find(">=")) is .Ok(pos) {
+        lhs_raw = s[0..pos].trim()
+        rhs = s[(pos + 2)..s.len()].trim()
+        cmp = BatchCmp.Ge
+        matched = true
+    } else if (try s.find("<=")) is .Ok(pos) {
+        lhs_raw = s[0..pos].trim()
+        rhs = s[(pos + 2)..s.len()].trim()
+        cmp = BatchCmp.Le
+        matched = true
+    } else if (try s.find("==")) is .Ok(pos) {
+        lhs_raw = s[0..pos].trim()
+        rhs = s[(pos + 2)..s.len()].trim()
+        cmp = BatchCmp.Eq
+        matched = true
+    } else if (try s.find("=")) is .Ok(pos) {
+        lhs_raw = s[0..pos].trim()
+        rhs = s[(pos + 1)..s.len()].trim()
+        cmp = BatchCmp.Eq
+        matched = true
+    } else if (try s.find("<")) is .Ok(pos) {
+        lhs_raw = s[0..pos].trim()
+        rhs = s[(pos + 1)..s.len()].trim()
+        cmp = BatchCmp.Lt
+        matched = true
+    } else if (try s.find(">")) is .Ok(pos) {
+        lhs_raw = s[0..pos].trim()
+        rhs = s[(pos + 1)..s.len()].trim()
+        cmp = BatchCmp.Gt
+        matched = true
+    }
+
+    if !matched {
+        return .Err("niepoprawny warunek „${s}”; użyj =, ==, !=, <, <=, > lub >=")
+    }
+    if lhs_raw.is_empty() || rhs.is_empty() {
+        return .Err("niekompletny warunek „${s}”")
+    }
+    let lhs = dict.resolve_field(lhs_raw)
+    if !dict.is_known_field(lhs) {
+        let known = dict.known_field_names()
+        let hint = suggest_closest(lhs_raw, known.view_of())
+        return .Err("nieznane pole „${lhs_raw}” w warunku „if”${hint}")
+    }
+    .Ok(BatchCond { field: move lhs, cmp, want: move rhs })
+}
+
+priv fn parse_who_item(raw: str, dict: BatchDictionary) -> Result<BatchWho, str> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .Err("pusty selektor encji")
+    }
+    if s == "*" {
+        return .Ok(BatchWho.All { conds: [] })
+    }
+    let low = std.text.lower(s)
+    if low.starts_with("* if ") {
+        let rest = s[5..s.len()].trim()
+        let parts = split_and_ci(rest)
+        let conds: Vec<BatchCond> = []
+        for i in 0..parts.len() {
+            match (parse_single_cond(parts[i], dict)) {
+                .Ok(c) => conds.push(move c),
+                .Err(e) => return .Err(move e),
+            }
+        }
+        return .Ok(BatchWho.All { conds })
+    }
+    if s.starts_with("-") {
+        let raw_id = s[1..s.len()].trim()
+        if raw_id.is_empty() {
+            return .Err("brak kodu encji po „-”")
+        }
+        let id = dict.qualify_id(raw_id)
+        return .Ok(BatchWho.Delete { id })
+    }
+    if s.starts_with("+") {
+        let body = s[1..s.len()].trim()
+        if body.is_empty() {
+            return .Err("brak kodu encji po „+”")
+        }
+        let body_low = std.text.lower(body)
+        if (try body_low.find(" like ")) is .Ok(lpos) {
+            let raw_id = body[0..lpos].trim()
+            let raw_base = body[(lpos + 6)..body.len()].trim()
+            if raw_id.is_empty() || raw_base.is_empty() {
+                return .Err("niekompletne „+ <kod> like <wzorzec>” w „${s}”")
+            }
+            let id = dict.qualify_id(raw_id)
+            let base = dict.qualify_id(raw_base)
+            return .Ok(BatchWho.One { id, create_if_missing: true, like_base: .Some(move base) })
+        }
+        let id = dict.qualify_id(body)
+        return .Ok(BatchWho.One { id, create_if_missing: true, like_base: .None })
+    }
+    .Ok(BatchWho.One { id: dict.qualify_id(s), create_if_missing: false, like_base: .None })
+}
+
+priv fn parse_who_header(raw: str, dict: BatchDictionary) -> Result<Vec<BatchWho>, str> {
+    let s = raw.trim()
+    if s.starts_with("*") {
+        return match (parse_who_item(s, dict)) {
+            .Ok(w) => .Ok([move w]),
+            .Err(e) => .Err(move e),
+        }
+    }
+    let parts = s.split(",")
+    let out: Vec<BatchWho> = []
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() { continue }
+        match (parse_who_item(p, dict)) {
+            .Ok(w) => out.push(move w),
+            .Err(e) => return .Err(move e),
+        }
+    }
+    if out.is_empty() {
+        return .Err("brak celu w nagłówku bloku")
+    }
+    .Ok(move out)
+}
+
+priv fn parse_script_literal(raw: str, field: str, dict: BatchDictionary, loc: BatchLocation) -> Result<Vec<BatchStatement>, str> {
+    let s = raw.trim()
+    if s.starts_with("@ref(") && s.ends_with(")") {
+        let target = s[5..(s.len() - 1)].trim()
+        if target.is_empty() {
+            return .Err("puste odwołanie „@ref()”")
+        }
+        return .Ok([BatchStatement {
+            loc,
+            op: BatchWriteOp.Set { field: field.clone(), expr: BatchValueExpr.Literal(Val.Ref(move target)) },
+        }])
+    }
+
+    // Check if dictionary defines a specific typed column for this field.
+    if dict.find_column(field) is .Some(cdef) {
+        if cdef.kind == BatchColumnKind.OrderPos {
+            return match (parse_order_pos(s, dict)) {
+                .Ok(pos) => .Ok([BatchStatement { loc, op: BatchWriteOp.Reorder { pos } }]),
+                .Err(e) => .Err(move e),
+            }
+        }
+        if cdef.kind == BatchColumnKind.RangeSeries {
+            let .Some(rs) = dict.find_range_series_by_field(cdef.field) else {
+                return .Err("brak konfiguracji serii przedziałów dla pola „${field}”")
+            }
+            return match (parse_inline_ranges(s, rs.value_kind)) {
+                .Ok(items) => {
+                    let stmts: Vec<BatchStatement> = [BatchStatement { loc, op: BatchWriteOp.ClearPrefix { prefix: rs.key_prefix.clone() } }]
+                    for i in 0..items.len() {
+                        if items.get_view(i) is .Some(t) {
+                            let rkey = format_range_key(t.from_val, t.to_val)
+                            stmts.push(BatchStatement {
+                                loc,
+                                op: BatchWriteOp.Set {
+                                    field: "${rs.key_prefix}${rkey}.${rs.value_sub_field}",
+                                    expr: BatchValueExpr.Literal(t.value.clone()),
+                                },
+                            })
+                        }
+                    }
+                    .Ok(move stmts)
+                },
+                .Err(e) => .Err(move e),
+            }
+        }
+        if cdef.kind == BatchColumnKind.Money {
+            return match (parse_pl_decimal(s)) {
+                .Some(d) => .Ok([BatchStatement {
+                    loc,
+                    op: BatchWriteOp.Set { field: field.clone(), expr: BatchValueExpr.Literal(Val.Money(d)) },
+                }]),
+                .None => .Err("„${s}” nie jest poprawną wartością dziesiętną (np. 59,99)"),
+            }
+        }
+        if cdef.kind == BatchColumnKind.Int {
+            let n = std.num.parse_i64(s) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Err("„${s}” to nie liczba całkowita"),
+            }
+            return .Ok([BatchStatement {
+                loc,
+                op: BatchWriteOp.Set { field: field.clone(), expr: BatchValueExpr.Literal(Val.Int(n)) },
+            }])
+        }
+        if cdef.kind == BatchColumnKind.Bool {
+            return match (parse_pl_bool(s)) {
+                .Some(b) => .Ok([BatchStatement {
+                    loc,
+                    op: BatchWriteOp.Set { field: field.clone(), expr: BatchValueExpr.Literal(Val.Bool(b)) },
+                }]),
+                .None => .Err("„${s}” to nie wartość logiczna; wpisz tak lub nie"),
+            }
+        }
+        if cdef.kind == BatchColumnKind.Ref {
+            return .Ok([BatchStatement {
+                loc,
+                op: BatchWriteOp.Set { field: field.clone(), expr: BatchValueExpr.Literal(Val.Ref(move s)) },
+            }])
+        }
+    }
+
+    // Keyed range value fields (`<key_prefix><range>.<value_sub_field>`) parse using configured `RangeSeriesSpec.value_kind`.
+    if dict.find_range_series_for_key(field) is .Some(rs) {
+        if field.ends_with(".${rs.value_sub_field}") {
+            return match (parse_range_value(s, rs.value_kind)) {
+                .Ok(v) => .Ok([BatchStatement {
+                    loc,
+                    op: BatchWriteOp.Set { field: field.clone(), expr: BatchValueExpr.Literal(move v) },
+                }]),
+                .Err(e) => .Err(move e),
+            }
+        }
+    }
+
+    if s.contains("{") || s.contains("}}") {
+        return match (parse_template_parts(s, dict)) {
+            .Ok(parts) => .Ok([BatchStatement {
+                loc,
+                op: BatchWriteOp.Set { field: field.clone(), expr: BatchValueExpr.Template(move parts) },
+            }]),
+            .Err(err) => .Err(move err),
+        }
+    }
+    .Ok([BatchStatement {
+        loc,
+        op: BatchWriteOp.Set { field: field.clone(), expr: BatchValueExpr.Literal(Val.Text(move s)) },
+    }])
+}
+
+/// Finds the assignment `:` position, skipping namespace colons inside ANY keyed field
+/// (`<ns>:<key>.<sub_field>`, e.g. `price:1-6.amount`, `rate:1-100.rate`, `row:pro.cta`, `slot:0`).
+priv fn find_assignment_colon(trimmed: str) -> u64 {
+    let first = trimmed.find(":") catch { NotFound { .. } => return trimmed.len() }
+    if first + 1 < trimmed.len() {
+        let next_b = trimmed.byte(first + 1)
+        if next_b != ' ' && next_b != '\t' {
+            // Inspect the first whitespace-delimited token: if it looks like a namespaced key
+            // (`<ns>:<rest>` containing `.` or another `:` before whitespace), skip the namespace colon!
+            let tok_end = trimmed.len()
+            for i in (first + 1)..trimmed.len() {
+                let b = trimmed.byte(i)
+                if b == ' ' || b == '\t' {
+                    tok_end = i
+                    break
+                }
+            }
+            let after_first = trimmed[(first + 1)..tok_end]
+            let sub_colon = after_first.find(":") catch { NotFound { .. } => after_first.len() }
+            if sub_colon < after_first.len() {
+                return first + 1 + sub_colon
+            }
+            if after_first.contains(".") {
+                let rest = trimmed[tok_end..trimmed.len()]
+                let rel = rest.find(":") catch { NotFound { .. } => return trimmed.len() }
+                return tok_end + rel
+            }
+        }
+    }
+    first
+}
+
+priv fn parse_script_stmt_line(
+    trimmed: str,
+    line_no: u64,
+    dict: BatchDictionary,
+    mut out_stmts: Vec<BatchStatement>,
+    mut out_macros: Vec<(u64, str)>,
+    mut problems: Vec<BatchProblem>,
+) {
+    let loc = BatchLocation.script_line(line_no)
+    if trimmed.starts_with("$") {
+        let mref = trimmed[1..trimmed.len()].trim()
+        if mref.is_empty() {
+            problems.push(make_problem(loc, "brak nazwy makra po „$”"))
+        } else {
+            out_macros.push((line_no, move mref))
+        }
+        return
+    }
+    if trimmed.starts_with("- ") {
+        let raw_f = trimmed[2..trimmed.len()].trim()
+        let field = dict.resolve_field(raw_f)
+        if field.is_empty() {
+            problems.push(make_problem(loc, "brak nazwy pola po „-”"))
+        } else if validate_script_field(raw_f, field, dict, loc, mut problems) {
+            if dict.find_column(field) is .Some(cdef) {
+                if cdef.kind == BatchColumnKind.RangeSeries {
+                    if dict.find_range_series_by_field(cdef.field) is .Some(rs) {
+                        out_stmts.push(BatchStatement { loc, op: BatchWriteOp.ClearPrefix { prefix: rs.key_prefix } })
+                        return
+                    }
+                }
+            }
+            out_stmts.push(BatchStatement { loc, op: BatchWriteOp.Remove { field } })
+        }
+        return
+    }
+
+    // Decide whether `:` or `=` separates LHS and RHS (handling any namespaced keyed field).
+    let colon_pos = find_assignment_colon(trimmed)
+    let eq_pos = trimmed.find("=") catch { NotFound { .. } => trimmed.len() }
+
+    if eq_pos < colon_pos {
+        let lhs_raw = trimmed[0..eq_pos].trim()
+        let rhs_raw = trimmed[(eq_pos + 1)..trimmed.len()].trim()
+        let field = dict.resolve_field(lhs_raw)
+        if field.is_empty() {
+            problems.push(make_problem(loc, "brak nazwy pola przed „=”"))
+            return
+        }
+        if !validate_script_field(lhs_raw, field, dict, loc, mut problems) {
+            return
+        }
+        let as_int = match (dict.find_column(field)) {
+            .Some(cdef) => cdef.kind == BatchColumnKind.Int,
+            .None => match (dict.find_range_series_for_key(field)) {
+                .Some(rs) => field.ends_with(".${rs.value_sub_field}") && rs.value_kind == BatchColumnKind.Int,
+                .None => false,
+            },
+        }
+        // In scripts (`field = expr`), disable TSV shorthand so `rabat = -20` means literal `-20`!
+        match (parse_calc_expr(rhs_raw, dict, .Some(field.clone()), CalcParseOpts { allow_shorthand: false, as_int })) {
+            .Ok(calc) => out_stmts.push(BatchStatement {
+                loc,
+                op: BatchWriteOp.Set { field, expr: BatchValueExpr.Calc(move calc) },
+            }),
+            .Err(err) => problems.push(make_problem(loc, err)),
+        }
+        return
+    }
+
+    if colon_pos < trimmed.len() {
+        let lhs_raw = trimmed[0..colon_pos].trim()
+        let rhs_raw = trimmed[(colon_pos + 1)..trimmed.len()].trim()
+        let lhs_low = std.text.lower(lhs_raw)
+        if lhs_low == "pozycja" || lhs_low == "order" {
+            match (parse_order_pos(rhs_raw, dict)) {
+                .Ok(pos) => out_stmts.push(BatchStatement { loc, op: BatchWriteOp.Reorder { pos } }),
+                .Err(err) => problems.push(make_problem(loc, err)),
+            }
+            return
+        }
+        let field = dict.resolve_field(lhs_raw)
+        if field.is_empty() {
+            problems.push(make_problem(loc, "brak nazwy pola przed „:”"))
+            return
+        }
+        if !validate_script_field(lhs_raw, field, dict, loc, mut problems) {
+            return
+        }
+        match (parse_script_literal(rhs_raw, field, dict, loc)) {
+            .Ok(stmts) => {
+                for i in 0..stmts.len() {
+                    if stmts.get_view(i) is .Some(st) {
+                        out_stmts.push(st.to_owned())
+                    }
+                }
+            },
+            .Err(err) => problems.push(make_problem(loc, err)),
+        }
+        return
+    }
+
+    problems.push(make_problem(loc, "niezrozumiała linia „${trimmed}”; użyj „pole: wartość”, „pole = wyrażenie” lub „- pole”"))
+}
+
+priv struct MacroDef {
+    pub loc: BatchLocation,
+    pub stmts: Vec<BatchStatement>,
+    pub sub_macros: Vec<(u64, str)>,
+}
+
+priv fn expand_macro_recursive(
+    mname: str,
+    call_line: u64,
+    macros: Map<str, MacroDef>,
+    macro_names: [str],
+    mut visiting: Set<str>,
+    mut out_stmts: Vec<BatchStatement>,
+    mut problems: Vec<BatchProblem>,
+) {
+    if visiting.contains(mname) {
+        problems.push(make_problem(
+            BatchLocation.script_line(call_line),
+            "cykl wywołań makra „$$${mname}”",
+        ))
+        return
+    }
+    let .Some(mdef) = macros.lookup(mname) else {
+        let hint = suggest_closest(mname, macro_names)
+        problems.push(make_problem(
+            BatchLocation.script_line(call_line),
+            "nieznane makro „$$${mname}”${hint}",
+        ))
+        return
+    }
+    let _ = visiting.insert(mname.clone())
+    for i in 0..mdef.sub_macros.len() {
+        if mdef.sub_macros.get_cloned(i) is .Some((sline, sname)) {
+            expand_macro_recursive(sname, sline, macros, macro_names, mut visiting, mut out_stmts, mut problems)
+        }
+    }
+    for i in 0..mdef.stmts.len() {
+        if mdef.stmts.get_view(i) is .Some(st) {
+            out_stmts.push(st.to_owned())
+        }
+    }
+    let _ = visiting.remove(mname)
+}
+
+priv struct PendingScriptBlock {
+    pub loc: BatchLocation,
+    pub who: Vec<BatchWho>,
+    pub direct_stmts: Vec<BatchStatement>,
+    pub macro_refs: Vec<(u64, str)>,
+}
+
+/// Parses a power-user spreadsheet script into the exact same `BatchProgram` IR as TSV tables!
+pub fn parse_script_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
+    let norm = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = norm.split("\n")
+
+    let change_name = "batch-script"
+    let macros: Map<str, MacroDef> = Map.new()
+    let pending: Vec<PendingScriptBlock> = []
+    let problems: Vec<BatchProblem> = []
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let line_no = i + 1
+        let raw_line = strip_comment(lines[i])
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() {
+            i += 1
+            continue
+        }
+
+        // Top-level metadata `Zmiana: ...`
+        if !is_indented(raw_line) && (std.text.lower(trimmed).starts_with("zmiana:")) {
+            let cpos = trimmed.find(":") catch { NotFound { .. } => trimmed.len() }
+            if cpos < trimmed.len() {
+                let cname = trimmed[(cpos + 1)..trimmed.len()].trim()
+                if !cname.is_empty() {
+                    change_name = move cname
+                }
+            }
+            i += 1
+            continue
+        }
+
+        // Top-level macro definition `$nazwa`
+        if !is_indented(raw_line) && trimmed.starts_with("$") {
+            let mloc = BatchLocation.script_line(line_no)
+            let mname = trimmed[1..trimmed.len()].trim()
+            let m_stmts: Vec<BatchStatement> = []
+            let m_sub_macros: Vec<(u64, str)> = []
+            i += 1
+            while i < lines.len() {
+                let sub_raw = strip_comment(lines[i])
+                if sub_raw.trim().is_empty() {
+                    i += 1
+                    continue
+                }
+                if !is_indented(sub_raw) { break }
+                parse_script_stmt_line(sub_raw.trim(), i + 1, dict, mut m_stmts, mut m_sub_macros, mut problems)
+                i += 1
+            }
+            if mname.is_empty() {
+                problems.push(make_problem(mloc, "brak nazwy definicji makra po „$”"))
+            } else if macros.contains(mname) {
+                problems.push(make_problem(mloc, "zduplikowana definicja makra „$$${mname}”"))
+            } else {
+                macros.insert(move mname, MacroDef { loc: mloc, stmts: move m_stmts, sub_macros: move m_sub_macros })
+            }
+            continue
+        }
+
+        // Embedded pipe mini-table: `id | cena | haslo`
+        if !is_indented(raw_line) && trimmed.contains("|") {
+            let hdr_loc = BatchLocation.script_line(line_no)
+            let hdr_parts = trimmed.split("|")
+            let col_fields: Vec<Option<str>> = []
+            for c in 1..hdr_parts.len() {
+                let raw_col = hdr_parts[c].trim()
+                let resolved = dict.resolve_field(raw_col)
+                if raw_col.is_empty() {
+                    col_fields.push(.None)
+                } else if validate_script_field(raw_col, resolved, dict, hdr_loc, mut problems) {
+                    col_fields.push(.Some(move resolved))
+                } else {
+                    col_fields.push(.None)
+                }
+            }
+            i += 1
+            while i < lines.len() {
+                let sub_raw = strip_comment(lines[i])
+                if sub_raw.trim().is_empty() {
+                    i += 1
+                    continue
+                }
+                if !is_indented(sub_raw) { break }
+                let row_no = i + 1
+                let cells = sub_raw.trim().split("|")
+                let who_s = if cells.len() > 0 { cells[0].trim() } else { "" }
+                let row_loc = BatchLocation.script_line(row_no)
+                match (parse_who_header(who_s, dict)) {
+                    .Ok(who) => {
+                        let stmts: Vec<BatchStatement> = []
+                        for c in 0..col_fields.len() {
+                            let .Some(field) = col_fields[c] else { continue }
+                            let val_raw = if c + 1 < cells.len() { cells[c + 1].trim() } else { "" }
+                            if val_raw.is_empty() { continue }
+                            if val_raw == "-" {
+                                if dict.find_column(field) is .Some(cdef) {
+                                    if cdef.kind == BatchColumnKind.RangeSeries {
+                                        if dict.find_range_series_by_field(cdef.field) is .Some(rs) {
+                                            stmts.push(BatchStatement { loc: row_loc, op: BatchWriteOp.ClearPrefix { prefix: rs.key_prefix } })
+                                            continue
+                                        }
+                                    }
+                                }
+                                stmts.push(BatchStatement { loc: row_loc, op: BatchWriteOp.Remove { field: field.clone() } })
+                            } else if val_raw.starts_with("=") {
+                                let as_int = match (dict.find_column(field)) {
+                                    .Some(cdef) => cdef.kind == BatchColumnKind.Int,
+                                    .None => false,
+                                }
+                                match (parse_calc_expr(val_raw[1..val_raw.len()].trim(), dict, .Some(field.clone()), CalcParseOpts { allow_shorthand: true, as_int })) {
+                                    .Ok(calc) => stmts.push(BatchStatement {
+                                        loc: row_loc,
+                                        op: BatchWriteOp.Set { field: field.clone(), expr: BatchValueExpr.Calc(move calc) },
+                                    }),
+                                    .Err(err) => problems.push(make_problem(row_loc, err)),
+                                }
+                            } else {
+                                match (parse_script_literal(val_raw, field, dict, row_loc)) {
+                                    .Ok(parsed_s) => {
+                                        for k in 0..parsed_s.len() {
+                                            if parsed_s.get_view(k) is .Some(ps) {
+                                                stmts.push(ps.to_owned())
+                                            }
+                                        }
+                                    },
+                                    .Err(err) => problems.push(make_problem(row_loc, err)),
+                                }
+                            }
+                        }
+                        pending.push(PendingScriptBlock {
+                            loc: row_loc,
+                            who: move who,
+                            direct_stmts: move stmts,
+                            macro_refs: [],
+                        })
+                    },
+                    .Err(err) => problems.push(make_problem(row_loc, err)),
+                }
+                i += 1
+            }
+            continue
+        }
+
+        // Standard block header (`love-24`, `+love-36 like love-24`, `-love-0`, `*`, `* if ...`)
+        if !is_indented(raw_line) {
+            let hdr_loc = BatchLocation.script_line(line_no)
+            let who_res = parse_who_header(trimmed, dict)
+            let direct_stmts: Vec<BatchStatement> = []
+            let macro_refs: Vec<(u64, str)> = []
+            i += 1
+            while i < lines.len() {
+                let sub_raw = strip_comment(lines[i])
+                if sub_raw.trim().is_empty() {
+                    i += 1
+                    continue
+                }
+                if !is_indented(sub_raw) { break }
+                parse_script_stmt_line(sub_raw.trim(), i + 1, dict, mut direct_stmts, mut macro_refs, mut problems)
+                i += 1
+            }
+            match (who_res) {
+                .Ok(who) => {
+                    pending.push(PendingScriptBlock {
+                        loc: hdr_loc,
+                        who: move who,
+                        direct_stmts: move direct_stmts,
+                        macro_refs: move macro_refs,
+                    })
+                },
+                .Err(err) => problems.push(make_problem(hdr_loc, err)),
+            }
+            continue
+        }
+
+        // Orphan indented line outside any block.
+        problems.push(make_problem(BatchLocation.script_line(line_no), "wcięta linia poza blokiem encji"))
+        i += 1
+    }
+
+    // Expand macros AFTER parsing the whole file so macro definition order NEVER matters!
+    let macro_names: Vec<str> = []
+    let mks = macros.keys_view()
+    for k in 0..mks.len() { macro_names.push(mks[k].clone()) }
+    macro_names.sort()
+
+    let blocks: Vec<BatchBlock> = []
+    for p_idx in 0..pending.len() {
+        if pending.get_view(p_idx) is .Some(pb) {
+            for m_idx in 0..pb.macro_refs.len() {
+                if pb.macro_refs.get_cloned(m_idx) is .Some((mline, mname)) {
+                    let expanded: Vec<BatchStatement> = []
+                    let visiting: Set<str> = Set.new()
+                    expand_macro_recursive(mname, mline, macros, macro_names.view_of(), mut visiting, mut expanded, mut problems)
+                    if !expanded.is_empty() {
+                        blocks.push(BatchBlock {
+                            loc: BatchLocation.script_line(mline),
+                            who: pb.who.clone(),
+                            statements: move expanded,
+                            from_macro: true,
+                        })
+                    }
+                }
+            }
+            blocks.push(BatchBlock {
+                loc: pb.loc,
+                who: pb.who.clone(),
+                statements: pb.direct_stmts.clone(),
+                from_macro: false,
+            })
+        }
+    }
+
+    BatchProgram {
+        change_name,
+        collection_prefix: dict.id_prefix.clone(),
+        range_series: dict.range_series.clone(),
+        blocks,
+        problems,
+    }
+}

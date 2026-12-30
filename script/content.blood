@@ -1,0 +1,511 @@
+namespace bd_script
+
+// ---------------------------------------------------------------------------
+// Content as the API gives it and takes it (`content.blood`)
+// ---------------------------------------------------------------------------
+// `POST /v1/mget?format=flat` answers with flat, typed fields (`seo.title`, `price:1-6.amount`). A write takes nested JSON.
+// `GET /v1/schema` says how one maps to the other. These types repeat what the API sends, because this package
+// knows the engine only by its API.
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum Val {
+    Text(str),
+    Int(i64),
+    Money(decimal.Decimal),
+    Bool(bool),
+    Ref(str),
+    Tombstone,
+}
+
+@derive(std.Json)
+pub struct ValDto {
+    pub kind: str,
+    @std.Json(omit_empty: true)
+    pub text: Option<str>,
+    @std.Json(omit_empty: true)
+    pub int: Option<i64>,
+    @std.Json(omit_empty: true)
+    pub money: Option<str>,
+    @std.Json(omit_empty: true)
+    pub flag: Option<bool>,
+    @std.Json(omit_empty: true)
+    pub ref_id: Option<str>,
+}
+
+/// `.None` when the API sends a kind this package does not know.
+pub fn Val.from_dto(dto: ValDto) -> Option<Val> {
+    if dto.kind == "text" { return .Some(Val.Text((dto.text ?? "").clone())) }
+    if dto.kind == "int" { return .Some(Val.Int(dto.int ?? 0)) }
+    if dto.kind == "bool" { return .Some(Val.Bool(dto.flag ?? false)) }
+    if dto.kind == "ref" { return .Some(Val.Ref((dto.ref_id ?? "").clone())) }
+    if dto.kind == "tombstone" { return .Some(Val.Tombstone) }
+    if dto.kind == "money" {
+        let parsed = decimal.Decimal.parse(dto.money ?? "") catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        return .Some(Val.Money(parsed))
+    }
+    .None
+}
+
+pub fn Val.to_dto(v: Val) -> ValDto {
+    let out = ValDto { kind: "text", text: .None, int: .None, money: .None, flag: .None, ref_id: .None }
+    match (v) {
+        Val.Text(s) => { out.text = .Some(s.clone()) },
+        Val.Int(n) => {
+            out.kind = "int"
+            out.int = .Some(n)
+        },
+        Val.Money(d) => {
+            out.kind = "money"
+            out.money = .Some(d.to_str())
+        },
+        Val.Bool(b) => {
+            out.kind = "bool"
+            out.flag = .Some(b)
+        },
+        Val.Ref(id) => {
+            out.kind = "ref"
+            out.ref_id = .Some(id.clone())
+        },
+        Val.Tombstone => { out.kind = "tombstone" },
+    }
+    out
+}
+
+/// Fields that differ, sorted by name.
+pub fn compute_changes(before: Map<str, Val>, after: Map<str, Val>) -> Vec<FieldChange> {
+    let names: Set<str> = Set.new()
+    let bk = before.keys_view()
+    for i in 0..bk.len() { let _ = names.insert(bk[i].clone()) }
+    let ak = after.keys_view()
+    for i in 0..ak.len() { let _ = names.insert(ak[i].clone()) }
+    let sorted: Vec<str> = []
+    let items = names.items_view()
+    for i in 0..items.len() { sorted.push(items[i].clone()) }
+    sorted.sort()
+    let out: Vec<FieldChange> = []
+    for i in 0..sorted.len() {
+        let b = before.lookup(sorted[i])
+        let a = after.lookup(sorted[i])
+        if a != b { out.push(FieldChange { field: sorted[i].clone(), before: move b, after: move a }) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The schema, as `GET /v1/schema` describes it (only what is used here)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct FieldTypeDto {
+    pub kind: str,
+    pub delimiter: Option<str>,
+}
+
+@derive(std.Json)
+pub struct FieldSpecDto {
+    pub pattern: str,
+    pub field_type: FieldTypeDto,
+}
+
+@derive(std.Json)
+pub struct GroupDto {
+    pub name: str,
+    pub fields: Vec<FieldSpecDto>,
+}
+
+@derive(std.Json)
+pub struct KeyedMapDto {
+    pub name: str,
+    pub key_prefix: str,
+    pub fields: Vec<FieldSpecDto>,
+}
+
+@derive(std.Json)
+pub struct BlockDto {
+    pub block_type: str,
+    pub fields: Vec<FieldSpecDto>,
+    pub sublists: Vec<KeyedMapDto>,
+}
+
+@derive(std.Json)
+pub struct BlockGroupDto {
+    pub name: str,
+    pub key_prefix: str,
+    pub order_field: str,
+    pub allowed_blocks: Vec<BlockDto>,
+}
+
+@derive(std.Json)
+pub struct CollectionDto {
+    pub name: str,
+    pub id_prefix: str,
+    pub mode: str,
+    pub fields: Vec<FieldSpecDto>,
+    pub groups: Vec<GroupDto>,
+    pub keyed_maps: Vec<KeyedMapDto>,
+    pub block_groups: Vec<BlockGroupDto>,
+}
+
+@derive(std.Json)
+pub struct SchemaDto {
+    pub collections: Vec<CollectionDto>,
+}
+
+priv fn find_type(fields: [FieldSpecDto], name: str) -> Option<FieldTypeDto> {
+    for i in 0..fields.len() {
+        if fields[i].pattern == name { return .Some(fields[i].field_type.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Flat changes -> nested JSON
+// ---------------------------------------------------------------------------
+
+/// A value that cannot be written the way its field wants it.
+pub struct BadValue {
+    pub field: str,
+    pub message: str,
+}
+
+/// A JSON object under construction: members in the order they came.
+priv struct JsonMembers {
+    pub parts: Vec<str>,
+}
+
+priv fn JsonMembers.new() -> JsonMembers { JsonMembers { parts: [] } }
+
+priv fn JsonMembers.add(mut o: JsonMembers, name: str, json: str) {
+    o.parts.push("${std.json.encode(name)}:${json}")
+}
+
+priv fn JsonMembers.object(o: JsonMembers) -> str { "{${std.text.join(o.parts, ",")}}" }
+
+/// Objects kept apart by a key (groups, map entries, blocks), in the order they were first named.
+priv struct JsonByKey {
+    pub order: Vec<str>,
+    pub objects: Map<str, JsonMembers>,
+}
+
+priv fn JsonByKey.new() -> JsonByKey { JsonByKey { order: [], objects: Map.new() } }
+
+priv fn JsonByKey.add(mut b: JsonByKey, key: str, name: str, json: str) {
+    if !b.objects.contains(key) { b.order.push(key.clone()) }
+    let o = b.objects.lookup(key) ?? JsonMembers.new()
+    o.add(name, json)
+    b.objects.insert(key.clone(), move o)
+}
+
+/// `{ "upsert": [...], "remove": [...], "order": [...] }` for a change, a plain ordered list for new content.
+priv struct ListEdit {
+    pub touched: JsonByKey,
+    pub removed: Vec<str>,
+    pub order: Option<Vec<str>>,
+}
+
+priv fn ListEdit.new() -> ListEdit { ListEdit { touched: JsonByKey.new(), removed: [], order: .None } }
+
+priv fn ListEdit.is_empty(e: ListEdit) -> bool {
+    e.touched.order.is_empty() && e.removed.is_empty() && e.order.is_none()
+}
+
+priv fn ListEdit.json(e: ListEdit, whole: bool) -> str {
+    let ids = e.touched.order.clone()
+    if whole {
+        // The list itself is the order. What the order does not name goes last.
+        let sorted: Vec<str> = []
+        let wanted = e.order ?? []
+        for i in 0..wanted.len() {
+            if ids.contains(wanted[i]) && !sorted.contains(wanted[i]) { sorted.push(wanted[i].clone()) }
+        }
+        for i in 0..ids.len() {
+            if !sorted.contains(ids[i]) { sorted.push(ids[i].clone()) }
+        }
+        ids = move sorted
+    }
+    let items: Vec<str> = []
+    for i in 0..ids.len() {
+        if e.touched.objects.lookup(ids[i]) is .Some(o) { items.push(o.object()) }
+    }
+    if whole { return "[${std.text.join(items, ",")}]" }
+    let out = JsonMembers.new()
+    if !items.is_empty() { out.add("upsert", "[${std.text.join(items, ",")}]") }
+    if !e.removed.is_empty() { out.add("remove", std.json.encode(e.removed)) }
+    if e.order is .Some(order) { out.add("order", std.json.encode(order)) }
+    out.object()
+}
+
+priv fn split_ids(raw: str, delimiter: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() { return out }
+    let parts = raw.split(delimiter)
+    for i in 0..parts.len() {
+        let one = parts[i].trim()
+        if !one.is_empty() { out.push(move one) }
+    }
+    out
+}
+
+priv fn ref_json(id: str) -> str { "{\"kind\":\"ref\",\"ref_id\":${std.json.encode(id)}}" }
+
+/// One value as its field wants it. An undeclared field takes the plain JSON of its value.
+priv fn val_json(field: str, want: Option<FieldTypeDto>, change: Option<Val>) -> Result<str, BadValue> {
+    let .Some(v) = change else { return .Ok("null") }
+    match (v) {
+        Val.Tombstone => .Ok("null"),
+        Val.Int(n) => .Ok("${n}"),
+        Val.Bool(b) => .Ok(if b { "true" } else { "false" }),
+        Val.Money(d) => .Ok(std.json.encode(d.to_str())),
+        Val.Ref(id) => .Ok(ref_json(id)),
+        Val.Text(s) => {
+            let .Some(ft) = want else { return .Ok(std.json.encode(s)) }
+            if ft.kind == "string_list" {
+                return .Ok(std.json.encode(split_ids(s, ft.delimiter ?? ",")))
+            }
+            if ft.kind == "ref_list" {
+                let ids = split_ids(s, ",")
+                let refs: Vec<str> = []
+                for i in 0..ids.len() { refs.push(ref_json(ids[i])) }
+                return .Ok("[${std.text.join(refs, ",")}]")
+            }
+            if ft.kind == "json" || ft.kind == "time_rule" {
+                let parsed = std.json.decode<std.json.Value>(s) catch {
+                    std.json.Bad { .. } => return .Err(BadValue { field: field.clone(), message: "to pole przyjmuje JSON, a „${s}” nim nie jest" }),
+                }
+                return .Ok(std.json.encode(parsed))
+            }
+            .Ok(std.json.encode(s))
+        },
+    }
+}
+
+/// Splits `<prefix><key>.<rest>`.
+priv fn split_entry(field: str, prefix: str) -> Option<(str, str)> {
+    if prefix.is_empty() || !field.starts_with(prefix) { return .None }
+    let rest = field[prefix.len()..field.len()]
+    let dot = rest.find(".") catch { NotFound { .. } => return .None }
+    if dot == 0 || dot + 1 >= rest.len() { return .None }
+    .Some((rest[0..dot].clone(), rest[(dot + 1)..rest.len()].clone()))
+}
+
+priv fn has_prefix(doc: Map<str, Val>, prefix: str) -> bool {
+    let ks = doc.keys_view()
+    for i in 0..ks.len() {
+        if ks[i].starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// The body of a write: `put` for a new entity, `patch` with only what changed for one that exists.
+pub fn entity_write_json(col: CollectionDto, one: BatchEntityPlan) -> Result<str, BadValue> {
+    let whole = one.action == BatchEntityAction.Create
+    let out = JsonMembers.new()
+    let done: Set<str> = Set.new()
+
+    for bi in 0..col.block_groups.len() {
+        let .Some(bg) = col.block_groups.get_view(bi) else { continue }
+        let edit = ListEdit.new()
+        let sublists: Map<str, Map<str, ListEdit>> = Map.new()
+        for ci in 0..one.changes.len() {
+            let .Some(c) = one.changes.get_cloned(ci) else { continue }
+            if !bg.order_field.is_empty() && c.field == bg.order_field {
+                let _ = done.insert(c.field.clone())
+                edit.order = .Some(match (c.after) { .Some(Val.Text(s)) => split_ids(s, ","), _ => [] })
+                continue
+            }
+            let .Some((bid, sub)) = split_entry(c.field, bg.key_prefix) else { continue }
+            let _ = done.insert(c.field.clone())
+            let block_prefix = "${bg.key_prefix}${bid}."
+            if !has_prefix(one.after, block_prefix) {
+                if !edit.removed.contains(bid) { edit.removed.push(move bid) }
+                continue
+            }
+            if !edit.touched.objects.contains(bid) { edit.touched.add(bid, "id", std.json.encode(bid)) }
+            let schema: Option<BlockDto> = match (one.after.lookup("${block_prefix}type")) {
+                .Some(Val.Text(t)) => find_block(bg.allowed_blocks.view_of(), t),
+                _ => .None,
+            }
+            if schema is .Some(bs) {
+                if find_sublist(bs, sub) is .Some(sl) {
+                    let of_block = sublists.lookup(bid) ?? Map.new()
+                    let sl_edit = of_block.lookup(sl.name) ?? ListEdit.new()
+                    match (edit_sublist(mut sl_edit, sl, one.after, block_prefix, sub, c)) {
+                        .Some(bad) => return .Err(move bad),
+                        .None => (),
+                    }
+                    of_block.insert(sl.name.clone(), move sl_edit)
+                    sublists.insert(bid.clone(), move of_block)
+                    continue
+                }
+            }
+            let want: Option<FieldTypeDto> = match (schema) { .Some(bs) => find_type(bs.fields.view_of(), sub), .None => .None }
+            match (val_json(c.field, want, c.after)) {
+                .Ok(json) => edit.touched.add(bid, sub, json),
+                .Err(bad) => return .Err(move bad),
+            }
+        }
+        let with_sublists = sublists.keys_view()
+        for si in 0..with_sublists.len() {
+            let of_block = sublists.lookup(with_sublists[si]) ?? Map.new()
+            let names = of_block.keys_view()
+            for ni in 0..names.len() {
+                if of_block.lookup(names[ni]) is .Some(e) { edit.touched.add(with_sublists[si], names[ni], e.json(whole)) }
+            }
+        }
+        if !edit.is_empty() { out.add(bg.name, edit.json(whole)) }
+    }
+
+    for ki in 0..col.keyed_maps.len() {
+        let .Some(km) = col.keyed_maps.get_view(ki) else { continue }
+        let entries = JsonByKey.new()
+        let gone: Vec<str> = []
+        for ci in 0..one.changes.len() {
+            let .Some(c) = one.changes.get_cloned(ci) else { continue }
+            if done.contains(c.field) { continue }
+            let .Some((key, sub)) = split_entry(c.field, km.key_prefix) else { continue }
+            let _ = done.insert(c.field.clone())
+            if !has_prefix(one.after, "${km.key_prefix}${key}.") {
+                if !gone.contains(key) { gone.push(move key) }
+                continue
+            }
+            match (val_json(c.field, find_type(km.fields.view_of(), sub), c.after)) {
+                .Ok(json) => entries.add(key, sub, json),
+                .Err(bad) => return .Err(move bad),
+            }
+        }
+        if entries.order.is_empty() && gone.is_empty() { continue }
+        let of_map = JsonMembers.new()
+        for i in 0..entries.order.len() {
+            if entries.objects.lookup(entries.order[i]) is .Some(o) { of_map.add(entries.order[i], o.object()) }
+        }
+        for i in 0..gone.len() { of_map.add(gone[i], "null") }
+        out.add(km.name, of_map.object())
+    }
+
+    let groups = JsonByKey.new()
+    for ci in 0..one.changes.len() {
+        let .Some(c) = one.changes.get_cloned(ci) else { continue }
+        if done.contains(c.field) { continue }
+        let flat = find_type(col.fields.view_of(), c.field)
+        let in_group: Option<(GroupDto, str)> = if flat.is_some() { .None } else { find_group(col, c.field) }
+        let want = match (in_group) { .Some(g) => find_type(g.0.fields.view_of(), g.1), .None => flat }
+        let json = match (val_json(c.field, want, c.after)) { .Ok(j) => j, .Err(bad) => return .Err(move bad) }
+        match (in_group) {
+            .Some(g) => groups.add(g.0.name, g.1, json),
+            .None => out.add(c.field, json),
+        }
+    }
+    for i in 0..groups.order.len() {
+        if groups.objects.lookup(groups.order[i]) is .Some(o) { out.add(groups.order[i], o.object()) }
+    }
+    .Ok(out.object())
+}
+
+priv fn find_group(col: CollectionDto, field: str) -> Option<(GroupDto, str)> {
+    for i in 0..col.groups.len() {
+        let .Some(g) = col.groups.get_view(i) else { continue }
+        let prefix = "${g.name}."
+        if field.starts_with(prefix) && field.len() > prefix.len() {
+            return .Some((g.to_owned(), field[prefix.len()..field.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn find_block(allowed: [BlockDto], block_type: str) -> Option<BlockDto> {
+    for i in 0..allowed.len() {
+        if allowed[i].block_type == block_type { return .Some(allowed[i].clone()) }
+    }
+    .None
+}
+
+priv fn find_sublist(block: BlockDto, sub: str) -> Option<KeyedMapDto> {
+    for i in 0..block.sublists.len() {
+        if block.sublists.get_view(i) is .Some(sl) {
+            if sub == "${sl.name}_order" || sub.starts_with(sl.key_prefix) { return .Some(sl.to_owned()) }
+        }
+    }
+    .None
+}
+
+/// Puts one changed field of a list inside a block where it belongs.
+priv fn edit_sublist(mut edit: ListEdit, sl: KeyedMapDto, after: Map<str, Val>, block_prefix: str, sub: str, c: FieldChange) -> Option<BadValue> {
+    if sub == "${sl.name}_order" {
+        edit.order = .Some(match (c.after) { .Some(Val.Text(s)) => split_ids(s, ","), _ => [] })
+        return .None
+    }
+    let .Some((iid, name)) = split_entry(sub, sl.key_prefix) else { return .None }
+    if !has_prefix(after, "${block_prefix}${sl.key_prefix}${iid}.") {
+        if !edit.removed.contains(iid) { edit.removed.push(move iid) }
+        return .None
+    }
+    if !edit.touched.objects.contains(iid) { edit.touched.add(iid, "id", std.json.encode(iid)) }
+    match (val_json(c.field, find_type(sl.fields.view_of(), name), c.after)) {
+        .Ok(json) => {
+            edit.touched.add(iid, name, json)
+            .None
+        },
+        .Err(bad) => .Some(move bad),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Patterns with `*` (`comp:*.title`)
+// ---------------------------------------------------------------------------
+
+/// Two-pointer glob matcher where each `*` matches one or more bytes (prevents empty segment matches like `row:.price`).
+priv fn glob_match_nonempty(pattern: str, path: str) -> bool {
+    let pb = std.bytes.of_str(pattern)
+    let sb = std.bytes.of_str(path)
+    let pi: u64 = 0
+    let si: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_si: u64 = 0
+    let star_byte: u8 = 42u8 // '*'
+
+    while si < sb.len() {
+        if pi < pb.len() && pb[pi] == star_byte {
+            // Require `*` to consume at least 1 byte.
+            pi += 1
+            si += 1
+            star_pi = .Some(pi)
+            star_si = si
+        } else if pi < pb.len() && pb[pi] == sb[si] {
+            pi += 1
+            si += 1
+        } else if star_pi is .Some(spi) {
+            star_si += 1
+            si = star_si
+            pi = spi
+        } else {
+            return false
+        }
+    }
+    pi == pb.len()
+}
+
+/// Checks if a field path matches a selector pattern:
+/// - `"*"` or `"$"` matches everything,
+/// - `"seo.*"` matches `"seo"` and any `"seo.<subpath>"` (including multi-`*` bases like `"row:*.price.*"`),
+/// - `"row:*.price"` or `"row:*.tier:*.price"` matches arbitrary multi-wildcard segments (each `*` >= 1 char),
+/// - exact path (without `*`) matches exact equality or descendant boundary (`"seo"` matches `"seo.title"`).
+pub fn path_matches_rule(pattern: str, path: str) -> bool {
+    if pattern == "*" || pattern == "$" || pattern == path {
+        return true
+    }
+    if pattern.ends_with(".*") {
+        let base = pattern[0..(pattern.len() - 2)]
+        return glob_match_nonempty(base, path) || glob_match_nonempty("${base}.*", path)
+    }
+    let has_star = match (try pattern.find("*")) {
+        .Ok(_) => true,
+        .Err(NotFound { .. }) => false,
+    }
+    if !has_star {
+        return path.starts_with("${pattern}.")
+    }
+    glob_match_nonempty(pattern, path)
+}

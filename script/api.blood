@@ -1,0 +1,494 @@
+namespace bd_script
+
+// ---------------------------------------------------------------------------
+// Asking and telling the engine (`api.blood`)
+// ---------------------------------------------------------------------------
+// One run of a file is a fixed list of requests:
+//   1. `GET /v1/schema`; for a release group also when it starts.
+//   2. The content the program looks at. This is what the plan is made from.
+//   3. `POST /v1/batch?dry_run=true`: the engine judges the plan and says which version of each entity it saw.
+//   4. The same content again. If anything differs, the plan is about content that is gone, and the run stops.
+//   5. `POST /v1/batch` with the versions from step 3, under one idempotency key.
+// So what is stored is the plan somebody saw, made from the content that is there, and stored once:
+//   - A change by somebody else before step 3 is caught in step 4, a later one by the versions in step 5.
+//   - A lost answer to step 5 is asked for again with the same key, which never stores twice.
+//   - The key comes from the file, so running `price = price - 15%` again does not lower the price again.
+// ---------------------------------------------------------------------------
+
+priv const MAX_WRITES: u64 = 1000
+priv const MGET_IDS: u64 = 500
+priv const LIST_PAGE: u64 = 200
+priv const MAX_ANSWER_BYTES: u64 = 268_435_456
+priv const STORE_ATTEMPTS: u64 = 3
+
+@derive(Eq, Copy)
+pub enum SourceFormat {
+    /// Cells copied from a spreadsheet.
+    Table,
+    Script,
+}
+
+/// Where the changes go.
+pub struct ScriptTarget {
+    /// `http://127.0.0.1:8080`
+    pub base_url: str,
+    pub collection: str,
+    pub scope_key: str = "global",
+    /// Plan the changes in this release group instead of making them live now.
+    pub release_group: Option<str> = .None,
+    pub release_id: Option<str> = .None,
+    /// Who is asking: whatever the engine or the gateway before it needs.
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// Why there is no plan at all: no connection, no right, no such collection.
+pub enum ScriptError {
+    Failed { message: str },
+    /// Somebody changed the content during this run; running it again makes a new plan.
+    ContentMoved { message: str },
+    /// This file is already stored under its key.
+    AlreadyApplied { message: str },
+}
+
+pub fn ScriptError.message(e: ScriptError) -> str {
+    match (e) {
+        ScriptError.Failed { message } => message.clone(),
+        ScriptError.ContentMoved { message } => message.clone(),
+        ScriptError.AlreadyApplied { message } => message.clone(),
+    }
+}
+
+/// A plan the engine has checked. It can be stored only when `problems` is empty.
+pub struct CheckedPlan {
+    pub plan: BatchPlan,
+    /// Body of `POST /v1/batch`, with the versions the dry run saw.
+    pub body: str,
+    pub key: str,
+    /// Releases waiting for somebody's approval: entity and role.
+    pub approvals: Vec<(str, str)>,
+}
+
+pub fn CheckedPlan.can_store(p: CheckedPlan) -> bool { p.plan.problems.is_empty() && !p.plan.entities.is_empty() }
+
+@derive(Copy)
+pub struct StoredPlan {
+    pub stored: u64,
+    /// The engine had it stored already and only repeated its answer.
+    pub replayed: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Answers of the engine
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct FieldDto {
+    pub field: str,
+    pub value: ValDto,
+}
+
+@derive(std.Json)
+priv struct EntityDto {
+    pub entity_id: str,
+    pub fields: Vec<FieldDto>,
+}
+
+@derive(std.Json)
+priv struct MgetDto {
+    pub entities: Vec<EntityDto>,
+    pub missing: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct MgetAskDto {
+    pub ids: Vec<str>,
+    pub scope: Vec<str>,
+    @std.Json(omit_empty: true)
+    pub as_of: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct ListItemDto {
+    pub entity_id: str,
+}
+
+@derive(std.Json)
+priv struct ListDto {
+    pub items: Vec<ListItemDto>,
+    pub next_cursor: Option<str>,
+}
+
+@derive(std.Json, Copy)
+priv struct GroupStartDto {
+    pub effective_at: u64,
+}
+
+@derive(std.Json)
+priv struct PlanTroubleDto {
+    pub entity_id: Option<str>,
+    pub path: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct ReleaseDto {
+    pub effective_at: u64,
+    pub missing_roles: Vec<str>,
+    pub problems: Vec<PlanTroubleDto>,
+}
+
+@derive(std.Json)
+priv struct WriteDto {
+    pub entity_id: str,
+    pub version_before: str,
+    pub release: Option<ReleaseDto>,
+}
+
+@derive(std.Json)
+priv struct BatchDto {
+    pub writes: Vec<WriteDto>,
+}
+
+/// Every refusal of the engine has `message`; the rest depends on what went wrong.
+@derive(std.Json)
+priv struct RefusalDto {
+    pub error: Option<str>,
+    pub message: Option<str>,
+    pub errors: Option<Vec<PlanTroubleDto>>,
+    pub problems: Option<Vec<PlanTroubleDto>>,
+}
+
+@derive(std.Json)
+priv struct RefusedWriteDto {
+    pub entity_id: str,
+    pub refusal: Option<RefusalDto>,
+}
+
+@derive(std.Json)
+priv struct RefusedBatchDto {
+    pub writes: Vec<RefusedWriteDto>,
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+pub fn ScriptTarget.ask(t: ScriptTarget, move req: http.ClientRequest) -> http.ClientResponse needs { http.Call } fails { ScriptError } {
+    let full = (move req).with_max_response_bytes(MAX_ANSWER_BYTES)
+    for i in 0..t.headers.len() {
+        full = (move full).with_added_header(t.headers[i].0, t.headers[i].1) catch {
+            _ => fail ScriptError.Failed { message: "nagłówek „${t.headers[i].0}” ma niedozwolone znaki" },
+        }
+    }
+    http.Call.execute(full) catch {
+        err => fail ScriptError.Failed { message: "brak odpowiedzi API: ${err.describe()}" },
+    }
+}
+
+priv fn answer_text(r: http.ClientResponse) -> str {
+    std.text.from_utf8_slice(r.body.view_of()) catch { std.Malformed { .. } => "(odpowiedź nie jest tekstem)" }
+}
+
+priv fn refusal_text(status: u16, body: str) -> str {
+    let told = std.json.decode<RefusalDto>(body) catch { std.json.Bad { .. } => return "status ${status}" }
+    told.message ?? (told.error ?? "status ${status}")
+}
+
+/// The answer to a question that has to succeed.
+priv fn ScriptTarget.get<T: std.Json>(t: ScriptTarget, move req: http.ClientRequest, what: str) -> T needs { http.Call } fails { ScriptError } {
+    let r = t.ask(move req)?
+    let body = answer_text(r)
+    if r.status != 200 { fail ScriptError.Failed { message: "${what}: ${refusal_text(r.status, body)}" } }
+    std.json.decode<T>(body) catch {
+        std.json.Bad { .. } => fail ScriptError.Failed { message: "${what}: API odpowiedziało czymś innym, niż ta wersja zna" },
+    }
+}
+
+priv fn query(params: [(str, str)]) -> str {
+    let out = ""
+    for i in 0..params.len() {
+        out.push(if i == 0 { "?" } else { "&" })
+        out.push("${params[i].0}=")
+        std.enc.push_percent(mut out, params[i].1, std.enc.PercentSet.Component)
+    }
+    out
+}
+
+priv fn segment(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, std.enc.PercentSet.Component)
+    out
+}
+
+/// `at`: the moment the plan is for; now when missing.
+priv fn ScriptTarget.list_ids(t: ScriptTarget, at: Option<u64>) -> Vec<str> needs { http.Call } fails { ScriptError } {
+    let out: Vec<str> = []
+    let cursor: Option<str> = .None
+    loop {
+        let params: Vec<(str, str)> = [("scope", t.scope_key.clone()), ("limit", "${LIST_PAGE}")]
+        if at is .Some(ts) { params.push(("as_of", "${ts}")) }
+        if cursor is .Some(c) { params.push(("cursor", c.clone())) }
+        let url = "${t.base_url}/v1/collections/${segment(t.collection)}/entities${query(params.view_of())}"
+        let page = t.get<ListDto>(http.ClientRequest.get(url), "lista rekordów")?
+        for i in 0..page.items.len() { out.push(page.items[i].entity_id.clone()) }
+        cursor = page.next_cursor.clone()
+        if cursor.is_none() || page.items.is_empty() { break }
+    }
+    out.sort()
+    out
+}
+
+pub fn ScriptTarget.read_docs(t: ScriptTarget, ids: [str], at: Option<u64>) -> Map<str, Map<str, Val>> needs { http.Call } fails { ScriptError } {
+    let out: Map<str, Map<str, Val>> = Map.new()
+    let from: u64 = 0
+    while from < ids.len() {
+        let to = if from + MGET_IDS < ids.len() { from + MGET_IDS } else { ids.len() }
+        let ask = MgetAskDto { ids: ids[from..to].to_vec(), scope: [t.scope_key.clone()], as_of: at }
+        let got = t.get<MgetDto>(http.ClientRequest.post("${t.base_url}/v1/mget?format=flat").with_json_body(std.json.encode(ask)), "treść rekordów")?
+        for i in 0..got.entities.len() {
+            let e = got.entities[i].clone()
+            let doc: Map<str, Val> = Map.new()
+            for f in 0..e.fields.len() {
+                let .Some(v) = Val.from_dto(e.fields[f].value) else {
+                    fail ScriptError.Failed { message: "rekord „${e.entity_id}”: pole „${e.fields[f].field}” ma wartość, której ta wersja nie zna" }
+                }
+                if v != Val.Tombstone { doc.insert(e.fields[f].field.clone(), move v) }
+            }
+            out.insert(e.entity_id.clone(), move doc)
+        }
+        from = to
+    }
+    out
+}
+
+pub fn ScriptTarget.post_batch(t: ScriptTarget, body: str, dry_run: bool, key: str, reason: str) -> http.ClientResponse needs { http.Call } fails { ScriptError } {
+    let params: Vec<(str, str)> = [("scope", t.scope_key.clone())]
+    if t.release_group is .Some(cid) { params.push(("release_group", cid.clone())) }
+    if dry_run { params.push(("dry_run", "true")) }
+    let req = http.ClientRequest.post("${t.base_url}/v1/batch${query(params.view_of())}").with_json_body(body)
+    if !dry_run {
+        req = (move req).with_header("X-Idempotency-Key", key) catch {
+            _ => fail ScriptError.Failed { message: "klucz „${key}” ma niedozwolone znaki" },
+        }
+        if !reason.is_empty() && http.is_valid_request_header("X-Reason", reason) {
+            req = (move req).with_header("X-Reason", reason) catch {
+                _ => fail ScriptError.Failed { message: "nazwa zmiany ma niedozwolone znaki" },
+            }
+        }
+    }
+    t.ask(move req)?
+}
+
+// ---------------------------------------------------------------------------
+// Plan and store
+// ---------------------------------------------------------------------------
+
+/// The key a file gets when nobody names one: the same file for the same place always gets the same.
+pub fn source_key(t: ScriptTarget, source: str) -> str {
+    let place = "${t.collection.len()}:${t.collection}|${t.scope_key.len()}:${t.scope_key}|${t.release_group ?? ""}|${t.release_id ?? ""}"
+    let digest = std.crypto.sha256(std.bytes.of_str("bd_script|${place}|${source}").view_of())
+    let digits = "0123456789abcdef"
+    let out = "script-"
+    for i in 0..32 {
+        let hi = (digest[i] / 16u8).to_u64()
+        let lo = (digest[i] % 16u8).to_u64()
+        out.push(digits[hi..(hi + 1)])
+        out.push(digits[lo..(lo + 1)])
+    }
+    out
+}
+
+priv fn batch_body(col: CollectionDto, plan: BatchPlan, versions: Map<str, str>, release_id: Option<str>) -> Result<str, BatchProblem> {
+    let writes: Vec<str> = []
+    for i in 0..plan.entities.len() {
+        let .Some(e) = plan.entities.get_cloned(i) else { continue }
+        let op = match (e.action) {
+            BatchEntityAction.Create => "put",
+            BatchEntityAction.Update => "patch",
+            BatchEntityAction.Delete => "delete",
+        }
+        let data = if e.action == BatchEntityAction.Delete { "" } else {
+            match (entity_write_json(col, e)) {
+                .Ok(json) => ",\"data\":${json}",
+                .Err(bad) => return .Err(make_problem(e.loc, "rekord „${e.entity_id}”, pole „${bad.field}”: ${bad.message}")),
+            }
+        }
+        // A new entity must not replace one that appeared meanwhile.
+        let seen = match (versions.lookup(e.entity_id)) {
+            .Some(v) => ",\"if_match\":${std.json.encode(v)}",
+            .None => "",
+        }
+        writes.push("{\"op\":\"${op}\",\"entity_id\":${std.json.encode(e.entity_id)}${seen}${data}}")
+    }
+    let named = match (release_id) { .Some(id) => ",\"release_id\":${std.json.encode(id)}", .None => "" }
+    .Ok("{\"writes\":[${std.text.join(writes, ",")}]${named}}")
+}
+
+priv fn refusal_words(why: RefusalDto) -> str {
+    if why.error == .Some("insufficient_approvals") {
+        return "ta zmiana wymaga czyjejś zgody; zaplanuj ją w grupie wydań (--release-group), tam poczeka na zgodę"
+    }
+    (why.message ?? "odmowa").clone()
+}
+
+/// What the engine refused, with the place in the file it comes from.
+priv fn refused_problems(plan: BatchPlan, status: u16, body: str) -> Vec<BatchProblem> {
+    let out: Vec<BatchProblem> = []
+    let nowhere = BatchLocation.script_line(0)
+    if (try std.json.decode<RefusedBatchDto>(body)) is .Ok(refused) {
+        for i in 0..refused.writes.len() {
+            let one = refused.writes[i].clone()
+            let loc = match (plan.find(one.entity_id)) { .Some(e) => e.loc, .None => nowhere }
+            let why = one.refusal ?? RefusalDto { error: .None, message: .None, errors: .None, problems: .None }
+            let details = why.errors ?? (why.problems ?? [])
+            for d in 0..details.len() {
+                out.push(make_problem(loc, "rekord „${one.entity_id}”, pole „${details[d].path}”: ${details[d].message}"))
+            }
+            if details.is_empty() { out.push(make_problem(loc, "rekord „${one.entity_id}”: ${refusal_words(why)}")) }
+        }
+        if !out.is_empty() { return out }
+    }
+    if (try std.json.decode<RefusalDto>(body)) is .Ok(told) {
+        let details = told.problems ?? (told.errors ?? [])
+        for d in 0..details.len() {
+            let id = details[d].entity_id ?? ""
+            let loc = match (plan.find(id)) { .Some(e) => e.loc, .None => nowhere }
+            out.push(make_problem(loc, "rekord „${id}”, pole „${details[d].path}”: ${details[d].message}"))
+        }
+    }
+    if out.is_empty() { out.push(make_problem(nowhere, "API odmówiło: ${refusal_text(status, body)}")) }
+    out
+}
+
+/// Steps 1 to 4: reads, plans and lets the engine check. Stores nothing.
+/// `key`: the caller's own idempotency key instead of `source_key`.
+pub fn check_source(t: ScriptTarget, source: str, format: SourceFormat, names: ColumnsFile, key: Option<str>) -> CheckedPlan needs { http.Call } fails { ScriptError } {
+    let schema = t.get<SchemaDto>(http.ClientRequest.get("${t.base_url}/v1/schema"), "schemat")?
+    let found: Option<CollectionDto> = .None
+    let known: Vec<str> = []
+    for i in 0..schema.collections.len() {
+        known.push(schema.collections[i].name.clone())
+        if schema.collections[i].name == t.collection { found = .Some(schema.collections[i].clone()) }
+    }
+    let .Some(col) = found else {
+        fail ScriptError.Failed { message: "nie ma kolekcji „${t.collection}”${suggest_closest(t.collection, known.view_of())}" }
+    }
+    if col.mode != "Versioned" {
+        fail ScriptError.Failed { message: "kolekcja „${col.name}” ma tryb ${col.mode}, a skrypt zmienia tylko kolekcje z historią (Versioned)" }
+    }
+    let dict = match (build_dictionary(col, names)) {
+        .Ok(d) => d,
+        .Err(message) => fail ScriptError.Failed { message },
+    }
+    let at: Option<u64> = match (t.release_group) {
+        .Some(cid) => .Some(t.get<GroupStartDto>(http.ClientRequest.get("${t.base_url}/v1/release-groups/${segment(cid)}"), "grupa wydań „${cid}”")?.effective_at),
+        .None => .None,
+    }
+
+    let program = match (format) {
+        SourceFormat.Table => parse_tsv_batch(source, dict),
+        SourceFormat.Script => parse_script_batch(source, dict),
+    }
+    let reads = program.reads()
+    let existing: Vec<str> = []
+    let wanted: Vec<str> = reads.ids.clone()
+    let asked: Set<str> = Set.new()
+    for i in 0..wanted.len() { let _ = asked.insert(wanted[i].clone()) }
+    if reads.whole_collection {
+        existing = t.list_ids(at)?
+        for i in 0..existing.len() { if asked.insert(existing[i].clone()) { wanted.push(existing[i].clone()) } }
+    }
+    let docs = t.read_docs(wanted.view_of(), at)?
+    if !reads.whole_collection && docs.len() < wanted.len() {
+        // Only for "did you mean": the IDs are not part of the plan.
+        existing = t.list_ids(at)?
+    }
+    let plan = plan_batch_program(program, KnownContent { docs: docs.clone(), existing_ids: move existing })
+    let out = CheckedPlan { plan: move plan, body: "", key: match (key) { .Some(k) => k.clone(), .None => source_key(t, source) }, approvals: [] }
+    if out.plan.entities.len() > MAX_WRITES {
+        out.plan.problems.push(make_problem(BatchLocation.script_line(0), "plan zmienia ${out.plan.entities.len()} rekordów, a naraz można najwyżej ${MAX_WRITES}; podziel plik"))
+    }
+    if !out.can_store() { return out }
+
+    let draft = match (batch_body(col, out.plan, Map.new(), t.release_id)) {
+        .Ok(b) => b,
+        .Err(problem) => { out.plan.problems.push(move problem); return out },
+    }
+    let r = t.post_batch(draft, true, out.key, "")?
+    let answer = answer_text(r)
+    if r.status != 200 {
+        if r.status == 401 || r.status >= 500 { fail ScriptError.Failed { message: "sprawdzenie planu: ${refusal_text(r.status, answer)}" } }
+        out.plan.problems = refused_problems(out.plan, r.status, answer)
+        return out
+    }
+    let judged = std.json.decode<BatchDto>(answer) catch {
+        std.json.Bad { .. } => fail ScriptError.Failed { message: "sprawdzenie planu: API odpowiedziało czymś innym, niż ta wersja zna" },
+    }
+    let versions: Map<str, str> = Map.new()
+    for i in 0..judged.writes.len() {
+        let one = judged.writes[i].clone()
+        versions.insert(one.entity_id.clone(), one.version_before.clone())
+        let .Some(release) = one.release else { continue }
+        if release.effective_at != (at ?? 0) { fail content_moved("grupa wydań zmieniła termin") }
+        for j in 0..release.missing_roles.len() { out.approvals.push((one.entity_id.clone(), release.missing_roles[j].clone())) }
+        for j in 0..release.problems.len() {
+            let loc = match (out.plan.find(one.entity_id)) { .Some(e) => e.loc, .None => BatchLocation.script_line(0) }
+            out.plan.warnings.push(make_warning(loc, one.entity_id, release.problems[j].path, "po starcie grupy: ${release.problems[j].message}"))
+        }
+    }
+    if versions.len() != out.plan.entities.len() {
+        fail ScriptError.Failed { message: "sprawdzenie planu: API pominęło część zapisów" }
+    }
+
+    // The versions are newer than the content the plan was made from, so the content must still be the same.
+    if reads.whole_collection {
+        let now_there = t.list_ids(at)?
+        for i in 0..now_there.len() { if !asked.contains(now_there[i]) { fail content_moved("pojawił się rekord „${now_there[i]}”") } }
+    }
+    let again = t.read_docs(wanted.view_of(), at)?
+    for i in 0..wanted.len() {
+        if docs.lookup(wanted[i]) != again.lookup(wanted[i]) { fail content_moved("ktoś zmienił rekord „${wanted[i]}”") }
+    }
+    out.body = match (batch_body(col, out.plan, versions, t.release_id)) {
+        .Ok(b) => b,
+        .Err(problem) => { out.plan.problems.push(move problem); return out },
+    }
+    out
+}
+
+priv fn content_moved(what: str) -> ScriptError {
+    ScriptError.ContentMoved { message: "${what} w trakcie liczenia planu; nic nie zapisano, uruchom ponownie" }
+}
+
+/// Step 5. Safe to repeat: the same `CheckedPlan` is stored at most once.
+pub fn store_plan(t: ScriptTarget, checked: CheckedPlan) -> StoredPlan needs { http.Call } fails { ScriptError } {
+    if !checked.can_store() { fail ScriptError.Failed { message: "tego planu nie można zapisać" } }
+    let trouble = ""
+    for _attempt in 0..STORE_ATTEMPTS {
+        let r = t.post_batch(checked.body, false, checked.key, checked.plan.change_name) catch {
+            err => {
+                // Nobody knows whether it was stored. The same key makes asking again safe.
+                trouble = err.message()
+                continue
+            },
+        }
+        let answer = answer_text(r)
+        if r.status == 200 {
+            return StoredPlan { stored: checked.plan.entities.len(), replayed: r.header("X-Idempotency-Replayed").is_some() }
+        }
+        if r.status >= 500 {
+            trouble = refusal_text(r.status, answer)
+            continue
+        }
+        let told = std.json.decode<RefusalDto>(answer) catch { std.json.Bad { .. } => RefusalDto { error: .None, message: .None, errors: .None, problems: .None } }
+        if told.error == .Some("idempotency_conflict") {
+            fail ScriptError.AlreadyApplied { message: "ta zmiana jest już zapisana (klucz ${checked.key}); żeby zapisać ją jeszcze raz, podaj inny klucz: --key" }
+        }
+        if answer.contains("\"error\":\"cas_conflict\"") { fail content_moved("ktoś zmienił jeden z rekordów") }
+        let why: Vec<str> = []
+        let refused = refused_problems(checked.plan, r.status, answer)
+        for i in 0..refused.len() { why.push(refused[i].message.clone()) }
+        fail ScriptError.Failed { message: std.text.join(why, "; ") }
+    }
+    fail ScriptError.Failed { message: "nie wiadomo, czy zmiana jest zapisana (${trouble}); uruchom to samo polecenie jeszcze raz, nic nie zapisze się podwójnie" }
+}
