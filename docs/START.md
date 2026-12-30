@@ -2,7 +2,18 @@
 
 Zbudujesz mały katalog: kategorie i produkty z ceną. Na końcu zaplanujesz obniżkę i zobaczysz ją, zanim wejdzie.
 
-Potrzebujesz tego repozytorium, [Blood](https://blood-lang.org) `0.0.26` i `curl`.
+Potrzebujesz tego repozytorium, [Blood](https://blood-lang.org) `0.0.28` i `curl`.
+
+## Instalacja Blood
+
+Uruchom to poza katalogiem tego repo. Jeśli masz już Blood w tej wersji, pomiń ten krok.
+
+```bash
+git clone --depth 1 --branch v0.0.28 https://github.com/anomalyco/blood
+sh blood/tools/install/install.sh --version 0.0.28
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version
+```
 
 ## Cztery słowa na start
 

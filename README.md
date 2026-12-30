@@ -33,7 +33,7 @@ Dane na dysku
 | sprawdzić, jak dokładnie coś działa | [`docs/CONCEPTS.md`](docs/CONCEPTS.md) |
 | wiedzieć, dlaczego tak, a nie inaczej | [`docs/DECISIONS.md`](docs/DECISIONS.md) |
 
-Potrzebujesz [Blood](https://blood-lang.org) `0.0.26`.
+Potrzebujesz [Blood](https://blood-lang.org) `0.0.28` ([instalacja](docs/START.md#instalacja-blood)).
 
 ```bash
 blood run -- examples                      # pokaz możliwości, w pamięci
