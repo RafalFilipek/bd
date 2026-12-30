@@ -1199,30 +1199,28 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig, server_now: u
 
 /// Generic `POST /v1/ledger/{id}` endpoint for `AppendOnly` collections (e.g. consents, CRM events).
 /// Wired through `CommandGateway`: unified auth, universal `X-Idempotency-Key`, and multi-error `422`.
-priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
-    let entity_id = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let .Some(entity_id) = req.param(0) else {
+        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" })
     }
-    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "ledger.append", entity_id, "api")) {
-        .Ok(pair) => pair,
+    let w = match (open_write(req, cfg, server_now, WriteDoor {
+        action: "ledger.append",
+        target: entity_id.clone(),
+        access: [AccessAction.Publish],
+        mode: .Some(CollectionMode.AppendOnly),
+        method: "POST",
+        path: "/v1/ledger/${entity_id}",
+    })) {
+        .Ok(x) => x,
         .Err(resp) => return resp,
-    }
-    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/ledger/${entity_id}")) {
-        .Ok(pair) => pair,
-        .Err(resp) => return resp,
-    }
-    validate_ident("entity_id", entity_id) catch {
-        err => return kernel_error_response(err),
     }
 
     let content_rev_ref: Option<u64> = .None
     let payload: Map<str, Val> = Map.new()
     let parsed_nested = false
 
-    if cfg.schema is .Some(reg) {
-        if (try reg.resolve_collection(entity_id)) is .Ok(col) {
-            if (try std.json.decode<std.json.Value>(body)) is .Ok(jv) {
+    if w.col is .Some(col) {
+            if (try std.json.decode<std.json.Value>(w.body)) is .Ok(jv) {
                 let data_opt: Option<std.json.Value> = try { .Some(jv.get("data")?) } catch { NotFound { .. } => .None }
                 if data_opt is .Some(data_val) {
                     let ref_opt: Option<std.json.Value> = try { .Some(jv.get("content_rev_ref")?) } catch { NotFound { .. } => .None }
@@ -1242,11 +1240,10 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -
                     parsed_nested = true
                 }
             }
-        }
     }
 
     if !parsed_nested {
-        let dto = std.json.decode<LedgerAppendRequestDto>(body) catch {
+        let dto = std.json.decode<LedgerAppendRequestDto>(w.body) catch {
             std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid ledger append JSON" }),
         }
         content_rev_ref = dto.content_rev_ref
@@ -1260,18 +1257,7 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -
         }
     }
 
-    if cfg.access_policy.is_some() {
-        let col_name = gw_resolve_collection_name(cfg, entity_id)
-        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-            action: AccessAction.Publish,
-            collection: move col_name,
-            entity_id: entity_id.clone(),
-            scope_key: "global",
-            fields: gw_map_keys(payload),
-        }) is .Some(resp) {
-            return resp
-        }
-    }
+    if w.allow(req, cfg, AccessAction.Publish, gw_map_keys(payload)) is .Some(resp) { return resp }
 
     if content_rev_ref is .Some(rid) {
         let rev_opt = Storage.get_revision(rid) catch {
@@ -1282,73 +1268,28 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -
         }
     }
 
-    if cfg.schema is .Some(reg) {
-        let col = reg.resolve_collection(entity_id) catch {
-            err => return kernel_error_response(err),
-        }
-        if col.mode != CollectionMode.AppendOnly {
-            return kernel_error_response(KernelError.ModeMismatch {
-                collection: col.name,
-                expected: CollectionMode.label(col.mode),
-                actual: "AppendOnly",
-            })
-        }
+    if cfg.schema is .Some(reg) && w.col is .Some(col) {
         let col_validators = cfg.collection_validators.lookup(col.name) ?? []
-        let _ = match (gw_validate_document(reg, col, payload, .None, col_validators.view_of(), ValidationMode.Strict, "global")) {
-            .Ok(b) => b,
-            .Err(resp) => return resp,
+        if gw_validate_document(reg, col, payload, .None, col_validators.view_of(), ValidationMode.Strict, "global") is .Err(resp) {
+            return resp
         }
     }
 
-    let actor_canon = PrincipalRef.canonical_id(audit_ctx.actor)
-    let obo_canon: Option<str> = match (audit_ctx.on_behalf_of) {
-        .Some(o) => .Some(PrincipalRef.canonical_id(o)),
-        .None => .None,
-    }
-    let seq = if cfg.schema is .Some(reg) {
-        schema_append_ledger_audited(reg, entity_id, content_rev_ref, move payload, audit_ctx) catch {
-            err => return kernel_error_response(err),
-        }
-    } else {
-        let payload_hash = canonical_map_hash(payload)
-        let entry = LedgerEntry {
+    let tx = StorageCommit.empty()
+    let audit = stage_ledger_append(mut tx, entity_id, content_rev_ref, payload, w.author, server_now)
+    w.commit(move tx, WriteDone {
+        status: 201,
+        body: std.json.encode(LedgerAppendResponseDto {
+            entity_id,
             seq: 0,
-            entity_id: entity_id.clone(),
-            actor: actor_canon.clone(),
-            at: audit_ctx.at,
-            content_rev_ref,
-            payload,
-        }
-        let ev = build_audit_event(audit_ctx, AuditEventMeta {
-            action: "ledger.append",
-            outcome: "ok",
-            target_id: entity_id.clone(),
-            scope_key: "global",
-            before_ref: .None,
-            after_ref: .None,
-            content_rev_ref,
-            payload_ref: .None,
-            detail: "payload_hash=${payload_hash}",
-        })
-        Storage.append_ledger(LedgerCommit {
-            entry: move entry,
-            audit_event: move ev,
-            outbox_event: .None,
-        }) catch {
-            err => return kernel_error_response(err),
-        }
-    }
-    let resp_body = std.json.encode(LedgerAppendResponseDto {
-        entity_id,
-        seq,
-        actor: move actor_canon,
-        on_behalf_of: move obo_canon,
-        at: server_now,
+            actor: w.author.clone(),
+            on_behalf_of: match (w.audit.on_behalf_of) { .Some(o) => .Some(PrincipalRef.canonical_id(o)), .None => .None },
+            at: server_now,
+        }),
+        new_id: NewId.Ledger("seq"),
+        audit: .Some(move audit),
+        event: .Some(WriteEvent { kind: "ledger.appended", rev_id: content_rev_ref }),
     })
-    gw_store_http_idempotency(move idem_ctx, 201, .None, resp_body) catch {
-        err => return kernel_error_response(err),
-    }
-    gw_json_resp_with_etag(201, .None, move resp_body)
 }
 
 /// Security & Compliance Audit Query endpoint (`GET /v1/audit`, Reviewer/Admin or `AccessAction.ReadAudit`, cursor-paginated).
@@ -1522,75 +1463,158 @@ priv enum WriteKind {
 }
 
 /// `PUT /v1/entities/{id}` (full nested JSON) and `PATCH /v1/entities/{id}` (sparse delta for 600 KB+ docs).
-/// Wired through unified `CommandGateway`:
-/// - Single auth & `IdentityMode.Strict` + SHA-256 denial gate (`gw_authorize_write`).
-/// - Universal `X-Idempotency-Key` replay / `409` conflict protection (`gw_extract_body_and_idem`).
-/// - Optimistic concurrency via `If-Match: "v:<n>"` / `X-Expected-Version` (+ legacy `X-Expected-Rev`).
-/// - Multi-error structured `422` (`gw_validate_document`) + live `ApprovalRule` gate (`gw_enforce_live_rules`).
-/// - Atomic `publish_entity_live_audited` (`Storage.commit` + `K2-2` propagation) + `ETag: "v:<n>"`.
+/// - Without `overlay` it publishes: live content, history, waiting releases, indexes and approval rules.
+/// - `?overlay=<name>` saves the named draft instead, `?publish=false` a standalone revision.
+/// - `If-Match` / `X-Expected-Version` name the version of the head, `X-Expected-Rev` the base revision.
 priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, kind: WriteKind) -> http.Response needs { Storage, ReadCache } {
-    let entity_id = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
-    }
-    let .Some(reg) = cfg.schema else {
-        return http.Response.json(404, ApiErrorDto {
-            error: "no_schema",
-            message: "PUT/PATCH /v1/entities requires ApiConfig.schema",
-        })
-    }
-    let action_name = if kind == WriteKind.Patch { "entity.patch" } else { "entity.put" }
-    let method_tag = if kind == WriteKind.Patch { "PATCH" } else { "PUT" }
-    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, action_name, entity_id, "api")) {
-        .Ok(pair) => pair,
+    let want = match (parse_entity_write_query(parse_query_map(req.query()))) {
+        .Ok(x) => x,
         .Err(resp) => return resp,
     }
-    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, method_tag, "/v1/entities/${entity_id}")) {
-        .Ok(pair) => pair,
+    let patching = kind == WriteKind.Patch
+    let access = if want.publish { AccessAction.Publish } else { AccessAction.WriteDraft }
+    let door = match (entity_door(req, if patching { "entity.patch" } else { "entity.put" }, access, if patching { "PATCH" } else { "PUT" }, "")) {
+        .Ok(d) => d,
         .Err(resp) => return resp,
     }
+    let w = match (open_write(req, cfg, server_now, move door)) {
+        .Ok(x) => x,
+        .Err(resp) => return resp,
+    }
+    let .Some(reg) = cfg.schema else { return no_schema_response("PUT/PATCH /v1/entities") }
+    let .Some(col) = w.col else { return no_schema_response("PUT/PATCH /v1/entities") }
+    let jv = match (w.json()) { .Ok(v) => v, .Err(resp) => return resp }
 
-    validate_ident("entity_id", entity_id) catch {
-        err => return kernel_error_response(err),
+    let base = load_content_base(w, want.draft) catch { err => return kernel_error_response(err) }
+    let head_version: Option<u64> = match (unless_planned(base.head)) { .Some(h) => .Some(h.version), .None => .None }
+    if req.header("X-Expected-Rev") is .Some(exp_s) {
+        let exp_rev = std.num.parse_u64(exp_s.trim()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_header", message: "invalid X-Expected-Rev" }),
+        }
+        if base.rev_id != .Some(exp_rev) {
+            return kernel_error_response(KernelError.CasConflict {
+                key: "${w.target}@${w.scope_key}",
+                expected: .Some(exp_rev),
+                actual: base.rev_id,
+            })
+        }
     }
-    let col = reg.resolve_collection(entity_id) catch {
-        err => return kernel_error_response(err),
-    }
-    if col.mode != CollectionMode.Versioned {
-        return kernel_error_response(KernelError.ModeMismatch {
-            collection: col.name,
-            expected: CollectionMode.label(col.mode),
-            actual: "Versioned",
-        })
-    }
+    if w.refuse_stale(head_version) is .Some(resp) { return resp }
 
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "global"
-    validate_ident("scope_key", scope_key) catch {
-        err => return kernel_error_response(err),
-    }
-    let overlay_opt: Option<str> = match (q.lookup("overlay")) {
-        .Some(ov) => {
-            if ov.trim().is_empty() {
-                .None
-            } else {
-                validate_ident("overlay", ov) catch {
-                    err => return kernel_error_response(err),
-                }
-                .Some(ov)
+    // `?scope_chain=`: what this scope shows together with the values it inherits.
+    let shown: Map<str, Val> = match (w.q.lookup("scope_chain")) {
+        .Some(sc_csv) => {
+            let read_ctx = ReadContext.live(server_now, parse_csv(sc_csv))
+            if want.draft is .Some(name) {
+                read_ctx.overlays = [name.clone()]
+                read_ctx.caller = if cfg.access_policy.is_some() { gw_grant_policy_preview(w.caller) } else { w.caller.clone() }
             }
+            match (try resolve_entity(w.target, read_ctx)) {
+                .Ok(res) => res.fields,
+                .Err(_) => base.fields.clone(),
+            }
+        },
+        .None => base.fields.clone(),
+    }
+    let delta: Map<str, Val> = if patching {
+        dehydrate_patch_json(col, jv, shown) catch { err => return kernel_error_response(err) }
+    } else {
+        let desired = dehydrate_put_json(col, jv) catch { err => return kernel_error_response(err) }
+        compute_put_delta(base.fields, desired)
+    }
+    let next_shown = apply_patch_map(shown, delta)
+    if w.allow(req, cfg, access, gw_map_keys(delta)) is .Some(resp) { return resp }
+
+    let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
+    // A `PATCH` checks only what it touched, so it stays cheap on documents of hundreds of kilobytes.
+    let only_touched: Option<Set<str>> = if patching && base.rev_id.is_some() { .Some(touched_paths(delta)) } else { .None }
+    let blockers = match (gw_validate_document(reg, col, next_shown, only_touched, validators.view_of(), want.validation, w.scope_key)) {
+        .Ok(b) => b,
+        .Err(resp) => return resp,
+    }
+    if want.publish && !rules.is_empty() {
+        let diff = compute_delta(shown, next_shown)
+        if gw_enforce_live_rules(req, w.caller, server_now, w.target, col.name, rules.view_of(), diff.view_of(), "entity.publish") is .Some(resp) {
+            return resp
+        }
+    }
+
+    let tx = StorageCommit.empty()
+    let version = head_version ?? 0
+    let audit: AuditEventMeta = if want.publish {
+        let head = base.head ?? EntityHead.planned(w.target, w.scope_key, col.name)
+        // On top of the head: `base.fields` includes the overlays active right now, and they stay temporary.
+        let own = if head.state == HeadState.Visible { head.fields.clone() } else { base.fields.clone() }
+        let done = stage_live_write(mut tx, head, LiveWrite {
+            delta: delta.clone(),
+            fields: apply_scope_patch(own, delta),
+            indexed: .Some(next_shown.clone()),
+            rules,
+            validators,
+            kind: EntryKind.Hotfix,
+            author: w.author.clone(),
+            note: w.audit.reason.clone(),
+            now: server_now,
+        }, w.col) catch { err => return kernel_error_response(err) }
+        version = done.version
+        live_write_audit(w.action, head, done, delta.len())
+    } else {
+        w.stage_side_revision(mut tx, base, want.draft, delta) catch { err => return kernel_error_response(err) }
+    }
+
+    let ack_json = std.json.encode(EntityWriteAckDto {
+        entity_id: w.target.clone(),
+        collection: col.name.clone(),
+        scope_key: w.scope_key.clone(),
+        rev_id: 0,
+        version,
+        mode: if want.validation == ValidationMode.Draft { "draft" } else { "strict" },
+        published: want.publish,
+        overlay: want.draft.clone(),
+        changed_fields_count: delta.len(),
+        publish_blockers: move blockers,
+    })
+    let body = if w.q.lookup("return") == .Some("data") {
+        let data_json = project_fields_to_json_str(col, next_shown) catch { err => return kernel_error_response(err) }
+        "${ack_json[0..(ack_json.len() - 1)]},\"data\":${data_json}}"
+    } else {
+        ack_json
+    }
+    w.commit(move tx, WriteDone {
+        status: if base.rev_id.is_none() { 201 } else { 200 },
+        etag: if version > 0 { .Some(gw_etag_for_version(version)) } else { .None },
+        body,
+        new_id: NewId.Revision("rev_id"),
+        audit: .Some(move audit),
+        event: .Some(WriteEvent { kind: if want.publish { "entity.published" } else if want.draft.is_some() { "draft.saved" } else { "revision.committed" } }),
+    })
+}
+
+/// What the query of `PUT`/`PATCH /v1/entities/{id}` asks for.
+priv struct EntityWriteQuery {
+    /// Save into this named draft instead of live (`?overlay=`).
+    pub draft: Option<str>,
+    pub validation: ValidationMode,
+    pub publish: bool,
+}
+
+priv fn parse_entity_write_query(q: Map<str, str>) -> Result<EntityWriteQuery, http.Response> {
+    let draft: Option<str> = match (q.lookup("overlay")) {
+        .Some(ov) => if ov.trim().is_empty() { .None } else {
+            validate_ident("overlay", ov) catch { err => return .Err(kernel_error_response(err)) }
+            .Some(ov)
         },
         .None => .None,
     }
     let mode_str = std.text.lower(q.lookup("mode") ?? "strict")
-    let val_mode = if mode_str == "strict" {
+    let validation = if mode_str == "strict" {
         ValidationMode.Strict
     } else if mode_str == "draft" {
         ValidationMode.Draft
     } else {
-        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid mode '${mode_str}'; use 'strict' or 'draft'" })
+        return .Err(http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid mode '${mode_str}'; use 'strict' or 'draft'" }))
     }
-    let do_publish = match (q.lookup("publish")) {
+    let publish = match (q.lookup("publish")) {
         .Some(ps) => {
             let low = std.text.lower(ps)
             if low == "true" || low == "1" {
@@ -1598,455 +1622,144 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
             } else if low == "false" || low == "0" {
                 false
             } else {
-                return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid publish flag '${ps}'" })
+                return .Err(http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid publish flag '${ps}'" }))
             }
         },
-        .None => val_mode == ValidationMode.Strict && overlay_opt.is_none(),
+        .None => validation == ValidationMode.Strict,
     }
-    if do_publish && val_mode == ValidationMode.Draft {
-        return http.Response.json(400, ApiErrorDto {
+    if publish && validation == ValidationMode.Draft {
+        return .Err(http.Response.json(400, ApiErrorDto {
             error: "bad_query",
             message: "cannot combine mode=draft with publish=true; publish requires mode=strict",
-        })
+        }))
     }
+    .Ok(EntityWriteQuery { publish: publish && draft.is_none(), draft, validation })
+}
 
-    let jv = std.json.decode<std.json.Value>(body) catch {
-        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
-    }
+priv fn no_schema_response(route: str) -> http.Response {
+    http.Response.json(404, ApiErrorDto { error: "no_schema", message: "${route} requires ApiConfig.schema" })
+}
 
-    // Load current effective live head (Wzorzec C catch-up!) + optional draft overlay.
-    let stored_head = Storage.get_head(entity_id, scope_key) catch {
-        err => return kernel_error_response(err),
-    }
-    let head_opt = unless_planned(stored_head)
-    let eff_live_opt = compute_effective_scope(entity_id, scope_key, server_now, server_now) catch {
-        err => return kernel_error_response(err),
-    }
-    let live_rev_opt: Option<u64> = match (head_opt) {
-        .Some(h) => h.live_rev_id,
-        .None => .None,
-    }
-    let live_ver_opt: Option<u64> = match (head_opt) {
-        .Some(h) => .Some(h.version),
-        .None => .None,
-    }
+priv fn touched_paths(delta: Map<str, Val>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let ks = delta.keys_view()
+    for i in 0..ks.len() { let _ = out.insert(ks[i].clone()) }
+    out
+}
 
-    let base_rev_opt: Option<u64> = match (overlay_opt) {
-        .Some(ov) => {
-            let dr_opt = Storage.get_draft(entity_id, scope_key, ov) catch {
-                err => return kernel_error_response(err),
-            }
-            match (dr_opt) {
-                .Some(dr) => .Some(dr.rev_id),
-                .None => live_rev_opt,
-            }
-        },
-        .None => live_rev_opt,
-    }
+/// What a content write starts from: the named draft when it exists, else what the scope shows right now.
+pub struct ContentBase {
+    /// Stored live head, also when it only carries waiting releases.
+    pub head: Option<EntityHead>,
+    pub draft: Option<DraftRecord>,
+    pub rev_id: Option<u64>,
+    pub fields: Map<str, Val>,
+}
 
-    // Optional optimistic concurrency checks (`X-Expected-Rev` for rev_id, `If-Match` / `X-Expected-Version` for head.version).
-    if req.header("X-Expected-Rev") is .Some(exp_s) {
-        let exp_rev = std.num.parse_u64(exp_s.trim()) catch {
-            std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_header", message: "invalid X-Expected-Rev" }),
-        }
-        if base_rev_opt != .Some(exp_rev) {
-            return kernel_error_response(KernelError.CasConflict {
-                key: "${entity_id}@${scope_key}",
-                expected: .Some(exp_rev),
-                actual: base_rev_opt,
-            })
-        }
+priv fn load_content_base(w: OpenWrite, draft_name: Option<str>) -> ContentBase needs { Storage } fails { KernelError } {
+    let head = Storage.get_head(w.target, w.scope_key)?
+    if draft_name is .Some(name) && Storage.get_draft(w.target, w.scope_key, name)? is .Some(d) {
+        return ContentBase { head, rev_id: .Some(d.rev_id), fields: materialize_lineage(d.rev_id)?, draft: .Some(d) }
     }
-    let expected_head_ver = match (gw_extract_expected_version(req)) {
-        .Ok(v) => v,
-        .Err(resp) => return resp,
+    let live_rev: Option<u64> = match (unless_planned(head)) { .Some(h) => h.live_rev_id, .None => .None }
+    let fields: Map<str, Val> = match (compute_effective_scope(w.target, w.scope_key, w.now, w.now)?) {
+        .Some(e) => if e.state == HeadState.Visible { e.fields } else { Map.new() },
+        .None => Map.new(),
     }
-    if expected_head_ver.is_some() && expected_head_ver != live_ver_opt {
-        return kernel_error_response(KernelError.CasConflict {
-            key: "${entity_id}@${scope_key}",
-            expected: expected_head_ver,
-            actual: live_ver_opt,
-        })
-    }
+    ContentBase { head, draft: .None, rev_id: live_rev, fields }
+}
 
-    let scope_existing: Map<str, Val> = match (overlay_opt) {
-        .Some(ov) => {
-            let dr_opt = Storage.get_draft(entity_id, scope_key, ov) catch {
-                err => return kernel_error_response(err),
-            }
-            match (dr_opt) {
-                .Some(dr) => materialize_lineage(dr.rev_id) catch { err => return kernel_error_response(err) },
-                .None => match (eff_live_opt) {
-                    .Some(e) => if e.state == HeadState.Visible { e.fields } else { Map.new() },
-                    .None => Map.new(),
-                },
-            }
-        },
-        .None => match (eff_live_opt) {
-            .Some(e) => if e.state == HeadState.Visible { e.fields } else { Map.new() },
-            .None => Map.new(),
-        },
+/// Stages a draft or a standalone revision on top of `base`. Live stays as it is.
+pub fn OpenWrite.stage_side_revision(
+    w: OpenWrite,
+    mut tx: StorageCommit,
+    base: ContentBase,
+    draft_name: Option<str>,
+    delta: Map<str, Val>,
+) -> AuditEventMeta needs { Storage } fails { KernelError } {
+    if w.seen.is_some() {
+        tx.head_cas.push(HeadCasCheck { entity_id: w.target.clone(), scope_key: w.scope_key.clone(), expected_version: w.seen })
     }
-
-    let col_rules = cfg.collection_rules.lookup(col.name) ?? []
-    let col_validators = cfg.collection_validators.lookup(col.name) ?? []
-    let has_rules = do_publish && !col_rules.is_empty()
-
-    let scope_base = scope_existing.clone()
-    let scope_chain_opt = q.lookup("scope_chain")
-    let delta: Map<str, Val> = Map.new()
-    let materialized: Map<str, Val> = Map.new()
-    let d_eval: Vec<FieldDiff> = []
-    if kind == WriteKind.Put {
-        let inherited_base: Map<str, Val> = match (scope_chain_opt) {
-            .Some(sc_csv) => {
-                let scs = parse_csv(sc_csv)
-                let read_ctx = ReadContext.live(server_now, move scs)
-                if overlay_opt is .Some(ov) {
-                    read_ctx.overlays = [ov.clone()]
-                    read_ctx.caller = if cfg.access_policy.is_some() { gw_grant_policy_preview(caller) } else { caller.clone() }
-                }
-                match (try resolve_entity(entity_id, read_ctx)) {
-                    .Ok(res) => res.fields,
-                    .Err(_) => scope_existing.clone(),
-                }
-            },
-            .None => scope_existing.clone(),
-        }
-        let desired = dehydrate_put_json(col, jv) catch {
-            err => return kernel_error_response(err),
-        }
-        delta = compute_put_delta(scope_existing, desired)
-        materialized = apply_patch_map(inherited_base, delta)
-        if has_rules {
-            d_eval = compute_delta(inherited_base, materialized)
-        }
-    } else {
-        let inherited_base: Map<str, Val> = match (scope_chain_opt) {
-            .Some(sc_csv) => {
-                let scs = parse_csv(sc_csv)
-                let read_ctx = ReadContext.live(server_now, move scs)
-                if overlay_opt is .Some(ov) {
-                    read_ctx.overlays = [ov.clone()]
-                    read_ctx.caller = if cfg.access_policy.is_some() { gw_grant_policy_preview(caller) } else { caller.clone() }
-                }
-                match (try resolve_entity(entity_id, read_ctx)) {
-                    .Ok(res) => res.fields,
-                    .Err(_) => move scope_existing,
-                }
-            },
-            .None => move scope_existing,
-        }
-        delta = dehydrate_patch_json(col, jv, inherited_base) catch {
-            err => return kernel_error_response(err),
-        }
-        if has_rules {
-            let dks = delta.keys_view()
-            for di in 0..dks.len() {
-                let dk = dks[di]
-                let before_v = inherited_base.lookup(dk)
-                let after_v: Option<Val> = match (delta.lookup(dk)) {
-                    .Some(Val.Tombstone) | .None => .None,
-                    .Some(v) => .Some(move v),
-                }
-                if before_v != after_v {
-                    d_eval.push(FieldDiff { path: dk.clone(), before: move before_v, after: move after_v })
-                }
-            }
-        }
-        let dks = delta.keys_view()
-        for di in 0..dks.len() {
-            let dk = dks[di]
-            if delta.lookup(dk) is .Some(v) {
-                if v == Val.Tombstone {
-                    let _ = inherited_base.remove(dk)
-                } else {
-                    inherited_base.insert(dk.clone(), move v)
-                }
-            }
-        }
-        materialized = move inherited_base
-    }
-
-    if cfg.access_policy.is_some() {
-        let access_act = if val_mode == ValidationMode.Draft || overlay_opt.is_some() || !do_publish {
-            AccessAction.WriteDraft
-        } else {
-            AccessAction.Publish
-        }
-        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-            action: access_act,
-            collection: col.name.clone(),
-            entity_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            fields: gw_map_keys(delta),
-        }) is .Some(resp) {
-            return resp
-        }
-    }
-
-    // Multi-error server-side schema & cross-field validation (delta-optimized for PATCH on 600 KB+ docs!).
-    let only_touched: Option<Set<str>> = if kind == WriteKind.Patch && base_rev_opt.is_some() {
-        let tset: Set<str> = Set.new()
-        let dks = delta.keys_view()
-        for di in 0..dks.len() {
-            let _ = tset.insert(dks[di].clone())
-        }
-        .Some(move tset)
-    } else {
-        .None
-    }
-    let blockers = match (gw_validate_document(reg, col, materialized, only_touched, col_validators.view_of(), val_mode, scope_key)) {
-        .Ok(b) => b,
-        .Err(resp) => return resp,
-    }
-
-    // Enforce exact multi-role `ApprovalRule`s on direct publish through unified `CommandGateway`.
-    if has_rules {
-        if gw_enforce_live_rules(req, caller, server_now, entity_id, col.name, col_rules.view_of(), d_eval.view_of(), "entity.publish") is .Some(resp) {
-            return resp
-        }
-    }
-
-    let changed_count = delta.len()
-    let rev_id: u64 = 0
-    let out_version: u64 = live_ver_opt ?? 0
-    let published = false
-    let want_return_data = q.lookup("return") == .Some("data")
-    let data_copy: Option<Map<str, Val>> = if want_return_data { .Some(materialized.clone()) } else { .None }
-
-    if do_publish && overlay_opt.is_none() {
-        let idx_upd = extract_entity_index_update(col, entity_id, scope_key, materialized)
-        // On top of the head, not of `scope_base`: that one includes the overlays active right now.
-        let scope_next = match (head_opt) {
-            .Some(h) => if h.state == HeadState.Visible { apply_scope_patch(h.fields, delta) } else { apply_scope_patch(scope_base, delta) },
-            .None => apply_scope_patch(scope_base, delta),
-        }
-        let eff_caller = if cfg.access_policy.is_some() {
-            gw_grant_policy_write(caller)
-        } else {
-            caller
-        }
-        let (rid, new_ver, _) = publish_entity_live_audited(LivePublishInput {
-            entity_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            collection: col.name.clone(),
-            // Always the version this request computed from, also without `If-Match`.
-            expected_version: live_ver_opt,
-            expected_absent: live_ver_opt.is_none(),
-            delta: move delta,
-            next_fields: move scope_next,
-            idx_update: .Some(move idx_upd),
-            rules: col_rules,
-            validators: col_validators,
-            caller: move eff_caller,
-            ctx: audit_ctx,
-            action_label: action_name,
-            entry_kind: EntryKind.Hotfix,
-        }) catch {
-            err => return kernel_error_response(err),
-        }
-        ReadCache.invalidate_entity(entity_id)
-        rev_id = rid
-        out_version = new_ver
-        published = true
-    } else if overlay_opt is .Some(ov) {
-        let is_ckpt = base_rev_opt.is_none()
-        rev_id = save_draft_audited(entity_id, scope_key, ov, base_rev_opt, is_ckpt, move delta, audit_ctx) catch {
-            err => return kernel_error_response(err),
-        }
-    } else {
-        let is_ckpt = base_rev_opt.is_none()
-        rev_id = commit_rev_audited(entity_id, scope_key, base_rev_opt, is_ckpt, move delta, audit_ctx) catch {
-            err => return kernel_error_response(err),
-        }
-    }
-
-    let status: u16 = if base_rev_opt.is_none() { 201 } else { 200 }
-    let etag: Option<str> = if out_version > 0 { .Some(gw_etag_for_version(out_version)) } else { .None }
-    let ack = EntityWriteAckDto {
-        entity_id: entity_id.clone(),
-        collection: col.name.clone(),
-        scope_key: scope_key.clone(),
-        rev_id,
-        version: out_version,
-        mode: mode_str,
-        published,
-        overlay: overlay_opt,
-        changed_fields_count: changed_count,
-        publish_blockers: move blockers,
-    }
-    let resp_body = match (data_copy) {
-        .Some(mat_doc) => {
-            let ack_json = std.json.encode(ack)
-            let data_json = project_fields_to_json_str(col, mat_doc) catch {
-                err => return kernel_error_response(err),
-            }
-            let prefix = ack_json[0..(ack_json.len() - 1)]
-            "${prefix},\"data\":${data_json}}"
-        },
-        .None => std.json.encode(ack),
-    }
-    gw_store_http_idempotency(move idem_ctx, status, etag, resp_body) catch {
-        err => return kernel_error_response(err),
-    }
-    gw_json_resp_with_etag(status, etag, move resp_body)
+    stage_revision(mut tx, RevisionSave {
+        entity_id: w.target.clone(),
+        scope_key: w.scope_key.clone(),
+        draft: draft_name.clone(),
+        parent: base.rev_id,
+        is_checkpoint: base.rev_id.is_none(),
+        patch: delta.clone(),
+    }, base.draft, w.author, w.audit.reason, w.now)?
 }
 
 /// `POST /v1/entities/{id}/drafts?scope=...` — dedicated UI draft endpoint (`ValidationMode.Draft`)
 /// returning structured `422` on hard schema violations and `publish_blockers` for incomplete fields,
 /// with universal `X-Idempotency-Key` and optional `If-Match` CAS against the live head!
 priv fn handle_post_draft(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    let entity_id = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
-    }
-    let .Some(reg) = cfg.schema else {
-        return http.Response.json(404, ApiErrorDto {
-            error: "no_schema",
-            message: "POST /v1/entities/{id}/drafts requires ApiConfig.schema",
-        })
-    }
-    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "draft.save", entity_id, "api")) {
-        .Ok(pair) => pair,
+    let door = match (entity_door(req, "draft.save", AccessAction.WriteDraft, "POST", "/drafts")) {
+        .Ok(d) => d,
         .Err(resp) => return resp,
     }
-    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/drafts")) {
-        .Ok(pair) => pair,
+    let w = match (open_write(req, cfg, server_now, move door)) {
+        .Ok(x) => x,
         .Err(resp) => return resp,
     }
-    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
-    let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
-    if col.mode != CollectionMode.Versioned {
-        return kernel_error_response(KernelError.ModeMismatch {
-            collection: col.name,
-            expected: CollectionMode.label(col.mode),
-            actual: "Versioned",
-        })
+    let .Some(reg) = cfg.schema else { return no_schema_response("POST /v1/entities/{id}/drafts") }
+    let .Some(col) = w.col else { return no_schema_response("POST /v1/entities/{id}/drafts") }
+    let jv = match (w.json()) { .Ok(v) => v, .Err(resp) => return resp }
+    let raw_name: str = match (rel_jget(jv, "name") ?? (rel_jget(jv, "draft_name") ?? std.json.Value.Null)) {
+        std.json.Value.Null => w.q.lookup("name") ?? (w.q.lookup("overlay") ?? "draft/${w.audit.actor.subject}"),
+        nv => nv.as_str() ?? "",
     }
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "global"
-    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
-
-    let jv = std.json.decode<std.json.Value>(body) catch {
-        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
-    }
-
-    let draft_name: str = match (rel_jget(jv, "name")) {
-        .Some(nv) => nv.as_str() ?? "",
-        .None => match (rel_jget(jv, "draft_name")) {
-            .Some(nv) => nv.as_str() ?? "",
-            .None => q.lookup("name") ?? (q.lookup("overlay") ?? "draft/${audit_ctx.actor.subject}"),
-        },
-    }
-    let draft_name_trimmed = draft_name.trim()
-    if draft_name_trimmed.is_empty() {
+    let draft_name = raw_name.trim()
+    if draft_name.is_empty() {
         return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "draft name cannot be empty" })
     }
-    validate_ident("draft_name", draft_name_trimmed) catch { err => return kernel_error_response(err) }
 
-    let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
-    let live_rev_opt: Option<u64> = match (head_opt) {
-        .Some(h) => h.live_rev_id,
-        .None => .None,
-    }
-    let live_ver_opt: Option<u64> = match (head_opt) {
-        .Some(h) => .Some(h.version),
-        .None => .None,
-    }
-    let expected_head_ver = match (gw_extract_expected_version(req)) {
-        .Ok(v) => v,
-        .Err(resp) => return resp,
-    }
-    if expected_head_ver.is_some() && expected_head_ver != live_ver_opt {
-        return kernel_error_response(KernelError.CasConflict {
-            key: "${entity_id}@${scope_key}",
-            expected: expected_head_ver,
-            actual: live_ver_opt,
-        })
-    }
+    let base = load_content_base(w, .Some(draft_name.clone())) catch { err => return kernel_error_response(err) }
+    let live_version: Option<u64> = match (base.head) { .Some(h) => .Some(h.version), .None => .None }
+    if w.refuse_stale(live_version) is .Some(resp) { return resp }
 
-    let existing_draft = Storage.get_draft(entity_id, scope_key, draft_name_trimmed) catch {
-        err => return kernel_error_response(err),
-    }
-    let is_new_draft = existing_draft.is_none()
-    let base_rev_opt: Option<u64> = match (existing_draft) {
-        .Some(dr) => .Some(dr.rev_id),
-        .None => live_rev_opt,
-    }
-    let base_fields: Map<str, Val> = match (existing_draft) {
-        .Some(dr) => materialize_lineage(dr.rev_id) catch { err => return kernel_error_response(err) },
-        .None => {
-            let eff = compute_effective_scope(entity_id, scope_key, server_now, server_now) catch {
-                err => return kernel_error_response(err),
-            }
-            match (eff) {
-                .Some(e) => if e.state == HeadState.Visible { e.fields } else { Map.new() },
-                .None => Map.new(),
-            }
-        },
-    }
-
-    let delta: Map<str, Val> = Map.new()
-    if rel_jget(jv, "patch") is .Some(patch_jv) {
-        delta = dehydrate_patch_json(col, patch_jv, base_fields) catch {
-            err => return kernel_error_response(err),
-        }
+    let delta: Map<str, Val> = if rel_jget(jv, "patch") is .Some(patch_jv) {
+        dehydrate_patch_json(col, patch_jv, base.fields) catch { err => return kernel_error_response(err) }
     } else if rel_jget(jv, "data") is .Some(data_jv) {
-        let desired = dehydrate_put_json(col, data_jv) catch {
-            err => return kernel_error_response(err),
-        }
-        delta = compute_put_delta(base_fields, desired)
+        let desired = dehydrate_put_json(col, data_jv) catch { err => return kernel_error_response(err) }
+        compute_put_delta(base.fields, desired)
     } else {
         return http.Response.json(400, ApiErrorDto {
             error: "bad_json",
             message: "POST /v1/entities/{id}/drafts requires 'patch' or 'data' object",
         })
     }
+    if w.allow(req, cfg, AccessAction.WriteDraft, gw_map_keys(delta)) is .Some(resp) { return resp }
 
-    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-        action: AccessAction.WriteDraft,
-        collection: col.name.clone(),
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        fields: gw_map_keys(delta),
-    }) is .Some(resp) {
-        return resp
-    }
-
-    let materialized = apply_patch_map(base_fields, delta)
-    let col_validators = cfg.collection_validators.lookup(col.name) ?? []
-    let blockers = match (gw_validate_document(reg, col, materialized, .None, col_validators.view_of(), ValidationMode.Draft, scope_key)) {
+    let next_doc = apply_patch_map(base.fields, delta)
+    let (_, validators) = resolve_col_rules_and_validators(cfg, col.name)
+    let blockers = match (gw_validate_document(reg, col, next_doc, .None, validators.view_of(), ValidationMode.Draft, w.scope_key)) {
         .Ok(b) => b,
         .Err(resp) => return resp,
     }
 
-    let changed_count = delta.len()
-    let is_ckpt = base_rev_opt.is_none()
-    let rev_id = save_draft_audited(entity_id, scope_key, draft_name_trimmed, base_rev_opt, is_ckpt, move delta, audit_ctx) catch {
-        err => return kernel_error_response(err),
-    }
-    ReadCache.invalidate_entity(entity_id)
-
-    let status: u16 = if is_new_draft { 201 } else { 200 }
-    let out_version = live_ver_opt ?? 0
-    let etag: Option<str> = if out_version > 0 { .Some(gw_etag_for_version(out_version)) } else { .None }
-    let resp_body = std.json.encode(EntityWriteAckDto {
-        entity_id: entity_id.clone(),
-        collection: col.name,
-        scope_key: scope_key.clone(),
-        rev_id,
-        version: out_version,
-        mode: "draft",
-        published: false,
-        overlay: .Some(move draft_name_trimmed),
-        changed_fields_count: changed_count,
-        publish_blockers: move blockers,
+    let tx = StorageCommit.empty()
+    let audit = w.stage_side_revision(mut tx, base, .Some(draft_name.clone()), delta) catch { err => return kernel_error_response(err) }
+    let version = live_version ?? 0
+    w.commit(move tx, WriteDone {
+        status: if base.draft.is_none() { 201 } else { 200 },
+        etag: if version > 0 { .Some(gw_etag_for_version(version)) } else { .None },
+        body: std.json.encode(EntityWriteAckDto {
+            entity_id: w.target.clone(),
+            collection: col.name.clone(),
+            scope_key: w.scope_key.clone(),
+            rev_id: 0,
+            version,
+            mode: "draft",
+            published: false,
+            overlay: .Some(draft_name),
+            changed_fields_count: delta.len(),
+            publish_blockers: move blockers,
+        }),
+        new_id: NewId.Revision("rev_id"),
+        audit: .Some(move audit),
+        event: .Some(WriteEvent { kind: "draft.saved" }),
     })
-    gw_store_http_idempotency(move idem_ctx, status, etag, resp_body) catch {
-        err => return kernel_error_response(err),
-    }
-    gw_json_resp_with_etag(status, etag, move resp_body)
 }
 
 /// `GET /v1/fast/{id}?scope=PL` — reads a `MutableFast` `EntityHead` as clean nested JSON 1:1 with TS/Zod + `ETag`.
@@ -2114,124 +1827,61 @@ priv fn handle_get_fast(req: http.Request, cfg: ApiConfig, server_now: u64) -> h
         .with_added_header("Cache-Control", "no-cache")
 }
 
-/// `PUT /v1/fast/{id}` and `PATCH /v1/fast/{id}` for `MutableFast` collections wired through `CommandGateway`.
+/// `PUT /v1/fast/{id}` and `PATCH /v1/fast/{id}`: the whole content of a `MutableFast` entity, or a change to it.
 priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, server_now: u64, kind: WriteKind) -> http.Response needs { Storage, ReadCache } {
-    let entity_id = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    let .Some(entity_id) = req.param(0) else {
+        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" })
     }
-    let .Some(reg) = cfg.schema else {
-        return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "PUT/PATCH /v1/fast requires ApiConfig.schema" })
-    }
-    let action_name = if kind == WriteKind.Patch { "fast.patch" } else { "fast.put" }
-    let method_tag = if kind == WriteKind.Patch { "PATCH" } else { "PUT" }
-    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, action_name, entity_id, "api")) {
-        .Ok(pair) => pair,
+    let patching = kind == WriteKind.Patch
+    let w = match (open_write(req, cfg, server_now, WriteDoor {
+        action: if patching { "fast.patch" } else { "fast.put" },
+        target: entity_id.clone(),
+        scope_key: parse_query_map(req.query()).lookup("scope") ?? "global",
+        access: [AccessAction.Publish],
+        mode: .Some(CollectionMode.MutableFast),
+        method: if patching { "PATCH" } else { "PUT" },
+        path: "/v1/fast/${entity_id}",
+    })) {
+        .Ok(x) => x,
         .Err(resp) => return resp,
     }
-    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, method_tag, "/v1/fast/${entity_id}")) {
-        .Ok(pair) => pair,
-        .Err(resp) => return resp,
-    }
-    validate_ident("entity_id", entity_id) catch {
-        err => return kernel_error_response(err),
-    }
-    let col = reg.resolve_collection(entity_id) catch {
-        err => return kernel_error_response(err),
-    }
-    if col.mode != CollectionMode.MutableFast {
-        return kernel_error_response(KernelError.ModeMismatch {
-            collection: col.name,
-            expected: CollectionMode.label(col.mode),
-            actual: "MutableFast",
-        })
-    }
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "global"
-    validate_ident("scope_key", scope_key) catch {
-        err => return kernel_error_response(err),
-    }
-    let jv = std.json.decode<std.json.Value>(body) catch {
-        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
-    }
-    let prev_head = Storage.get_head(entity_id, scope_key) catch {
-        err => return kernel_error_response(err),
-    }
-    let prev_ver_opt: Option<u64> = match (prev_head) {
-        .Some(h) => .Some(h.version),
-        .None => .None,
-    }
-    let expected_head_ver = match (gw_extract_expected_version(req)) {
-        .Ok(v) => v,
-        .Err(resp) => return resp,
-    }
-    if expected_head_ver.is_some() && expected_head_ver != prev_ver_opt {
-        return kernel_error_response(KernelError.CasConflict {
-            key: "${entity_id}@${scope_key}",
-            expected: expected_head_ver,
-            actual: prev_ver_opt,
-        })
-    }
-    let existing: Map<str, Val> = match (prev_head) {
-        .Some(h) => h.fields,
-        .None => Map.new(),
-    }
+    let .Some(reg) = cfg.schema else { return no_schema_response("PUT/PATCH /v1/fast") }
+    let .Some(col) = w.col else { return no_schema_response("PUT/PATCH /v1/fast") }
+    let jv = match (w.json()) { .Ok(v) => v, .Err(resp) => return resp }
+    let head = Storage.get_head(w.target, w.scope_key) catch { err => return kernel_error_response(err) }
+    let version: Option<u64> = match (head) { .Some(h) => .Some(h.version), .None => .None }
+    if w.refuse_stale(version) is .Some(resp) { return resp }
+    let existing: Map<str, Val> = match (head) { .Some(h) => h.fields.clone(), .None => Map.new() }
 
+    let delta: Map<str, Val> = Map.new()
     let next_doc: Map<str, Val> = Map.new()
-    let changed_fields: Vec<str> = []
-    let changed_count: u64 = 0
-    if kind == WriteKind.Put {
-        next_doc = dehydrate_put_json(col, jv) catch {
-            err => return kernel_error_response(err),
-        }
-        let dmap = compute_put_delta(existing, next_doc)
-        changed_count = dmap.len()
-        changed_fields = gw_map_keys(dmap)
-    } else {
-        let delta = dehydrate_patch_json(col, jv, existing) catch {
-            err => return kernel_error_response(err),
-        }
-        changed_count = delta.len()
-        changed_fields = gw_map_keys(delta)
+    if patching {
+        delta = dehydrate_patch_json(col, jv, existing) catch { err => return kernel_error_response(err) }
         next_doc = apply_patch_map(existing, delta)
+    } else {
+        next_doc = dehydrate_put_json(col, jv) catch { err => return kernel_error_response(err) }
+        delta = compute_put_delta(existing, next_doc)
     }
-
-    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-        action: AccessAction.Publish,
-        collection: col.name.clone(),
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        fields: move changed_fields,
-    }) is .Some(resp) {
+    if w.allow(req, cfg, AccessAction.Publish, gw_map_keys(delta)) is .Some(resp) { return resp }
+    let (_, validators) = resolve_col_rules_and_validators(cfg, col.name)
+    if gw_validate_document(reg, col, next_doc, .None, validators.view_of(), ValidationMode.Strict, w.scope_key) is .Err(resp) {
         return resp
     }
 
-    let col_validators = cfg.collection_validators.lookup(col.name) ?? []
-    let _ = match (gw_validate_document(reg, col, next_doc, .None, col_validators.view_of(), ValidationMode.Strict, scope_key)) {
-        .Ok(b) => b,
-        .Err(resp) => return resp,
-    }
-
-    schema_put_fast_audited(reg, entity_id, scope_key, move next_doc, audit_ctx) catch {
-        err => return kernel_error_response(err),
-    }
-    ReadCache.invalidate_entity(entity_id)
-
-    let next_ver: u64 = match (prev_ver_opt) {
-        .Some(v) => v + 1,
-        .None => 1,
-    }
-    let etag = gw_etag_for_version(next_ver)
-    let resp_body = std.json.encode(FastWriteAckDto {
-        entity_id,
-        collection: col.name,
-        scope_key,
-        changed_fields_count: changed_count,
+    let tx = StorageCommit.empty()
+    let audit = stage_fast_write(mut tx, col, w.target, w.scope_key, head, next_doc, server_now)
+    w.commit(move tx, WriteDone {
+        status: 200,
+        etag: .Some(gw_etag_for_version((version ?? 0) + 1)),
+        body: std.json.encode(FastWriteAckDto {
+            entity_id,
+            collection: col.name.clone(),
+            scope_key: w.scope_key.clone(),
+            changed_fields_count: delta.len(),
+        }),
+        audit: move audit,
+        event: .Some(WriteEvent { kind: "fast.put" }),
     })
-    gw_store_http_idempotency(move idem_ctx, 200, .Some(etag.clone()), resp_body) catch {
-        err => return kernel_error_response(err),
-    }
-    gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }
 
 /// `GET /v1/ledger/{id}?latest=true|false&cursor=<seq>&limit=<n>` — reads `AppendOnly` history.

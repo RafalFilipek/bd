@@ -1584,159 +1584,106 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
     gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }
 
-/// `POST /v1/entities/{id}/hotfix?scope=...` — emergency Live hotfix with mandatory `seen_head`/`If-Match` CAS,
-/// unified `CommandGateway` multi-error `422` validation, universal `X-Idempotency-Key`,
-/// `ApprovalRule` enforcement (or audited `hotfix.break_glass` when `allow_hotfix_bypass: true`),
-/// and atomic `K2-2` forward propagation + index update in ONE `Storage.commit`!
+/// `POST /v1/entities/{id}/hotfix?scope=...` changes fields of an entity that is live, right now.
+/// - The caller must say which version it saw (`seen_head` in the body, or `If-Match`).
+/// - Approval rules hold, unless `GovernanceOptions.allow_hotfix_bypass` lets it through as `hotfix.break_glass`.
+/// - `404` when the entity is not live: a small fix must not bring a withdrawn entity back.
 priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    let entity_id = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
-    }
-    let .Some(reg) = cfg.schema else {
-        return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "POST /v1/entities/{id}/hotfix requires ApiConfig.schema" })
-    }
-    let (caller, audit_ctx) = match (gw_authorize_hotfix(req, cfg, server_now, entity_id)) {
-        .Ok(pair) => pair,
+    let door = match (entity_door(req, "release.hotfix", AccessAction.Hotfix, "POST", "/hotfix")) {
+        .Ok(d) => d,
         .Err(resp) => return resp,
     }
-    let (body, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/hotfix")) {
-        .Ok(pair) => pair,
+    door.right = WriteRight.Hotfix
+    let w = match (open_write(req, cfg, server_now, move door)) {
+        .Ok(x) => x,
         .Err(resp) => return resp,
     }
-    let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "global"
-    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
-    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
-
-    let jv = std.json.decode<std.json.Value>(body) catch {
-        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
-    }
+    let .Some(reg) = cfg.schema else { return no_schema_response("POST /v1/entities/{id}/hotfix") }
+    let .Some(col) = w.col else { return no_schema_response("POST /v1/entities/{id}/hotfix") }
+    let jv = match (w.json()) { .Ok(v) => v, .Err(resp) => return resp }
     let .Some(patch_jv) = rel_jget(jv, "patch") else {
         return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required 'patch' object" })
     }
-
-    // Require explicit `seen_head` (in body) OR `If-Match` / `X-Expected-Version` header — NEVER silently overwrite!
-    let raw_seen: Option<str> = match (rel_jget(jv, "seen_head")) {
-        .Some(sv) => sv.as_str(),
-        .None => match (req.header("If-Match")) {
-            .Some(h) => .Some(h),
-            .None => req.header("X-Expected-Version"),
+    let body_seen: Option<u64> = match (rel_jget(jv, "seen_head")) {
+        .Some(sv) => {
+            let raw = sv.as_str() ?? ""
+            let .Some(v) = gw_parse_version_token(raw) else {
+                return http.Response.json(400, ApiErrorDto { error: "bad_seen_head", message: "invalid 'seen_head' version '${raw}'; expected 'v:<version>'" })
+            }
+            .Some(v)
         },
+        .None => w.seen,
     }
-    let .Some(seen_str) = raw_seen else {
+    let .Some(seen) = body_seen else {
         return http.Response.json(400, ApiErrorDto {
             error: "missing_seen_head",
             message: "POST /v1/entities/{id}/hotfix requires explicit 'seen_head' (or If-Match header) for optimistic concurrency",
         })
     }
-    let .Some(expected_ver) = gw_parse_version_token(seen_str) else {
-        return http.Response.json(400, ApiErrorDto {
-            error: "bad_seen_head",
-            message: "invalid 'seen_head' version '${seen_str}'; expected 'v:<version>'",
-        })
-    }
 
-    let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
-    let .Some(head) = head_opt else {
-        return kernel_error_response(KernelError.NotFound { what: "live entity '${entity_id}' in scope '${scope_key}'" })
+    let base = load_content_base(w, .None) catch { err => return kernel_error_response(err) }
+    let .Some(head) = base.head else {
+        return kernel_error_response(KernelError.NotFound { what: "live entity '${w.target}' in scope '${w.scope_key}'" })
     }
-    if expected_ver != head.version {
+    if seen != head.version {
         return kernel_error_response(KernelError.StaleToken {
-            reason: "stale seen_head '${seen_str}' (current live head is 'v:${head.version}')",
+            reason: "stale seen_head 'v:${seen}' (current live head is 'v:${head.version}')",
+        })
+    }
+    if head.state != HeadState.Visible {
+        return kernel_error_response(KernelError.NotFound {
+            what: "live entity '${w.target}' in scope '${w.scope_key}'; bring it back with PUT or a restore first",
         })
     }
 
-    let eff = compute_effective_scope(entity_id, scope_key, server_now, server_now) catch {
-        err => return kernel_error_response(err),
-    }
-    let base_map = match (eff) {
-        .Some(e) => e.fields,
-        .None => head.fields.clone(),
-    }
-    let delta = dehydrate_patch_json(col, patch_jv, base_map) catch {
-        err => return kernel_error_response(err),
-    }
-    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-        action: AccessAction.Hotfix,
-        collection: col.name.clone(),
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        fields: gw_map_keys(delta),
-    }) is .Some(resp) {
+    let delta = dehydrate_patch_json(col, patch_jv, base.fields) catch { err => return kernel_error_response(err) }
+    if w.allow(req, cfg, AccessAction.Hotfix, gw_map_keys(delta)) is .Some(resp) { return resp }
+    let next_doc = apply_patch_map(base.fields, delta)
+    let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
+    if gw_validate_document(reg, col, next_doc, .None, validators.view_of(), ValidationMode.Strict, w.scope_key) is .Err(resp) {
         return resp
     }
-    let next_mat = apply_patch_map(base_map, delta)
-    let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
-    let _ = match (gw_validate_document(reg, col, next_mat, .None, validators.view_of(), ValidationMode.Strict, scope_key)) {
-        .Ok(b) => b,
-        .Err(resp) => return resp,
-    }
-
-    // Governance check: enforce LIVE ApprovalRules on hotfix unless `allow_hotfix_bypass` break-glass is enabled!
-    let action_label = "release.hotfix"
-    if !rules.is_empty() {
-        let diff = compute_delta(base_map, next_mat)
-        let reqs = evaluate_required_approvals(
-            rules.view_of(),
-            RuleSubject { element_id: entity_id.clone(), type_name: col.name.clone(), tags: [] },
-            "publish",
-            diff.view_of(),
-        )
-        if !reqs.is_empty() && !caller_satisfies_all_requirements(caller, reqs.view_of()) {
-            if cfg.governance.allow_hotfix_bypass {
-                action_label = "hotfix.break_glass"
-            } else {
-                if record_http_security_denial(req, caller, server_now, "release.hotfix", entity_id, "hotfix blocked by approval rule '${reqs[0].role}'") is .Some(er) {
-                    return er
-                }
-                return kernel_error_response(KernelError.ApprovalRejected {
-                    reason: "hotfix touches guarded field requiring '${reqs[0].role}' (enable GovernanceOptions.allow_hotfix_bypass for break-glass)",
-                })
+    let diff = compute_delta(base.fields, next_doc)
+    let subject = RuleSubject { element_id: w.target.clone(), type_name: col.name.clone(), tags: [] }
+    let reqs = evaluate_required_approvals(rules.view_of(), subject, "publish", diff.view_of())
+    if !reqs.is_empty() && !caller_satisfies_all_requirements(w.caller, reqs.view_of()) {
+        if !cfg.governance.allow_hotfix_bypass {
+            if record_http_security_denial(req, w.caller, server_now, "release.hotfix", w.target, "hotfix blocked by approval rule '${reqs[0].role}'") is .Some(er) {
+                return er
             }
+            return kernel_error_response(KernelError.ApprovalRejected {
+                reason: "hotfix touches guarded field requiring '${reqs[0].role}' (enable GovernanceOptions.allow_hotfix_bypass for break-glass)",
+            })
         }
+        w.action = "hotfix.break_glass"
     }
 
-    let eff_caller = if cfg.access_policy.is_some() {
-        gw_grant_policy_write(caller)
-    } else {
-        caller
-    }
-    let idx_upd = extract_entity_index_update(col, entity_id, scope_key, next_mat)
-    // The head without the overlays active right now, so they stay temporary.
-    let live_next = apply_scope_patch(head.fields, delta)
-    let (_, new_ver, conflicted) = publish_entity_live_audited(LivePublishInput {
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        collection: col.name.clone(),
-        expected_version: .Some(expected_ver),
-        delta: move delta,
-        next_fields: move live_next,
-        idx_update: .Some(move idx_upd),
+    let tx = StorageCommit.empty()
+    let done = stage_live_write(mut tx, head, LiveWrite {
+        delta: delta.clone(),
+        // The head without the overlays active right now, so they stay temporary.
+        fields: apply_scope_patch(head.fields, delta),
         rules,
         validators,
-        caller: move eff_caller,
-        ctx: audit_ctx,
-        action_label,
-        entry_kind: EntryKind.Hotfix,
-    }) catch {
-        err => return kernel_error_response(err),
-    }
-    ReadCache.invalidate_entity(entity_id)
-
-    let etag = gw_etag_for_version(new_ver)
-    let resp_body = std.json.encode(HotfixResponseDto {
-        entity_id,
-        scope_key,
-        at: server_now,
-        seen_head: "v:${new_ver}",
-        conflicted_releases: move conflicted,
+        kind: EntryKind.Hotfix,
+        author: w.author.clone(),
+        note: w.audit.reason.clone(),
+        now: server_now,
+    }, w.col) catch { err => return kernel_error_response(err) }
+    let audit = live_write_audit(w.action, head, done, delta.len())
+    w.commit(move tx, WriteDone {
+        status: 200,
+        etag: .Some(gw_etag_for_version(done.version)),
+        body: std.json.encode(HotfixResponseDto {
+            entity_id: w.target.clone(),
+            scope_key: w.scope_key.clone(),
+            at: server_now,
+            seen_head: "v:${done.version}",
+            conflicted_releases: done.conflicted.clone(),
+        }),
+        audit: .Some(move audit),
+        event: .Some(WriteEvent { kind: "entity.published" }),
     })
-    gw_store_http_idempotency(move idem_ctx, 200, .Some(etag.clone()), resp_body) catch {
-        err => return kernel_error_response(err),
-    }
-    gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }
 
 /// `POST /v1/entities/{id}/overlays?scope=...` — registers a time-bounded sparse `TimeOverlayRecord` (`K2-3`).

@@ -225,8 +225,10 @@ test "Batch Script (power-users): macros, like + stale-text warning, @other, con
         assert l12.fields.lookup("price") == .Some(b_money("119.99")?)
         assert l12.fields.lookup("hero") == .Some(Val.Text("Nowy hit"))
 
-        // Deleted entity has no live EntityHead!
-        assert Storage.get_head("offer:love-old", "PL")?.is_none()
+        // Deleting in an import is the same as `DELETE`: off live, with its content and history kept.
+        let .Some(old) = Storage.get_head("offer:love-old", "PL")? else { fail KernelError.NotFound { what: "offer:love-old" } }
+        assert old.state == HeadState.Withdrawn
+        assert !old.fields.is_empty()
     }
 }
 
