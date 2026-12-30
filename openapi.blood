@@ -106,6 +106,7 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
                 scope_q.clone(),
                 oa_query_param("scope_chain", "Comma-separated scope inheritance chain"),
                 oa_query_param("as_of", "Preview timestamp (requires Preview permission)"),
+                oa_query_param("campaign", "Preview this campaign as if all its members were approved (requires Preview permission)"),
                 oa_query_param("sort", "Indexed sort field and direction (e.g. updated_at:desc)"),
                 limit_q.clone(),
                 cursor_q.clone(),
@@ -127,6 +128,7 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
                 oa_query_param("include", "Comma-separated relation fields or '*' to embed"),
                 oa_query_param("overlay", "Comma-separated draft overlay names (preview)"),
                 oa_query_param("as_of", "Unix timestamp for temporal preview"),
+                oa_query_param("campaign", "Preview this campaign as if all its members were approved (requires Preview permission)"),
                 oa_query_param("pin", "Comma-separated entity:rev pins (preview)"),
                 oa_query_param("format", "Output format: nested (default) or flat"),
                 oa_query_param("meta", "Optional metadata flags (e.g. origins)"),
@@ -188,6 +190,7 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
                 oa_path_param("id", "Entity identifier"),
                 oa_query_param("scope", "Comma-separated scope chain"),
                 oa_query_param("as_of", "Optional temporal preview timestamp"),
+                oa_query_param("campaign", "Preview this campaign as if all its members were approved (requires Preview permission)"),
                 oa_query_param("overlay", "Optional comma-separated draft overlays"),
                 oa_query_param("pin", "Optional comma-separated entity:rev pins"),
             ],
@@ -545,6 +548,18 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
             requires_auth: true,
         },
         RouteSpec {
+            method: "patch",
+            path: "/v1/campaigns/{cid}",
+            operation_id: "updateCampaign",
+            tag: "Campaigns",
+            summary: "Rename a campaign or move its start and end, together with every member release",
+            params: [oa_path_param("cid", "Campaign identifier"), idem_h.clone()],
+            request_schema: .Some("CampaignPatchRequest"),
+            response_status: 200,
+            response_schema: "CampaignPatchResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
             method: "post",
             path: "/v1/campaigns/{cid}/releases",
             operation_id: "addCampaignRelease",
@@ -573,7 +588,7 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
             path: "/v1/campaigns/{cid}/revoke",
             operation_id: "revokeCampaign",
             tag: "Campaigns",
-            summary: "Revoke a campaign and all its non-entered member releases atomically",
+            summary: "Call a campaign off atomically: disarm waiting members and roll back members that are already live",
             params: [oa_path_param("cid", "Campaign identifier"), idem_h.clone()],
             request_schema: .None,
             response_status: 200,
@@ -1209,7 +1224,7 @@ priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str(",\"BlockPatchOp\":{\"type\":\"object\",\"properties\":{\"upsert\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":true}},\"remove\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"order\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}")
     out.push_str(",\"EntityResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_chain\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"as_of\":{\"type\":\"integer\"},\"data\":{\"$$ref\":\"#/components/schemas/JsonObject\"},\"included\":{\"type\":\"object\",\"additionalProperties\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"active_revs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"required\":[\"entity_id\",\"scope_chain\",\"data\"]}")
     out.push_str(",\"EntityWriteAck\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"rev_id\":{\"type\":\"integer\"},\"version\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"published\":{\"type\":\"boolean\"},\"overlay\":{\"type\":[\"string\",\"null\"]},\"changed_fields_count\":{\"type\":\"integer\"},\"publish_blockers\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"collection\",\"scope_key\",\"rev_id\",\"version\",\"published\"]}")
-    out.push_str(",\"MgetRequest\":{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"scope\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"as_of\":{\"type\":\"integer\"},\"overlays\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"ids\"]}")
+    out.push_str(",\"MgetRequest\":{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"scope\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"as_of\":{\"type\":\"integer\"},\"campaign\":{\"type\":\"string\"},\"overlays\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"ids\"]}")
     out.push_str(",\"MgetResponse\":{\"type\":\"object\",\"properties\":{\"entities\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/EntityResponse\"}}},\"required\":[\"entities\"]}")
     out.push_str(",\"CollectionListResponse\":{\"type\":\"object\",\"properties\":{\"collection\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"next_cursor\":{\"type\":\"string\"},\"items\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/EntityResponse\"}}},\"required\":[\"collection\",\"scope_key\",\"count\",\"items\"]}")
     out.push_str(",\"DraftSaveRequest\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"},\"data\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}}")
@@ -1232,12 +1247,14 @@ priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str(",\"OverlayCreateResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"overlay_id\":{\"type\":\"string\"},\"from_ts\":{\"type\":\"integer\"},\"to_ts\":{\"type\":\"integer\"},\"priority\":{\"type\":\"integer\"},\"approved\":{\"type\":\"boolean\"},\"token\":{\"type\":\"string\"},\"missing_roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"entity_id\",\"scope_key\",\"overlay_id\",\"approved\",\"token\"]}")
     out.push_str(",\"OverlayApproveRequest\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"token\":{\"type\":\"string\"}},\"required\":[\"role\"]}")
     out.push_str(",\"ApprovalsInboxResponse\":{\"type\":\"object\",\"properties\":{\"actor\":{\"type\":\"string\"},\"roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"count\":{\"type\":\"integer\"},\"items\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"actor\",\"roles\",\"count\",\"items\"]}")
-    out.push_str(",\"CampaignCreateRequest\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"policy\":{\"type\":\"string\",\"enum\":[\"atomic\",\"partial\"]}},\"required\":[\"campaign_id\",\"effective_at\"]}")
-    out.push_str(",\"CampaignDetail\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"policy\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"ready_to_promote\":{\"type\":\"boolean\"},\"members\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"campaign_id\",\"status\",\"members\"]}")
+    out.push_str(",\"CampaignCreateRequest\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":\"integer\"},\"policy\":{\"type\":\"string\",\"enum\":[\"atomic\",\"partial\"]}},\"required\":[\"campaign_id\",\"effective_at\"]}")
+    out.push_str(",\"CampaignDetail\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":\"integer\"},\"policy\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"ready_to_promote\":{\"type\":\"boolean\"},\"members\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"campaign_id\",\"status\",\"members\"]}")
     out.push_str(",\"CampaignListResponse\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"},\"campaigns\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"count\",\"campaigns\"]}")
     out.push_str(",\"CampaignReleaseRequest\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"release_id\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"required\":[\"entity_id\",\"release_id\",\"patch\"]}")
     out.push_str(",\"CampaignPromoteResponse\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"policy\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"promoted\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"held\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"campaign_id\",\"status\",\"promoted\",\"held\"]}")
-    out.push_str(",\"CampaignRevokeResponse\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"revoked_releases\":{\"type\":\"integer\"}},\"required\":[\"campaign_id\",\"status\",\"revoked_releases\"]}")
+    out.push_str(",\"CampaignRevokeResponse\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"revoked_releases\":{\"type\":\"integer\"},\"rolled_back_releases\":{\"type\":\"integer\"},\"collisions\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"campaign_id\",\"status\",\"revoked_releases\",\"rolled_back_releases\",\"collisions\"]}")
+    out.push_str(",\"CampaignPatchRequest\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":[\"integer\",\"null\"]}}}")
+    out.push_str(",\"CampaignPatchResponse\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":\"integer\"},\"status\":{\"type\":\"string\"},\"rescheduled_releases\":{\"type\":\"integer\"}},\"required\":[\"campaign_id\",\"name\",\"effective_at\",\"status\",\"rescheduled_releases\"]}")
     out.push_str(",\"BatchPlanResponse\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"plan_hash\":{\"type\":\"string\"},\"entities\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"diagnostics\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"ok\",\"plan_hash\"]}")
     out.push_str(",\"BatchApplyResult\":{\"type\":\"object\",\"properties\":{\"change_name\":{\"type\":\"string\"},\"idempotency_key\":{\"type\":\"string\"},\"plan_hash\":{\"type\":\"string\"},\"applied_count\":{\"type\":\"integer\"},\"replayed\":{\"type\":\"boolean\"},\"rev_ids\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"required\":[\"idempotency_key\",\"plan_hash\",\"applied_count\",\"replayed\"]}")
     out.push_str(",\"FastWriteAck\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"changed_fields_count\":{\"type\":\"integer\"}},\"required\":[\"entity_id\",\"collection\",\"scope_key\"]}")

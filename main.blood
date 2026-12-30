@@ -348,6 +348,15 @@ priv fn run_kv_bench(db_dir: str) -> str needs { std.sys.Fs } fails { KernelErro
     }
 }
 
+/// What the operator reads in the log when a scheduler pass fails.
+priv fn tick_error_text(err: KernelError) -> str {
+    match (err) {
+        KernelError.StorageError { detail } => detail.clone(),
+        KernelError.CasConflict { key, .. } => "concurrent update on '${key}'",
+        _ => "a due transition could not be promoted",
+    }
+}
+
 pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malformed } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -383,14 +392,21 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
                 if seed_demo && Storage.get_head("offer:table", "global")?.is_none() {
                     let _ = seed_offer_table_scenario()?
                 }
-                let boot_promoted = promote_due_transitions(wall_unix_secs(), 1000, schema_for_promote)?
+                let boot_promoted = scheduler_tick(wall_unix_secs(), schema_for_promote)?
                 std.sys.Stdio.eprintln("Serving bd on http://127.0.0.1:${port} (kv=${db_dir}, blobs=${db_dir}/blobs, seed_demo=${seed_demo}, strict=${strict_mode}, boot_promoted=${boot_promoted})")
-                http.serve(port)?
+                http.serve_with(port, http.ServeOptions { tick_ms: .Some(SCHEDULER_TICK_MS) }, |_ms: u64| -> http.TickAction {
+                    // A failed pass is retried on the next tick; reads show due content meanwhile.
+                    if (try scheduler_tick(wall_unix_secs(), schema_for_promote)) is .Err(err) {
+                        std.sys.Stdio.eprintln("scheduler tick failed: ${tick_error_text(err)}")
+                    }
+                    http.TickAction.Continue
+                })?
             }
         } else if args.len() > 0 && args[0] == "promote-due" {
             let db_dir = if args.len() > 1 { args[1].clone() } else { "./cms_data" }
             provide { Storage.Kv(db_dir) } {
-                let n = promote_due_transitions(wall_unix_secs(), 1000, .None)?
+                // Same schema as `serve`, so unique and secondary indexes follow the promoted content.
+                let n = promote_due_transitions(wall_unix_secs(), 1000, ApiConfig.production().schema)?
                 std.sys.Stdio.write_out("promoted=${n}\n")?
             }
         } else if args.len() > 0 && args[0] == "bench-kv" {

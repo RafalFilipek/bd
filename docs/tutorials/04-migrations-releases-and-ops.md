@@ -91,6 +91,27 @@ Pole `next_transition` w odpowiedzi mówi Ci dokładnie, kiedy nastąpi kolejna 
 
 ---
 
+### Kampania na wielu encjach
+
+`serve` sam wprowadza i kończy zaplanowane wydania co sekundę, więc nie potrzebujesz do tego crona.
+
+```bash
+# Kampania z początkiem i końcem
+curl -sS -X POST "http://127.0.0.1:8080/v1/campaigns" -H "X-Role: Editor" \
+  -d '{"campaign_id":"summer","name":"Lato","effective_at":2000,"effective_until":3000,"policy":"Atomic"}'
+
+# Cała strona tak, jak będzie wyglądała w kampanii, jeszcze przed akceptacją
+curl -sS "http://127.0.0.1:8080/v1/rendered/page:home?campaign=summer" -H "X-Role: Editor"
+
+# Przesunięcie całej kampanii i usunięcie jej końca
+curl -sS -X PATCH "http://127.0.0.1:8080/v1/campaigns/summer" -H "X-Role: Editor" \
+  -d '{"effective_at":2500,"effective_until":null}'
+```
+
+Zasady końca, przesuwania i odwołania: [`CONCEPTS.md`, sekcja 12](../CONCEPTS.md).
+
+---
+
 ## Krok 3: Checklista produkcyjna i bezpieczeństwo (Ops)
 
 Przed wrzuceniem `bd` na produkcję przejdź przez poniższą checklistę:

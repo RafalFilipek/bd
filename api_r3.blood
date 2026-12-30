@@ -135,6 +135,8 @@ pub struct CampaignDetailDto {
     pub campaign_id: str,
     pub name: str,
     pub effective_at: u64,
+    @std.Json(omit_empty: true)
+    pub effective_until: Option<u64>,
     pub policy: str,
     pub status: str,
     pub author: str,
@@ -163,7 +165,19 @@ pub struct CampaignPromoteResponseDto {
 pub struct CampaignRevokeResponseDto {
     pub campaign_id: str,
     pub status: str,
+    /// Members that had not gone live yet.
     pub revoked_releases: u64,
+    /// Members that were live and got their previous content back.
+    pub rolled_back_releases: u64,
+    /// Fields left as they are because someone changed them after the campaign went live.
+    pub collisions: Vec<CampaignCollisionDto>,
+}
+
+@derive(std.Json)
+pub struct CampaignCollisionDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub fields: Vec<str>,
 }
 
 priv fn r3_field_diffs_to_changes(diffs: [FieldDiff]) -> Vec<FieldChangeDto> {
@@ -935,6 +949,14 @@ priv fn handle_post_campaign(req: http.Request, cfg: ApiConfig, server_now: u64)
             reason: "campaign '${campaign_id}' effective_at (${effective_at}) must be strictly in the future (> ${server_now})",
         })
     }
+    let effective_until: Option<u64> = match (rel_jget(jv, "effective_until")) {
+        .Some(_) => match (rel_parse_u64_field(jv, "effective_until")) {
+            .Ok(n) => .Some(n),
+            .Err(r) => return r,
+        },
+        .None => .None,
+    }
+    check_release_window(campaign_id, effective_at, effective_until) catch { err => return kernel_error_response(err) }
     let policy_str: str = match (rel_jget(jv, "policy")) {
         .Some(pv) => pv.as_str() ?? "atomic",
         .None => "atomic",
@@ -958,11 +980,14 @@ priv fn handle_post_campaign(req: http.Request, cfg: ApiConfig, server_now: u64)
         author_sub: audit_ctx.actor.subject.clone(),
         created_at: server_now,
         updated_at: server_now,
+        effective_until,
+        version: .Some(1),
     }
     let detail = CampaignDetailDto {
         campaign_id: rec.campaign_id.clone(),
         name: rec.name.clone(),
         effective_at: rec.effective_at,
+        effective_until: rec.effective_until,
         policy: campaign_policy_to_str(rec.policy),
         status: campaign_status_to_str(rec.status),
         author: rec.author_sub.clone(),
@@ -1107,6 +1132,7 @@ priv fn handle_get_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) 
         campaign_id: camp.campaign_id,
         name: camp.name,
         effective_at: camp.effective_at,
+        effective_until: camp.effective_until,
         policy: campaign_policy_to_str(camp.policy),
         status: campaign_status_to_str(camp.status),
         author: camp.author_sub,
@@ -1115,6 +1141,7 @@ priv fn handle_get_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) 
         ready_to_promote: ready,
         members: move member_dtos,
     })
+    .with_added_header("ETag", gw_etag_for_version(camp.version ?? 0))
     .with_added_header("Cache-Control", "private, no-store")
 }
 
@@ -1161,11 +1188,7 @@ priv fn handle_post_campaign_release(req: http.Request, cfg: ApiConfig, server_n
     let .Some(camp) = camp_opt else {
         return kernel_error_response(KernelError.NotFound { what: "campaign '${cid}'" })
     }
-    if camp.status == CampaignStatus.Revoked || camp.status == CampaignStatus.Promoted {
-        return kernel_error_response(KernelError.InvalidSchedule {
-            reason: "campaign '${cid}' is ${campaign_status_to_str(camp.status)} and cannot accept new releases",
-        })
-    }
+    campaign_check_accepts_members(camp, server_now) catch { err => return kernel_error_response(err) }
 
     let effective_at: u64 = match (rel_jget(jv, "effective_at")) {
         .Some(_) => match (rel_parse_u64_field(jv, "effective_at")) {
@@ -1179,6 +1202,9 @@ priv fn handle_post_campaign_release(req: http.Request, cfg: ApiConfig, server_n
             reason: "release '${release_id}' effective_at (${effective_at}) must be strictly in the future (> ${server_now})",
         })
     }
+
+    check_release_window(release_id, effective_at, camp.effective_until) catch { err => return kernel_error_response(err) }
+    settle_entity(entity_id, scope_key, server_now, cfg.schema) catch { err => return kernel_error_response(err) }
 
     let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
     if col.mode != CollectionMode.Versioned {
@@ -1236,6 +1262,7 @@ priv fn handle_post_campaign_release(req: http.Request, cfg: ApiConfig, server_n
         entered_base_rev_id: .None,
         entered_rev_id: .None,
         campaign_id: .Some(cid.clone()),
+        effective_until: camp.effective_until,
     }
     let (missing, _, _, _) = compute_release_missing(col.name, entity_id, head.fields, rec, rules.view_of(), validators.view_of())
     if missing.is_empty() {
@@ -1272,17 +1299,8 @@ priv fn handle_post_campaign_release(req: http.Request, cfg: ApiConfig, server_n
     if !new_members.contains(member_ref) {
         new_members.push(move member_ref)
     }
-    let updated_camp = CampaignRecord {
-        campaign_id: camp.campaign_id.clone(),
-        name: camp.name.clone(),
-        effective_at: camp.effective_at,
-        policy: camp.policy,
-        status: camp.status,
-        members: move new_members,
-        author_sub: camp.author_sub.clone(),
-        created_at: camp.created_at,
-        updated_at: server_now,
-    }
+    let updated_camp = CampaignRecord.next(camp, server_now)
+    updated_camp.members = move new_members
 
     let preview_dto = build_release_preview_dto(updated_head, rec, rules.view_of(), validators.view_of())
     let resp_body = std.json.encode(preview_dto)
@@ -1364,100 +1382,6 @@ priv fn handle_post_campaign_promote(req: http.Request, cfg: ApiConfig, server_n
     })
     gw_store_http_idempotency(move idem_opt, 200, .None, resp_body) catch {
         err => return kernel_error_response(err),
-    }
-    gw_json_resp_with_etag(200, .None, move resp_body)
-}
-
-/// `POST /v1/campaigns/{cid}/revoke` — revokes a campaign and all its non-entered member releases atomically.
-priv fn handle_post_campaign_revoke(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    let cid = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing campaign id" }),
-    }
-    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "campaign.revoke", "campaign:${cid}", "api")) {
-        .Ok(pair) => pair,
-        .Err(resp) => return resp,
-    }
-    if cfg.access_policy.is_some() {
-        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-            action: AccessAction.Revoke,
-            collection: "*",
-            entity_id: "campaign:${cid}",
-            scope_key: "*",
-            fields: [],
-        }) is .Some(resp) {
-            return resp
-        }
-    }
-    let (_, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/campaigns/${cid}/revoke")) {
-        .Ok(pair) => pair,
-        .Err(resp) => return resp,
-    }
-    let camp_opt = Storage.get_campaign(cid) catch { err => return kernel_error_response(err) }
-    let .Some(camp) = camp_opt else {
-        return kernel_error_response(KernelError.NotFound { what: "campaign '${cid}'" })
-    }
-
-    let tx = StorageCommit.empty()
-    let revoked_count: u64 = 0
-    for i in 0..camp.members.len() {
-        let m = camp.members[i]
-        let rels = Storage.list_releases(m.entity_id, m.scope_key) catch { err => return kernel_error_response(err) }
-        if find_release_by_id(rels.view_of(), m.release_id) is .Some(r) {
-            if r.status == ReleaseStatus.Pending || r.status == ReleaseStatus.Armed {
-                tx.release_puts.push(ReleaseRecord {
-                    entity_id: r.entity_id.clone(),
-                    scope_key: r.scope_key.clone(),
-                    release_id: r.release_id.clone(),
-                    effective_at: r.effective_at,
-                    based_on_rev_id: r.based_on_rev_id,
-                    candidate_patch: r.candidate_patch.clone(),
-                    armed_patch: .None,
-                    armed_at: 0,
-                    conflicts: [],
-                    approvals: r.approvals.clone(),
-                    epoch: r.epoch,
-                    status: ReleaseStatus.Revoked,
-                    author_sub: r.author_sub.clone(),
-                    entered_base_rev_id: r.entered_base_rev_id,
-                    entered_rev_id: r.entered_rev_id,
-                    campaign_id: r.campaign_id.clone(),
-                })
-                revoked_count += 1
-            }
-        }
-    }
-    tx.campaign_puts.push(CampaignRecord {
-        campaign_id: camp.campaign_id.clone(),
-        name: camp.name.clone(),
-        effective_at: camp.effective_at,
-        policy: camp.policy,
-        status: CampaignStatus.Revoked,
-        members: camp.members.clone(),
-        author_sub: camp.author_sub.clone(),
-        created_at: camp.created_at,
-        updated_at: server_now,
-    })
-    let resp_body = std.json.encode(CampaignRevokeResponseDto {
-        campaign_id: cid.clone(),
-        status: "revoked",
-        revoked_releases: revoked_count,
-    })
-    gw_attach_idempotency_tx(mut tx, move idem_opt, 200, .None, resp_body)
-    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
-        action: "campaign.revoke",
-        outcome: "ok",
-        target_id: "campaign:${cid}",
-        scope_key: "global",
-        before_ref: .Some(campaign_status_to_str(camp.status)),
-        after_ref: .Some("revoked"),
-        content_rev_ref: .None,
-        payload_ref: .None,
-        detail: "revoked_releases=${revoked_count}",
-    }))
-    let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
-    for i in 0..camp.members.len() {
-        ReadCache.invalidate_entity(camp.members[i].entity_id)
     }
     gw_json_resp_with_etag(200, .None, move resp_body)
 }

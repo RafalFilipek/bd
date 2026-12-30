@@ -235,6 +235,8 @@ pub enum EntryKind {
     Hotfix,
     Rollback,
     Withdrawal,
+    /// A release reached its `effective_until` and its fields went back.
+    ReleaseEnd,
 }
 
 @derive(Eq, Copy)
@@ -1712,6 +1714,7 @@ pub fn ReleaseChain.to_dto(c: ReleaseChain) -> ReleaseChainDto {
             EntryKind.Hotfix => "hotfix",
             EntryKind.Rollback => "rollback",
             EntryKind.Withdrawal => "withdrawal",
+            EntryKind.ReleaseEnd => "release_end",
         }
         let wd: Option<WithdrawalInfoDto> = match (e.withdrawal) {
             .Some(w) => .Some(WithdrawalInfoDto {
@@ -1841,6 +1844,8 @@ pub fn ReleaseChain.from_dto(d: ReleaseChainDto) -> ReleaseChain fails { KernelE
             EntryKind.Rollback
         } else if e.kind == "withdrawal" {
             EntryKind.Withdrawal
+        } else if e.kind == "release_end" {
+            EntryKind.ReleaseEnd
         } else {
             fail KernelError.StorageError { detail: "unknown timeline entry kind '${e.kind}'" }
         }

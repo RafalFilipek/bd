@@ -91,11 +91,13 @@ priv fn list_live_entity_ids(
 
 /// Loads effective live docs AND current `EntityHead`s for `ids` via `Storage.mget_heads` +
 /// Wzorzec C `compute_effective_scope(eid, scope_key, now, now)` so Batch ALWAYS sees
-/// due/active `ReleaseRecord`s and never suffers split-brain!
+/// due/active `ReleaseRecord`s and never suffers split-brain! Due transitions are promoted first, so the
+/// plan's CAS versions and patches sit on top of them and every release keeps its own place in history.
 priv fn load_live_docs_by_ids(
     scope_key: str,
     ids: [str],
     now: u64,
+    schema_opt: Option<SchemaRegistry>,
 ) -> (Map<str, Map<str, Val>>, Map<str, EntityHead>) needs { Storage } fails { KernelError } {
     let docs: Map<str, Map<str, Val>> = Map.new()
     let heads_map: Map<str, EntityHead> = Map.new()
@@ -109,6 +111,18 @@ priv fn load_live_docs_by_ids(
         }
     }
     let heads = Storage.mget_heads(req_keys.view_of())?
+    let settled = false
+    for i in 0..heads.len() {
+        if heads[i].next_transition_at is .Some(nt) && nt <= now {
+            let eid = heads[i].entity_id
+            if promote_due_entity(eid, scope_key, now, resolve_col_opt(schema_opt, eid))? {
+                settled = true
+            }
+        }
+    }
+    if settled {
+        heads = Storage.mget_heads(req_keys.view_of())?
+    }
     for i in 0..heads.len() {
         if heads.get_view(i) is .Some(h) {
             let eid = h.entity_id.clone()
@@ -129,9 +143,10 @@ priv fn load_live_scope_docs_filtered(
     scope_key: str,
     coll_prefix: str,
     now: u64,
+    schema_opt: Option<SchemaRegistry>,
 ) -> (Map<str, Map<str, Val>>, Map<str, EntityHead>) needs { Storage } fails { KernelError } {
     let ids = list_live_entity_ids(col_name, scope_key, coll_prefix)?
-    load_live_docs_by_ids(scope_key, ids.view_of(), now)?
+    load_live_docs_by_ids(scope_key, ids.view_of(), now, schema_opt)?
 }
 
 priv fn collect_calc_other_ids(calc: CalcExpr, mut out: Set<str>) {
@@ -1085,9 +1100,9 @@ pub fn plan_batch_program(
     let col_name = resolve_batch_collection(ctx, coll_pfx)
     let (needs_full, direct_refs) = program_needs_full_scope_and_refs(prog)
     let (initial_docs, initial_heads) = if needs_full {
-        load_live_scope_docs_filtered(col_name, ctx.scope_key, coll_pfx, ctx.now)?
+        load_live_scope_docs_filtered(col_name, ctx.scope_key, coll_pfx, ctx.now, ctx.schema)?
     } else {
-        load_live_docs_by_ids(ctx.scope_key, direct_refs.view_of(), ctx.now)?
+        load_live_docs_by_ids(ctx.scope_key, direct_refs.view_of(), ctx.now, ctx.schema)?
     }
 
     let problems: Vec<BatchProblem> = prog.problems.clone()
@@ -2043,11 +2058,7 @@ pub fn apply_batch_plan_audited(
         let .Some(camp) = Storage.get_campaign(cid)? else {
             fail KernelError.NotFound { what: "campaign '${cid}'" }
         }
-        if camp.status == CampaignStatus.Revoked || camp.status == CampaignStatus.Promoted {
-            fail KernelError.InvalidSchedule {
-                reason: "campaign '${cid}' is ${campaign_status_to_str(camp.status)} and cannot accept batch releases",
-            }
-        }
+        campaign_check_accepts_members(camp, req.now)?
         if !plan.deleted_ids.is_empty() {
             fail KernelError.InvalidSchedule {
                 reason: "campaign batch staging does not support entity deletes; stage updates only",
@@ -2115,6 +2126,7 @@ pub fn apply_batch_plan_audited(
                     entered_base_rev_id: .None,
                     entered_rev_id: .None,
                     campaign_id: .Some(cid.clone()),
+                    effective_until: camp.effective_until,
                 }
                 let (missing, _, _, _) = compute_release_missing(
                     ent_col,
@@ -2167,17 +2179,9 @@ pub fn apply_batch_plan_audited(
             }
         }
 
-        tx.campaign_puts.push(CampaignRecord {
-            campaign_id: camp.campaign_id.clone(),
-            name: camp.name.clone(),
-            effective_at: camp.effective_at,
-            policy: camp.policy,
-            status: camp.status,
-            members: move new_members,
-            author_sub: camp.author_sub.clone(),
-            created_at: camp.created_at,
-            updated_at: req.now,
-        })
+        let next_camp = CampaignRecord.next(camp, req.now)
+        next_camp.members = move new_members
+        tx.campaign_puts.push(move next_camp)
 
         let staged_count = pkeys.len()
         let result_dto = BatchApplyResultDto {
@@ -2283,9 +2287,10 @@ pub fn apply_batch_plan_audited(
                 .Some(h) => if !h.collection.is_empty() { h.collection.clone() } else { plan.collection_name.clone() },
                 .None => plan.collection_name.clone(),
             }
-            let next_fields: Map<str, Val> = match (plan.final_docs.lookup(eid)) {
-                .Some(fm) => fm,
-                .None => apply_scope_patch(old_live, patch),
+            // On top of the head, not of `plan.final_docs`: those include the overlays active right now.
+            let next_fields = match (prev_head_opt) {
+                .Some(h) => if h.state == HeadState.Visible { apply_scope_patch(old_live, patch) } else { plan.final_docs.lookup(eid) ?? patch.clone() },
+                .None => plan.final_docs.lookup(eid) ?? patch.clone(),
             }
 
             let make_ckpt = prev_head_opt.is_none() || (prev_depth + 1 >= CHECKPOINT_INTERVAL)

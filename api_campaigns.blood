@@ -1,0 +1,409 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Campaign Lifecycle API (`api_campaigns.blood`)
+// ---------------------------------------------------------------------------
+// What changes a campaign as a whole, after it was created (`api_r3.blood` creates and lists):
+// - `PATCH /v1/campaigns/{cid}`       : name, start and end in one place, for the campaign and every member
+// - `POST  /v1/campaigns/{cid}/revoke`: calls the campaign off, also when part of it is already live
+// - `?campaign=<cid>` on reads        : the whole page as it will look, before anyone approves
+//
+// Both writes touch the campaign and all its members in ONE `Storage.commit`, with a CAS on the campaign
+// record and on every `EntityHead`, so a member added or approved meanwhile answers `409` instead of
+// being lost.
+// ---------------------------------------------------------------------------
+
+/// Refuses a member for a campaign that is over.
+priv fn campaign_check_accepts_members(camp: CampaignRecord, now: u64) fails { KernelError } {
+    let closed = match (camp.status) {
+        CampaignStatus.Revoked | CampaignStatus.Promoted | CampaignStatus.Ended => true,
+        CampaignStatus.Open | CampaignStatus.Armed | CampaignStatus.PartiallyPromoted => false,
+    }
+    if closed {
+        fail KernelError.InvalidSchedule {
+            reason: "campaign '${camp.campaign_id}' is ${campaign_status_to_str(camp.status)} and cannot accept new releases",
+        }
+    }
+    if camp.effective_until is .Some(until) && until <= now {
+        fail KernelError.InvalidSchedule {
+            reason: "campaign '${camp.campaign_id}' ended at ${until} and cannot accept new releases",
+        }
+    }
+}
+
+/// The end of a release or campaign must come after its start.
+priv fn check_release_window(id: str, effective_at: u64, effective_until: Option<u64>) fails { KernelError } {
+    if effective_until is .Some(until) && until <= effective_at {
+        fail KernelError.InvalidSchedule {
+            reason: "'${id}' effective_until (${until}) must be after effective_at (${effective_at})",
+        }
+    }
+}
+
+/// Approving, editing or revoking one member can let all the others in or hold them back.
+priv fn invalidate_campaign_members(campaign_id: Option<str>) needs { Storage, ReadCache } {
+    let .Some(cid) = campaign_id else { return }
+    if (try Storage.get_campaign(cid)) is .Ok(.Some(camp)) {
+        for i in 0..camp.members.len() {
+            ReadCache.invalidate_entity(camp.members[i].entity_id)
+        }
+    }
+}
+
+/// Distinct `(entity_id, scope_key)` of the members, in the order they joined.
+priv fn campaign_scopes(camp: CampaignRecord) -> Vec<ScopeEntityKey> {
+    let out: Vec<ScopeEntityKey> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..camp.members.len() {
+        let m = camp.members[i]
+        if seen.insert("${m.entity_id}@${m.scope_key}") {
+            out.push(ScopeEntityKey { entity_id: m.entity_id.clone(), scope_key: m.scope_key.clone() })
+        }
+    }
+    out
+}
+
+/// Promotes whatever is due on every member, then returns the campaign as it is after that.
+priv fn load_settled_campaign(cid: str, cfg: ApiConfig, now: u64) -> CampaignRecord needs { Storage, ReadCache } fails { KernelError } {
+    let .Some(camp) = Storage.get_campaign(cid)? else {
+        fail KernelError.NotFound { what: "campaign '${cid}'" }
+    }
+    let scopes = campaign_scopes(camp)
+    for i in 0..scopes.len() {
+        settle_entity(scopes[i].entity_id, scopes[i].scope_key, now, cfg.schema)?
+    }
+    Storage.get_campaign(cid)? ?? camp
+}
+
+/// Turns `?campaign=<cid>` into a preview of that campaign with all its members approved. Without `as_of`
+/// the preview shows the moment the whole campaign is live.
+priv fn apply_campaign_preview(
+    mut ctx: ReadContext,
+    campaign: Option<str>,
+    as_of_given: bool,
+) needs { Storage } fails { KernelError } {
+    let .Some(cid) = campaign else { return }
+    if cid.trim().is_empty() { return }
+    validate_ident("campaign", cid)?
+    if as_of_given && ctx.as_of < ctx.now {
+        fail KernelError.InvalidSchedule { reason: "campaign preview needs 'as_of' now or later" }
+    }
+    let .Some(camp) = Storage.get_campaign(cid)? else {
+        fail KernelError.NotFound { what: "campaign '${cid}'" }
+    }
+    if !as_of_given {
+        let at = later_of(ctx.now, camp.effective_at)
+        for i in 0..camp.members.len() {
+            let m = camp.members[i]
+            let rels = Storage.list_releases(m.entity_id, m.scope_key)?
+            if find_release_by_id(rels.view_of(), m.release_id) is .Some(r) {
+                if r.status == ReleaseStatus.Pending || r.status == ReleaseStatus.Armed {
+                    at = later_of(at, r.effective_at)
+                }
+            }
+        }
+        ctx.as_of = at
+    }
+    ctx.campaign = .Some(cid.clone())
+}
+
+/// Shared entry of both campaign writes: id, identity, access policy, body and idempotency.
+priv struct CampaignWrite {
+    pub cid: str,
+    pub caller: CallerIdentity,
+    pub audit_ctx: AuditContext,
+    pub body: str,
+    pub idem: Option<HttpIdemContext>,
+}
+
+priv fn open_campaign_write(
+    req: http.Request,
+    cfg: ApiConfig,
+    server_now: u64,
+    action: str,
+    access: AccessAction,
+    method: str,
+    path_suffix: str,
+) -> Result<CampaignWrite, http.Response> needs { Storage } {
+    let cid = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return .Err(http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing campaign id" })),
+    }
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, action, "campaign:${cid}", "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return .Err(resp),
+    }
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: access,
+            collection: "*",
+            entity_id: "campaign:${cid}",
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return .Err(resp)
+        }
+    }
+    let (body, idem) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, method, "/v1/campaigns/${cid}${path_suffix}")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return .Err(resp),
+    }
+    .Ok(CampaignWrite { cid, caller, audit_ctx, body, idem })
+}
+
+/// `PATCH /v1/campaigns/{cid}` — `{ name?, effective_at?, effective_until? }` (`null` removes the end).
+/// - A new start moves every waiting member by the same distance, so members scheduled apart stay apart.
+///   Refused with `409 campaign_started` once any member is live.
+/// - A new end also applies to members that are live.
+/// - Approvals stay valid: they cover what changes, not when (same as `PATCH` of a single release).
+priv fn handle_patch_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let w = match (open_campaign_write(req, cfg, server_now, "campaign.edit", AccessAction.Publish, "PATCH", "")) {
+        .Ok(x) => x,
+        .Err(resp) => return resp,
+    }
+    let if_match = match (gw_extract_expected_version(req)) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let jv = std.json.decode<std.json.Value>(w.body) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
+    }
+    let new_name: Option<str> = match (rel_jget(jv, "name")) {
+        .Some(_) => match (rel_parse_str_field(jv, "name")) { .Ok(s) => .Some(s), .Err(r) => return r },
+        .None => .None,
+    }
+    let new_start: Option<u64> = match (rel_jget(jv, "effective_at")) {
+        .Some(_) => match (rel_parse_u64_field(jv, "effective_at")) { .Ok(n) => .Some(n), .Err(r) => return r },
+        .None => .None,
+    }
+    let until_sent = rel_jget(jv, "effective_until").is_some()
+    let new_until: Option<u64> = match (rel_jget(jv, "effective_until")) {
+        .Some(std.json.Value.Null) | .None => .None,
+        .Some(_) => match (rel_parse_u64_field(jv, "effective_until")) { .Ok(n) => .Some(n), .Err(r) => return r },
+    }
+    if new_name.is_none() && new_start.is_none() && !until_sent {
+        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "send at least one of 'name', 'effective_at', 'effective_until'" })
+    }
+
+    let camp = load_settled_campaign(w.cid, cfg, server_now) catch { err => return kernel_error_response(err) }
+    if if_match is .Some(ev) && ev != (camp.version ?? 0) {
+        return kernel_error_response(KernelError.CasConflict {
+            key: "campaign:${w.cid}",
+            expected: .Some(ev),
+            actual: camp.version,
+        })
+    }
+    if camp.status == CampaignStatus.Revoked || camp.status == CampaignStatus.Ended {
+        return kernel_error_response(KernelError.InvalidSchedule {
+            reason: "campaign '${w.cid}' is ${campaign_status_to_str(camp.status)} and cannot be changed",
+        })
+    }
+
+    let next = CampaignRecord.next(camp, server_now)
+    if new_name is .Some(n) { next.name = n.clone() }
+    if new_start is .Some(s) { next.effective_at = s }
+    if until_sent { next.effective_until = new_until }
+    let start_moves = next.effective_at != camp.effective_at
+    if start_moves && next.effective_at <= server_now {
+        return kernel_error_response(KernelError.InvalidSchedule {
+            reason: "campaign '${w.cid}' effective_at (${next.effective_at}) must be strictly in the future (> ${server_now})",
+        })
+    }
+    if until_sent && new_until is .Some(u) && u <= server_now {
+        return kernel_error_response(KernelError.InvalidSchedule {
+            reason: "campaign '${w.cid}' effective_until (${u}) must be strictly in the future (> ${server_now})",
+        })
+    }
+    check_release_window(w.cid, next.effective_at, next.effective_until) catch { err => return kernel_error_response(err) }
+
+    let tx = StorageCommit.empty()
+    let scopes = campaign_scopes(camp)
+    if start_moves || next.effective_until != camp.effective_until {
+        for i in 0..scopes.len() {
+            if stage_member_schedule(mut tx, scopes[i], camp, next, server_now) is .Err(resp) {
+                return resp
+            }
+        }
+    }
+    let moved = tx.release_puts.len()
+    let resp_body = std.json.encode(CampaignPatchResponseDto {
+        campaign_id: next.campaign_id.clone(),
+        name: next.name.clone(),
+        effective_at: next.effective_at,
+        effective_until: next.effective_until,
+        status: campaign_status_to_str(next.status),
+        rescheduled_releases: moved,
+    })
+    let etag = gw_etag_for_version(next.version ?? 0)
+    gw_attach_idempotency_tx(mut tx, move w.idem, 200, .Some(etag.clone()), resp_body)
+    let until_s = match (next.effective_until) { .Some(u) => "${u}", .None => "none" }
+    tx.audit_events.push(build_audit_event(w.audit_ctx, AuditEventMeta {
+        action: "campaign.edit",
+        outcome: "ok",
+        target_id: "campaign:${w.cid}",
+        scope_key: "global",
+        before_ref: .Some("effective_at=${camp.effective_at}"),
+        after_ref: .Some("effective_at=${next.effective_at}"),
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: "effective_until=${until_s} rescheduled_releases=${moved}",
+    }))
+    tx.campaign_puts.push(move next)
+    let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
+    for i in 0..scopes.len() {
+        ReadCache.invalidate_entity(scopes[i].entity_id)
+    }
+    gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
+}
+
+@derive(std.Json)
+pub struct CampaignPatchResponseDto {
+    pub campaign_id: str,
+    pub name: str,
+    pub effective_at: u64,
+    @std.Json(omit_empty: true)
+    pub effective_until: Option<u64>,
+    pub status: str,
+    pub rescheduled_releases: u64,
+}
+
+/// Stages the new schedule of `next` for the members of one scope.
+priv fn stage_member_schedule(
+    mut tx: StorageCommit,
+    scope: ScopeEntityKey,
+    camp: CampaignRecord,
+    next: CampaignRecord,
+    now: u64,
+) -> Result<(), http.Response> needs { Storage } {
+    let head_opt = Storage.get_head(scope.entity_id, scope.scope_key) catch { err => return .Err(kernel_error_response(err)) }
+    let .Some(head) = head_opt else { return .Ok(()) }
+    let rels = Storage.list_releases(scope.entity_id, scope.scope_key) catch { err => return .Err(kernel_error_response(err)) }
+    let overlays = Storage.list_overlays(scope.entity_id, scope.scope_key) catch { err => return .Err(kernel_error_response(err)) }
+    let touched = false
+    for i in 0..rels.len() {
+        let r = rels[i].clone()
+        if r.campaign_id != .Some(camp.campaign_id.clone()) { continue }
+        let waiting = r.status == ReleaseStatus.Pending || r.status == ReleaseStatus.Armed
+        let was_live = r.status == ReleaseStatus.Entered || r.status == ReleaseStatus.Ended
+        if next.effective_at != camp.effective_at && was_live {
+            return .Err(http.Response.json(409, ApiErrorDto {
+                error: "campaign_started",
+                message: "campaign '${camp.campaign_id}' is already live on '${scope.entity_id}'; its start cannot move",
+            }))
+        }
+        if !waiting && r.status != ReleaseStatus.Entered { continue }
+        if waiting && next.effective_at != camp.effective_at {
+            if r.effective_at + next.effective_at <= camp.effective_at + now {
+                return .Err(kernel_error_response(KernelError.InvalidSchedule {
+                    reason: "release '${r.release_id}' on '${scope.entity_id}' would start in the past",
+                }))
+            }
+            r.effective_at = r.effective_at + next.effective_at - camp.effective_at
+        }
+        r.effective_until = next.effective_until
+        check_release_window(r.release_id, r.effective_at, r.effective_until) catch { err => return .Err(kernel_error_response(err)) }
+        tx.release_puts.push(r.clone())
+        rels[i] = move r
+        touched = true
+    }
+    if !touched { return .Ok(()) }
+    let moved = head.clone()
+    moved.version = head.version + 1
+    moved.updated_at = now
+    moved.next_transition_at = compute_next_transition(now, rels.view_of(), overlays.view_of())
+    tx.head_cas.push(HeadCasCheck {
+        entity_id: head.entity_id.clone(),
+        scope_key: head.scope_key.clone(),
+        expected_version: .Some(head.version),
+    })
+    tx.outbox_events.push(OutboxEvent {
+        seq: 0,
+        event_type: "release.edited",
+        collection: head.collection.clone(),
+        entity_id: head.entity_id.clone(),
+        scope_key: head.scope_key.clone(),
+        rev_id: head.live_rev_id,
+        occurred_at: now,
+    })
+    tx.head_puts.push(HeadPut { head: move moved, live_rev_index: .None, checkpoint_rev_index: .None })
+    .Ok(())
+}
+
+/// `POST /v1/campaigns/{cid}/revoke` — disarms members still waiting and rolls back those already live.
+/// Once any member is live this takes the role that revoking a live release takes.
+priv fn handle_post_campaign_revoke(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let w = match (open_campaign_write(req, cfg, server_now, "campaign.revoke", AccessAction.Revoke, "POST", "/revoke")) {
+        .Ok(x) => x,
+        .Err(resp) => return resp,
+    }
+    let camp = load_settled_campaign(w.cid, cfg, server_now) catch { err => return kernel_error_response(err) }
+    if camp.status == CampaignStatus.Ended {
+        return kernel_error_response(KernelError.InvalidSchedule { reason: "campaign '${w.cid}' has already ended" })
+    }
+
+    let tx = StorageCommit.empty()
+    let scopes = campaign_scopes(camp)
+    let author = PrincipalRef.canonical_id(w.audit_ctx.actor)
+    let disarmed: u64 = 0
+    let rolled_back: u64 = 0
+    let collisions: Vec<CampaignCollisionDto> = []
+    for i in 0..scopes.len() {
+        let sk = scopes[i]
+        let head_opt = Storage.get_head(sk.entity_id, sk.scope_key) catch { err => return kernel_error_response(err) }
+        let .Some(head) = head_opt else { continue }
+        let ids: Vec<str> = []
+        for j in 0..camp.members.len() {
+            let m = camp.members[j]
+            if m.entity_id == sk.entity_id && m.scope_key == sk.scope_key { ids.push(m.release_id.clone()) }
+        }
+        let staged = stage_revoke(mut tx, head, ids.view_of(), cfg.schema, author, server_now) catch {
+            err => return kernel_error_response(err),
+        }
+        if staged is .Some(done) {
+            disarmed += done.disarmed
+            rolled_back += done.rolled_back
+            if !done.collisions.is_empty() {
+                collisions.push(CampaignCollisionDto {
+                    entity_id: sk.entity_id.clone(),
+                    scope_key: sk.scope_key.clone(),
+                    fields: done.collisions.clone(),
+                })
+            }
+        }
+    }
+    if rolled_back > 0 && cfg.access_policy.is_none() && !w.caller.can_audit() {
+        if record_http_security_denial(req, w.caller, server_now, "campaign.revoke", "campaign:${w.cid}", "revoking a live campaign requires Reviewer or Admin") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "revoking a campaign that is already live requires Reviewer or Admin role" })
+    }
+
+    let next = CampaignRecord.next(camp, server_now)
+    next.status = CampaignStatus.Revoked
+    let coll_count = collisions.len()
+    let resp_body = std.json.encode(CampaignRevokeResponseDto {
+        campaign_id: w.cid.clone(),
+        status: "revoked",
+        revoked_releases: disarmed,
+        rolled_back_releases: rolled_back,
+        collisions: move collisions,
+    })
+    gw_attach_idempotency_tx(mut tx, move w.idem, 200, .None, resp_body)
+    tx.audit_events.push(build_audit_event(w.audit_ctx, AuditEventMeta {
+        action: "campaign.revoke",
+        outcome: "ok",
+        target_id: "campaign:${w.cid}",
+        scope_key: "global",
+        before_ref: .Some(campaign_status_to_str(camp.status)),
+        after_ref: .Some("revoked"),
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: "revoked_releases=${disarmed} rolled_back=${rolled_back} entities_with_collisions=${coll_count}",
+    }))
+    tx.campaign_puts.push(move next)
+    let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
+    for i in 0..scopes.len() {
+        ReadCache.invalidate_entity(scopes[i].entity_id)
+    }
+    gw_json_resp_with_etag(200, .None, move resp_body)
+}
