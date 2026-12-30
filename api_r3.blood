@@ -230,76 +230,42 @@ priv fn handle_get_drafts(req: http.Request, cfg: ApiConfig, server_now: u64) ->
 
 /// `DELETE /v1/entities/{id}/drafts/{name}` and `DELETE /v1/entities/{id}/drafts?name=...`
 priv fn handle_delete_draft(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    let entity_id = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    let named: Option<str> = if req.param(1) is .Some(n) { .Some(n) } else { parse_query_map(req.query()).lookup("name") }
+    let .Some(draft_name) = named else {
+        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing draft name" })
     }
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "global"
-    let draft_name = match (req.param(1)) {
-        .Some(n) => n,
-        .None => match (q.lookup("name")) {
-            .Some(qn) => qn,
-            .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing draft name" }),
-        },
+    let door = match (entity_door(req, "draft.delete", AccessAction.WriteDraft, "DELETE", "/drafts/${draft_name}")) {
+        .Ok(d) => d,
+        .Err(resp) => return resp,
     }
-    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
-    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+    let w = match (open_write(req, cfg, server_now, move door)) {
+        .Ok(x) => x,
+        .Err(resp) => return resp,
+    }
     validate_ident("draft_name", draft_name) catch { err => return kernel_error_response(err) }
-
-    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "draft.delete", entity_id, "api")) {
-        .Ok(pair) => pair,
-        .Err(resp) => return resp,
-    }
-    if cfg.access_policy.is_some() {
-        let col_name = gw_resolve_collection_name(cfg, entity_id)
-        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-            action: AccessAction.WriteDraft,
-            collection: move col_name,
-            entity_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            fields: [],
-        }) is .Some(resp) {
-            return resp
-        }
-    }
-    let (_, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "DELETE", "/v1/entities/${entity_id}/drafts/${draft_name}")) {
-        .Ok(pair) => pair,
-        .Err(resp) => return resp,
-    }
-
-    let existing = Storage.get_draft(entity_id, scope_key, draft_name) catch { err => return kernel_error_response(err) }
+    let existing = Storage.get_draft(w.target, w.scope_key, draft_name) catch { err => return kernel_error_response(err) }
     let .Some(d) = existing else {
-        return kernel_error_response(KernelError.NotFound { what: "draft '${draft_name}' on '${entity_id}@${scope_key}'" })
+        return kernel_error_response(KernelError.NotFound { what: "draft '${draft_name}' on '${w.target}@${w.scope_key}'" })
     }
 
-    let resp_body = std.json.encode(DraftDeleteResponseDto {
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        draft_name: draft_name.clone(),
-        deleted: true,
-    })
     let tx = StorageCommit.empty()
-    gw_attach_idempotency_tx(mut tx, move idem_opt, 200, .None, resp_body)
     tx.draft_deletes.push(DraftKey {
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
+        entity_id: w.target.clone(),
+        scope_key: w.scope_key.clone(),
         draft_name: draft_name.clone(),
     })
-    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
-        action: "draft.delete",
-        outcome: "ok",
-        target_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        before_ref: .Some("rev:${d.rev_id}"),
-        after_ref: .None,
-        content_rev_ref: .Some(d.rev_id),
-        payload_ref: .None,
-        detail: "draft=${draft_name}",
-    }))
-    let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
-    ReadCache.invalidate_entity(entity_id)
-    gw_json_resp_with_etag(200, .None, move resp_body)
+    let audit = w.audit_of(.Some("rev:${d.rev_id}"), .None, .Some(d.rev_id), "draft=${draft_name}")
+    w.commit(move tx, WriteDone {
+        status: 200,
+        body: std.json.encode(DraftDeleteResponseDto {
+            entity_id: w.target.clone(),
+            scope_key: w.scope_key.clone(),
+            draft_name,
+            deleted: true,
+        }),
+        audit: .Some(move audit),
+        event: .Some(WriteEvent { kind: "draft.deleted" }),
+    })
 }
 
 /// `GET /v1/entities/{id}/history?scope=...&limit=...` — returns chronological entity timeline + revision metadata.
@@ -482,34 +448,18 @@ priv fn handle_get_diff(req: http.Request, cfg: ApiConfig, server_now: u64) -> h
     .with_added_header("Cache-Control", "private, no-store")
 }
 
-/// `POST /v1/entities/{id}/restore?scope=...` — restores an entity to an older `rev_id` through
-/// `CommandGateway` (idempotency, `If-Match` CAS, schema validation, LIVE `ApprovalRule`s -> `409 RestoreNeedsApproval`).
+/// `POST /v1/entities/{id}/restore?scope=...` makes the content of an older revision live again, also for a
+/// withdrawn entity. It is a new save, so rules and validators hold: `409 RestoreNeedsApproval` when guarded.
 priv fn handle_post_restore(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    let entity_id = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
-    }
-    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "entity.restore", entity_id, "api")) {
-        .Ok(pair) => pair,
+    let door = match (entity_door(req, "entity.restore", AccessAction.Publish, "POST", "/restore")) {
+        .Ok(d) => d,
         .Err(resp) => return resp,
     }
-    let (body, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/restore")) {
-        .Ok(pair) => pair,
+    let w = match (open_write(req, cfg, server_now, move door)) {
+        .Ok(x) => x,
         .Err(resp) => return resp,
     }
-    let if_match_ver = match (gw_extract_expected_version(req)) {
-        .Ok(v) => v,
-        .Err(resp) => return resp,
-    }
-
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "global"
-    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
-    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
-
-    let jv = std.json.decode<std.json.Value>(body) catch {
-        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
-    }
+    let jv = match (w.json()) { .Ok(v) => v, .Err(resp) => return resp }
     let target_rev_id = match (rel_parse_u64_field(jv, "rev_id")) {
         .Ok(n) => n,
         .Err(r) => return r,
@@ -519,64 +469,30 @@ priv fn handle_post_restore(req: http.Request, cfg: ApiConfig, server_now: u64) 
         .None => "restore:#${target_rev_id}",
     }
 
-    let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
-    let .Some(head) = head_opt else {
-        return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in scope '${scope_key}'" })
-    }
-    if head.mode != CollectionMode.Versioned {
-        return kernel_error_response(KernelError.ModeMismatch {
-            collection: head.collection,
-            expected: CollectionMode.label(head.mode),
-            actual: "Versioned",
-        })
-    }
-    if if_match_ver is .Some(ev) {
-        if ev != head.version {
-            return kernel_error_response(KernelError.CasConflict {
-                key: "${entity_id}@${scope_key}",
-                expected: .Some(ev),
-                actual: .Some(head.version),
-            })
-        }
-    }
-
-    let target_fields = match (r3_load_revision_fields_checked(entity_id, scope_key, head, "${target_rev_id}")) {
+    let head = match (load_schedule_head(w)) { .Ok(h) => h, .Err(resp) => return resp }
+    if refuse_mode(head.collection, head.mode, CollectionMode.Versioned) is .Some(resp) { return resp }
+    let target_fields = match (r3_load_revision_fields_checked(w.target, w.scope_key, head, "${target_rev_id}")) {
         .Ok(m) => m,
         .Err(r) => return r,
     }
 
     let (rules, validators) = resolve_col_rules_and_validators(cfg, head.collection)
     let diffs = compute_delta(head.fields, target_fields)
-    if cfg.access_policy.is_some() {
-        let flds: Vec<str> = Vec.with_capacity(diffs.len())
-        for di in 0..diffs.len() {
-            if diffs.get_view(di) is .Some(d) {
-                flds.push(d.path.clone())
-            }
-        }
-        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-            action: AccessAction.Publish,
-            collection: head.collection.clone(),
-            entity_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            fields: move flds,
-        }) is .Some(resp) {
-            return resp
-        }
-    }
-    if cfg.schema is .Some(reg) {
-        let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
-        if gw_validate_document(reg, col, target_fields, .None, validators.view_of(), ValidationMode.Strict, scope_key) is .Err(resp) {
+    let changed: Vec<str> = []
+    for i in 0..diffs.len() { changed.push(diffs[i].path.clone()) }
+    if w.allow(req, cfg, AccessAction.Publish, move changed) is .Some(resp) { return resp }
+    if cfg.schema is .Some(reg) && w.col is .Some(col) {
+        if gw_validate_document(reg, col, target_fields, .None, validators.view_of(), ValidationMode.Strict, w.scope_key) is .Err(resp) {
             return resp
         }
     }
 
     // Enforce LIVE `ApprovalRule`s on restore delta -> `409 RestoreNeedsApproval` if guarded!
     if !rules.is_empty() {
-        let subj = RuleSubject { type_name: head.collection.clone(), element_id: entity_id.clone(), tags: [] }
+        let subj = RuleSubject { type_name: head.collection.clone(), element_id: w.target.clone(), tags: [] }
         let reqs = evaluate_required_approvals(rules.view_of(), subj, "publish", diffs.view_of())
-        if !reqs.is_empty() && !caller_satisfies_all_requirements(caller, reqs.view_of()) {
-            if record_http_security_denial(req, caller, server_now, "entity.restore", entity_id, "restore touches guarded field requiring '${reqs[0].role}'") is .Some(er) {
+        if !reqs.is_empty() && !caller_satisfies_all_requirements(w.caller, reqs.view_of()) {
+            if record_http_security_denial(req, w.caller, server_now, "entity.restore", w.target, "restore touches guarded field requiring '${reqs[0].role}'") is .Some(er) {
                 return er
             }
             return kernel_error_response(KernelError.RestoreNeedsApproval {
@@ -585,134 +501,38 @@ priv fn handle_post_restore(req: http.Request, cfg: ApiConfig, server_now: u64) 
         }
     }
 
-    let releases = Storage.list_releases(entity_id, scope_key) catch { err => return kernel_error_response(err) }
-    let overlays = Storage.list_overlays(entity_id, scope_key) catch { err => return kernel_error_response(err) }
-    let tl = Storage.list_timeline(entity_id, scope_key, .None, 0) catch { err => return kernel_error_response(err) }
-    let next_seq: u64 = if tl.is_empty() { 1 } else { tl[tl.len() - 1].seq + 1 }
-
-    let delta_patch = compute_put_delta(head.fields, target_fields)
-    let make_ckpt = head.live_rev_id.is_none() || head.delta_depth + 1 >= CHECKPOINT_INTERVAL
-    let rev_patch = if make_ckpt { target_fields.clone() } else { delta_patch.clone() }
-    let next_depth = if make_ckpt { 0 } else { head.delta_depth + 1 }
-    let next_ver = head.version + 1
-
-    let updated_rels = propagate_delta_to_releases(
-        head.collection,
-        entity_id,
-        head.fields,
-        target_fields,
-        .None,
-        releases.view_of(),
-        rules.view_of(),
-        validators.view_of(),
-        server_now,
-    )
-    let merged_rels = releases.clone()
-    for i in 0..updated_rels.len() {
-        if updated_rels.get_view(i) is .Some(ur) {
-            merged_rels = replace_release_in_list(merged_rels.view_of(), ur.to_owned())
-        }
-    }
-    let next_t = compute_next_transition(server_now, merged_rels.view_of(), overlays.view_of())
-
     let tx = StorageCommit.empty()
-    tx.head_cas.push(HeadCasCheck {
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        expected_version: .Some(head.version),
-    })
-    tx.revs.push(Revision {
-        id: 0,
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        parent: head.live_rev_id,
-        is_checkpoint: make_ckpt,
-        patch: move rev_patch,
-        author: audit_ctx.actor.subject.clone(),
-        created_at: server_now,
+    let done = stage_live_write(mut tx, head, LiveWrite {
+        delta: compute_put_delta(head.fields, target_fields),
+        fields: target_fields,
+        rules,
+        validators,
+        kind: EntryKind.Rollback,
+        author: w.author.clone(),
         note: custom_note,
+        now: server_now,
+    }, w.col) catch { err => return kernel_error_response(err) }
+    let audit = w.audit_of(
+        head_version_ref(head),
+        .Some("v:${done.version}"),
+        .Some(target_rev_id),
+        "restored_from_rev=${target_rev_id} changed=${diffs.len()}",
+    )
+    w.commit(move tx, WriteDone {
+        status: 200,
+        etag: .Some(gw_etag_for_version(done.version)),
+        body: std.json.encode(RestoreResponseDto {
+            entity_id: w.target.clone(),
+            scope_key: w.scope_key.clone(),
+            restored_from_rev_id: target_rev_id,
+            new_rev_id: 0,
+            version: done.version,
+            changed_fields_count: diffs.len(),
+        }),
+        new_id: NewId.Revision("new_rev_id"),
+        audit: .Some(move audit),
+        event: .Some(WriteEvent { kind: "entity.restored" }),
     })
-    tx.head_puts.push(HeadPut {
-        head: EntityHead {
-            entity_id: head.entity_id.clone(),
-            scope_key: head.scope_key.clone(),
-            collection: head.collection.clone(),
-            mode: head.mode,
-            version: next_ver,
-            state: HeadState.Visible,
-            withdrawal: .None,
-            live_rev_id: head.live_rev_id,
-            last_checkpoint_rev_id: head.last_checkpoint_rev_id,
-            delta_depth: next_depth,
-            fields: target_fields.clone(),
-            next_transition_at: next_t,
-            updated_at: server_now,
-            source_release_id: .None,
-        },
-        live_rev_index: .Some(0),
-        checkpoint_rev_index: if make_ckpt { .Some(0) } else { .None },
-    })
-    tx.timeline_puts.push(TimelinePut {
-        event: TimelineEventRecord {
-            entity_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            seq: next_seq,
-            at: server_now,
-            kind: EntryKind.Rollback,
-            rev_id: .None,
-            withdrawal: .None,
-            source_release_id: .None,
-        },
-        rev_index: .Some(0),
-    })
-    for i in 0..updated_rels.len() {
-        if updated_rels.get_view(i) is .Some(ur) {
-            tx.release_puts.push(ur.to_owned())
-        }
-    }
-    if cfg.schema is .Some(reg) {
-        if (try reg.resolve_collection(entity_id)) is .Ok(col) {
-            tx.index_updates.push(extract_entity_index_update(col, entity_id, scope_key, target_fields))
-        }
-    }
-    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
-        action: "entity.restore",
-        outcome: "ok",
-        target_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        before_ref: .Some("v:${head.version}"),
-        after_ref: .Some("v:${next_ver}"),
-        content_rev_ref: .Some(target_rev_id),
-        payload_ref: .None,
-        detail: "restored_from_rev=${target_rev_id} changed=${diffs.len()}",
-    }))
-    tx.outbox_events.push(OutboxEvent {
-        seq: 0,
-        event_type: "entity.restored",
-        collection: head.collection,
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        rev_id: .None,
-        occurred_at: server_now,
-    })
-
-    let cres = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
-    let new_rev_id = if !cres.rev_ids.is_empty() { cres.rev_ids[0] } else { 0 }
-    ReadCache.invalidate_entity(entity_id)
-
-    let resp_body = std.json.encode(RestoreResponseDto {
-        entity_id,
-        scope_key,
-        restored_from_rev_id: target_rev_id,
-        new_rev_id,
-        version: next_ver,
-        changed_fields_count: diffs.len(),
-    })
-    let etag = gw_etag_for_version(next_ver)
-    gw_store_http_idempotency(move idem_opt, 200, .Some(etag.clone()), resp_body) catch {
-        err => return kernel_error_response(err),
-    }
-    gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }
 
 /// `GET /v1/entities/{id}/used-by?limit=...` — O(log N + K) reverse-reference lookup (`Ref`, `RefList`, `RichText` `ref_link`).
@@ -897,29 +717,12 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
 }
 
 /// `POST /v1/campaigns` — creates a multi-entity Campaign (`Atomic` or `Partial`).
-priv fn handle_post_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
-    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "campaign.create", "campaign", "api")) {
-        .Ok(pair) => pair,
+priv fn handle_post_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let w = match (open_campaign_write(req, cfg, server_now, "campaign.create", AccessAction.Publish, "POST", "")) {
+        .Ok(x) => x,
         .Err(resp) => return resp,
     }
-    if cfg.access_policy.is_some() {
-        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-            action: AccessAction.Publish,
-            collection: "*",
-            entity_id: "campaign",
-            scope_key: "*",
-            fields: [],
-        }) is .Some(resp) {
-            return resp
-        }
-    }
-    let (body, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/campaigns")) {
-        .Ok(pair) => pair,
-        .Err(resp) => return resp,
-    }
-    let jv = std.json.decode<std.json.Value>(body) catch {
-        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
-    }
+    let jv = match (w.json()) { .Ok(v) => v, .Err(resp) => return resp }
     let campaign_id = match (rel_parse_str_field(jv, "campaign_id")) {
         .Ok(s) => s,
         .Err(r) => return r,
@@ -966,7 +769,7 @@ priv fn handle_post_campaign(req: http.Request, cfg: ApiConfig, server_now: u64)
         policy,
         status: CampaignStatus.Open,
         members: [],
-        author_sub: audit_ctx.actor.subject.clone(),
+        author_sub: w.audit.actor.subject.clone(),
         created_at: server_now,
         updated_at: server_now,
         effective_until,
@@ -985,24 +788,16 @@ priv fn handle_post_campaign(req: http.Request, cfg: ApiConfig, server_now: u64)
         ready_to_promote: false,
         members: [],
     }
-    let resp_body = std.json.encode(detail)
-
+    w.target = "campaign:${campaign_id}"
+    let audit = w.audit_of(.None, .Some("open"), .None, "policy=${campaign_policy_to_str(policy)} effective_at=${effective_at}")
     let tx = StorageCommit.empty()
-    gw_attach_idempotency_tx(mut tx, move idem_opt, 201, .None, resp_body)
     tx.campaign_puts.push(move rec)
-    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
-        action: "campaign.create",
-        outcome: "ok",
-        target_id: "campaign:${campaign_id}",
-        scope_key: "global",
-        before_ref: .None,
-        after_ref: .Some("open"),
-        content_rev_ref: .None,
-        payload_ref: .None,
-        detail: "policy=${campaign_policy_to_str(policy)} effective_at=${effective_at}",
-    }))
-    let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
-    gw_json_resp_with_etag(201, .None, move resp_body)
+    w.commit(move tx, WriteDone {
+        status: 201,
+        body: std.json.encode(detail),
+        audit: .Some(move audit),
+        event: .Some(WriteEvent { kind: "campaign.created" }),
+    })
 }
 
 /// `GET /v1/campaigns?limit=...`

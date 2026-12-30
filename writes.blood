@@ -13,7 +13,7 @@ namespace cms_poc
 // ---------------------------------------------------------------------------
 
 /// What the caller needs when no `AccessPolicy` is attached (a policy decides alone when it is).
-@derive(Eq)
+@derive(Copy, Eq)
 pub enum WriteRight {
     /// Editor or higher.
     Edit,

@@ -1035,6 +1035,17 @@ priv fn parse_batch_http_inputs(
     })
 }
 
+/// The policy's word on the batch as a whole; its entities and fields are checked once they are known.
+priv fn refuse_batch(req: http.Request, cfg: ApiConfig, parsed: ParsedBatchHttp, now: u64) -> Option<http.Response> needs { Storage } {
+    gw_check_access(req, cfg, parsed.caller, now, GwAccessCheck {
+        action: AccessAction.Publish,
+        collection: if parsed.ctx.entity_type.is_empty() { "*" } else { parsed.ctx.entity_type.clone() },
+        entity_id: "batch",
+        scope_key: parsed.ctx.scope_key.clone(),
+        fields: [],
+    })
+}
+
 priv fn handle_post_batch_plan(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
     let parsed = match (parse_batch_http_inputs(req, cfg, server_now)) {
         .Ok(p) => p,
@@ -1105,6 +1116,8 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig, server_now: u
         err => return kernel_error_response(err),
     }
     if stored_opt is .Some(rec) {
+        // The stored answer is only for somebody who may write here now.
+        if refuse_batch(req, cfg, parsed, server_now) is .Some(resp) { return resp }
         if rec.request_hash != raw_req_hash || rec.audit_label != "batch.apply" {
             if record_http_security_denial(req, parsed.caller, server_now, "batch.apply", "batch:${idem_key}", "idempotency conflict") is .Some(er) {
                 return er
@@ -1156,18 +1169,7 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig, server_now: u
             touched_ids.push(ep.entity_id.clone())
         }
     }
-    if cfg.access_policy.is_some() && plan.dto.entities.is_empty() {
-        let col_name = if parsed.ctx.entity_type.is_empty() { "*" } else { parsed.ctx.entity_type.clone() }
-        if gw_check_access(req, cfg, parsed.caller, server_now, GwAccessCheck {
-            action: AccessAction.Publish,
-            collection: move col_name,
-            entity_id: "batch",
-            scope_key: parsed.ctx.scope_key.clone(),
-            fields: [],
-        }) is .Some(resp) {
-            return resp
-        }
-    }
+    if plan.dto.entities.is_empty() && refuse_batch(req, cfg, parsed, server_now) is .Some(resp) { return resp }
 
     // 3. Apply atomically in ONE `Storage.commit` (either live or staged into `target_campaign_id`)!
     let eff_caller = if cfg.access_policy.is_some() {
