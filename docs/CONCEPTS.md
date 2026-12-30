@@ -263,4 +263,20 @@ Aby spełnić twarde wymagania działów bezpieczeństwa (CMS: *kto zmienił, za
 
 > Zobacz przykład: `blood run -- example 10` ([`example_10_enterprise_audit_and_delegated_identity`](../examples.blood)).
 
+---
 
+## 12. Cykl życia wydania i kampanii
+
+Wydanie przechodzi `Pending → Armed → Entered → Ended`. Jeśli jego koniec minie, zanim zdąży wejść, dostaje stan `Expired`. Zajmuje się tym wyłącznie [`lifecycle.blood`](../lifecycle.blood): co sekundę w `serve`, przed każdym zapisem do encji i w CLI `promote-due`.
+
+| Potrzeba redakcji | Wywołanie | Zasada |
+| :--- | :--- | :--- |
+| Kampania od–do | `POST /v1/campaigns` z `effective_at` i `effective_until` | po końcu wracają wartości sprzed kampanii |
+| Przesunięcie całości | `PATCH /v1/campaigns/{cid}` z nowym `effective_at` | czekające wydania przesuwają się o tyle samo, akceptacje zostają; gdy kampania już działa: `409 campaign_started` |
+| Zmiana lub usunięcie końca | `PATCH /v1/campaigns/{cid}` z `effective_until` (`null` usuwa) | działa także w trakcie kampanii |
+| Podgląd przed akceptacją | `?campaign={cid}` w `GET` encji, `/v1/rendered/{id}` i liście kolekcji, `campaign` w `mget` | wymaga prawa do podglądu, odpowiedź nie trafia do cache |
+| Odwołanie | `POST /v1/campaigns/{cid}/revoke` | czekające wydania są rozbrajane, działające cofane |
+
+Pole poprawione ręcznie w trakcie kampanii zostaje takie, jak je poprawiono: koniec ani odwołanie go nie cofa. Odwołanie wymienia takie pola w `collisions`.
+
+Kampania `Atomic` czeka na wszystkich członków. Wydanie odwołane pojedynczo nadal ją wstrzymuje.

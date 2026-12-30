@@ -19,7 +19,7 @@ namespace cms_poc
 //      path-traversal rejection (`../etc/passwd`, `/abs`, `a//b`) +
 //      `BlobStore.PresignContract` S3/GCS presigned upload & download URLs
 //   5. TypeScript (`MediaRef`), Zod (`MediaRefSchema`), JSON introspection
-//      (`allowed_mimes`, `max_bytes`), and OpenAPI 3.1 (`47` routes, `/v1/media/*`)
+//      (`allowed_mimes`, `max_bytes`), and OpenAPI 3.1 (`48` routes, `/v1/media/*`)
 // ---------------------------------------------------------------------------
 
 priv const M5_TINY_PNG_B64: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -385,7 +385,7 @@ test "M5-5: TypeScript MediaRef, Zod MediaRefSchema, JSON Introspection & OpenAP
     assert dto_json.contains("\"allowed_mimes\":[\"image/*\"]")
     assert dto_json.contains("\"max_bytes\":128")
 
-    // 4. OpenAPI 3.1 valid JSON with all 47 routes + Media schemas + x-bd-allowed-mimes / x-bd-max-bytes
+    // 4. OpenAPI 3.1 valid JSON with all 48 routes + Media schemas + x-bd-allowed-mimes / x-bd-max-bytes
     let cfg = ApiConfig.dev()
     cfg.schema = .Some(reg)
     provide { Storage.Memory, ReadCache.Memory(64), BdApi(cfg) } {
@@ -394,7 +394,7 @@ test "M5-5: TypeScript MediaRef, Zod MediaRefSchema, JSON Introspection & OpenAP
         let oa_raw = m5_body_str(r_oa)?
         let parsed = std.json.decode<std.json.Value>(oa_raw)?
         assert parsed is std.json.Value.Object { .. }
-        assert bd_route_specs().len() == 47
+        assert bd_route_specs().len() == 48
         assert oa_raw.contains("\"/v1/media/uploads\"")
         assert oa_raw.contains("\"/v1/media/presign\"")
         assert oa_raw.contains("\"/v1/media/{id}\"")

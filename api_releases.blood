@@ -163,6 +163,8 @@ priv fn rel_status_label(st: ReleaseStatus) -> str {
         ReleaseStatus.Armed => "armed",
         ReleaseStatus.Entered => "entered",
         ReleaseStatus.Revoked => "revoked",
+        ReleaseStatus.Ended => "ended",
+        ReleaseStatus.Expired => "expired",
     }
 }
 
@@ -540,11 +542,7 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
                 let .Some(camp) = loaded else {
                     return kernel_error_response(KernelError.NotFound { what: "campaign '${cid}'" })
                 }
-                if camp.status == CampaignStatus.Revoked || camp.status == CampaignStatus.Promoted {
-                    return kernel_error_response(KernelError.InvalidSchedule {
-                        reason: "campaign '${cid}' is ${campaign_status_to_str(camp.status)} and cannot accept new releases",
-                    })
-                }
+                campaign_check_accepts_members(camp, server_now) catch { err => return kernel_error_response(err) }
                 .Some(move camp)
             }
         },
@@ -625,6 +623,11 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         .Some(c) => .Some(c.campaign_id.clone()),
         .None => .None,
     }
+    let until_opt: Option<u64> = match (camp_opt) {
+        .Some(c) => c.effective_until,
+        .None => .None,
+    }
+    check_release_window(release_id, effective_at, until_opt) catch { err => return kernel_error_response(err) }
     let rec = ReleaseRecord {
         entity_id: entity_id.clone(),
         scope_key: scope_key.clone(),
@@ -642,6 +645,7 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         entered_base_rev_id: .None,
         entered_rev_id: .None,
         campaign_id: move camp_id_opt,
+        effective_until: until_opt,
     }
     let (missing, _, _, _) = compute_release_missing(
         col.name,
@@ -703,17 +707,9 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         if !new_members.contains(mref) {
             new_members.push(move mref)
         }
-        tx.campaign_puts.push(CampaignRecord {
-            campaign_id: camp.campaign_id.clone(),
-            name: camp.name.clone(),
-            effective_at: camp.effective_at,
-            policy: camp.policy,
-            status: camp.status,
-            members: move new_members,
-            author_sub: camp.author_sub.clone(),
-            created_at: camp.created_at,
-            updated_at: server_now,
-        })
+        let next_camp = CampaignRecord.next(camp, server_now)
+        next_camp.members = move new_members
+        tx.campaign_puts.push(move next_camp)
     }
     tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
         action: "release.add",
@@ -812,6 +808,7 @@ priv fn handle_patch_release(req: http.Request, cfg: ApiConfig, server_now: u64)
                 reason: "release '${release_id}' effective_at (${ea}) must be strictly in the future (> ${server_now})",
             })
         }
+        check_release_window(release_id, ea, r.effective_until) catch { err => return kernel_error_response(err) }
         new_effective_at = ea
     }
 
@@ -912,6 +909,7 @@ priv fn handle_patch_release(req: http.Request, cfg: ApiConfig, server_now: u64)
     let resp_body = std.json.encode(preview_dto)
     let etag = gw_etag_for_version(updated_head.version)
 
+    let member_of = r.campaign_id.clone()
     let tx = StorageCommit.empty()
     gw_attach_idempotency_tx(mut tx, move idem_opt, 200, .Some(etag.clone()), resp_body)
     tx.head_cas.push(HeadCasCheck {
@@ -947,6 +945,7 @@ priv fn handle_patch_release(req: http.Request, cfg: ApiConfig, server_now: u64)
     })
     let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
     ReadCache.invalidate_entity(entity_id)
+    invalidate_campaign_members(member_of)
 
     gw_json_resp_with_etag(200, .Some(etag), resp_body)
 }
@@ -1166,6 +1165,7 @@ priv fn handle_post_release_approve(req: http.Request, cfg: ApiConfig, server_no
     let etag = gw_etag_for_version(updated_head.version)
     let rel_status_str = rel_status_label(r.status)
 
+    let member_of = r.campaign_id.clone()
     let tx = StorageCommit.empty()
     tx.head_cas.push(HeadCasCheck {
         entity_id: entity_id.clone(),
@@ -1201,6 +1201,7 @@ priv fn handle_post_release_approve(req: http.Request, cfg: ApiConfig, server_no
     gw_attach_idempotency_tx(mut tx, move idem_ctx, 200, .Some(etag.clone()), resp_body)
     let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
     ReadCache.invalidate_entity(entity_id)
+    invalidate_campaign_members(member_of)
 
     gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }
@@ -1256,7 +1257,6 @@ priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig, server_now
         return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in '${scope_key}'" })
     }
     let releases = Storage.list_releases(entity_id, scope_key) catch { err => return kernel_error_response(err) }
-    let overlays = Storage.list_overlays(entity_id, scope_key) catch { err => return kernel_error_response(err) }
     let .Some(r) = find_release_by_id(releases.view_of(), release_id) else {
         return kernel_error_response(KernelError.NotFound { what: "release '${release_id}' on '${entity_id}@${scope_key}'" })
     }
@@ -1273,220 +1273,43 @@ priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig, server_now
         return gw_json_resp_with_etag(200, .Some(gw_etag_for_version(head.version)), move resp_body)
     }
 
-    // Pre-entry disarm (Pending OR Armed with effective_at > server_now).
-    let pre_entry = r.status == ReleaseStatus.Pending || (r.status == ReleaseStatus.Armed && r.effective_at > server_now)
-    if pre_entry {
-        r.status = ReleaseStatus.Revoked
-        r.armed_patch = .None
-        let all_rels = replace_release_in_list(releases.view_of(), r)
-        let next_t = compute_next_transition(server_now, all_rels.view_of(), overlays.view_of())
-        let etag = gw_etag_for_version(head.version + 1)
-        let resp_body = std.json.encode(ReleaseRevokeResponseDto {
-            entity_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            release_id: release_id.clone(),
-            outcome: "disarmed",
-            collisions: [],
-            withdrawn_reason: .None,
-        })
-        let tx = StorageCommit.empty()
-        tx.head_cas.push(HeadCasCheck {
-            entity_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            expected_version: .Some(head.version),
-        })
-        tx.head_puts.push(HeadPut {
-            head: EntityHead {
-                entity_id: head.entity_id.clone(),
-                scope_key: head.scope_key.clone(),
-                collection: head.collection.clone(),
-                mode: head.mode,
-                version: head.version + 1,
-                state: head.state,
-                withdrawal: head.withdrawal.clone(),
-                live_rev_id: head.live_rev_id,
-                last_checkpoint_rev_id: head.last_checkpoint_rev_id,
-                delta_depth: head.delta_depth,
-                fields: head.fields.clone(),
-                next_transition_at: next_t,
-                updated_at: server_now,
-                source_release_id: head.source_release_id.clone(),
-            },
-            live_rev_index: .None,
-            checkpoint_rev_index: .None,
-        })
-        tx.release_puts.push(r)
-        tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
-            action: "release.revoke",
-            outcome: "ok",
-            target_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            before_ref: .Some("v:${head.version}"),
-            after_ref: .Some("release:${release_id}:revoked"),
-            content_rev_ref: head.live_rev_id,
-            payload_ref: .None,
-            detail: "outcome=disarmed",
-        }))
-        tx.outbox_events.push(OutboxEvent {
-            seq: 0,
-            event_type: "release.revoked",
-            collection: head.collection,
-            entity_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            rev_id: head.live_rev_id,
-            occurred_at: server_now,
-        })
-        gw_attach_idempotency_tx(mut tx, move idem_ctx, 200, .Some(etag.clone()), resp_body)
-        let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
-        ReadCache.invalidate_entity(entity_id)
-        return gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
-    }
-
-    // Post-entry surgical rollback (Entered OR Armed already past effective_at).
-    let pre_fields: Map<str, Val> = match (r.entered_base_rev_id) {
-        .Some(base_rid) => materialize_lineage(base_rid) catch { err => return kernel_error_response(err) },
-        .None => head.fields.clone(),
-    }
-    let ap = r.armed_patch ?? r.candidate_patch.clone()
-    let entered_fields = apply_patch_map(pre_fields, ap)
-    let cur_eff = compute_effective_scope(entity_id, scope_key, server_now, server_now) catch {
+    let member_of = r.campaign_id.clone()
+    let tx = StorageCommit.empty()
+    let only: Vec<str> = [release_id.clone()]
+    let staged = stage_revoke(mut tx, head, only.view_of(), cfg.schema, PrincipalRef.canonical_id(audit_ctx.actor), server_now) catch {
         err => return kernel_error_response(err),
     }
-    let cur_live = match (cur_eff) {
-        .Some(e) => e.fields,
-        .None => head.fields.clone(),
+    let .Some(done) = staged else {
+        return kernel_error_response(KernelError.ChainRejected {
+            reason: "release '${release_id}' is '${rel_status_label(r.status)}' and has nothing left to revoke",
+        })
     }
-
-    let collisions: Vec<str> = []
-    let rolled_back: Map<str, Val> = match (merge3_maps(entered_fields, cur_live, pre_fields)) {
-        MergeOutcome.Clean(m) => m,
-        MergeOutcome.Conflict(cfs) => {
-            // Restore all non-colliding fields; preserve post-entry edits on colliding fields & report collisions.
-            let res_m = cur_live.clone()
-            let coll_set: Set<str> = Set.new()
-            for ci in 0..cfs.len() {
-                if cfs.get_view(ci) is .Some(cf) {
-                    collisions.push(cf.field.clone())
-                    let _ = coll_set.insert(cf.field.clone())
-                }
-            }
-            let delta_in = compute_delta(pre_fields, entered_fields)
-            for di in 0..delta_in.len() {
-                if delta_in.get_view(di) is .Some(fd) {
-                    if !coll_set.contains(fd.path) {
-                        match (fd.before) {
-                            .Some(orig_v) => res_m.insert(fd.path.clone(), orig_v.clone()),
-                            .None => { let _ = res_m.remove(fd.path) },
-                        }
-                    }
-                }
-            }
-            res_m
-        },
-    }
-
-    let rollback_delta = compute_put_delta(head.fields, rolled_back)
-    let make_ckpt = head.delta_depth + 1 >= CHECKPOINT_INTERVAL
-    let next_depth: u64 = if make_ckpt { 0 } else { head.delta_depth + 1 }
-    let rev_patch = if make_ckpt { rolled_back.clone() } else { rollback_delta }
-
-    r.status = ReleaseStatus.Revoked
-    r.armed_patch = .None
-    let all_rels = replace_release_in_list(releases.view_of(), r)
-    let next_t = compute_next_transition(server_now, all_rels.view_of(), overlays.view_of())
-    let tl = Storage.list_timeline(entity_id, scope_key, .None, 0) catch { err => return kernel_error_response(err) }
-    let next_seq: u64 = if tl.is_empty() { 1 } else { tl[tl.len() - 1].seq + 1 }
-    let coll_count = collisions.len()
-    let etag = gw_etag_for_version(head.version + 1)
-    let resp_body = std.json.encode(ReleaseRevokeResponseDto {
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        release_id: release_id.clone(),
-        outcome: "rolled_back",
-        collisions: move collisions,
-        withdrawn_reason: .None,
-    })
-
-    let tx = StorageCommit.empty()
-    tx.head_cas.push(HeadCasCheck {
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        expected_version: .Some(head.version),
-    })
-    tx.revs.push(Revision {
-        id: 0,
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        parent: head.live_rev_id,
-        is_checkpoint: make_ckpt,
-        patch: move rev_patch,
-        author: PrincipalRef.canonical_id(audit_ctx.actor),
-        created_at: server_now,
-        note: "rollback:${release_id}",
-    })
-    if cfg.schema is .Some(reg) {
-        if (try reg.resolve_collection(entity_id)) is .Ok(col) {
-            tx.index_updates.push(extract_entity_index_update(col, entity_id, scope_key, rolled_back))
-        }
-    }
-    tx.head_puts.push(HeadPut {
-        head: EntityHead {
-            entity_id: head.entity_id.clone(),
-            scope_key: head.scope_key.clone(),
-            collection: head.collection.clone(),
-            mode: head.mode,
-            version: head.version + 1,
-            state: HeadState.Visible,
-            withdrawal: .None,
-            live_rev_id: .None,
-            last_checkpoint_rev_id: head.last_checkpoint_rev_id,
-            delta_depth: next_depth,
-            fields: move rolled_back,
-            next_transition_at: next_t,
-            updated_at: server_now,
-            source_release_id: .None,
-        },
-        live_rev_index: .Some(0),
-        checkpoint_rev_index: if make_ckpt { .Some(0) } else { .None },
-    })
-    tx.timeline_puts.push(TimelinePut {
-        event: TimelineEventRecord {
-            entity_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            seq: next_seq,
-            at: server_now,
-            kind: EntryKind.Rollback,
-            rev_id: .None,
-            withdrawal: .None,
-            source_release_id: .Some(release_id.clone()),
-        },
-        rev_index: .Some(0),
-    })
-    tx.release_puts.push(r)
+    let rolled_back = done.rolled_back > 0
+    let outcome = if rolled_back { "rolled_back" } else { "disarmed" }
+    let etag = gw_etag_for_version(done.version)
     tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
         action: "release.revoke",
         outcome: "ok",
         target_id: entity_id.clone(),
         scope_key: scope_key.clone(),
         before_ref: .Some("v:${head.version}"),
-        after_ref: .Some("v:${head.version + 1},revs:__REV_IDS__"),
+        after_ref: .Some(if rolled_back { "v:${done.version},revs:__REV_IDS__" } else { "release:${release_id}:revoked" }),
         content_rev_ref: head.live_rev_id,
         payload_ref: .None,
-        detail: "outcome=rolled_back,collisions=${coll_count}",
+        detail: if rolled_back { "outcome=rolled_back,collisions=${done.collisions.len()}" } else { "outcome=disarmed" },
     }))
-    tx.outbox_events.push(OutboxEvent {
-        seq: 0,
-        event_type: "release.rolled_back",
-        collection: head.collection,
+    let resp_body = std.json.encode(ReleaseRevokeResponseDto {
         entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        rev_id: .None,
-        occurred_at: server_now,
+        scope_key,
+        release_id,
+        outcome,
+        collisions: done.collisions.clone(),
+        withdrawn_reason: .None,
     })
     gw_attach_idempotency_tx(mut tx, move idem_ctx, 200, .Some(etag.clone()), resp_body)
     let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
     ReadCache.invalidate_entity(entity_id)
-
+    invalidate_campaign_members(member_of)
     gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }
 
@@ -1619,6 +1442,7 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
     let etag = gw_etag_for_version(updated_head.version)
     let new_epoch = r.epoch
 
+    let member_of = r.campaign_id.clone()
     let tx = StorageCommit.empty()
     tx.head_cas.push(HeadCasCheck {
         entity_id: entity_id.clone(),
@@ -1645,6 +1469,7 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
     gw_attach_idempotency_tx(mut tx, move idem_ctx, 200, .Some(etag.clone()), resp_body)
     let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
     ReadCache.invalidate_entity(entity_id)
+    invalidate_campaign_members(member_of)
 
     gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
 }
@@ -1769,13 +1594,15 @@ priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -
         caller
     }
     let idx_upd = extract_entity_index_update(col, entity_id, scope_key, next_mat)
+    // The head without the overlays active right now, so they stay temporary.
+    let live_next = apply_scope_patch(head.fields, delta)
     let (_, new_ver, conflicted) = publish_entity_live_audited(LivePublishInput {
         entity_id: entity_id.clone(),
         scope_key: scope_key.clone(),
         collection: col.name.clone(),
         expected_version: .Some(expected_ver),
         delta: move delta,
-        next_fields: move next_mat,
+        next_fields: move live_next,
         idx_update: .Some(move idx_upd),
         rules,
         validators,

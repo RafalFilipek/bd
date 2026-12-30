@@ -607,7 +607,9 @@ test "R3-6: Multi-Entity Campaigns (Atomic vs Partial), Batch->Campaign staging,
             let r_b_sp = http.call(http.Method.Get, "/v1/entities/offer:b?scope=PL", vw_h, "")
             assert r3_body(r_b_sp)?.contains("45.00")
 
-            let r_rev = http.call(http.Method.Post, "/v1/campaigns/spring2027/revoke", ed_h, "")
+            // `offer:a` is live, so calling the campaign off takes Reviewer/Admin like any live rollback.
+            assert http.call(http.Method.Post, "/v1/campaigns/spring2027/revoke", ed_h, "").status == 403
+            let r_rev = http.call(http.Method.Post, "/v1/campaigns/spring2027/revoke", admin_h, "")
             assert r_rev.status == 200
             let rev_s = r3_body(r_rev)?
             let rev_dto = std.json.decode<CampaignRevokeResponseDto>(rev_s) catch {
@@ -615,6 +617,9 @@ test "R3-6: Multi-Entity Campaigns (Atomic vs Partial), Batch->Campaign staging,
             }
             assert rev_dto.status == "revoked"
             assert rev_dto.revoked_releases == 1
+            assert rev_dto.rolled_back_releases == 1
+            let r_a_back = http.call(http.Method.Get, "/v1/entities/offer:a?scope=PL", vw_h, "")
+            assert r3_body(r_a_back)?.contains("Black Friday A")
         }
     }
 }

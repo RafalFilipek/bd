@@ -192,6 +192,24 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 
 ---
 
+## ADR-017: Jedna maszyna stanów wydania i pełny cykl życia kampanii
+
+- **Kontekst:** Kampania w CMS ma początek i koniec, bywa przesuwana, odwoływana po starcie i oglądana w całości przed akceptacją. Wejście wydania w życie nie może zależeć od tego, czy ktoś akurat zapisze encję, a dwa równoległe zapisy nie mogą się nadpisać.
+- **Decyzja:**
+  1. **Tylko [`lifecycle.blood`](../lifecycle.blood) zmienia stan wydania z upływem czasu.** Zapis do encji najpierw rozlicza jej zaległe przejścia (`settle_entity`), a dopiero potem dokłada własną rewizję. Każde przejście to osobna rewizja, zdarzenie audytu i commit.
+  2. **`serve` promuje co sekundę.** Odczyt nadal sam dolicza zaległe przejścia, więc jest dokładny także między cyklami.
+  3. **Koniec i odwołanie cofają tylko to, co wniosło wydanie.** Pole zmienione później przez kogoś innego zostaje, a przy odwołaniu wraca w `collisions`.
+  4. **Czas kampanii zmienia się w jednym miejscu** (`PATCH /v1/campaigns/{cid}`). Zmiana samego czasu nie kasuje akceptacji, bo treść się nie zmieniła.
+  5. **Kampania ma wersję (CAS), a `PUT`/`PATCH` zawsze porównuje wersję, którą odczytał**, także bez `If-Match`.
+- **Konsekwencje:**
+  - `+` Historia, podróż w czasie i odczyt na żywo pokazują to samo.
+  - `−` Wejście wydania podbija wersję encji: `If-Match` pobrany tuż przed startem dostanie `409` i trzeba odczytać ją ponownie. Równoległy zapis bez `If-Match` też może dostać `409`.
+  - `−` Kampania `Atomic` zaakceptowana po terminie startuje w chwili ostatniej akceptacji, a nie wstecz.
+  - `−` Członkowie kampanii wchodzą osobnymi commitami. Jeśli unikalna wartość w jednym z nich jest już zajęta, to wydanie wraca do redaktora z konfliktem, a pozostałe wchodzą.
+  - `−` Odwołanie kampanii, która już działa, wymaga roli `Reviewer` lub `Admin`.
+
+---
+
 ## Uwaga bezpieczeństwa (Blood pre-alpha)
 
 Zgodnie z dokumentacją Blood `0.0.26`, wbudowane `pkg/tls` oraz kryptografia są **nieaudytowane**. W `audit.blood` stosujemy per-strumieniowy łańcuch kryptograficzny `std.crypto.sha256` (FIPS 180-4, bez globalnej blokady `meta:audit_head`). W środowiskach produkcyjnych terminacja TLS, uwierzytelnianie (OIDC/JWT) oraz opcjonalny zewnętrzny podpis/WORM sink (np. S3 Object Lock / KMS) powinny stać na bramce przed silnikiem `bd` (np. Caddy / Envoy / ALB), a sam proces `bd` powinien słuchać na prywatnym interfejsie (`127.0.0.1` / sieć wewnętrzna).

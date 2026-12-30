@@ -57,6 +57,17 @@ pub struct StorageCommit {
     pub outbox_events: Vec<OutboxEvent>,
 }
 
+/// Campaign writes are compare-and-set in both backends (see `CampaignRecord.version`).
+priv fn check_campaign_put(put: CampaignRecord, stored: Option<CampaignRecord>) fails { KernelError } {
+    if !CampaignRecord.follows(put, stored) {
+        fail KernelError.CasConflict {
+            key: "campaign:${put.campaign_id}",
+            expected: put.version,
+            actual: match (stored) { .Some(s) => s.version, .None => .None },
+        }
+    }
+}
+
 pub fn StorageCommit.empty() -> StorageCommit {
     StorageCommit {
         idempotency_key: .None,
@@ -639,6 +650,12 @@ priv fn mem_commit(mut s: MemStore, move tx: StorageCommit) -> CommitResult fail
                 expected: cc.expected_version,
                 actual,
             }
+        }
+    }
+
+    for i in 0..tx.campaign_puts.len() {
+        if tx.campaign_puts.get_view(i) is .Some(c) {
+            check_campaign_put(c, s.campaigns.lookup(c.campaign_id))?
         }
     }
 
@@ -1404,6 +1421,22 @@ priv fn kv_read_head_opt(mut db: kv.KvDb, hk: str) -> Option<EntityHead> needs {
     }
 }
 
+priv fn kv_read_campaign_opt(mut db: kv.KvDb, campaign_id: str) -> Option<CampaignRecord> needs { std.sys.Fs } fails { KernelError } {
+    let kb = std.bytes.of_str("camp:${campaign_id}")
+    match (db.get(kb.view_of()) catch { e => fail kv_err("get campaign", e) }) {
+        .None => .None,
+        .Some(bs) => {
+            let s = std.text.from_utf8_slice(bs.view_of()) catch {
+                std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 campaign" },
+            }
+            let rec = std.json.decode<CampaignRecord>(s) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json campaign" },
+            }
+            .Some(move rec)
+        },
+    }
+}
+
 priv fn kv_read_entidx(mut db: kv.KvDb, ek: str) -> Option<StoredEntIdx> needs { std.sys.Fs } fails { KernelError } {
     let kb = std.bytes.of_str("entidx:${ek}")
     match (db.get(kb.view_of()) catch { e => fail kv_err("get entidx", e) }) {
@@ -2069,6 +2102,12 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                 }
             }
 
+            for i in 0..tx.campaign_puts.len() {
+                if tx.campaign_puts.get_view(i) is .Some(c) {
+                    check_campaign_put(c, kv_read_campaign_opt(mut db, c.campaign_id)?)?
+                }
+            }
+
             let batch = kv.WriteBatch.new()
 
             // 2. Scope-safe unique pre-check & secondary index staging in the SAME WriteBatch!
@@ -2391,22 +2430,7 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
     }
 
     fn get_campaign(campaign_id: str) -> Option<CampaignRecord> fails { KernelError } {
-        let kb = std.bytes.of_str("camp:${campaign_id}")
-        let raw = std.sync.Mutex.with(m, { mut db =>
-            db.get(kb.view_of()) catch { e => fail kv_err("get_campaign", e) }
-        })
-        match (raw) {
-            .None => .None,
-            .Some(bs) => {
-                let s = std.text.from_utf8_slice(bs.view_of()) catch {
-                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 campaign" },
-                }
-                let rec = std.json.decode<CampaignRecord>(s) catch {
-                    std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json campaign" },
-                }
-                .Some(move rec)
-            },
-        }
+        std.sync.Mutex.with(m, { mut db => kv_read_campaign_opt(mut db, campaign_id)? })
     }
 
     fn list_campaigns(limit: u64) -> Vec<CampaignRecord> fails { KernelError } {

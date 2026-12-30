@@ -210,7 +210,10 @@ pub struct LivePublishInput {
     pub entity_id: str,
     pub scope_key: str,
     pub collection: str,
+    /// Head version the caller computed `next_fields` from; `.None` skips the check.
     pub expected_version: Option<u64>,
+    /// The caller saw no such entity: refuse when somebody created it meanwhile.
+    pub expected_absent: bool = false,
     pub delta: Map<str, Val>,
     pub next_fields: Map<str, Val>,
     pub idx_update: Option<EntityIndexUpdate>,
@@ -258,7 +261,7 @@ pub fn publish_entity_live_audited(move inp: LivePublishInput) -> (u64, u64, Vec
         .Some(h) => .Some(h.version),
         .None => .None,
     }
-    if inp.expected_version.is_some() && prev_version != inp.expected_version {
+    if (inp.expected_version.is_some() && prev_version != inp.expected_version) || (inp.expected_absent && prev_version.is_some()) {
         fail KernelError.CasConflict {
             key: "${inp.entity_id}@${inp.scope_key}",
             expected: inp.expected_version,
@@ -433,7 +436,12 @@ pub fn publish_live_fields(
     now: u64,
     note: str,
 ) -> u64 needs { Storage } fails { KernelError } {
+    let _ = promote_due_entity(entity_id, scope_key, now, .None)?
     let existing = Storage.get_head(entity_id, scope_key)?
+    let seen_version: Option<u64> = match (existing) {
+        .Some(h) => .Some(h.version),
+        .None => .None,
+    }
     let base: Map<str, Val> = match (existing) {
         .Some(h) => h.fields,
         .None => Map.new(),
@@ -445,7 +453,8 @@ pub fn publish_live_fields(
         entity_id: entity_id.clone(),
         scope_key: scope_key.clone(),
         collection: move col_name,
-        expected_version: .None,
+        expected_version: seen_version,
+        expected_absent: seen_version.is_none(),
         delta: move patch,
         next_fields: move next_fields,
         idx_update: .None,
@@ -570,7 +579,7 @@ pub fn resolve_entity(entity_id: str, ctx: ReadContext) -> ResolvedEntity needs 
 
     for si in 0..ctx.scope_chain.len() {
         let scope_key = ctx.scope_chain[si]
-        if compute_effective_scope(entity_id, scope_key, ctx.as_of, ctx.now)? is .Some(eff) {
+        if compute_effective_scope_in(entity_id, scope_key, ctx.as_of, ctx.now, ctx.campaign)? is .Some(eff) {
             if eff.version > max_version {
                 max_version = eff.version
             }
@@ -698,9 +707,11 @@ pub fn next_scheduled_transition(
         if heads.get_view(i) is .Some(h) {
             if h.next_transition_at is .Some(nt) {
                 if nt > now {
-                    best = match (best) {
-                        .None => .Some(nt),
-                        .Some(b) => if nt < b { .Some(nt) } else { .Some(b) },
+                    best = earliest_ts(best, nt)
+                } else if compute_effective_scope(h.entity_id, h.scope_key, now, now)? is .Some(eff) {
+                    // Due but not promoted yet: the head only knows the past, the projection knows what comes next.
+                    if eff.next_transition_at is .Some(after) && after > now {
+                        best = earliest_ts(best, after)
                     }
                 }
             }
