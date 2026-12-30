@@ -122,6 +122,8 @@ Silnik **nie zna pojęć domenowych** (takich jak „zgoda RODO”, „produkt�
 ### Kompozytowy Schema-as-Code (Single Source of Truth dla CMS, PIM, CRM, Zgód)
 Każdy zapis przechodzi przez silnie typowany [`SchemaRegistry`](../schema.blood) zanim trafi do `Storage` (HTTP **`422 SchemaViolation`** przy dowolnym naruszeniu):
 - **Typy prymitywne i ograniczone:** `Text { min_len, max_len }` (znaki UTF-8), `Int { min, max }`, `Money { allow_negative }` (`decimal.Decimal`), `Bool`, typowane `Ref { target_collection }` (weryfikacja prefiksu + opcjonalnie istnienia celu w `Storage`), zamknięty **`Enum { values }`** oraz **`StringList { delimiter, min_items, max_items }`** (bez pustych elementów).
+- **`TimeRule`** — kiedy coś działa: `from`, `until` i godziny tygodnia (`weekly`) w strefie `time_zone`. Opis w sekcji 13.
+- **`RichText`** — drzewo z węzłami `text`, `link`, `ref_link` (odnośnik do encji) i `ref_value` (wartość jednego pola innej encji, np. numer telefonu). `ref_value` podaje `ref_id` i `field`, a klient bierze wartość z `refs`. Pole musi być zadeklarowane i mieć jedną wartość: tekst, liczbę, kwotę, `Bool`, `Enum` lub `DateTime`. Pola bloków odpadają, bo blok można usunąć. Encja z taką wartością liczy się w `used-by` i w cache jak przy każdym innym odnośniku.
 - **Struktury kompozytowe (zachowujące rzadkie nakładki, `merge3` i wildcard `ApprovalRule`!):**
   - **`GroupSchema`** — typowane zagnieżdżone obiekty (`seo.title`, `seo.noindex`, `contact.email`) z własnym `required` i `strict_fields`.
   - **`KeyedMapSchema`** — typowane mapy/tabele kluczowane (`tier:retail.price`, `row:pro.price`) z per-wierszową walidacją wymaganych pól i `strict_fields`.
@@ -272,13 +274,58 @@ Wydanie przechodzi `Pending → Armed → Entered → Ended`. Jeśli jego koniec
 | Potrzeba redakcji | Wywołanie | Zasada |
 | :--- | :--- | :--- |
 | Kampania od–do | `POST /v1/campaigns` z `effective_at` i `effective_until` | po końcu wracają wartości sprzed kampanii |
+| Zmiana na stronie w ramach kampanii | `POST /v1/entities/{id}/releases` z `campaign_id` | bez `effective_at` bierze start kampanii; kampania musi być jeszcze otwarta |
 | Przesunięcie całości | `PATCH /v1/campaigns/{cid}` z nowym `effective_at` | czekające wydania przesuwają się o tyle samo, akceptacje zostają; gdy kampania już działa: `409 campaign_started` |
 | Zmiana lub usunięcie końca | `PATCH /v1/campaigns/{cid}` z `effective_until` (`null` usuwa) | działa także w trakcie kampanii |
 | Podgląd przed akceptacją | `?campaign={cid}` w `GET` encji, `/v1/rendered/{id}` i liście kolekcji, `campaign` w `mget` | wymaga prawa do podglądu, odpowiedź nie trafia do cache |
 | Odwołanie | `POST /v1/campaigns/{cid}/revoke` | czekające wydania są rozbrajane, działające cofane |
+| Nowa encja od wybranego dnia | `POST /v1/entities/{id}/releases` z całą treścią w `patch` | do startu odczyt daje `404`, a podgląd (`?as_of=`, `?campaign=`) już ją pokazuje |
+| Wycofanie w wybranym dniu | `POST /v1/entities/{id}/releases` z `withdraw` (`true` albo `{kind, redirect_hint}`) zamiast `patch` | z `effective_until` encja sama wraca |
+| Wycofanie od razu | `DELETE /v1/entities/{id}` | `409 entity_in_use`, gdy wskazują na nią inne żywe encje; `?force=true` to pomija |
+| Co się wkrótce zmieni | `GET /v1/upcoming` (`until`, `limit`) | wszystkie starty i końce wydań oraz nakładek po czasie; `ready: false` znaczy, że zmiana czeka na akceptację albo rozwiązanie konfliktu |
+| Co się zmieniło, dla innych systemów | `GET /v1/outbox` (`after_seq`, `limit`) | zdarzenia w kolejności zapisu; odbiorca pamięta ostatni `seq`; rola `Reviewer` lub `Admin` |
+
+Te same zasady obejmują każdą encję. Rdzeń nie wie, czym jest strona: adresy, drzewo i przekierowania należą do aplikacji, a `redirect_hint` tylko dla niej przechowuje.
+
+Wydanie, które wprowadziło encję, przy swoim końcu zabiera ją całą, razem z późniejszymi poprawkami, i zamyka wydania zaplanowane na niej. Wycofana encja wraca przez wydanie z całą treścią, `PUT` albo przywrócenie wersji: wydanie zmieniające tylko kilka pól jej nie przywraca i czeka.
+
+Import wsadowy skierowany do kampanii tworzy w niej nowe encje i wycofuje usunięte.
+
+Wydanie zmienia dokładnie te pola, które wpisał redaktor, także gdy ich wartość jest dziś taka sama jak na żywo. Dzięki temu można zaplanować powrót do obecnej treści po innym wydaniu. Gdy ktoś w międzyczasie zmieni to samo pole na żywo, wydanie czeka na decyzję (`resolve-conflict`).
 
 Pole poprawione ręcznie w trakcie kampanii zostaje takie, jak je poprawiono: koniec ani odwołanie go nie cofa. Odwołanie wymienia takie pola w `collisions`.
 
 > Zobacz przykład: `blood run -- example 13` ([opis](examples/13-campaign-lifecycle.md)).
 
 Kampania `Atomic` czeka na wszystkich członków. Wydanie odwołane pojedynczo nadal ją wstrzymuje.
+
+---
+
+## 13. Reguła czasu (`TimeRule`)
+
+Pole typu `TimeRule` mówi, kiedy coś działa. Rdzeń odpowiada tylko na dwa pytania: czy teraz działa i kiedy to się zmieni. Co z tego wynika (widoczny blok, otwarty salon, aktywna infolinia), decyduje aplikacja.
+
+```json
+{
+  "from": "2026-12-01T00:00:00Z",
+  "until": "2027-01-01T00:00:00Z",
+  "time_zone": "Europe/Warsaw",
+  "weekly": [{ "days": ["mon", "tue", "wed", "thu", "fri"], "from": "08:00", "to": "18:00" }]
+}
+```
+
+Wystarczy jeden z kluczy `from`, `until`, `weekly`. Okno, którego `to` nie jest późniejsze niż `from`, kończy się następnego dnia, a `24:00` to koniec dnia. Godziny są godzinami z zegara na ścianie, więc nie przesuwają się przy zmianie czasu.
+
+Odczyt w postaci zagnieżdżonej zwraca treść bez zmian, a obok niej odpowiedzi dla encji i dla tego, co dołączono w `refs`:
+
+```json
+"time_rules": { "hours:helpline": { "open": { "active": true, "changes_at": 1798736400 } } }
+```
+
+- Odpowiedź liczy się na chwilę odczytu, więc `?as_of=` pokazuje, co będzie działać w przyszłości. Bez `changes_at` stan już się nie zmieni.
+- Odpowiedź w cache i jej `max-age` kończą się najpóźniej w chwili `changes_at`. Reguła nie potrzebuje zegara serwera ani zapisu.
+- **Wspólny harmonogram to zwykła encja** z polem `TimeRule`, na którą wskazują inne. Jej zmianę planuje się i akceptuje jak każdą inną.
+- `GET /v1/upcoming` pokazuje zaplanowane zmiany treści, a nie godziny z reguł: te powtarzają się co tydzień.
+- Strefy podaje się nazwą IANA albo regułą POSIX. [`time_zones.blood`](../time_zones.blood) zna obecne reguły stref (wydanie 2026f), a nie ich dawne zmiany; gdy kraj zmieni zasady, tabelę trzeba wygenerować od nowa.
+
+Kod: [`time_rule.blood`](../time_rule.blood), testy: [`time_rule_tests.blood`](../time_rule_tests.blood).

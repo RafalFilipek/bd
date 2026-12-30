@@ -39,8 +39,6 @@ priv const ROUTE_GET_APPROVALS_INBOX: u32 = 37
 priv const ROUTE_POST_CAMPAIGN: u32 = 38
 priv const ROUTE_LIST_CAMPAIGNS: u32 = 39
 priv const ROUTE_GET_CAMPAIGN: u32 = 40
-priv const ROUTE_POST_CAMPAIGN_RELEASE: u32 = 41
-priv const ROUTE_POST_CAMPAIGN_PROMOTE: u32 = 42
 priv const ROUTE_POST_CAMPAIGN_REVOKE: u32 = 43
 priv const ROUTE_GET_OPENAPI: u32 = 44
 priv const ROUTE_POST_MEDIA_UPLOAD: u32 = 45
@@ -48,6 +46,9 @@ priv const ROUTE_POST_MEDIA_PRESIGN: u32 = 46
 priv const ROUTE_GET_MEDIA: u32 = 47
 priv const ROUTE_DELETE_MEDIA: u32 = 48
 priv const ROUTE_PATCH_CAMPAIGN: u32 = 49
+priv const ROUTE_DELETE_ENTITY: u32 = 50
+priv const ROUTE_GET_UPCOMING: u32 = 51
+priv const ROUTE_GET_OUTBOX: u32 = 52
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -260,6 +261,7 @@ pub fn render_nested_graph_json(
     graph: GraphResponse,
     scope_chain: [str],
     include_origins: bool,
+    mut answers: TimeRuleAnswers,
 ) -> str fails { KernelError } {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"entity_id\":")
@@ -273,6 +275,7 @@ pub fn render_nested_graph_json(
     }
     out.push_str("],\"data\":")
     push_projected_fields_json(mut out, col, graph.data.fields)
+    answers.add(col, graph.data.entity_id, graph.data.fields)
 
     if !graph.refs.is_empty() {
         out.push_str(",\"refs\":{")
@@ -289,13 +292,18 @@ pub fn render_nested_graph_json(
                 push_json_str_val(mut out, rk)
                 out.push_byte(58u8)
                 match (try reg.resolve_collection(re.entity_id)) {
-                    .Ok(rcol) => push_projected_fields_json(mut out, rcol, re.fields),
+                    .Ok(rcol) => {
+                        push_projected_fields_json(mut out, rcol, re.fields)
+                        answers.add(rcol, re.entity_id, re.fields)
+                    },
                     .Err(_) => out.push_str(std.json.encode(ResolvedEntity.to_dto(re))),
                 }
             }
         }
         out.push_byte(125u8)
     }
+
+    answers.push_member(mut out)
 
     if include_origins {
         out.push_str(",\"origins\":")
@@ -1607,9 +1615,10 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
     }
 
     // Load current effective live head (Wzorzec C catch-up!) + optional draft overlay.
-    let head_opt = Storage.get_head(entity_id, scope_key) catch {
+    let stored_head = Storage.get_head(entity_id, scope_key) catch {
         err => return kernel_error_response(err),
     }
+    let head_opt = unless_planned(stored_head)
     let eff_live_opt = compute_effective_scope(entity_id, scope_key, server_now, server_now) catch {
         err => return kernel_error_response(err),
     }
@@ -2509,6 +2518,7 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
     let items_buf = std.bytes.Bytes.new()
     let returned_count: u64 = 0
     let returned_ids: Vec<str> = []
+    let next_change: Option<u64> = .None
     if col.mode == CollectionMode.MutableFast {
         let req_keys: Vec<ScopeEntityKey> = Vec.with_capacity(page.entity_ids.len())
         for i in 0..page.entity_ids.len() {
@@ -2533,6 +2543,9 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
                 push_json_str_val(mut items_buf, scope_key)
                 items_buf.push_str("],\"data\":")
                 push_projected_fields_json(mut items_buf, col, h.fields)
+                let answers = TimeRuleAnswers.new(list_ctx.as_of)
+                answers.add(col, eid, h.fields)
+                answers.push_member(mut items_buf)
                 items_buf.push_str(",\"active_revs\":[]}")
                 returned_count += 1
                 returned_ids.push(eid.clone())
@@ -2554,6 +2567,10 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
                 }
                 items_buf.push_str("],\"data\":")
                 push_projected_fields_json(mut items_buf, col, resolved.fields)
+                let answers = TimeRuleAnswers.new(list_ctx.as_of)
+                answers.add(col, eid, resolved.fields)
+                answers.push_member(mut items_buf)
+                next_change = earlier_of(next_change, answers.next_change)
                 items_buf.push_str(",\"active_revs\":[")
                 for ri in 0..resolved.active_revs.len() {
                     if ri > 0 { items_buf.push_byte(44u8) }
@@ -2595,7 +2612,7 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         let valid_until = next_scheduled_transition(returned_ids.view_of(), scope_chain.view_of(), server_now) catch {
             err => return kernel_error_response(err),
         }
-        cache_control_header(true, server_now, valid_until)
+        cache_control_header(true, server_now, earlier_of(valid_until, next_change))
     }
     http.Response.text(200, move body)
         .with_content_type("application/json; charset=utf-8")
@@ -2607,7 +2624,7 @@ priv fn is_entity_write_route(route: u32) -> bool {
     match (route) {
         ROUTE_PUT_ENTITY | ROUTE_PATCH_ENTITY | ROUTE_POST_DRAFT | ROUTE_POST_RELEASE | ROUTE_PATCH_RELEASE
         | ROUTE_POST_RELEASE_APPROVE | ROUTE_POST_RELEASE_REVOKE | ROUTE_POST_RELEASE_RESOLVE | ROUTE_POST_HOTFIX
-        | ROUTE_POST_OVERLAY | ROUTE_POST_OVERLAY_APPROVE | ROUTE_POST_RESTORE => true,
+        | ROUTE_POST_OVERLAY | ROUTE_POST_OVERLAY_APPROVE | ROUTE_POST_RESTORE | ROUTE_DELETE_ENTITY => true,
         _ => false,
     }
 }
@@ -2623,11 +2640,14 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_GET_ENTITY => handle_get_entity(req, cfg, now),
         ROUTE_PUT_ENTITY => handle_write_entity(req, cfg, now, WriteKind.Put),
         ROUTE_PATCH_ENTITY => handle_write_entity(req, cfg, now, WriteKind.Patch),
+        ROUTE_DELETE_ENTITY => handle_delete_entity(req, cfg, now),
         ROUTE_POST_DRAFT => handle_post_draft(req, cfg, now),
         ROUTE_GET_RENDERED => handle_get_rendered(req, cfg, now),
         ROUTE_POST_MGET => handle_post_mget(req, cfg, now),
         ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req, cfg, now),
         ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, cfg, now),
+        ROUTE_GET_UPCOMING => handle_get_upcoming(req, cfg, now),
+        ROUTE_GET_OUTBOX => handle_get_outbox(req, cfg, now),
         ROUTE_GET_AUDIT => handle_get_audit(req, cfg, now),
         ROUTE_GET_AUDIT_PAYLOAD => handle_get_audit_payload(req, cfg, now),
         ROUTE_POST_LEDGER => handle_post_ledger(req, cfg, now),
@@ -2660,8 +2680,6 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_LIST_CAMPAIGNS => handle_list_campaigns(req, cfg, now),
         ROUTE_GET_CAMPAIGN => handle_get_campaign(req, cfg, now),
         ROUTE_PATCH_CAMPAIGN => handle_patch_campaign(req, cfg, now),
-        ROUTE_POST_CAMPAIGN_RELEASE => handle_post_campaign_release(req, cfg, now),
-        ROUTE_POST_CAMPAIGN_PROMOTE => handle_post_campaign_promote(req, cfg, now),
         ROUTE_POST_CAMPAIGN_REVOKE => handle_post_campaign_revoke(req, cfg, now),
         ROUTE_POST_MEDIA_UPLOAD => handle_post_media_upload(req, cfg, now),
         ROUTE_POST_MEDIA_PRESIGN => handle_post_media_presign(req, cfg, now),
@@ -2677,6 +2695,7 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
     b.add(http.Method.Put, "/v1/entities/{id}", ROUTE_PUT_ENTITY)?
     b.add(http.Method.Patch, "/v1/entities/{id}", ROUTE_PATCH_ENTITY)?
+    b.add(http.Method.Delete, "/v1/entities/{id}", ROUTE_DELETE_ENTITY)?
     b.add(http.Method.Get, "/v1/entities/{id}/drafts", ROUTE_LIST_DRAFTS)?
     b.add(http.Method.Post, "/v1/entities/{id}/drafts", ROUTE_POST_DRAFT)?
     b.add(http.Method.Delete, "/v1/entities/{id}/drafts", ROUTE_DELETE_DRAFT_QUERY)?
@@ -2700,13 +2719,13 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Get, "/v1/campaigns", ROUTE_LIST_CAMPAIGNS)?
     b.add(http.Method.Get, "/v1/campaigns/{cid}", ROUTE_GET_CAMPAIGN)?
     b.add(http.Method.Patch, "/v1/campaigns/{cid}", ROUTE_PATCH_CAMPAIGN)?
-    b.add(http.Method.Post, "/v1/campaigns/{cid}/releases", ROUTE_POST_CAMPAIGN_RELEASE)?
-    b.add(http.Method.Post, "/v1/campaigns/{cid}/promote", ROUTE_POST_CAMPAIGN_PROMOTE)?
     b.add(http.Method.Post, "/v1/campaigns/{cid}/revoke", ROUTE_POST_CAMPAIGN_REVOKE)?
     b.add(http.Method.Get, "/v1/rendered/{id}", ROUTE_GET_RENDERED)?
     b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
     b.add(http.Method.Post, "/v1/batch/plan", ROUTE_POST_BATCH_PLAN)?
     b.add(http.Method.Post, "/v1/batch/apply", ROUTE_POST_BATCH_APPLY)?
+    b.add(http.Method.Get, "/v1/upcoming", ROUTE_GET_UPCOMING)?
+    b.add(http.Method.Get, "/v1/outbox", ROUTE_GET_OUTBOX)?
     b.add(http.Method.Get, "/v1/audit", ROUTE_GET_AUDIT)?
     b.add(http.Method.Get, "/v1/audit/payload/{id}", ROUTE_GET_AUDIT_PAYLOAD)?
     b.add(http.Method.Post, "/v1/ledger/{id}", ROUTE_POST_LEDGER)?

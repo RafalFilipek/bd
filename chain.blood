@@ -172,6 +172,16 @@ pub fn apply_patch_map(base: Map<str, Val>, patch: Map<str, Val>) -> Map<str, Va
     out
 }
 
+/// Lays `edit` over `patch` and keeps every field either of them names, removals (`Tombstone`) included.
+pub fn merge_patch_maps(patch: Map<str, Val>, edit: Map<str, Val>) -> Map<str, Val> {
+    let out = patch.clone()
+    let eks = edit.keys_view()
+    for i in 0..eks.len() {
+        if edit.lookup(eks[i]) is .Some(v) { out.insert(eks[i].clone(), move v) }
+    }
+    out
+}
+
 /// Iterative linear field-level 3-way merge (`base` vs `ours` vs `theirs`, `W3-8`).
 pub fn merge3_maps(base: Map<str, Val>, ours: Map<str, Val>, theirs: Map<str, Val>) -> MergeOutcome {
     let all_keys: Set<str> = Set.new()

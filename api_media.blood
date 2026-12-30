@@ -100,7 +100,7 @@ priv fn media_normalize_slug(raw: str) -> Result<(str, str), http.Response> {
     .Ok(("media:${clean}", move clean))
 }
 
-priv fn media_query_truthy(q: Map<str, str>, key: str) -> bool {
+priv fn query_truthy(q: Map<str, str>, key: str) -> bool {
     match (q.lookup(key)) {
         .Some(v) => {
             let low = std.text.lower(v.trim())
@@ -550,7 +550,7 @@ pub fn handle_get_media(
     let mime = media_opt_text(mh.fields, "mime") ?? "application/octet-stream"
     let bytes_len = media_opt_u64_field(mh.fields, "bytes") ?? 0
 
-    let want_download = media_query_truthy(q, "download") || media_query_truthy(q, "raw")
+    let want_download = query_truthy(q, "download") || query_truthy(q, "raw")
     if want_download {
         let obj_opt = BlobStore.get(storage_key) catch {
             err => return kernel_error_response(err),
@@ -585,7 +585,7 @@ pub fn handle_get_media(
 
     let presigned_url: Option<str> = .None
     let presigned_ttl: Option<u64> = .None
-    if media_query_truthy(q, "presign") {
+    if query_truthy(q, "presign") {
         let ttl = media_parse_opt_u64(q.lookup("ttl")) ?? 900
         let signed = BlobStore.presign_download(storage_key, ttl) catch {
             err => return kernel_error_response(err),
@@ -648,7 +648,7 @@ pub fn handle_delete_media(
     }
 
     let q = parse_query_map(req.query())
-    let force = media_query_truthy(q, "force")
+    let force = query_truthy(q, "force")
 
     let head_opt = Storage.get_head(media_id, "global") catch {
         err => return kernel_error_response(err),

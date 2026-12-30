@@ -1,0 +1,240 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Feeds API (`api_feeds.blood`): what will change, and what has changed
+// ---------------------------------------------------------------------------
+// - `GET /v1/upcoming`: every planned change of every entity in one list ordered by time, so an editor sees
+//   what is coming without opening entities one by one.
+// - `GET /v1/outbox`: events of committed changes in commit order. Another system (search, CDN, mail) keeps
+//   the last `seq` it handled and asks for what came after; an event is never lost or reordered.
+// ---------------------------------------------------------------------------
+
+/// One moment at which something planned changes an entity.
+@derive(std.Json)
+pub struct UpcomingChangeDto {
+    pub at: u64,
+    /// `release_start`, `release_end`, `overlay_start` or `overlay_end`.
+    pub change: str,
+    pub entity_id: str,
+    pub scope_key: str,
+    pub collection: str,
+    /// Release or overlay id.
+    pub item_id: str,
+    /// `false`: it still waits for an approval or a conflict to be settled.
+    pub ready: bool,
+    /// Its moment has passed while it waited.
+    pub overdue: bool,
+    pub brings_live: bool,
+    pub withdraws: bool,
+    @std.Json(omit_empty: true)
+    pub campaign_id: Option<str>,
+}
+
+@derive(std.Json)
+pub struct UpcomingResponseDto {
+    pub now: u64,
+    pub until: u64,
+    pub count: u64,
+    /// More changes than `limit`: the earliest ones are here, ask again with a nearer `until`.
+    pub truncated: bool,
+    pub changes: Vec<UpcomingChangeDto>,
+}
+
+@derive(std.Json)
+pub struct OutboxResponseDto {
+    /// Pass it as `after_seq` next time.
+    pub next_after_seq: u64,
+    pub count: u64,
+    pub events: Vec<OutboxEvent>,
+}
+
+/// `/v1/upcoming` looks this far ahead unless `?until=` says otherwise: 30 days.
+priv const UPCOMING_WINDOW_SECS: u64 = 2_592_000
+/// Waiting items are not ordered by time, so all of them are read, up to this many.
+priv const UPCOMING_PENDING_CAP: u64 = 5000
+
+priv fn query_u64(q: Map<str, str>, name: str, fallback: u64) -> Result<u64, http.Response> {
+    let .Some(raw) = q.lookup(name) else { return .Ok(fallback) }
+    let n = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Err(http.Response.json(400, ApiErrorDto {
+            error: "bad_query",
+            message: "invalid ${name} '${raw}'",
+        })),
+    }
+    .Ok(n)
+}
+
+priv fn query_limit(q: Map<str, str>, fallback: u64) -> Result<u64, http.Response> {
+    match (query_u64(q, "limit", fallback)) {
+        .Ok(n) => .Ok(if n == 0 || n > MAX_LIST_LIMIT { MAX_LIST_LIMIT } else { n }),
+        .Err(r) => .Err(move r),
+    }
+}
+
+/// Planned changes of one scope that happen by `until`, overdue ones included.
+priv fn upcoming_of_scope(
+    head: EntityHead,
+    now: u64,
+    until: u64,
+    mut out: Vec<UpcomingChangeDto>,
+) needs { Storage } fails { KernelError } {
+    let releases = Storage.list_releases(head.entity_id, head.scope_key)?
+    for i in 0..releases.len() {
+        let r = releases[i]
+        let waiting = r.status == ReleaseStatus.Pending || r.status == ReleaseStatus.Armed
+        let base = UpcomingChangeDto {
+            at: r.effective_at,
+            change: "release_start",
+            entity_id: head.entity_id.clone(),
+            scope_key: head.scope_key.clone(),
+            collection: head.collection.clone(),
+            item_id: r.release_id.clone(),
+            ready: r.status != ReleaseStatus.Pending,
+            overdue: r.effective_at <= now,
+            brings_live: r.brings_live,
+            withdraws: r.withdraw.is_some(),
+            campaign_id: r.campaign_id.clone(),
+        }
+        if waiting && r.effective_at <= until { out.push(base.clone()) }
+        if (waiting || r.status == ReleaseStatus.Entered) && r.effective_until is .Some(end) {
+            if end <= until {
+                let e = base.clone()
+                e.at = end
+                e.change = "release_end"
+                e.overdue = end <= now
+                out.push(move e)
+            }
+        }
+    }
+    let overlays = Storage.list_overlays(head.entity_id, head.scope_key)?
+    for i in 0..overlays.len() {
+        let ov = overlays[i]
+        let base = UpcomingChangeDto {
+            at: ov.from_ts,
+            change: "overlay_start",
+            entity_id: head.entity_id.clone(),
+            scope_key: head.scope_key.clone(),
+            collection: head.collection.clone(),
+            item_id: ov.overlay_id.clone(),
+            ready: ov.approved,
+            overdue: !ov.approved && ov.from_ts <= now,
+            brings_live: false,
+            withdraws: false,
+            campaign_id: .None,
+        }
+        // An approved overlay has started already; one still waiting has only missed its start.
+        if ov.from_ts <= until && ov.to_ts > now && (ov.from_ts > now || !ov.approved) { out.push(base.clone()) }
+        if ov.to_ts > now && ov.to_ts <= until {
+            let e = base.clone()
+            e.at = ov.to_ts
+            e.change = "overlay_end"
+            e.overdue = false
+            out.push(move e)
+        }
+    }
+}
+
+/// `GET /v1/upcoming?until=<ts>&limit=<n>` — planned changes across all entities, earliest first.
+priv fn handle_get_upcoming(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: "*",
+            entity_id: "upcoming",
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_preview() {
+        if record_http_security_denial(req, caller, server_now, "upcoming.read", "upcoming", "Viewer denied the list of planned changes") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "listing planned changes requires Editor or higher role" })
+    }
+    let q = parse_query_map(req.query())
+    let until = match (query_u64(q, "until", server_now + UPCOMING_WINDOW_SECS)) {
+        .Ok(n) => n,
+        .Err(r) => return r,
+    }
+    let limit = match (query_limit(q, 100)) {
+        .Ok(n) => n,
+        .Err(r) => return r,
+    }
+
+    // The due index is ordered by the first change of a scope, so `limit + 1` scopes hold the first `limit` changes.
+    let scopes = Storage.list_due_transitions(until, limit + 1) catch { err => return kernel_error_response(err) }
+    let truncated = scopes.len() > limit
+    let pending = Storage.list_pending_approvals(UPCOMING_PENDING_CAP) catch { err => return kernel_error_response(err) }
+    for i in 0..pending.len() {
+        scopes.push(ScopeEntityKey { entity_id: pending[i].entity_id.clone(), scope_key: pending[i].scope_key.clone() })
+    }
+    let seen: Set<str> = Set.new()
+    let changes: Vec<UpcomingChangeDto> = []
+    for i in 0..scopes.len() {
+        let sk = scopes[i]
+        if !seen.insert("${sk.entity_id}@${sk.scope_key}") { continue }
+        let head_opt = Storage.get_head(sk.entity_id, sk.scope_key) catch { err => return kernel_error_response(err) }
+        let .Some(head) = head_opt else { continue }
+        upcoming_of_scope(head, server_now, until, mut changes) catch { err => return kernel_error_response(err) }
+    }
+    changes.sort_by { a, b =>
+        if a.at != b.at { a.at.cmp(b.at) } else { a.entity_id.cmp(b.entity_id) }
+    }
+    if changes.len() > limit {
+        truncated = true
+        changes.truncate(limit)
+    }
+    http.Response.json(200, UpcomingResponseDto {
+        now: server_now,
+        until,
+        count: changes.len(),
+        truncated,
+        changes: move changes,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `GET /v1/outbox?after_seq=<n>&limit=<n>` — committed events after `after_seq`, oldest first.
+priv fn handle_get_outbox(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.ReadAudit,
+            collection: "*",
+            entity_id: "outbox",
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_audit() {
+        if record_http_security_denial(req, caller, server_now, "outbox.read", "outbox", "outbox requires Reviewer or Admin role") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "reading the outbox requires Reviewer or Admin role" })
+    }
+    let q = parse_query_map(req.query())
+    let after = match (query_u64(q, "after_seq", 0)) {
+        .Ok(n) => n,
+        .Err(r) => return r,
+    }
+    let limit = match (query_limit(q, 100)) {
+        .Ok(n) => n,
+        .Err(r) => return r,
+    }
+    let events = Storage.poll_outbox(after, limit) catch { err => return kernel_error_response(err) }
+    http.Response.json(200, OutboxResponseDto {
+        next_after_seq: if events.is_empty() { after } else { events[events.len() - 1].seq },
+        count: events.len(),
+        events: move events,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}

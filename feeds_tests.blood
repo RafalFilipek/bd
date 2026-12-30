@@ -1,0 +1,74 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Feeds Tests (`feeds_tests.blood`)
+// ---------------------------------------------------------------------------
+//   FD-1: `/v1/upcoming` lists starts and ends of every planned change by time, waiting ones too
+//   FD-2: `/v1/outbox` hands out each event once, in order, on `Storage.Memory` and `Storage.Kv`
+// ---------------------------------------------------------------------------
+
+priv fn fd_upcoming(now: u64, query: str) -> UpcomingResponseDto needs { Storage, ReadCache } fails { KernelError } {
+    let raw = cl_get(now, "/v1/upcoming${query}")?
+    std.json.decode<UpcomingResponseDto>(raw) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad upcoming: ${raw}" },
+    }
+}
+
+/// `at change entity ready` of every row.
+priv fn fd_rows(u: UpcomingResponseDto) -> str {
+    let out = ""
+    for i in 0..u.changes.len() {
+        let c = u.changes[i]
+        let mark = if c.overdue { " overdue" } else if c.ready { "" } else { " waiting" }
+        out.push("${c.at} ${c.change} ${c.entity_id}${mark};")
+    }
+    out
+}
+
+test "FD-1: the upcoming list shows starts and ends of every planned change by time" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_seed_offers()?
+        cl_seed_campaign("atomic", ",\"effective_until\":3000")?
+        let _ = pr_post(1000, "/v1/entities/offer:new/releases", "{\"release_id\":\"n\",\"effective_at\":1800,\"patch\":{\"name\":\"New\"}}", 201)?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/overlays", CL_ED, "{\"overlay_id\":\"o\",\"from_ts\":1500,\"to_ts\":1700,\"patch\":{\"hero\":\"Flash\"}}")?, 201)?
+
+        assert fd_rows(fd_upcoming(1100, "")?) == "1500 overlay_start offer:a;1700 overlay_end offer:a;1800 release_start offer:new;2000 release_start offer:a;2000 release_start offer:b waiting;3000 release_end offer:a;3000 release_end offer:b waiting;"
+        assert fd_rows(fd_upcoming(1100, "?until=1800")?) == "1500 overlay_start offer:a;1700 overlay_end offer:a;1800 release_start offer:new;"
+        let first = fd_upcoming(1100, "?limit=2")?
+        assert first.truncated && first.count == 2 && first.changes[1].at == 1700
+
+        // The campaign's day has come and `offer:b` still waits for the CFO: that is what an editor has to see.
+        let _ = scheduler_tick(2100, .Some(r3_build_schema()))?
+        assert fd_rows(fd_upcoming(2100, "")?) == "2000 release_start offer:a overdue;2000 release_start offer:b overdue;3000 release_end offer:a;3000 release_end offer:b waiting;"
+        cl_ok(cl_at(1100, http.Method.Get, "/v1/upcoming", CL_VIEWER, "")?, 403)?
+        cl_ok(cl_at(1100, http.Method.Get, "/v1/upcoming?until=soon", CL_ED, "")?, 400)?
+    }
+}
+
+priv fn fd_outbox(after: u64, limit: u64) -> OutboxResponseDto needs { Storage, ReadCache } fails { KernelError } {
+    let got = cl_at(1500, http.Method.Get, "/v1/outbox?after_seq=${after}&limit=${limit}", CL_ADMIN, "")?
+    cl_ok(got, 200)?
+    let raw = got.1
+    std.json.decode<OutboxResponseDto>(raw) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad outbox: ${raw}" },
+    }
+}
+
+priv fn fd_outbox_scenario() needs { Storage, ReadCache } fails { KernelError } {
+    cl_seed_offers()?
+    cl_ok(cl_at(1100, http.Method.Delete, "/v1/entities/offer:a", CL_ADMIN, "")?, 200)?
+    let first = fd_outbox(0, 2)?
+    assert first.count == 2 && first.events[0].entity_id == "offer:a" && first.events[1].entity_id == "offer:b"
+    let rest = fd_outbox(first.next_after_seq, 2)?
+    assert rest.count == 1 && rest.events[0].event_type == "entity.withdrawn"
+    let none = fd_outbox(rest.next_after_seq, 2)?
+    assert none.count == 0 && none.next_after_seq == rest.next_after_seq
+    cl_ok(cl_at(1500, http.Method.Get, "/v1/outbox", CL_ED, "")?, 403)?
+}
+
+test "FD-2: the outbox hands out each event once and in order" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { fd_outbox_scenario()? }
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/fd2"), ReadCache.Memory(64) } { fd_outbox_scenario()? }
+    }
+}

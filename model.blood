@@ -167,7 +167,23 @@ pub struct ScopeEntityKey {
 @derive(Eq, Copy, std.Json)
 pub enum HeadState {
     Visible,
+    /// Taken off live on purpose. Hides what parent scopes hold; its fields are kept.
     Withdrawn,
+    /// Only a carrier of waiting releases: nothing of this scope is live yet, or its release ended.
+    /// Readers see no entity at all, so a child scope in this state shows its parents.
+    Planned,
+}
+
+pub fn head_state_to_str(s: HeadState) -> str {
+    match (s) {
+        HeadState.Visible => "visible",
+        HeadState.Withdrawn => "withdrawn",
+        HeadState.Planned => "planned",
+    }
+}
+
+pub fn head_state_from_str(s: str) -> HeadState {
+    if s == "withdrawn" { HeadState.Withdrawn } else if s == "planned" { HeadState.Planned } else { HeadState.Visible }
 }
 
 /// Single Source of Truth for the current live state of `(entity_id, scope_key)`
@@ -198,6 +214,39 @@ pub struct EntityHead {
     pub updated_at: u64,
     /// Release ID (if any) that last materialized this head (populates `FieldOrigin`).
     pub source_release_id: Option<str>,
+}
+
+/// The head a release of a not yet existing entity hangs on. Version `0` means "not stored yet".
+pub fn EntityHead.planned(entity_id: str, scope_key: str, collection: str) -> EntityHead {
+    EntityHead {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        collection: collection.clone(),
+        mode: CollectionMode.Versioned,
+        version: 0,
+        state: HeadState.Planned,
+        withdrawal: .None,
+        live_rev_id: .None,
+        last_checkpoint_rev_id: .None,
+        delta_depth: 0,
+        fields: Map.new(),
+        next_transition_at: .None,
+        updated_at: 0,
+        source_release_id: .None,
+    }
+}
+
+/// The version a writer of this head expects in storage.
+pub fn EntityHead.stored_version(h: EntityHead) -> Option<u64> {
+    if h.version == 0 { .None } else { .Some(h.version) }
+}
+
+/// `head`, unless nothing of it is live yet: a direct write then creates the entity.
+pub fn unless_planned(head: Option<EntityHead>) -> Option<EntityHead> {
+    match (head) {
+        .Some(h) => if h.state == HeadState.Planned { .None } else { .Some(h.clone()) },
+        .None => .None,
+    }
 }
 
 /// Immutable Git-style revision storing either a sparse ~300 B field delta (`is_checkpoint == false`)
@@ -265,8 +314,16 @@ pub struct ReleaseRecord {
     pub effective_until: Option<u64> = .None,
     /// Values the release replaced when it entered. A field of `armed_patch` missing here did not exist before.
     pub undo_patch: Option<Map<str, Val>> = .None,
-    /// Set when the release entered over a withdrawn entity, so its end withdraws the entity again.
+    /// Goes with `undo_state` when that is `Withdrawn`.
     pub undo_withdrawal: Option<WithdrawalInfo> = .None,
+    /// The entity is not live when this release starts, so the release carries a whole document and puts it
+    /// live. A release without this flag only changes fields: it never shows a withdrawn entity again and
+    /// waits while the entity does not exist.
+    pub brings_live: bool = false,
+    /// The release takes the entity off live instead of changing fields (`candidate_patch` is empty).
+    pub withdraw: Option<WithdrawalInfo> = .None,
+    /// State the release replaced, set only by `brings_live` and `withdraw` releases; their end restores it.
+    pub undo_state: Option<HeadState> = .None,
     /// Order in which releases of one entity entered (1, 2, ...); decides which one lies on top of which.
     pub entry_order: Option<u64> = .None,
 }
@@ -950,7 +1007,7 @@ pub fn EntityHead.to_dto(h: EntityHead) -> EntityHeadDto {
         collection: h.collection.clone(),
         mode: CollectionMode.label(h.mode),
         version: h.version,
-        state: if h.state == HeadState.Withdrawn { "withdrawn" } else { "visible" },
+        state: head_state_to_str(h.state),
         withdrawal: move wdto,
         live_rev_id: h.live_rev_id,
         last_checkpoint_rev_id: h.last_checkpoint_rev_id,
@@ -970,7 +1027,7 @@ pub fn EntityHead.from_dto(dto: EntityHeadDto) -> EntityHead fails { KernelError
     } else {
         CollectionMode.Versioned
     }
-    let state = if dto.state == "withdrawn" { HeadState.Withdrawn } else { HeadState.Visible }
+    let state = head_state_from_str(dto.state)
     let wopt: Option<WithdrawalInfo> = match (dto.withdrawal) {
         .Some(wd) => .Some(withdrawal_from_dto(wd)?),
         .None => .None,
@@ -1072,6 +1129,12 @@ pub struct ReleaseRecordDto {
     @std.Json(omit_empty: true)
     pub undo_withdrawal: Option<WithdrawalInfoDto>,
     @std.Json(omit_empty: true)
+    pub brings_live: Option<bool>,
+    @std.Json(omit_empty: true)
+    pub withdraw: Option<WithdrawalInfoDto>,
+    @std.Json(omit_empty: true)
+    pub undo_state: Option<str>,
+    @std.Json(omit_empty: true)
     pub entry_order: Option<u64>,
 }
 
@@ -1141,6 +1204,15 @@ pub fn ReleaseRecord.to_dto(r: ReleaseRecord) -> ReleaseRecordDto {
             .Some(w) => .Some(withdrawal_to_dto(w)),
             .None => .None,
         },
+        brings_live: if r.brings_live { .Some(true) } else { .None },
+        withdraw: match (r.withdraw) {
+            .Some(w) => .Some(withdrawal_to_dto(w)),
+            .None => .None,
+        },
+        undo_state: match (r.undo_state) {
+            .Some(s) => .Some(head_state_to_str(s)),
+            .None => .None,
+        },
         entry_order: r.entry_order,
     }
 }
@@ -1180,6 +1252,15 @@ pub fn ReleaseRecord.from_dto(dto: ReleaseRecordDto) -> ReleaseRecord fails { Ke
         },
         undo_withdrawal: match (dto.undo_withdrawal) {
             .Some(w) => .Some(withdrawal_from_dto(w)?),
+            .None => .None,
+        },
+        brings_live: dto.brings_live ?? false,
+        withdraw: match (dto.withdraw) {
+            .Some(w) => .Some(withdrawal_from_dto(w)?),
+            .None => .None,
+        },
+        undo_state: match (dto.undo_state) {
+            .Some(s) => .Some(head_state_from_str(s)),
             .None => .None,
         },
         entry_order: dto.entry_order,

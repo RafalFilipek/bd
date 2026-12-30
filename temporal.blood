@@ -203,6 +203,7 @@ pub fn compute_effective_scope_in(
             .None => false,
         }
         if !is_due {
+            if head.state == HeadState.Planned { return .None }
             let overlays = Storage.list_overlays(entity_id, scope_key)?
             let (with_ov, ov_id) = apply_active_overlays(head.fields, overlays.view_of(), as_of)
             let src = match (ov_id) {
@@ -228,7 +229,7 @@ pub fn compute_effective_scope_in(
 
     let releases = Storage.list_releases(entity_id, scope_key)?
     let memo: Map<str, Option<u64>> = Map.new()
-    let first_step = next_release_step(releases.view_of(), as_of, preview_campaign, mut memo)?
+    let first_step = next_release_step(head.state, releases.view_of(), as_of, preview_campaign, mut memo)?
 
     // Past time-travel read (`as_of < now`): immutable timeline + bounded ≤32-hop materialization!
     // A transition due by `as_of` that nobody promoted yet is not in the timeline; every write promotes
@@ -252,10 +253,9 @@ pub fn compute_effective_scope_in(
                 next_transition_at: .None,
             })
         }
-        let base_fields: Map<str, Val> = match (ev.rev_id) {
-            .Some(rid) => materialize_lineage(rid)?,
-            .None => Map.new(),
-        }
+        // An event without a revision: the release that had brought the entity live ended.
+        let .Some(ev_rev) = ev.rev_id else { return .None }
+        let base_fields = materialize_lineage(ev_rev)?
         let overlays = Storage.list_overlays(entity_id, scope_key)?
         let (with_ov, ov_id) = apply_active_overlays(base_fields, overlays.view_of(), as_of)
         let src = match (ov_id) {
@@ -271,7 +271,7 @@ pub fn compute_effective_scope_in(
             version: head.version,
             state: HeadState.Visible,
             withdrawal: .None,
-            rev_id: ev.rev_id ?? head.version,
+            rev_id: ev_rev,
             fields: move with_ov,
             source_label: move src,
             next_transition_at: .None,
@@ -284,9 +284,10 @@ pub fn compute_effective_scope_in(
     let step_opt = first_step
     while step_opt is .Some(step) {
         let _ = live.apply_step(step, [])
-        step_opt = next_release_step(live.releases.view_of(), as_of, preview_campaign, mut memo)?
+        step_opt = next_release_step(live.state, live.releases.view_of(), as_of, preview_campaign, mut memo)?
     }
     let cur_state = live.state
+    if cur_state == HeadState.Planned { return .None }
     let cur_withdrawal = live.withdrawal.clone()
     let cur_fields = live.fields.clone()
     let cur_src: str = match (live.source_release_id) {
@@ -309,7 +310,7 @@ pub fn compute_effective_scope_in(
         false
     }
     if held {
-        if next_release_step(live.releases.view_of(), 18_446_744_073_709_551_615, preview_campaign, mut memo)? is .Some(step) {
+        if next_release_step(live.state, live.releases.view_of(), 18_446_744_073_709_551_615, preview_campaign, mut memo)? is .Some(step) {
             next_t = earliest_ts(next_t, step.at)
         }
     }
@@ -340,6 +341,39 @@ pub fn caller_satisfies_all_requirements(
     true
 }
 
+/// What `r` makes of `live`. A withdrawal counts as removing every field, so a rule that guards a field
+/// also guards taking the entity off live.
+pub fn release_target(live: Map<str, Val>, r: ReleaseRecord) -> Map<str, Val> {
+    if r.withdraw.is_some() { Map.new() } else { apply_patch_map(live, r.candidate_patch) }
+}
+
+/// Approvals for taking an entity off live: rules for `delete`, and rules that guard any field it removes.
+pub fn withdrawal_approvals(
+    rules: [ApprovalRule],
+    subj: RuleSubject,
+    removed: [FieldDiff],
+) -> Vec<ApprovalRequirement> {
+    let out = evaluate_required_approvals(rules, subj, "delete", removed)
+    let publish = evaluate_required_approvals(rules, subj, "publish", removed)
+    for i in 0..publish.len() {
+        if !out.contains(publish[i]) { out.push(publish[i].clone()) }
+    }
+    out
+}
+
+/// Whether the document `r` leaves live passes the collection's validators. A withdrawal leaves none, and a
+/// release waiting for an entity that does not exist was checked against the plan when it was scheduled.
+pub fn release_passes_validators(
+    col_name: str,
+    validators: [ContentValidator],
+    state: HeadState,
+    live: Map<str, Val>,
+    r: ReleaseRecord,
+) -> bool {
+    if r.withdraw.is_some() || (state == HeadState.Planned && !r.brings_live) { return true }
+    (try run_validators(col_name, validators, release_target(live, r))).is_ok()
+}
+
 /// Evaluates missing `ApprovalRequirement`s for a normalized `ReleaseRecord` against LIVE `rules` & `validators`.
 pub fn compute_release_missing(
     col_name: str,
@@ -349,9 +383,12 @@ pub fn compute_release_missing(
     rules: [ApprovalRule],
     validators: [ContentValidator],
 ) -> (Vec<ApprovalRequirement>, str, str, str) {
-    let target = apply_patch_map(base_fields, r.candidate_patch)
-    let delta = compute_delta(base_fields, target)
-    let d_hash = delta_hash(delta.view_of())
+    let delta = compute_delta(base_fields, release_target(base_fields, r))
+    // What a withdrawal does never depends on the fields, so editing them keeps its approvals.
+    let d_hash = match (r.withdraw) {
+        .Some(w) => canonical_str_hash("withdraw|${withdrawal_to_dto(w).kind}|${w.redirect_hint ?? ""}"),
+        .None => delta_hash(delta.view_of()),
+    }
     let b_hash = canonical_map_hash(base_fields)
     let full_tag = "v1|${validators_canonical_tag(validators)}"
     let cfg_hash = compute_config_hash(rules, full_tag)
@@ -360,7 +397,11 @@ pub fn compute_release_missing(
         type_name: col_name.clone(),
         tags: [],
     }
-    let reqs = evaluate_required_approvals(rules, subj, "publish", delta.view_of())
+    let reqs = if r.withdraw.is_some() {
+        withdrawal_approvals(rules, subj, delta.view_of())
+    } else {
+        evaluate_required_approvals(rules, subj, "publish", delta.view_of())
+    }
     let missing: Vec<ApprovalRequirement> = []
     for i in 0..reqs.len() {
         let req = reqs[i]
@@ -386,9 +427,36 @@ pub fn compute_release_missing(
     (move missing, move d_hash, move b_hash, move cfg_hash)
 }
 
-/// Propagates a new Live delta forward across all pending/armed `ReleaseRecord`s (`K2-2`):
-/// - Disjoint field edits merge cleanly and preserve existing valid approvals!
-/// - Overlapping edits to different values mark `FieldConflict`s and disarm the release!
+/// The value under `field`, where a removal (`Tombstone`) means there is none.
+priv fn present_value(fields: Map<str, Val>, field: str) -> Option<Val> {
+    match (fields.lookup(field)) { .Some(Val.Tombstone) => .None, x => x }
+}
+
+/// Fields of `patch` that a write from `old_live` to `new_live` moved to a value the release does not want.
+/// A field the release sets to the value that was live anyway counts too: the editor asked for that value.
+priv fn release_conflicts(old_live: Map<str, Val>, new_live: Map<str, Val>, patch: Map<str, Val>) -> Vec<FieldConflict> {
+    let fields: Vec<str> = []
+    let pks = patch.keys_view()
+    for i in 0..pks.len() { fields.push(pks[i].clone()) }
+    fields.sort()
+    let out: Vec<FieldConflict> = []
+    for i in 0..fields.len() {
+        let field = fields[i]
+        let base = present_value(old_live, field)
+        let live = present_value(new_live, field)
+        let target = present_value(patch, field)
+        if live != base && live != target {
+            out.push(FieldConflict { field: field.clone(), base: move base, live: move live, target: move target })
+        }
+    }
+    out
+}
+
+/// Carries every waiting (`Pending`/`Armed`) release over a write that changed Live (`K2-2`):
+/// - Writes to other fields leave the release and its valid approvals alone.
+/// - A write to a field the release also sets marks a `FieldConflict` and disarms the release.
+/// The patch itself never changes here. It is what the editor scheduled, so a field that happens to equal
+/// Live today must stay in it: an earlier release may change that field before this one enters.
 /// Every write promotes due releases first (`settle_entity`), so an `Armed` release that is due and still
 /// here is one its campaign holds back: it is waiting like any other and must not count as live.
 pub fn propagate_delta_to_releases(
@@ -408,50 +476,32 @@ pub fn propagate_delta_to_releases(
         if r.status != ReleaseStatus.Pending && r.status != ReleaseStatus.Armed {
             continue
         }
-        let target_before = apply_patch_map(old_live, r.candidate_patch)
-        let merged = merge3_maps(old_live, new_live, target_before)
-        let next_r = match (merged) {
-            MergeOutcome.Clean(new_target) => {
-                // Recompute sparse delta relative to `new_live`!
-                let new_patch = compute_put_delta(new_live, new_target)
-                let cand = r.clone()
-                cand.based_on_rev_id = new_live_rev_id
-                cand.candidate_patch = move new_patch
-                cand.armed_patch = .None
-                // An open conflict waits for the editor's decision; an unrelated write must not settle it.
-                cand.conflicts = r.conflicts.clone()
-                cand.status = ReleaseStatus.Pending
-                let (missing, _, _, _) = compute_release_missing(col_name, entity_id, new_live, cand, rules, validators)
-                let val_ok = (try run_validators(col_name, validators, new_target)).is_ok()
-                if missing.is_empty() && val_ok && cand.conflicts.is_empty() {
-                    cand.armed_patch = .Some(cand.candidate_patch.clone())
-                    cand.status = ReleaseStatus.Armed
-                    if cand.armed_at == 0 {
-                        cand.armed_at = now
-                    }
-                } else {
-                    cand.armed_at = 0
-                }
-                cand
-            },
-            MergeOutcome.Conflict(cfs) => {
-                let held = r.clone()
-                held.based_on_rev_id = new_live_rev_id
-                held.armed_patch = .None
-                held.armed_at = 0
-                for ci in 0..r.conflicts.len() {
-                    let old = r.conflicts[ci]
-                    let again = for cj in 0..cfs.len() {
-                        if cfs[cj].field == old.field { break true }
-                    } else {
-                        false
-                    }
-                    if !again { cfs.push(old.clone()) }
-                }
-                held.conflicts = move cfs
-                held.status = ReleaseStatus.Pending
-                held
-            },
+        let next_r = r.clone()
+        next_r.based_on_rev_id = new_live_rev_id
+        next_r.armed_patch = .None
+        next_r.status = ReleaseStatus.Pending
+        // An open conflict waits for the editor's decision; an unrelated write must not settle it.
+        let conflicts = release_conflicts(old_live, new_live, r.candidate_patch)
+        for ci in 0..r.conflicts.len() {
+            let old = r.conflicts[ci]
+            let again = for cj in 0..conflicts.len() {
+                if conflicts[cj].field == old.field { break true }
+            } else {
+                false
+            }
+            if !again { conflicts.push(old.clone()) }
+        }
+        next_r.conflicts = move conflicts
+        let (missing, _, _, _) = compute_release_missing(col_name, entity_id, new_live, next_r, rules, validators)
+        let val_ok = release_passes_validators(col_name, validators, HeadState.Visible, new_live, r)
+        if missing.is_empty() && val_ok && next_r.conflicts.is_empty() {
+            next_r.armed_patch = .Some(next_r.candidate_patch.clone())
+            next_r.status = ReleaseStatus.Armed
+            if next_r.armed_at == 0 {
+                next_r.armed_at = now
+            }
+        } else {
+            next_r.armed_at = 0
         }
         updated.push(move next_r)
     }

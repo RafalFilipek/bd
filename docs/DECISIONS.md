@@ -201,12 +201,30 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
   3. **Koniec i odwołanie cofają tylko to, co wniosło wydanie.** Pole zmienione później przez kogoś innego zostaje, a przy odwołaniu wraca w `collisions`.
   4. **Czas kampanii zmienia się w jednym miejscu** (`PATCH /v1/campaigns/{cid}`). Zmiana samego czasu nie kasuje akceptacji, bo treść się nie zmieniła.
   5. **Kampania ma wersję (CAS), a `PUT`/`PATCH` zawsze porównuje wersję, którą odczytał**, także bez `If-Match`.
+  6. **Łatka wydania jest zapisem intencji redaktora.** Zapis na żywo i przesunięcie wydania nie liczą jej od nowa względem Live, bo wtedy znikałyby pola równe dzisiejszej wartości.
+  7. **Wydanie dodaje się jedną drogą:** `POST /v1/entities/{id}/releases`, w kampanii z `campaign_id`. Nie ma osobnego wywołania, które promuje kampanię: robi to zegar serwera.
 - **Konsekwencje:**
   - `+` Historia, podróż w czasie i odczyt na żywo pokazują to samo.
   - `−` Wejście wydania podbija wersję encji: `If-Match` pobrany tuż przed startem dostanie `409` i trzeba odczytać ją ponownie. Równoległy zapis bez `If-Match` też może dostać `409`.
   - `−` Kampania `Atomic` zaakceptowana po terminie startuje w chwili ostatniej akceptacji, a nie wstecz.
   - `−` Członkowie kampanii wchodzą osobnymi commitami. Jeśli unikalna wartość w jednym z nich jest już zajęta, to wydanie wraca do redaktora z konfliktem, a pozostałe wchodzą.
   - `−` Odwołanie kampanii, która już działa, wymaga roli `Reviewer` lub `Admin`.
+
+---
+
+## ADR-018: Istnienie encji i czas są częścią rdzenia, znaczenie należy do aplikacji
+
+- **Kontekst:** Aplikacja nad silnikiem planuje nowe encje, wycofuje stare, chce widzieć nadchodzące zmiany w jednym miejscu i pokazywać coś tylko w wybranych godzinach. Każdą z tych potrzeb łatwo rozwiązać osobnym przypadkiem dla strony albo bloku, ale wtedy rdzeń przestaje być rdzeniem.
+- **Decyzja:**
+  1. **Istnienie encji jest stanem, który zmienia wydanie.** Wydanie może wprowadzić encję, zmienić jej pola albo ją wycofać. Dzięki temu kampanie, akceptacje, podgląd, koniec i odwołanie działają dla wszystkich trzech tak samo.
+  2. **Encja zaplanowana nie istnieje dla odczytu na żywo** (`HeadState.Planned`). Odnośnik do niej jest pusty, a odpowiedź z takim odnośnikiem odświeża się, gdy encja wejdzie.
+  3. **Zwykłe wydanie nie przywraca wycofanej encji.** Wycofanie jest decyzją, więc cofa je tylko wydanie z całą treścią, `PUT` albo przywrócenie wersji.
+  4. **Harmonogram to typ pola, a nie osobny byt.** `TimeRule` działa w każdym polu każdej kolekcji, a wspólny harmonogram jest zwykłą encją. Rdzeń podaje `active` i `changes_at`, nic nie ukrywa.
+  5. **Drzewo stron, adresy i przekierowania zostają poza rdzeniem.** Aplikacja buduje je z pól `unique`, odnośników i zdarzeń z `GET /v1/outbox`.
+- **Konsekwencje:**
+  - `+` Nowy rodzaj treści nie wymaga zmian w silniku.
+  - `−` Koniec wydania, które wprowadziło encję, zabiera także poprawki zrobione po jej wejściu.
+  - `−` Tabela stref czasowych jest w repozytorium i wymaga odświeżenia, gdy zmienią się przepisy. Dla dat sprzed zmiany przepisów reguła może się pomylić o godzinę.
 
 ---
 

@@ -261,7 +261,7 @@ pub fn publish_entity_live_audited(move inp: LivePublishInput) -> (u64, u64, Vec
         .Some(h) => .Some(h.version),
         .None => .None,
     }
-    if (inp.expected_version.is_some() && prev_version != inp.expected_version) || (inp.expected_absent && prev_version.is_some()) {
+    if (inp.expected_version.is_some() && prev_version != inp.expected_version) || (inp.expected_absent && unless_planned(existing_opt).is_some()) {
         fail KernelError.CasConflict {
             key: "${inp.entity_id}@${inp.scope_key}",
             expected: inp.expected_version,
@@ -290,7 +290,7 @@ pub fn publish_entity_live_audited(move inp: LivePublishInput) -> (u64, u64, Vec
     }
 
     // Write full checkpoint on initial creation or every 32nd delta -> bounded ≤32-hop history reconstruction!
-    let make_ckpt = existing_opt.is_none() || (prev_depth + 1 >= CHECKPOINT_INTERVAL)
+    let make_ckpt = parent_rev.is_none() || (prev_depth + 1 >= CHECKPOINT_INTERVAL)
     let next_depth: u64 = if make_ckpt { 0 } else { prev_depth + 1 }
     let rev_patch = if make_ckpt { inp.next_fields.clone() } else { inp.delta.clone() }
     let delta_count = inp.delta.len()
@@ -373,7 +373,7 @@ pub fn publish_entity_live_audited(move inp: LivePublishInput) -> (u64, u64, Vec
         live_rev_index: .Some(0),
         checkpoint_rev_index: if make_ckpt { .Some(0) } else { .None },
     })
-    let tl_kind = if existing_opt.is_none() { EntryKind.Initial } else { inp.entry_kind }
+    let tl_kind = if unless_planned(existing_opt).is_none() { EntryKind.Initial } else { inp.entry_kind }
     tx.timeline_puts.push(TimelinePut {
         event: TimelineEventRecord {
             entity_id: inp.entity_id.clone(),
@@ -584,8 +584,11 @@ pub fn resolve_entity(entity_id: str, ctx: ReadContext) -> ResolvedEntity needs 
                 max_version = eff.version
             }
             if eff.state == HeadState.Withdrawn {
+                // Hides everything the parents hold; only a more specific scope can bring it back.
                 fields = Map.new()
                 origins = Map.new()
+                active_revs = []
+                found_any = false
                 continue
             }
             found_any = true
@@ -757,9 +760,10 @@ pub fn resolve_graph(
     ref_ids.sort()
     for i in 0..ref_ids.len() {
         let rid = ref_ids[i]
+        // Also a target that is not live: it may go live while this response is cached.
+        tags.push("entity:${rid}")
         let res = try resolve_entity(rid, ctx)
         if res is .Ok(ent) {
-            tags.push("entity:${rid}")
             refs.insert(rid.clone(), ent.clone())
         }
     }
@@ -866,10 +870,10 @@ priv fn resolve_graph_cached(
                 let extra_refs = extract_outbound_refs(col, graph.data.fields)
                 for ri in 0..extra_refs.len() {
                     let rid = extra_refs[ri]
-                    if rid != entity_id && !graph.refs.contains(rid) {
+                    if rid != entity_id && !graph.cache_tags.contains("entity:${rid}") {
+                        graph.cache_tags.push("entity:${rid}")
                         let r_res = try resolve_entity(rid, ctx)
                         if r_res is .Ok(ent) {
-                            graph.cache_tags.push("entity:${rid}")
                             graph.refs.insert(rid.clone(), ent.clone())
                         }
                     }
@@ -878,27 +882,28 @@ priv fn resolve_graph_cached(
         }
     }
     let ver = graph.data.version
-    let dep_ids: Vec<str> = [entity_id.clone()]
-    let rks = graph.refs.keys_view()
-    for ri in 0..rks.len() {
-        dep_ids.push(rks[ri].clone())
+    let dep_ids: Vec<str> = []
+    for ti in 0..graph.cache_tags.len() {
+        let tag = graph.cache_tags[ti]
+        dep_ids.push(tag["entity:".len()..tag.len()].clone())
     }
-    let valid_until: Option<u64> = if graph.cacheable {
-        next_scheduled_transition(dep_ids.view_of(), scope_copy.view_of(), ctx.now)?
-    } else {
-        .None
-    }
-
+    let answers = TimeRuleAnswers.new(ctx.as_of)
     let body = if !want_flat {
         match (schema_opt) {
             .Some(reg) => match (try reg.resolve_collection(entity_id)) {
-                .Ok(col) => render_nested_graph_json(reg, col, graph, scope_copy.view_of(), include_origins)?,
+                .Ok(col) => render_nested_graph_json(reg, col, graph, scope_copy.view_of(), include_origins, mut answers)?,
                 .Err(_) => std.json.encode(GraphResponse.to_dto(graph)),
             },
             .None => std.json.encode(GraphResponse.to_dto(graph)),
         }
     } else {
         std.json.encode(GraphResponse.to_dto(graph))
+    }
+
+    let valid_until: Option<u64> = if graph.cacheable {
+        earlier_of(next_scheduled_transition(dep_ids.view_of(), scope_copy.view_of(), ctx.now)?, answers.next_change)
+    } else {
+        .None
     }
 
     if graph.cacheable {

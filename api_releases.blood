@@ -31,6 +31,13 @@ pub struct ReleaseSummaryDto {
     pub approvals_count: u64,
     @std.Json(omit_empty: true)
     pub campaign_id: Option<str>,
+    @std.Json(omit_empty: true)
+    pub effective_until: Option<u64>,
+    /// The release puts the entity live; without it the release only changes fields.
+    pub brings_live: bool,
+    /// The release takes the entity off live.
+    @std.Json(omit_empty: true)
+    pub withdraw: Option<WithdrawalInfoDto>,
 }
 
 @derive(std.Json)
@@ -79,6 +86,9 @@ pub struct ReleasePreviewResponseDto {
     pub seen_pred: Option<str>,
     pub conflicts: Vec<FieldConflictDto>,
     pub changes: Vec<FieldChangeDto>,
+    pub brings_live: bool,
+    @std.Json(omit_empty: true)
+    pub withdraw: Option<WithdrawalInfoDto>,
 }
 
 @derive(std.Json)
@@ -271,7 +281,7 @@ priv fn build_release_preview_dto(
             })
         }
     }
-    let target_fields = apply_patch_map(head.fields, r.candidate_patch)
+    let target_fields = release_target(head.fields, r)
     let diffs = compute_delta(head.fields, target_fields)
     let changes: Vec<FieldChangeDto> = Vec.with_capacity(diffs.len())
     for i in 0..diffs.len() {
@@ -295,7 +305,76 @@ priv fn build_release_preview_dto(
         seen_pred: if has_conflict { .Some("v:${head.version}") } else { .None },
         conflicts: move conflicts,
         changes: move changes,
+        brings_live: r.brings_live,
+        withdraw: withdrawal_opt_dto(r.withdraw),
     }
+}
+
+priv fn withdrawal_opt_dto(w: Option<WithdrawalInfo>) -> Option<WithdrawalInfoDto> {
+    match (w) {
+        .Some(x) => .Some(withdrawal_to_dto(x)),
+        .None => .None,
+    }
+}
+
+/// The document a release of a not yet existing entity starts from: what readers of the scope will see at
+/// `at` without it. `?scope_chain=` adds the parents a child scope inherits from, as for `PUT`.
+priv fn planned_base(
+    q: Map<str, str>,
+    entity_id: str,
+    scope_key: str,
+    at: u64,
+    now: u64,
+    caller: CallerIdentity,
+) -> Map<str, Val> needs { Storage } fails { KernelError } {
+    let ctx = ReadContext.live(now, if q.lookup("scope_chain") is .Some(csv) { parse_csv(csv) } else { [scope_key.clone()] })
+    ctx.as_of = at
+    ctx.caller = gw_grant_policy_preview(caller)
+    match (try resolve_entity(entity_id, ctx)) {
+        .Ok(res) => res.fields,
+        .Err(KernelError.NotFound { .. }) => Map.new(),
+        .Err(e) => fail e,
+    }
+}
+
+/// The document release `r` changes, for editing it while it waits.
+priv fn release_edit_base(
+    q: Map<str, str>,
+    head: EntityHead,
+    r: ReleaseRecord,
+    now: u64,
+    caller: CallerIdentity,
+) -> Map<str, Val> needs { Storage } fails { KernelError } {
+    if head.state != HeadState.Planned { return head.fields.clone() }
+    planned_base(q, head.entity_id, head.scope_key, later_of(r.effective_at, now), now, caller)?
+}
+
+/// Reads `"withdraw": true` or `"withdraw": {"kind": "temporary|permanent|urgent", "redirect_hint": "..."}`.
+priv fn parse_withdraw_field(jv: std.json.Value) -> Result<Option<WithdrawalInfo>, http.Response> {
+    let .Some(wv) = rel_jget(jv, "withdraw") else { return .Ok(.None) }
+    match (wv) {
+        std.json.Value.Bool { value } => {
+            .Ok(if value { .Some(WithdrawalInfo { kind: WithdrawalKind.Temporary, redirect_hint: .None }) } else { .None })
+        },
+        std.json.Value.Object { .. } => {
+            let kind: Option<str> = match (rel_jget(wv, "kind")) { .Some(k) => .Some(k.as_str() ?? ""), .None => .None }
+            let hint: Option<str> = match (rel_jget(wv, "redirect_hint")) { .Some(h) => h.as_str(), .None => .None }
+            match (parse_withdrawal(kind, hint)) { .Ok(w) => .Ok(.Some(move w)), .Err(r) => .Err(move r) }
+        },
+        _ => .Err(http.Response.json(400, ApiErrorDto { error: "bad_json", message: "'withdraw' must be true or an object" })),
+    }
+}
+
+/// `kind` defaults to `temporary`.
+pub fn parse_withdrawal(kind: Option<str>, redirect_hint: Option<str>) -> Result<WithdrawalInfo, http.Response> {
+    let k = kind ?? "temporary"
+    let info = withdrawal_from_dto(WithdrawalInfoDto { kind: k.clone(), redirect_hint: redirect_hint.clone() }) catch {
+        _ => return .Err(http.Response.json(400, ApiErrorDto {
+            error: "bad_withdrawal",
+            message: "unknown withdrawal kind '${k}' (expected temporary|permanent|urgent)",
+        })),
+    }
+    .Ok(move info)
 }
 
 /// Evaluates live missing `ApprovalRequirement`s + canonical `PreviewToken` for a `TimeOverlayRecord`.
@@ -433,6 +512,9 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
                 missing_roles: move mroles,
                 approvals_count: r.approvals.len(),
                 campaign_id: r.campaign_id.clone(),
+                effective_until: r.effective_until,
+                brings_live: r.brings_live,
+                withdraw: withdrawal_opt_dto(r.withdraw),
             })
         }
     }
@@ -466,15 +548,11 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
         }
     }
 
-    let state_label = match (head.state) {
-        HeadState.Visible => "visible",
-        HeadState.Withdrawn => "withdrawn",
-    }
     http.Response.json(200, ReleaseListResponseDto {
         entity_id,
         scope_key,
         epoch: head.version,
-        state: state_label,
+        state: head_state_to_str(head.state),
         seen_head: "v:${head.version}",
         next_transition: head.next_transition_at,
         releases: move rels,
@@ -484,7 +562,9 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
     .with_added_header("Cache-Control", "private, no-store")
 }
 
-/// `POST /v1/entities/{id}/releases?scope=...` — schedules a future delta-only `ReleaseRecord`
+/// `POST /v1/entities/{id}/releases?scope=...` — schedules a future delta-only `ReleaseRecord`.
+/// An entity that is not live at `effective_at` (new or withdrawn) needs a whole document in `patch`, and the
+/// release brings it live. `"withdraw"` instead of `patch` takes the entity off live. Goes
 /// through `CommandGateway` (idempotency, `If-Match` CAS, multi-error `422`, LIVE rules, `ETag`, optional `campaign_id`).
 priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
     let entity_id = match (req.param(0)) {
@@ -564,22 +644,23 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
             reason: "release '${release_id}' effective_at (${effective_at}) must be strictly in the future (> ${server_now})",
         })
     }
-    let .Some(patch_jv) = rel_jget(jv, "patch") else {
-        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required 'patch' object" })
+    let withdraw = match (parse_withdraw_field(jv)) {
+        .Ok(w) => w,
+        .Err(r) => return r,
+    }
+    let patch_opt = rel_jget(jv, "patch")
+    if patch_opt.is_some() == withdraw.is_some() {
+        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "a release needs either a 'patch' object or 'withdraw'" })
     }
 
     let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
-    let .Some(head) = head_opt else {
-        return kernel_error_response(KernelError.NotFound {
-            what: "live entity '${entity_id}' in scope '${scope_key}' (create entity before scheduling releases)",
-        })
-    }
+    let head = head_opt ?? EntityHead.planned(entity_id, scope_key, col.name)
     if if_match_ver is .Some(ev) {
         if ev != head.version {
             return kernel_error_response(KernelError.CasConflict {
                 key: "${entity_id}@${scope_key}",
                 expected: .Some(ev),
-                actual: .Some(head.version),
+                actual: EntityHead.stored_version(head),
             })
         }
     }
@@ -595,15 +676,33 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
     let eff_at = compute_effective_scope(entity_id, scope_key, effective_at, server_now) catch {
         err => return kernel_error_response(err),
     }
+    let live_then = match (eff_at) { .Some(e) => e.state == HeadState.Visible, .None => false }
     let base_state: Map<str, Val> = match (eff_at) {
         .Some(e) => if e.state == HeadState.Visible { e.fields } else { head.fields.clone() },
-        .None => head.fields.clone(),
+        .None => planned_base(q, entity_id, scope_key, effective_at, server_now, caller) catch {
+            err => return kernel_error_response(err),
+        },
     }
-    let delta = dehydrate_patch_json(col, patch_jv, base_state) catch {
-        err => return kernel_error_response(err),
+    if withdraw.is_some() && !live_then {
+        // A child scope may hide what it only inherits.
+        if eff_at.is_some() || base_state.is_empty() {
+            return kernel_error_response(KernelError.NotFound {
+                what: "entity '${entity_id}' in scope '${scope_key}' live at ${effective_at}, so there is nothing to withdraw",
+            })
+        }
+        // Later approvals look at this scope's own fields, which are none, so the rules are checked here.
+        if gw_enforce_withdrawal_rules(req, caller, server_now, entity_id, col.name, rules.view_of(), base_state) is .Some(resp) {
+            return resp
+        }
+    }
+    let delta: Map<str, Val> = match (patch_opt) {
+        .Some(patch_jv) => dehydrate_patch_json(col, patch_jv, base_state) catch {
+            err => return kernel_error_response(err),
+        },
+        .None => Map.new(),
     }
     if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-        action: AccessAction.Publish,
+        action: if withdraw.is_some() { AccessAction.Revoke } else { AccessAction.Publish },
         collection: col.name.clone(),
         entity_id: entity_id.clone(),
         scope_key: scope_key.clone(),
@@ -611,12 +710,15 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
     }) is .Some(resp) {
         return resp
     }
-    let next_mat = apply_patch_map(base_state, delta)
-    let touched: Set<str> = Set.new()
-    let dks = delta.keys_view()
-    for di in 0..dks.len() { let _ = touched.insert(dks[di].clone()) }
-    if gw_validate_document(reg, col, next_mat, .Some(move touched), validators.view_of(), ValidationMode.Strict, scope_key) is .Err(resp) {
-        return resp
+    if withdraw.is_none() {
+        let next_mat = apply_patch_map(base_state, delta)
+        let touched: Set<str> = Set.new()
+        let dks = delta.keys_view()
+        for di in 0..dks.len() { let _ = touched.insert(dks[di].clone()) }
+        let only_touched: Option<Set<str>> = if live_then { .Some(move touched) } else { .None }
+        if gw_validate_document(reg, col, next_mat, only_touched, validators.view_of(), ValidationMode.Strict, scope_key) is .Err(resp) {
+            return resp
+        }
     }
 
     let camp_id_opt: Option<str> = match (camp_opt) {
@@ -646,6 +748,8 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         entered_rev_id: .None,
         campaign_id: move camp_id_opt,
         effective_until: until_opt,
+        brings_live: !live_then && withdraw.is_none(),
+        withdraw: move withdraw,
     }
     let (missing, _, _, _) = compute_release_missing(
         col.name,
@@ -689,7 +793,7 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
     tx.head_cas.push(HeadCasCheck {
         entity_id: entity_id.clone(),
         scope_key: scope_key.clone(),
-        expected_version: .Some(head.version),
+        expected_version: EntityHead.stored_version(head),
     })
     tx.head_puts.push(HeadPut {
         head: move updated_head,
@@ -716,7 +820,7 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         outcome: "ok",
         target_id: entity_id.clone(),
         scope_key: scope_key.clone(),
-        before_ref: .Some("v:${head.version}"),
+        before_ref: match (EntityHead.stored_version(head)) { .Some(v) => .Some("v:${v}"), .None => .None },
         after_ref: .Some("release:${release_id}@${effective_at}"),
         content_rev_ref: head.live_rev_id,
         payload_ref: .None,
@@ -822,14 +926,20 @@ priv fn handle_patch_release(req: http.Request, cfg: ApiConfig, server_now: u64)
         validators.view_of(),
     )
 
-    let prev_target = apply_patch_map(head.fields, r.candidate_patch)
+    if r.withdraw.is_some() && rel_jget(jv, "patch").is_some() {
+        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "release '${release_id}' withdraws the entity; only its 'effective_at' can change" })
+    }
+    let edit_base = release_edit_base(q, head, r, server_now, caller) catch { err => return kernel_error_response(err) }
+    let prev_target = apply_patch_map(edit_base, r.candidate_patch)
     let edited_fields: Vec<str> = []
+    let new_patch = r.candidate_patch.clone()
     let next_target = match (rel_jget(jv, "patch")) {
         .Some(patch_jv) => {
             let edit_delta = dehydrate_patch_json(col, patch_jv, prev_target) catch {
                 err => return kernel_error_response(err),
             }
             edited_fields = gw_map_keys(edit_delta)
+            new_patch = merge_patch_maps(r.candidate_patch, edit_delta)
             apply_patch_map(prev_target, edit_delta)
         },
         .None => prev_target,
@@ -843,11 +953,12 @@ priv fn handle_patch_release(req: http.Request, cfg: ApiConfig, server_now: u64)
     }) is .Some(resp) {
         return resp
     }
-    if gw_validate_document(reg, col, next_target, .None, validators.view_of(), ValidationMode.Strict, scope_key) is .Err(resp) {
-        return resp
+    if r.withdraw.is_none() {
+        if gw_validate_document(reg, col, next_target, .None, validators.view_of(), ValidationMode.Strict, scope_key) is .Err(resp) {
+            return resp
+        }
     }
 
-    let new_patch = compute_put_delta(head.fields, next_target)
     r.effective_at = new_effective_at
     r.candidate_patch = move new_patch
     let (missing_after, new_dhash, _, _) = compute_release_missing(
@@ -1133,8 +1244,7 @@ priv fn handle_post_release_approve(req: http.Request, cfg: ApiConfig, server_no
         rules.view_of(),
         validators.view_of(),
     )
-    let target_fields = apply_patch_map(head.fields, r.candidate_patch)
-    let val_ok = (try run_validators(head.collection, validators.view_of(), target_fields)).is_ok()
+    let val_ok = release_passes_validators(head.collection, validators.view_of(), head.state, head.fields, r)
     if still_missing.is_empty() && val_ok {
         r.status = ReleaseStatus.Armed
         r.armed_patch = .Some(r.candidate_patch.clone())
@@ -1373,7 +1483,8 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
         return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required 'patch' object" })
     }
 
-    let prev_candidate = apply_patch_map(head.fields, r.candidate_patch)
+    let edit_base = release_edit_base(q, head, r, server_now, caller) catch { err => return kernel_error_response(err) }
+    let prev_candidate = apply_patch_map(edit_base, r.candidate_patch)
     let res_delta = dehydrate_patch_json(col, patch_jv, prev_candidate) catch {
         err => return kernel_error_response(err),
     }
@@ -1394,8 +1505,7 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
         .Err(resp) => return resp,
     }
 
-    let new_patch = compute_put_delta(head.fields, resolved_target)
-    r.candidate_patch = move new_patch
+    r.candidate_patch = merge_patch_maps(r.candidate_patch, res_delta)
     r.conflicts = []
     r.approvals = []
     r.epoch += 1

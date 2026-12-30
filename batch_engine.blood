@@ -2059,11 +2059,6 @@ pub fn apply_batch_plan_audited(
             fail KernelError.NotFound { what: "campaign '${cid}'" }
         }
         campaign_check_accepts_members(camp, req.now)?
-        if !plan.deleted_ids.is_empty() {
-            fail KernelError.InvalidSchedule {
-                reason: "campaign batch staging does not support entity deletes; stage updates only",
-            }
-        }
 
         let tx = StorageCommit.empty()
         let exp_keys: Vec<str> = []
@@ -2092,20 +2087,24 @@ pub fn apply_batch_plan_audited(
             .None => .None,
         }
 
-        let pkeys: Vec<str> = []
+        // Entities the batch deletes are withdrawn when the campaign starts, so its end can give them back.
+        let pkeys: Vec<str> = plan.deleted_ids.clone()
         let raw_pk = plan.entity_patches.keys_view()
-        for i in 0..raw_pk.len() { pkeys.push(raw_pk[i].clone()) }
+        for i in 0..raw_pk.len() {
+            if !pkeys.contains(raw_pk[i]) { pkeys.push(raw_pk[i].clone()) }
+        }
         pkeys.sort()
 
         let new_members = camp.members.clone()
         for i in 0..pkeys.len() {
             let eid = pkeys[i]
             validate_ident("entity_id", eid)?
-            if plan.entity_patches.lookup(eid) is .Some(patch) {
-                let .Some(head) = plan.existing_heads.get_view(eid) else {
-                    fail KernelError.NotFound {
-                        what: "entity '${eid}' in scope '${plan.dto.scope_key}' (campaign staging requires existing entity)",
-                    }
+            let withdraws = plan.deleted_ids.contains(eid)
+            let patch_opt: Option<Map<str, Val>> = if withdraws { .Some(Map.new()) } else { plan.entity_patches.lookup(eid) }
+            if patch_opt is .Some(patch) {
+                let head: EntityHead = match (plan.existing_heads.get_view(eid)) {
+                    .Some(h) => h.to_owned(),
+                    .None => EntityHead.planned(eid, plan.dto.scope_key, plan.collection_name),
                 }
                 let rel_id = "batch:${req.idempotency_key}:${i + 1}"
                 let ent_col: str = if !head.collection.is_empty() { head.collection } else { plan.collection_name }
@@ -2127,6 +2126,12 @@ pub fn apply_batch_plan_audited(
                     entered_rev_id: .None,
                     campaign_id: .Some(cid.clone()),
                     effective_until: camp.effective_until,
+                    brings_live: !withdraws && head.state != HeadState.Visible,
+                    withdraw: if withdraws {
+                        .Some(WithdrawalInfo { kind: WithdrawalKind.Temporary, redirect_hint: .None })
+                    } else {
+                        .None
+                    },
                 }
                 let (missing, _, _, _) = compute_release_missing(
                     ent_col,
@@ -2293,7 +2298,7 @@ pub fn apply_batch_plan_audited(
                 .None => plan.final_docs.lookup(eid) ?? patch.clone(),
             }
 
-            let make_ckpt = prev_head_opt.is_none() || (prev_depth + 1 >= CHECKPOINT_INTERVAL)
+            let make_ckpt = parent_rev.is_none() || (prev_depth + 1 >= CHECKPOINT_INTERVAL)
             let next_depth: u64 = if make_ckpt { 0 } else { prev_depth + 1 }
             let rev_patch = if make_ckpt { next_fields.clone() } else { patch }
             let rev_idx = tx.revs.len()

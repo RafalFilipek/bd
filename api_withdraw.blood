@@ -1,0 +1,149 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Withdraw API (`api_withdraw.blood`)
+// ---------------------------------------------------------------------------
+// `DELETE /v1/entities/{id}` takes an entity off live at once. To do it at a chosen time, or as part of a
+// campaign, schedule a release with `"withdraw"` (`api_releases.blood`). Nothing is erased: history keeps
+// every revision, and a `PUT` or a restore brings the entity back.
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct EntityWithdrawResponseDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub version: u64,
+    pub withdrawal: WithdrawalInfoDto,
+    /// Live entities that still point here; empty unless `?force=true` was needed.
+    pub referenced_by: Vec<ScopeEntityKey>,
+}
+
+@derive(std.Json)
+pub struct EntityInUseDto {
+    pub error: str,
+    pub message: str,
+    pub referenced_by: Vec<ScopeEntityKey>,
+}
+
+/// How many referencing entities a refusal lists.
+priv const IN_USE_LIMIT: u64 = 50
+
+/// `DELETE /v1/entities/{id}?scope=&kind=&redirect_hint=&force=` — withdraws the entity from one scope.
+/// `409 entity_in_use` while other live entities point at it, unless `?force=true`.
+priv fn handle_delete_entity(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let entity_id = match (req.param(0)) {
+        .Some(id) => id,
+        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
+    }
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "entity.withdraw", entity_id, "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+    let col_name = gw_resolve_collection_name(cfg, entity_id)
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.Revoke,
+        collection: col_name.clone(),
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        fields: [],
+    }) is .Some(denied) {
+        return denied
+    }
+    let idem_opt: Option<HttpIdemContext> = match (gw_check_http_idempotency(req, "DELETE", "/v1/entities/${entity_id}", scope_key)) {
+        HttpIdemCheck.None => .None,
+        HttpIdemCheck.Fresh(ic) => .Some(move ic),
+        HttpIdemCheck.Replay(resp) => return resp,
+        HttpIdemCheck.Conflict(resp) => return resp,
+    }
+    let w = match (parse_withdrawal(q.lookup("kind"), q.lookup("redirect_hint"))) {
+        .Ok(w) => w,
+        .Err(resp) => return resp,
+    }
+    if cfg.schema is .Some(reg) {
+        let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
+        if col.mode != CollectionMode.Versioned {
+            return kernel_error_response(KernelError.ModeMismatch {
+                collection: col.name,
+                expected: CollectionMode.label(col.mode),
+                actual: "Versioned",
+            })
+        }
+    }
+    if entity_id.starts_with("media:") {
+        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "delete a media asset with DELETE /v1/media/{id}, which also removes its file" })
+    }
+
+    let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
+    let head = head_opt ?? EntityHead.planned(entity_id, scope_key, col_name)
+    let live: Map<str, Val> = match (head.state) {
+        HeadState.Visible => head.fields.clone(),
+        // A child scope may hide what it only inherits (`?scope_chain=`).
+        HeadState.Planned => planned_base(q, entity_id, scope_key, server_now, server_now, caller) catch {
+            err => return kernel_error_response(err),
+        },
+        HeadState.Withdrawn => Map.new(),
+    }
+    if head.state != HeadState.Visible && live.is_empty() {
+        return kernel_error_response(KernelError.NotFound { what: "live entity '${entity_id}' in scope '${scope_key}'" })
+    }
+    let expected = match (gw_extract_expected_version(req)) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    if expected.is_some() && expected != EntityHead.stored_version(head) {
+        return kernel_error_response(KernelError.CasConflict {
+            key: "${entity_id}@${scope_key}",
+            expected,
+            actual: EntityHead.stored_version(head),
+        })
+    }
+    let (rules, _) = resolve_col_rules_and_validators(cfg, col_name)
+    if gw_enforce_withdrawal_rules(req, caller, server_now, entity_id, col_name, rules.view_of(), live) is .Some(resp) {
+        return resp
+    }
+
+    let found = Storage.list_reverse_refs(entity_id, IN_USE_LIMIT) catch { err => return kernel_error_response(err) }
+    let users: Vec<ScopeEntityKey> = []
+    for i in 0..found.len() {
+        if found[i].entity_id != entity_id { users.push(found[i].clone()) }
+    }
+    if !users.is_empty() && !query_truthy(q, "force") {
+        return http.Response.json(409, EntityInUseDto {
+            error: "entity_in_use",
+            message: "'${entity_id}' is referenced by ${users.len()} live entity(ies); remove the references or pass ?force=true",
+            referenced_by: move users,
+        })
+    }
+
+    let tx = StorageCommit.empty()
+    let version = stage_withdrawal(mut tx, head, w, cfg.schema, PrincipalRef.canonical_id(audit_ctx.actor), server_now) catch {
+        err => return kernel_error_response(err),
+    }
+    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+        action: "entity.withdraw",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        before_ref: match (EntityHead.stored_version(head)) { .Some(v) => .Some("v:${v}"), .None => .None },
+        after_ref: .Some("v:${version}"),
+        content_rev_ref: head.live_rev_id,
+        payload_ref: .None,
+        detail: "kind=${withdrawal_to_dto(w).kind},referenced_by=${users.len()}",
+    }))
+    let etag = gw_etag_for_version(version)
+    let resp_body = std.json.encode(EntityWithdrawResponseDto {
+        entity_id: entity_id.clone(),
+        scope_key,
+        version,
+        withdrawal: withdrawal_to_dto(w),
+        referenced_by: move users,
+    })
+    gw_attach_idempotency_tx(mut tx, move idem_opt, 200, .Some(etag.clone()), resp_body)
+    let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
+    ReadCache.invalidate_entity(entity_id)
+    gw_json_resp_with_etag(200, .Some(move etag), move resp_body)
+}

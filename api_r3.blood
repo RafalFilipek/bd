@@ -16,8 +16,6 @@ namespace cms_poc
 //   POST   /v1/campaigns
 //   GET    /v1/campaigns
 //   GET    /v1/campaigns/{cid}
-//   POST   /v1/campaigns/{cid}/releases
-//   POST   /v1/campaigns/{cid}/promote
 //   POST   /v1/campaigns/{cid}/revoke
 // ---------------------------------------------------------------------------
 
@@ -108,6 +106,9 @@ pub struct InboxItemDto {
     pub can_approve: bool,
     pub has_conflict: bool,
     pub changes: Vec<FieldChangeDto>,
+    pub brings_live: bool,
+    @std.Json(omit_empty: true)
+    pub withdraw: Option<WithdrawalInfoDto>,
 }
 
 @derive(std.Json)
@@ -150,15 +151,6 @@ pub struct CampaignDetailDto {
 pub struct CampaignListResponseDto {
     pub count: u64,
     pub campaigns: Vec<CampaignRecord>,
-}
-
-@derive(std.Json)
-pub struct CampaignPromoteResponseDto {
-    pub campaign_id: str,
-    pub policy: str,
-    pub status: str,
-    pub promoted: Vec<str>,
-    pub held: Vec<str>,
 }
 
 @derive(std.Json)
@@ -599,7 +591,7 @@ priv fn handle_post_restore(req: http.Request, cfg: ApiConfig, server_now: u64) 
     let next_seq: u64 = if tl.is_empty() { 1 } else { tl[tl.len() - 1].seq + 1 }
 
     let delta_patch = compute_put_delta(head.fields, target_fields)
-    let make_ckpt = head.delta_depth + 1 >= CHECKPOINT_INTERVAL
+    let make_ckpt = head.live_rev_id.is_none() || head.delta_depth + 1 >= CHECKPOINT_INTERVAL
     let rev_patch = if make_ckpt { target_fields.clone() } else { delta_patch.clone() }
     let next_depth = if make_ckpt { 0 } else { head.delta_depth + 1 }
     let next_ver = head.version + 1
@@ -849,6 +841,8 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
                     can_approve,
                     has_conflict: prev.has_conflict,
                     changes: prev.changes,
+                    brings_live: prev.brings_live,
+                    withdraw: prev.withdraw,
                 })
             }
         } else if pref.kind == "overlay" {
@@ -892,6 +886,8 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
                     can_approve,
                     has_conflict: false,
                     changes: r3_field_diffs_to_changes(diffs.view_of()),
+                    brings_live: false,
+                    withdraw: .None,
                 })
             }
         }
@@ -1143,245 +1139,4 @@ priv fn handle_get_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) 
     })
     .with_added_header("ETag", gw_etag_for_version(camp.version ?? 0))
     .with_added_header("Cache-Control", "private, no-store")
-}
-
-/// `POST /v1/campaigns/{cid}/releases` — schedules a member release directly into campaign `{cid}`.
-priv fn handle_post_campaign_release(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    let cid = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing campaign id" }),
-    }
-    let .Some(reg) = cfg.schema else {
-        return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "POST /v1/campaigns/{cid}/releases requires ApiConfig.schema" })
-    }
-    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "campaign.release_add", "campaign:${cid}", "api")) {
-        .Ok(pair) => pair,
-        .Err(resp) => return resp,
-    }
-    let (body, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/campaigns/${cid}/releases")) {
-        .Ok(pair) => pair,
-        .Err(resp) => return resp,
-    }
-    let jv = std.json.decode<std.json.Value>(body) catch {
-        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid JSON body" }),
-    }
-    let entity_id = match (rel_parse_str_field(jv, "entity_id")) {
-        .Ok(s) => s,
-        .Err(r) => return r,
-    }
-    let scope_key: str = match (rel_jget(jv, "scope_key")) {
-        .Some(sv) => sv.as_str() ?? "global",
-        .None => "global",
-    }
-    let release_id = match (rel_parse_str_field(jv, "release_id")) {
-        .Ok(s) => s,
-        .Err(r) => return r,
-    }
-    let .Some(patch_jv) = rel_jget(jv, "patch") else {
-        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "missing required 'patch' object" })
-    }
-    validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
-    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
-    validate_ident("release_id", release_id) catch { err => return kernel_error_response(err) }
-
-    let camp_opt = Storage.get_campaign(cid) catch { err => return kernel_error_response(err) }
-    let .Some(camp) = camp_opt else {
-        return kernel_error_response(KernelError.NotFound { what: "campaign '${cid}'" })
-    }
-    campaign_check_accepts_members(camp, server_now) catch { err => return kernel_error_response(err) }
-
-    let effective_at: u64 = match (rel_jget(jv, "effective_at")) {
-        .Some(_) => match (rel_parse_u64_field(jv, "effective_at")) {
-            .Ok(n) => n,
-            .Err(r) => return r,
-        },
-        .None => camp.effective_at,
-    }
-    if effective_at <= server_now {
-        return kernel_error_response(KernelError.InvalidSchedule {
-            reason: "release '${release_id}' effective_at (${effective_at}) must be strictly in the future (> ${server_now})",
-        })
-    }
-
-    check_release_window(release_id, effective_at, camp.effective_until) catch { err => return kernel_error_response(err) }
-    settle_entity(entity_id, scope_key, server_now, cfg.schema) catch { err => return kernel_error_response(err) }
-
-    let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
-    if col.mode != CollectionMode.Versioned {
-        return kernel_error_response(KernelError.ModeMismatch {
-            collection: col.name,
-            expected: CollectionMode.label(col.mode),
-            actual: "Versioned",
-        })
-    }
-    let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
-    let .Some(head) = head_opt else {
-        return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in scope '${scope_key}'" })
-    }
-    let releases = Storage.list_releases(entity_id, scope_key) catch { err => return kernel_error_response(err) }
-    let overlays = Storage.list_overlays(entity_id, scope_key) catch { err => return kernel_error_response(err) }
-    if find_release_by_id(releases.view_of(), release_id).is_some() {
-        return kernel_error_response(KernelError.ChainRejected {
-            reason: "release '${release_id}' already exists on '${entity_id}@${scope_key}'",
-        })
-    }
-
-    let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
-    let delta = dehydrate_patch_json(col, patch_jv, head.fields) catch { err => return kernel_error_response(err) }
-    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-        action: AccessAction.Publish,
-        collection: col.name.clone(),
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        fields: gw_map_keys(delta),
-    }) is .Some(resp) {
-        return resp
-    }
-    let next_mat = apply_patch_map(head.fields, delta)
-    let touched: Set<str> = Set.new()
-    let dks = delta.keys_view()
-    for di in 0..dks.len() { let _ = touched.insert(dks[di].clone()) }
-    if gw_validate_document(reg, col, next_mat, .Some(move touched), validators.view_of(), ValidationMode.Strict, scope_key) is .Err(resp) {
-        return resp
-    }
-
-    let rec = ReleaseRecord {
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        release_id: release_id.clone(),
-        effective_at,
-        based_on_rev_id: head.live_rev_id,
-        candidate_patch: move delta,
-        armed_patch: .None,
-        armed_at: 0,
-        conflicts: [],
-        approvals: [],
-        epoch: 1,
-        status: ReleaseStatus.Pending,
-        author_sub: audit_ctx.actor.subject.clone(),
-        entered_base_rev_id: .None,
-        entered_rev_id: .None,
-        campaign_id: .Some(cid.clone()),
-        effective_until: camp.effective_until,
-    }
-    let (missing, _, _, _) = compute_release_missing(col.name, entity_id, head.fields, rec, rules.view_of(), validators.view_of())
-    if missing.is_empty() {
-        rec.armed_patch = .Some(rec.candidate_patch.clone())
-        rec.armed_at = server_now
-        rec.status = ReleaseStatus.Armed
-    }
-
-    let all_rels = replace_release_in_list(releases.view_of(), rec)
-    let next_t = compute_next_transition(server_now, all_rels.view_of(), overlays.view_of())
-    let updated_head = EntityHead {
-        entity_id: head.entity_id.clone(),
-        scope_key: head.scope_key.clone(),
-        collection: head.collection.clone(),
-        mode: head.mode,
-        version: head.version + 1,
-        state: head.state,
-        withdrawal: head.withdrawal.clone(),
-        live_rev_id: head.live_rev_id,
-        last_checkpoint_rev_id: head.last_checkpoint_rev_id,
-        delta_depth: head.delta_depth,
-        fields: head.fields.clone(),
-        next_transition_at: next_t,
-        updated_at: server_now,
-        source_release_id: head.source_release_id.clone(),
-    }
-
-    let new_members = camp.members.clone()
-    let member_ref = CampaignMember {
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        release_id: release_id.clone(),
-    }
-    if !new_members.contains(member_ref) {
-        new_members.push(move member_ref)
-    }
-    let updated_camp = CampaignRecord.next(camp, server_now)
-    updated_camp.members = move new_members
-
-    let preview_dto = build_release_preview_dto(updated_head, rec, rules.view_of(), validators.view_of())
-    let resp_body = std.json.encode(preview_dto)
-    let etag = gw_etag_for_version(updated_head.version)
-
-    let tx = StorageCommit.empty()
-    gw_attach_idempotency_tx(mut tx, move idem_opt, 201, .Some(etag.clone()), resp_body)
-    tx.head_cas.push(HeadCasCheck {
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        expected_version: .Some(head.version),
-    })
-    tx.head_puts.push(HeadPut {
-        head: move updated_head,
-        live_rev_index: .None,
-        checkpoint_rev_index: .None,
-    })
-    tx.release_puts.push(rec.clone())
-    tx.campaign_puts.push(move updated_camp)
-    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
-        action: "campaign.release_add",
-        outcome: "ok",
-        target_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        before_ref: .Some("v:${head.version}"),
-        after_ref: .Some("campaign:${cid}/release:${release_id}"),
-        content_rev_ref: head.live_rev_id,
-        payload_ref: .None,
-        detail: "status=${rel_status_label(rec.status)}",
-    }))
-    let _ = Storage.commit(move tx) catch { err => return kernel_error_response(err) }
-    ReadCache.invalidate_entity(entity_id)
-    gw_json_resp_with_etag(201, .Some(move etag), move resp_body)
-}
-
-/// `POST /v1/campaigns/{cid}/promote` — promotes due members according to `Atomic` vs `Partial` policy.
-priv fn handle_post_campaign_promote(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    let cid = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing campaign id" }),
-    }
-    let (caller, _) = match (gw_authorize_write(req, cfg, server_now, "campaign.promote", "campaign:${cid}", "api")) {
-        .Ok(pair) => pair,
-        .Err(resp) => return resp,
-    }
-    if cfg.access_policy.is_some() {
-        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-            action: AccessAction.Publish,
-            collection: "*",
-            entity_id: "campaign:${cid}",
-            scope_key: "*",
-            fields: [],
-        }) is .Some(resp) {
-            return resp
-        }
-    }
-    let (_, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/campaigns/${cid}/promote")) {
-        .Ok(pair) => pair,
-        .Err(resp) => return resp,
-    }
-    let camp_opt = Storage.get_campaign(cid) catch { err => return kernel_error_response(err) }
-    let .Some(camp) = camp_opt else {
-        return kernel_error_response(KernelError.NotFound { what: "campaign '${cid}'" })
-    }
-
-    let (new_status, promoted, held) = promote_due_campaign(cid, cfg.schema, server_now) catch {
-        err => return kernel_error_response(err),
-    }
-    for i in 0..camp.members.len() {
-        ReadCache.invalidate_entity(camp.members[i].entity_id)
-    }
-
-    let resp_body = std.json.encode(CampaignPromoteResponseDto {
-        campaign_id: cid,
-        policy: campaign_policy_to_str(camp.policy),
-        status: campaign_status_to_str(new_status),
-        promoted: move promoted,
-        held: move held,
-    })
-    gw_store_http_idempotency(move idem_opt, 200, .None, resp_body) catch {
-        err => return kernel_error_response(err),
-    }
-    gw_json_resp_with_etag(200, .None, move resp_body)
 }

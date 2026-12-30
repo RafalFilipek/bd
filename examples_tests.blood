@@ -73,3 +73,16 @@ test "all 10 runnable examples execute cleanly and prove documented behavior" {
         assert all_out.contains("Example 13")
     }
 }
+
+test "the campaign demo serves its page next to the API and starts from its own content" {
+    let cfg = ex13_config(1000)
+    provide { Storage.Memory, ReadCache.Memory(16), BlobStore.Memory, std.sys.Clock.Live, CampaignDemo(cfg, "<h1>demo</h1>") } {
+        seed_campaign_demo(1000)?
+        let page = http.call(http.Method.Get, "/", "", "")
+        assert page.status == 200
+        assert ex_body_str(page)?.contains("demo")
+        let home = http.call(http.Method.Get, "/v1/rendered/page:home", "", "")
+        assert home.status == 200
+        assert ex_body_str(home)?.contains("60.00")
+    }
+}
