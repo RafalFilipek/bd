@@ -212,6 +212,22 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 
 ---
 
+## ADR-018: Istnienie encji i czas są częścią rdzenia, znaczenie należy do aplikacji
+
+- **Kontekst:** Aplikacja nad silnikiem planuje nowe encje, wycofuje stare, chce widzieć nadchodzące zmiany w jednym miejscu i pokazywać coś tylko w wybranych godzinach. Każdą z tych potrzeb łatwo rozwiązać osobnym przypadkiem dla strony albo bloku, ale wtedy rdzeń przestaje być rdzeniem.
+- **Decyzja:**
+  1. **Istnienie encji jest stanem, który zmienia wydanie.** Wydanie może wprowadzić encję, zmienić jej pola albo ją wycofać. Dzięki temu kampanie, akceptacje, podgląd, koniec i odwołanie działają dla wszystkich trzech tak samo.
+  2. **Encja zaplanowana nie istnieje dla odczytu na żywo** (`HeadState.Planned`). Odnośnik do niej jest pusty, a odpowiedź z takim odnośnikiem odświeża się, gdy encja wejdzie.
+  3. **Zwykłe wydanie nie przywraca wycofanej encji.** Wycofanie jest decyzją, więc cofa je tylko wydanie z całą treścią, `PUT` albo przywrócenie wersji.
+  4. **Harmonogram to typ pola, a nie osobny byt.** `TimeRule` działa w każdym polu każdej kolekcji, a wspólny harmonogram jest zwykłą encją. Rdzeń podaje `active` i `changes_at`, nic nie ukrywa.
+  5. **Drzewo stron, adresy i przekierowania zostają poza rdzeniem.** Aplikacja buduje je z pól `unique`, odnośników i zdarzeń z `GET /v1/outbox`.
+- **Konsekwencje:**
+  - `+` Nowy rodzaj treści nie wymaga zmian w silniku.
+  - `−` Koniec wydania, które wprowadziło encję, zabiera także poprawki zrobione po jej wejściu.
+  - `−` Tabela stref czasowych jest w repozytorium i wymaga odświeżenia, gdy zmienią się przepisy. Dla dat sprzed zmiany przepisów reguła może się pomylić o godzinę.
+
+---
+
 ## Uwaga bezpieczeństwa (Blood pre-alpha)
 
 Zgodnie z dokumentacją Blood `0.0.26`, wbudowane `pkg/tls` oraz kryptografia są **nieaudytowane**. W `audit.blood` stosujemy per-strumieniowy łańcuch kryptograficzny `std.crypto.sha256` (FIPS 180-4, bez globalnej blokady `meta:audit_head`). W środowiskach produkcyjnych terminacja TLS, uwierzytelnianie (OIDC/JWT) oraz opcjonalny zewnętrzny podpis/WORM sink (np. S3 Object Lock / KMS) powinny stać na bramce przed silnikiem `bd` (np. Caddy / Envoy / ALB), a sam proces `bd` powinien słuchać na prywatnym interfejsie (`127.0.0.1` / sieć wewnętrzna).
