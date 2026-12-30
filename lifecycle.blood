@@ -141,9 +141,10 @@ pub fn release_group_entry_time(release_group_id: str) -> Option<u64> needs { St
         let rels = Storage.list_releases(m.entity_id, m.scope_key)?
         let .Some(r) = find_release_by_id(rels.view_of(), m.release_id) else { return .None }
         let ready = match (r.status) {
-            ReleaseStatus.Entered | ReleaseStatus.Ended | ReleaseStatus.Expired => true,
+            ReleaseStatus.Entered | ReleaseStatus.Ended => true,
             ReleaseStatus.Armed => r.conflicts.is_empty(),
-            ReleaseStatus.Pending | ReleaseStatus.Revoked => false,
+            // An expired member never entered, so nobody else may.
+            ReleaseStatus.Pending | ReleaseStatus.Revoked | ReleaseStatus.Expired => false,
         }
         if !ready {
             return .None

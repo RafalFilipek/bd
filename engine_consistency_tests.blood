@@ -313,3 +313,45 @@ test "EC-12: If-Match: * changes what exists and creates nothing" {
         assert ec_raw(ec_cfg(1002), http.Method.Patch, path, any, "{\"title\":\"A3\"}")?.status == 200
     }
 }
+
+/// One member of the group is held back by a taken value until its window is over. The other shares a later
+/// group with it, which used to send the promoter from one to the other for ever.
+priv fn ec_atomic_missed() needs { Storage, ReadCache } fails { KernelError } {
+    ec_put(1000, "item:a", "{\"title\":\"A\"}")?
+    ec_put(1000, "item:b", "{\"title\":\"B\"}")?
+    ec_group(",\"effective_until\":3000", "{\"title\":\"A2\"}", "{\"slug\":\"summer\"}")?
+    ec_put(1500, "item:c", "{\"slug\":\"summer\"}")?
+    ec_post(1600, "/v1/release-groups", "{\"release_group_id\":\"h\",\"name\":\"h\",\"effective_at\":4000,\"policy\":\"atomic\"}")?
+    ec_release(1600, "item:a", "ha", 4000, ",\"release_group_id\":\"h\"", "{\"price\":\"1.00\"}")?
+    ec_release(1600, "item:b", "hb", 4000, ",\"release_group_id\":\"h\"", "{\"price\":\"2.00\"}")?
+    assert ec_tick(2100)?.failed.is_empty()
+    // The blocked member runs out first, alone, because somebody writes to it.
+    ec_ok(ec_do(3100, http.Method.Patch, "/v1/entities/item:b", "{\"title\":\"B1\"}")?)?
+    assert ec_data(3101, "item:a")? == "{title:A}"
+    assert ec_tick(4100)?.failed.is_empty()
+    assert ec_data(4101, "item:a")? == "{title:A,price:1.00}" && ec_data(4101, "item:b")? == "{title:B1,price:2.00}"
+    let was = ec_get(4101, "/v1/entities/item:a/releases")?.body
+    assert was.contains("\"status\":\"expired\"") && !was.contains("\"status\":\"ended\"")
+}
+
+test "EC-13: an atomic group that missed its window enters nowhere, and does not stop the clock" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { ec_atomic_missed()? }
+    provide { std.sim.SimDisk(), std.sys.SimFs } { provide { Storage.Kv("db"), ReadCache.Memory(64) } { ec_atomic_missed()? } }
+}
+
+test "EC-14: two atomic groups that wait for each other do not stop the clock" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        ec_put(1000, "item:a", "{\"title\":\"A\"}")?
+        for g in [("late", "1900"), ("early", "2000")] {
+            ec_post(1000, "/v1/release-groups", "{\"release_group_id\":\"${g.0}\",\"name\":\"g\",\"effective_at\":${g.1},\"policy\":\"atomic\"}")?
+        }
+        // `late` brings `item:b` to life, and is then moved past `early`, which changes it.
+        ec_post(1000, "/v1/batch?release_group=late", "{\"writes\":[{\"op\":\"patch\",\"entity_id\":\"item:a\",\"data\":{\"price\":\"1.00\"}},{\"op\":\"put\",\"entity_id\":\"item:b\",\"data\":{\"title\":\"B\"}}]}")?
+        ec_release(1000, "item:a", "ea", 2000, ",\"release_group_id\":\"early\"", "{\"title\":\"A2\"}")?
+        ec_release(1000, "item:b", "eb", 2000, ",\"release_group_id\":\"early\"", "{\"slug\":\"b\"}")?
+        ec_ok(ec_do(1100, http.Method.Patch, "/v1/release-groups/late", "{\"effective_at\":2200}")?)?
+        assert ec_tick(2300)?.failed.is_empty()
+        assert ec_data(2301, "item:a")? == "{title:A2,price:1.00}" && ec_data(2301, "item:b")? == "{title:B,slug:b}"
+        assert ec_tick(2302)?.promoted == 0
+    }
+}

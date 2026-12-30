@@ -157,7 +157,7 @@ Wydanie zmienia dokładnie te pola, które w nim zapisano, także gdy ich warto�
 
 Pole poprawione ręcznie w trakcie grupy zostaje takie, jak je poprawiono: koniec ani odwołanie go nie cofa. Odwołanie wymienia takie pola w `collisions`.
 
-Grupa `Atomic` czeka na wszystkich członków. Wydanie odwołane pojedynczo nadal ją wstrzymuje. Wspólny zapis pozwala jej członkom zamienić się wartościami `unique`.
+Grupa `Atomic` czeka na wszystkich członków. Wydanie odwołane pojedynczo nadal ją wstrzymuje, a gdy jednemu członkowi minie koniec, zanim wejdzie, nie wchodzi już żaden. Wspólny zapis pozwala jej członkom zamienić się wartościami `unique`.
 
 **Zgody na nakładkę** liczą się od treści, którą nakładka zakryje w swoim oknie, a nie od dzisiejszej: przy wydaniu podnoszącym cenę ze 100 na 150 nakładka 90 to obniżka o 40%. Zmiana planu unieważnia podpisy nakładki, która jeszcze czeka. Zatwierdzona zostaje zatwierdzona, tak jak wydanie.
 
