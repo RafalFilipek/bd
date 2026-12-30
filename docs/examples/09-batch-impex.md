@@ -100,7 +100,7 @@ Embedded apply_batch_plan (CLI): applied=1, revs=1
 - Konfiguracja demo `offers` + scenariusz: [`examples.blood`](../../examples.blood#L613-L780)
 - Test drugiej domeny (Logistics Shipping Zones): [`batch_tests.blood`](../../batch_tests.blood#L602-L742)
 - Rdzeń Batch (`RangeSeriesSpec`, `BatchProfile`, `BatchRegistry`, parsery, solver): [`batch_model.blood`](../../batch_model.blood), [`batch_table.blood`](../../batch_table.blood), [`batch_script.blood`](../../batch_script.blood), [`batch_engine.blood`](../../batch_engine.blood)
-- Decyzje architektoniczne: [`ADR-012` i `ADR-015`](../DECISIONS.md)
+- Decyzje architektoniczne: [`ADR-006` i `ADR-012`](../DECISIONS.md)
 
 ---
 

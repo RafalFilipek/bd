@@ -17,7 +17,7 @@ High-performance, headless data management engine written in [Blood](https://blo
   - [05. Kompletny CMS od zera + Proste UI w przeglądarce](docs/tutorials/05-build-a-cms-with-ui.md) (Edytor/Admin, strony + unikalny `path`, `BlockGroupSchema` banner/karuzela/oferta z ceną, akceptacja tylko cen, SEO/`robots.txt`, TypeScript/Zod codegen, [`examples/cms-ui/index.html`](examples/cms-ui/index.html))
 - **[`docs/examples/README.md`](docs/examples/README.md)** — **punkt wejścia do przykładów**: ścieżki czytania (CMS, Backend, Batch/ImpEx, Security/RODO) oraz osobne przewodniki krok po kroku (`01`..`10`) z diagramami, danymi wejściowymi i wynikami.
 - **[`docs/CONCEPTS.md`](docs/CONCEPTS.md)** — szczegółowy przewodnik po wszystkich mechanizmach, kompozytowym Schema-as-Code + TypeScript/Zod codegen, niezmiennikach (`K2-1`..`K3-3`), generycznym silniku wsadowym TSV/skrypt (`RangeSeriesSpec` + `BatchRegistry`), audycie i podwójnej tożsamości (z diagramami Mermaid).
-- **[`docs/DECISIONS.md`](docs/DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-020`): dlaczego wybraliśmy dane rozwiązania, alternatywy i trade-offy.
+- **[`docs/DECISIONS.md`](docs/DECISIONS.md)** — obowiązujące decyzje architektoniczne: co wybraliśmy, dlaczego i ile to kosztuje.
 
 ## Runnable, Tested Examples ([`docs/examples/`](docs/examples/README.md) & [`examples.blood`](examples.blood))
 

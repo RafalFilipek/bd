@@ -61,4 +61,4 @@ Chcesz teraz podłączyć `bd` w **swoim własnym projekcie**? Przejdź do tutor
 
 Jeśli szukasz pełnej specyfikacji architektury i uzasadnień projektowych, zajrzyj również do:
 - [`docs/CONCEPTS.md`](../CONCEPTS.md) — zbiorcze omówienie mechanizmów i niezmienników (`K2-1`..`K3-3`),
-- [`docs/DECISIONS.md`](../DECISIONS.md) — dziennik decyzji architektonicznych (`ADR-001`..`ADR-017`).
+- [`docs/DECISIONS.md`](../DECISIONS.md) — obowiązujące decyzje architektoniczne.
