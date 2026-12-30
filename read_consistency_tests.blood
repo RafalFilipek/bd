@@ -1,0 +1,190 @@
+namespace bd
+
+// What a reader gets has to agree with itself: a list with the content it shows, an `ETag` with the body under it,
+// a cached answer with the plan. Helpers `ec_*` come from `engine_consistency_tests.blood`.
+
+/// The storage below, except that the head of `bad_id` cannot be read.
+layer Storage.BrokenHead(bad_id: str): Storage needs { Storage } {
+    fn get_head(entity_id: str, scope_key: str) -> Option<EntityHead> fails { KernelError } {
+        if entity_id == bad_id { fail KernelError.StorageError { detail: "injected" } }
+        Storage.get_head(entity_id, scope_key)?
+    }
+    fn mget_heads(keys: [ScopeEntityKey]) -> Vec<EntityHead> fails { KernelError } { Storage.mget_heads(keys)? }
+    fn get_revision(rev_id: u64) -> Option<Revision> fails { KernelError } { Storage.get_revision(rev_id)? }
+    fn list_timeline(entity_id: str, scope_key: str, max_at: Option<u64>, limit: u64) -> Vec<TimelineEventRecord> fails { KernelError } { Storage.list_timeline(entity_id, scope_key, max_at, limit)? }
+    fn list_releases(entity_id: str, scope_key: str) -> Vec<ReleaseRecord> fails { KernelError } { Storage.list_releases(entity_id, scope_key)? }
+    fn list_overlays(entity_id: str, scope_key: str) -> Vec<TimeOverlayRecord> fails { KernelError } { Storage.list_overlays(entity_id, scope_key)? }
+    fn get_draft(entity_id: str, scope_key: str, draft_name: str) -> Option<DraftRecord> fails { KernelError } { Storage.get_draft(entity_id, scope_key, draft_name)? }
+    fn list_drafts(entity_id: str, scope_key: str) -> Vec<DraftRecord> fails { KernelError } { Storage.list_drafts(entity_id, scope_key)? }
+    fn commit(move tx: StorageCommit) -> CommitResult fails { KernelError } { Storage.commit(move tx)? }
+    fn query_collection(q: IndexQuery) -> IndexPage fails { KernelError } { Storage.query_collection(q)? }
+    fn list_due_transitions(now: u64, limit: u64) -> Vec<ScopeEntityKey> fails { KernelError } { Storage.list_due_transitions(now, limit)? }
+    fn get_release_group(release_group_id: str) -> Option<ReleaseGroupRecord> fails { KernelError } { Storage.get_release_group(release_group_id)? }
+    fn list_release_groups(limit: u64) -> Vec<ReleaseGroupRecord> fails { KernelError } { Storage.list_release_groups(limit)? }
+    fn list_reverse_refs(target_entity_id: str, limit: u64) -> Vec<ScopeEntityKey> fails { KernelError } { Storage.list_reverse_refs(target_entity_id, limit)? }
+    fn list_pending_approvals(limit: u64) -> Vec<PendingApprovalRef> fails { KernelError } { Storage.list_pending_approvals(limit)? }
+    fn query_ledger(entity_id: str, cursor_seq: Option<u64>, desc: bool, limit: u64) -> LedgerPage fails { KernelError } { Storage.query_ledger(entity_id, cursor_seq, desc, limit)? }
+    fn query_audit(q: AuditQuery, cursor_seq: Option<u64>) -> AuditPage fails { KernelError } { Storage.query_audit(q, cursor_seq)? }
+    fn get_idempotency(key: str) -> Option<IdempotencyRecord> fails { KernelError } { Storage.get_idempotency(key)? }
+    fn poll_outbox(after_seq: u64, limit: u64) -> Vec<OutboxEvent> fails { KernelError } { Storage.poll_outbox(after_seq, limit)? }
+    fn index_built_for() -> Option<str> fails { KernelError } { Storage.index_built_for()? }
+    fn list_heads(id_prefix: str, after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError } { Storage.list_heads(id_prefix, after, limit)? }
+    fn clear_indexes() fails { KernelError } { Storage.clear_indexes()? }
+    fn is_ready() -> bool { Storage.is_ready() }
+    fn recover() -> bool { Storage.recover() }
+}
+
+/// Ids on a page, in its order.
+priv fn rc_ids(body: str) -> str {
+    let out: Vec<str> = []
+    let parts = body.split("{\"entity_id\":\"item:")
+    for i in 1..parts.len() { out.push(parts[i][0..(parts[i].find("\"") catch { NotFound { .. } => 0 })].clone()) }
+    std.text.join(out, ",")
+}
+priv fn rc_list(now: u64, query: str) -> EcAnswer needs { Storage, ReadCache } fails { KernelError } {
+    let a = ec_get(now, "/v1/collections/item/entities?${query}")?
+    ec_ok(a)?
+    a
+}
+/// Every page of a list, one after another.
+priv fn rc_pages(now: u64, query: str) -> str needs { Storage, ReadCache } fails { KernelError } {
+    let out: Vec<str> = []
+    let cursor = ""
+    while out.len() < 10 {
+        let page = rc_list(now, "${query}${cursor}")?
+        out.push(rc_ids(page.body))
+        let at = page.body.find("\"next_cursor\":\"") catch { NotFound { .. } => break }
+        let rest = page.body[(at + 15)..page.body.len()]
+        cursor = "&cursor=${rest[0..(rest.find("\"") catch { NotFound { .. } => 0 })]}"
+    }
+    std.text.join(out, "|")
+}
+
+priv fn rc_lists_agree() needs { Storage, ReadCache } fails { KernelError } {
+    let ids = ["a", "b", "c", "gone"]
+    let now_p = ["100.00", "200.00", "300.00", "10.00"]
+    let then_p = ["300.00", "50.00", "100.00"]
+    for i in 0..ids.len() {
+        ec_put(1000, "item:${ids[i]}", "{\"slug\":\"${ids[i]}\",\"price\":\"${now_p[i]}\"}")?
+        if ids[i] == "gone" { continue }
+        ec_release(1000, "item:${ids[i]}", "r", 2000, "", "{\"price\":\"${then_p[i]}\"}")?
+    }
+    ec_release(1000, "item:new", "r", 2000, "", "{\"slug\":\"new\",\"price\":\"70.00\"}")?
+    ec_overlay(1000, "item:c", "o", 1900, 3000, "{\"slug\":\"sale\"}")?
+    ec_post(1000, "/v1/entities/item:gone/releases", "{\"release_id\":\"w\",\"effective_at\":2000,\"withdraw\":true}")?
+    let lists = ["sort=price:asc&limit=2", "sort=price:desc&limit=2", "limit=3", "filter[slug]=sale", "filter[slug]=c", "filter[slug]=b&sort=price"]
+    let want = ["b,new|c,a", "a,c|new,b", "a,b,c|new", "c", "", "b"]
+    let live = ["gone,a|b,c", "c,b|a,gone", "a,b,c|gone", "", "c", "b"]
+    for i in 0..lists.len() {
+        rc_same(rc_pages(1000, lists[i])?, live[i])?
+        rc_same(rc_pages(1000, "${lists[i]}&as_of=2500")?, want[i])?
+    }
+    // The same lists once the clock got there, and the other way round.
+    let _ = ec_tick(2500)?
+    for i in 0..lists.len() {
+        rc_same(rc_pages(2500, lists[i])?, want[i])?
+        rc_same(rc_pages(2500, "${lists[i]}&as_of=1000")?, live[i])?
+    }
+}
+priv fn rc_same(got: str, want: str) fails { KernelError } { if got != want { fail KernelError.StorageError { detail: "got '${got}', want '${want}'" } } }
+
+test "RC-1: a list for another moment filters, sorts and pages by that moment, in memory" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { rc_lists_agree()? }
+}
+test "RC-2: a list for another moment filters, sorts and pages by that moment, on disk" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } { provide { Storage.Kv("db"), ReadCache.Memory(64) } { rc_lists_agree()? } }
+}
+
+test "RC-3: an ETag changes with everything in the answer and carries the version to write with" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        ec_put(1000, "item:b", "{\"title\":\"B\"}")?
+        for i in 0..5 { ec_put(1000 + i, "item:a", "{\"title\":\"G${i}\",\"next\":${rf_ref("item:b")}}")? }
+        let read = "/v1/entities/item:a?scope=global,PL&include=next"
+        let one = ec_get(1100, read)?
+        // Nothing in PL yet, and the token says so.
+        assert one.etag.starts_with("\"v:0-")
+        let write = "/v1/entities/item:a?scope=PL"
+        let first = ec_raw(ec_cfg(1101), http.Method.Patch, write, "${CL_ADMIN}If-Match: ${one.etag}\r\n", "{\"title\":\"PL\"}")?
+        assert first.status < 300
+        assert ec_raw(ec_cfg(1102), http.Method.Patch, write, "${CL_ADMIN}If-Match: ${one.etag}\r\n", "{\"title\":\"late\"}")?.status == 409
+        let two = ec_get(1103, read)?
+        assert two.etag != one.etag && two.etag.starts_with("\"v:1-")
+        // An included entity and a parent scope change the answer, not the version of PL.
+        ec_put(1104, "item:b", "{\"title\":\"B2\"}")?
+        let three = ec_get(1105, read)?
+        assert three.etag != two.etag && three.etag.starts_with("\"v:1-")
+        ec_ok(ec_do(1106, http.Method.Patch, "/v1/entities/item:a", "{\"price\":\"5.00\"}")?)?
+        let four = ec_get(1107, read)?
+        assert four.etag != three.etag && four.etag.starts_with("\"v:1-")
+        // A reader that holds the answer gets no body, one that holds an older one does.
+        let same = ec_raw(ec_cfg(1108), http.Method.Get, read, "${CL_ADMIN}If-None-Match: ${four.etag}\r\n", "")?
+        assert same.status == 304 && same.body == "" && same.etag == four.etag
+        assert ec_raw(ec_cfg(1108), http.Method.Get, read, "${CL_ADMIN}If-None-Match: ${three.etag}\r\n", "")?.status == 200
+        assert ec_raw(ec_cfg(1109), http.Method.Patch, write, "${CL_ADMIN}If-Match: ${four.etag}\r\n", "{\"title\":\"PL2\"}")?.status < 300
+        // A plan alone is nothing live: the token says 0, and a write with it goes in.
+        ec_ok(ec_do(1110, http.Method.Post, "/v1/entities/item:b/releases?scope=PL", "{\"release_id\":\"r\",\"effective_at\":9000,\"patch\":{\"title\":\"BPL\"}}")?)?
+        let planned = ec_get(1111, "/v1/entities/item:b?scope=global,PL")?
+        assert planned.etag.starts_with("\"v:0-")
+        assert ec_raw(ec_cfg(1112), http.Method.Patch, "/v1/entities/item:b?scope=PL", "${CL_ADMIN}If-Match: ${planned.etag}\r\n", "{\"title\":\"X\"}")?.status < 300
+    }
+}
+
+test "RC-4: the cache keeps each key once, however often it is dropped and read again" {
+    let st = std.sync.Mutex.into_inner(mem_rc_new(3))
+    for i in 0..1000 {
+                mem_rc_put(mut st, "k", ["item:a"], CachedResponse { json_body: "${i}", cache_tags_csv: "", valid_until: .None, etag: "" })
+        if i % 2 == 0 { mem_rc_remove_key(mut st, "k") }
+    }
+    assert st.order.len() == st.entries.len() && st.order.len() == 1
+    for i in 0..10 {
+        mem_rc_put(mut st, "n${i}", [], CachedResponse { json_body: "", cache_tags_csv: "", valid_until: .None, etag: "" })
+    }
+    assert std.text.join(st.order, ",") == "n7,n8,n9" && st.entries.len() == 3
+}
+
+test "RC-5: a failed read fails the whole answer and is not cached" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        ec_put(1000, "item:b", "{\"title\":\"B\"}")?
+        ec_put(1000, "item:a", "{\"title\":\"A\",\"next\":${rf_ref("item:b")}}")?
+        let paths = ["/v1/entities/item:a?include=next", "/v1/entities/item:a?include=*", "/v1/collections/item/entities"]
+        for i in 0..paths.len() {
+            provide { Storage.BrokenHead("item:b") } {
+                assert ec_get(1000, paths[i])?.status == 500
+            }
+            let whole = ec_get(1000, paths[i])?
+            assert whole.status == 200 && whole.body.contains("\"title\":\"B\"")
+        }
+    }
+}
+
+test "RC-6: include=* adds what the entity names, one level, each entity once" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        ec_put(1000, "item:c", "{\"title\":\"C\"}")?
+        ec_put(1000, "item:b", "{\"title\":\"B\",\"next\":${rf_ref("item:c")}}")?
+        ec_put(1000, "item:a", "{\"title\":\"A\",\"next\":${rf_ref("item:b")}}")?
+        ec_ok(ec_do(1000, http.Method.Patch, "/v1/entities/item:c", "{\"next\":${rf_ref("item:a")}}")?)?
+        let path = "/v1/entities/item:a?include=*"
+        let one = ec_get(1001, path)?.body
+        assert one.contains("\"title\":\"B\"") && !one.contains("\"title\":\"C\"")
+        // The cached answer follows what it holds: a change of B drops it, C is not a part of it.
+        ec_ok(ec_do(1002, http.Method.Patch, "/v1/entities/item:c", "{\"title\":\"C2\"}")?)?
+        assert ec_get(1003, path)?.body == one
+        ec_ok(ec_do(1004, http.Method.Patch, "/v1/entities/item:b", "{\"title\":\"B2\"}")?)?
+        assert ec_get(1005, path)?.body.contains("\"title\":\"B2\"")
+    }
+}
+
+test "RC-7: no cache may serve an answer past a planned change, also of what a list does not show yet" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        let slug = "filter[slug]=new"
+        assert rc_list(1000, slug)?.cc == "public, max-age=60, stale-while-revalidate=300"
+        ec_release(1000, "item:new", "r", 1105, "", "{\"slug\":\"new\"}")?
+        assert rc_list(1000, slug)?.cc == "public, max-age=60, stale-while-revalidate=45"
+        assert rc_list(1100, slug)?.cc == "public, max-age=5, stale-while-revalidate=0"
+        let _ = ec_tick(1105)?
+        assert rc_ids(rc_list(1105, slug)?.body) == "new"
+        ec_post(1106, "/v1/entities/item:new/releases", "{\"release_id\":\"w\",\"effective_at\":1200,\"withdraw\":true}")?
+        assert rc_list(1190, slug)?.cc == "public, max-age=10, stale-while-revalidate=0"
+        assert ec_get(1190, "/v1/entities/item:new")?.cc == "public, max-age=10, stale-while-revalidate=0"
+    }
+}

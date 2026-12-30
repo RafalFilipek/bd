@@ -366,6 +366,9 @@ pub struct TimeOverlayRecord {
     pub approvals: Vec<RuleApproval>,
     pub approved: bool,
     pub author_sub: str,
+    /// The `unique` field whose value another entity already had when the overlay was to start. Such an overlay is
+    /// not approved any more; approving it again clears this.
+    pub blocked: Option<str> = .None,
 }
 
 /// Named draft / working overlay revision pointing at a specific immutable `Revision.id`.
@@ -1326,6 +1329,8 @@ pub struct TimeOverlayRecordDto {
     pub approvals: Vec<RuleApproval>,
     pub approved: bool,
     pub author_sub: str,
+    @std.Json(omit_empty: true)
+    pub blocked: Option<str> = .None,
 }
 
 pub fn TimeOverlayRecord.to_dto(o: TimeOverlayRecord) -> TimeOverlayRecordDto {
@@ -1340,6 +1345,7 @@ pub fn TimeOverlayRecord.to_dto(o: TimeOverlayRecord) -> TimeOverlayRecordDto {
         approvals: o.approvals.clone(),
         approved: o.approved,
         author_sub: o.author_sub.clone(),
+        blocked: o.blocked.clone(),
     }
 }
 
@@ -1355,5 +1361,6 @@ pub fn TimeOverlayRecord.from_dto(dto: TimeOverlayRecordDto) -> TimeOverlayRecor
         approvals: dto.approvals.clone(),
         approved: dto.approved,
         author_sub: dto.author_sub.clone(),
+        blocked: dto.blocked.clone(),
     }
 }

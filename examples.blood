@@ -437,7 +437,7 @@ pub fn example_06_storage_cas_and_batch() -> str needs { std.sys.Fs, std.sim.Dis
     }
 }
 
-/// Example 08: a whole graph in one read, `GET /v1/entities/{id}?include=*` (`include=*` + decoupled `ReadCache`)
+/// Example 08: an entity with everything it names in one read, `GET /v1/entities/{id}?include=*` (`include=*` + decoupled `ReadCache`)
 /// for Live and future `as_of=2500`.
 pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malformed } {
     provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {

@@ -459,15 +459,16 @@ pub fn resolve_entity(entity_id: str, ctx: ReadContext) -> ResolvedEntity needs 
     let fields: Map<str, Val> = Map.new()
     let origins: Map<str, FieldOrigin> = Map.new()
     let active_revs: Vec<u64> = []
-    let max_version: u64 = 0
+    // Version of the most specific scope: what a write to it has to name. `0` when it
+    // holds nothing live, also when a plan waits there.
+    let version: u64 = 0
     let found_any = false
 
     for si in 0..ctx.scope_chain.len() {
         let scope_key = ctx.scope_chain[si]
+        version = 0
         if compute_effective_scope_in(entity_id, scope_key, ctx.as_of, ctx.now, ctx.release_group)? is .Some(eff) {
-            if eff.version > max_version {
-                max_version = eff.version
-            }
+            version = eff.version
             if eff.state == HeadState.Withdrawn {
                 // Hides everything the parents hold; only a more specific scope can bring it back.
                 fields = Map.new()
@@ -569,7 +570,17 @@ pub fn resolve_entity(entity_id: str, ctx: ReadContext) -> ResolvedEntity needs 
         fields: move fields,
         origins: move origins,
         active_revs: move active_revs,
-        version: max_version,
+        version,
+    }
+}
+
+/// `.None` only when readers see no such entity. A failed read stays a failure, so that nobody takes an answer
+/// with a hole in it for a whole one.
+pub fn resolve_if_live(entity_id: str, ctx: ReadContext) -> Option<ResolvedEntity> needs { Storage } fails { KernelError } {
+    match (try resolve_entity(entity_id, ctx)) {
+        .Ok(ent) => .Some(ent.clone()),
+        .Err(KernelError.NotFound { .. }) => .None,
+        .Err(e) => fail e.clone(),
     }
 }
 
@@ -647,9 +658,8 @@ pub fn resolve_graph(
         let rid = ref_ids[i]
         // Also a target that is not live: it may go live while this response is cached.
         tags.push("entity:${rid}")
-        let res = try resolve_entity(rid, ctx)
-        if res is .Ok(ent) {
-            refs.insert(rid.clone(), ent.clone())
+        if resolve_if_live(rid, ctx)? is .Some(ent) {
+            refs.insert(rid.clone(), move ent)
         }
     }
     GraphResponse {
@@ -696,7 +706,7 @@ pub struct CachedGraphResult {
     pub cacheable: bool,
     pub valid_until: Option<u64>,
     pub hit_cache: bool,
-    pub version: u64,
+    pub etag: str,
 }
 
 /// `resolve_graph` through `ReadCache`, as `GET /v1/entities/{id}` answers a reader without a schema.
@@ -740,7 +750,7 @@ priv fn resolve_graph_cached(
                     cacheable: true,
                     valid_until: cached.valid_until,
                     hit_cache: true,
-                    version: cached.version,
+                    etag: cached.etag,
                 }
             }
         }
@@ -762,16 +772,14 @@ priv fn resolve_graph_cached(
                     let rid = extra_refs[ri]
                     if rid != entity_id && !graph.cache_tags.contains("entity:${rid}") {
                         graph.cache_tags.push("entity:${rid}")
-                        let r_res = try resolve_entity(rid, ctx)
-                        if r_res is .Ok(ent) {
-                            graph.refs.insert(rid.clone(), ent.clone())
+                        if resolve_if_live(rid, ctx)? is .Some(ent) {
+                            graph.refs.insert(rid.clone(), move ent)
                         }
                     }
                 }
             }
         }
     }
-    let ver = graph.data.version
     let dep_ids: Vec<str> = []
     for ti in 0..graph.cache_tags.len() {
         let tag = graph.cache_tags[ti]
@@ -790,6 +798,7 @@ priv fn resolve_graph_cached(
         std.json.encode(GraphResponse.to_dto(graph))
     }
 
+    let etag = gw_etag_for_answer(graph.data.version, body)
     let valid_until: Option<u64> = if graph.cacheable {
         earlier_of(next_scheduled_transition(dep_ids.view_of(), scope_copy.view_of(), ctx.now)?, answers.next_change)
     } else {
@@ -802,7 +811,7 @@ priv fn resolve_graph_cached(
             json_body: body.clone(),
             cache_tags_csv: move tags_csv,
             valid_until,
-            version: ver,
+            etag: etag.clone(),
         })
     }
 
@@ -812,6 +821,6 @@ priv fn resolve_graph_cached(
         cacheable: graph.cacheable,
         valid_until,
         hit_cache: false,
-        version: ver,
+        etag: move etag,
     }
 }

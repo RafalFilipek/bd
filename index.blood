@@ -15,6 +15,7 @@ pub struct IndexFieldEntry {
     pub sort_val: str,
     /// Human-readable display value used in `UniqueViolation` diagnostics.
     pub raw_val: str,
+    /// Found by a list. `false` on a `unique` value that is only claimed, because an overlay covers it.
     pub indexed: bool,
     pub unique: bool,
     pub unique_per_scope: bool,

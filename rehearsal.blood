@@ -1,0 +1,171 @@
+namespace bd
+
+// ---------------------------------------------------------------------------
+// A storage that forgets (`rehearsal.blood`), for `dry_run`
+// ---------------------------------------------------------------------------
+// The code of a real write runs on it unchanged: it reads the storage underneath and what was "stored" here
+// before, and its commits stay here. So a dry run also sees a planned change that is due but not written down
+// yet, and cannot leave anything behind.
+//
+// Not rehearsed: indexes, so a repeated `unique` value only shows at the real write, and lists.
+// ---------------------------------------------------------------------------
+
+/// Ids of revisions that exist only here.
+priv const REHEARSED_REVS: u64 = 1_000_000_000_000_000_000
+
+priv struct RehearsedScope {
+    pub head: Option<EntityHead>,
+    pub timeline: Vec<TimelineEventRecord>,
+    pub releases: Vec<ReleaseRecord>,
+    pub overlays: Vec<TimeOverlayRecord>,
+}
+
+priv struct Rehearsed {
+    pub scopes: Map<str, RehearsedScope>,
+    pub revs: Vec<Revision>,
+    pub groups: Map<str, ReleaseGroupRecord>,
+}
+
+priv fn Rehearsed.scope(r: Rehearsed, entity_id: str, scope_key: str) -> RehearsedScope {
+    r.scopes.lookup(head_key(entity_id, scope_key)) ?? RehearsedScope { head: .None, timeline: [], releases: [], overlays: [] }
+}
+
+priv fn rehearsed_rev(at: Option<u64>, first: u64, stored: Option<u64>) -> Option<u64> {
+    match (at) { .Some(i) => .Some(first + i), .None => stored }
+}
+
+priv fn Rehearsed.store(mut r: Rehearsed, tx: StorageCommit) -> Vec<u64> {
+    let first = REHEARSED_REVS + r.revs.len()
+    let ids: Vec<u64> = []
+    for i in 0..tx.revs.len() {
+        let rev = tx.revs[i].clone()
+        rev.id = first + i
+        ids.push(rev.id)
+        r.revs.push(move rev)
+    }
+    for i in 0..tx.head_puts.len() {
+        let put = tx.head_puts[i].clone()
+        let head = put.head.clone()
+        head.live_rev_id = rehearsed_rev(put.live_rev_index, first, head.live_rev_id)
+        head.last_checkpoint_rev_id = rehearsed_rev(put.checkpoint_rev_index, first, head.last_checkpoint_rev_id)
+        let s = r.scope(head.entity_id, head.scope_key)
+        let key = head_key(head.entity_id, head.scope_key)
+        s.head = .Some(move head)
+        r.scopes.insert(move key, move s)
+    }
+    for i in 0..tx.timeline_puts.len() {
+        let put = tx.timeline_puts[i].clone()
+        let ev = put.event.clone()
+        ev.rev_id = rehearsed_rev(put.rev_index, first, ev.rev_id)
+        let s = r.scope(ev.entity_id, ev.scope_key)
+        let key = head_key(ev.entity_id, ev.scope_key)
+        s.timeline.push(move ev)
+        r.scopes.insert(move key, move s)
+    }
+    for i in 0..tx.release_puts.len() {
+        let one = tx.release_puts[i].clone()
+        let s = r.scope(one.entity_id, one.scope_key)
+        s.releases = replace_release_in_list(s.releases.view_of(), one)
+        r.scopes.insert(head_key(one.entity_id, one.scope_key), move s)
+    }
+    for i in 0..tx.overlay_puts.len() {
+        let one = tx.overlay_puts[i].clone()
+        let s = r.scope(one.entity_id, one.scope_key)
+        s.overlays = replace_overlay_in_list(s.overlays.view_of(), one)
+        r.scopes.insert(head_key(one.entity_id, one.scope_key), move s)
+    }
+    for i in 0..tx.release_group_puts.len() {
+        let one = tx.release_group_puts[i].clone()
+        r.groups.insert(one.release_group_id.clone(), one)
+    }
+    ids
+}
+
+/// Nothing but audit entries: a refusal, which is recorded also when it happens in a rehearsal.
+priv fn is_only_audit(tx: StorageCommit) -> bool {
+    !tx.audit_events.is_empty() && tx.head_puts.is_empty() && tx.revs.is_empty() && tx.timeline_puts.is_empty()
+        && tx.release_puts.is_empty() && tx.overlay_puts.is_empty() && tx.release_group_puts.is_empty()
+        && tx.draft_puts.is_empty() && tx.draft_deletes.is_empty() && tx.ledger_puts.is_empty() && tx.outbox_events.is_empty()
+}
+
+priv fn new_rehearsed() -> std.sync.Mutex<Rehearsed> { std.sync.Mutex.new(Rehearsed { scopes: Map.new(), revs: [], groups: Map.new() }) }
+
+priv fn drop_rehearsed(move m: std.sync.Mutex<Rehearsed>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer Storage.Rehearsal: Storage needs { Storage } {
+    let m: std.sync.Mutex<Rehearsed> = new_rehearsed()
+    defer drop_rehearsed(move m)
+
+    fn get_head(entity_id: str, scope_key: str) -> Option<EntityHead> fails { KernelError } {
+        let here = std.sync.Mutex.with(m, { mut r => r.scope(entity_id, scope_key).head.clone() })
+        if here.is_some() { here } else { Storage.get_head(entity_id, scope_key)? }
+    }
+
+    fn mget_heads(keys: [ScopeEntityKey]) -> Vec<EntityHead> fails { KernelError } {
+        let out = Storage.mget_heads(keys)?
+        for i in 0..out.len() {
+            let here = std.sync.Mutex.with(m, { mut r => r.scope(out[i].entity_id, out[i].scope_key).head.clone() })
+            if here is .Some(h) { out[i] = h.clone() }
+        }
+        out
+    }
+
+    fn get_revision(rev_id: u64) -> Option<Revision> fails { KernelError } {
+        if rev_id < REHEARSED_REVS { return Storage.get_revision(rev_id)? }
+        std.sync.Mutex.with(m, { mut r => r.revs.get_cloned(rev_id - REHEARSED_REVS) })
+    }
+
+    fn list_timeline(entity_id: str, scope_key: str, max_at: Option<u64>, limit: u64) -> Vec<TimelineEventRecord> fails { KernelError } {
+        let here = std.sync.Mutex.with(m, { mut r => r.scope(entity_id, scope_key).timeline.clone() })
+        if here.is_empty() { return Storage.list_timeline(entity_id, scope_key, max_at, limit)? }
+        let all = Storage.list_timeline(entity_id, scope_key, max_at, 0)?
+        for i in 0..here.len() { if here[i].at <= (max_at ?? here[i].at) { all.push(here[i].clone()) } }
+        if limit == 0 || all.len() <= limit { return all }
+        let last: Vec<TimelineEventRecord> = []
+        for i in (all.len() - limit)..all.len() { last.push(all[i].clone()) }
+        last
+    }
+
+    fn list_releases(entity_id: str, scope_key: str) -> Vec<ReleaseRecord> fails { KernelError } {
+        let all = Storage.list_releases(entity_id, scope_key)?
+        let here = std.sync.Mutex.with(m, { mut r => r.scope(entity_id, scope_key).releases.clone() })
+        for i in 0..here.len() { all = replace_release_in_list(all.view_of(), here[i]) }
+        all
+    }
+
+    fn list_overlays(entity_id: str, scope_key: str) -> Vec<TimeOverlayRecord> fails { KernelError } {
+        let all = Storage.list_overlays(entity_id, scope_key)?
+        let here = std.sync.Mutex.with(m, { mut r => r.scope(entity_id, scope_key).overlays.clone() })
+        for i in 0..here.len() { all = replace_overlay_in_list(all.view_of(), here[i]) }
+        all
+    }
+
+    fn commit(move tx: StorageCommit) -> CommitResult fails { KernelError } {
+        if is_only_audit(tx) { return Storage.commit(move tx)? }
+        let ids = std.sync.Mutex.with(m, { mut r => r.store(tx) })
+        CommitResult { replayed: false, rev_ids: ids, outbox_seqs: [], ledger_seqs: [] }
+    }
+
+    fn get_release_group(release_group_id: str) -> Option<ReleaseGroupRecord> fails { KernelError } {
+        let here = std.sync.Mutex.with(m, { mut r => r.groups.lookup(release_group_id) })
+        if here.is_some() { here } else { Storage.get_release_group(release_group_id)? }
+    }
+
+    // What a batch does not change, or what a rehearsal does not follow.
+    fn get_draft(entity_id: str, scope_key: str, draft_name: str) -> Option<DraftRecord> fails { KernelError } { Storage.get_draft(entity_id, scope_key, draft_name)? }
+    fn list_drafts(entity_id: str, scope_key: str) -> Vec<DraftRecord> fails { KernelError } { Storage.list_drafts(entity_id, scope_key)? }
+    fn query_collection(q: IndexQuery) -> IndexPage fails { KernelError } { Storage.query_collection(q)? }
+    fn list_due_transitions(now: u64, limit: u64) -> Vec<ScopeEntityKey> fails { KernelError } { Storage.list_due_transitions(now, limit)? }
+    fn list_release_groups(limit: u64) -> Vec<ReleaseGroupRecord> fails { KernelError } { Storage.list_release_groups(limit)? }
+    fn list_reverse_refs(target_entity_id: str, limit: u64) -> Vec<ScopeEntityKey> fails { KernelError } { Storage.list_reverse_refs(target_entity_id, limit)? }
+    fn list_pending_approvals(limit: u64) -> Vec<PendingApprovalRef> fails { KernelError } { Storage.list_pending_approvals(limit)? }
+    fn query_ledger(entity_id: str, cursor_seq: Option<u64>, desc: bool, limit: u64) -> LedgerPage fails { KernelError } { Storage.query_ledger(entity_id, cursor_seq, desc, limit)? }
+    fn query_audit(q: AuditQuery, cursor_seq: Option<u64>) -> AuditPage fails { KernelError } { Storage.query_audit(q, cursor_seq)? }
+    fn get_idempotency(key: str) -> Option<IdempotencyRecord> fails { KernelError } { Storage.get_idempotency(key)? }
+    fn poll_outbox(after_seq: u64, limit: u64) -> Vec<OutboxEvent> fails { KernelError } { Storage.poll_outbox(after_seq, limit)? }
+    fn index_built_for() -> Option<str> fails { KernelError } { Storage.index_built_for()? }
+    fn list_heads(id_prefix: str, after: Option<ScopeEntityKey>, limit: u64) -> Vec<EntityHead> fails { KernelError } { Storage.list_heads(id_prefix, after, limit)? }
+    fn clear_indexes() fails { KernelError } { fail KernelError.StorageError { detail: "a rehearsal has no indexes" } }
+    fn is_ready() -> bool { Storage.is_ready() }
+    fn recover() -> bool { Storage.recover() }
+}

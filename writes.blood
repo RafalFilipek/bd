@@ -69,6 +69,8 @@ pub struct OpenWrite {
     pub col: Option<CollectionSchema>,
     /// Version from `If-Match` / `X-Expected-Version`.
     pub seen: Option<u64>,
+    /// `If-Match: *`: the write changes something that is there and never creates it.
+    pub must_exist: bool,
     pub idem: Option<HttpIdemContext>,
     /// `X-Accept-Problems`: the caller read what this breaks later and wants it anyway.
     pub accept: Option<str>,
@@ -152,10 +154,12 @@ priv fn open_write(
         },
         _ => resolve_col_opt(cfg.schema, door.target),
     }
-    let seen = match (gw_extract_expected_version(req)) {
+    let expected = match (gw_extract_expected_version(req)) {
         .Ok(v) => v,
         .Err(resp) => return .Err(resp),
     }
+    let seen: Option<u64> = match (expected) { ExpectedVersion.Version(v) => .Some(v), _ => .None }
+    let must_exist = expected is ExpectedVersion.Exists
     .Ok(OpenWrite {
         action: door.action,
         target: door.target,
@@ -168,6 +172,7 @@ priv fn open_write(
         body,
         col,
         seen,
+        must_exist,
         idem,
         accept: req.header("X-Accept-Problems"),
         now,
@@ -321,8 +326,15 @@ pub fn OpenWrite.allow(
     })
 }
 
-/// `409` when the caller sent a version and it is not `actual` (`v:0` stands for nothing stored yet).
+/// `409` when the caller sent a version and it is not `actual` (`v:0` stands for nothing stored yet), or `*` and
+/// nothing is stored.
 pub fn OpenWrite.refuse_stale(w: OpenWrite, actual: Option<u64>) -> Option<http.Response> {
+    if w.must_exist && (actual ?? 0) == 0 {
+        return .Some(http.Response.json(409, ApiErrorDto {
+            error: "cas_conflict",
+            message: "'${w.target}@${w.scope_key}' does not exist, and If-Match: * asks for something that does",
+        }))
+    }
     let .Some(seen) = w.seen else { return .None }
     if seen == (actual ?? 0) { return .None }
     .Some(kernel_error_response(KernelError.CasConflict {
@@ -367,6 +379,7 @@ pub fn OpenWrite.part(w: OpenWrite, action: str, entity_id: str, move col: Colle
     one.collection = col.name.clone()
     one.col = .Some(move col)
     one.seen = seen
+    one.must_exist = false
     one.body = ""
     one
 }

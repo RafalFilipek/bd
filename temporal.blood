@@ -16,7 +16,7 @@ namespace bd
 //   `HeadCasCheck { expected_version }` — zero lost updates!
 // - Wzorzec C (*Scheduled Publisher + Read-Catch-Up*):
 //   - Reads at `as_of` project due releases/overlays with millisecond accuracy (read-only safe).
-//   - `promote_due_transitions(now, ...)` (in `lifecycle.blood`) atomically advances due entities into `EntityHead`,
+//   - `promote_due_transitions(now, ...)` (in `promoter.blood`) atomically advances due entities into `EntityHead`,
 //     updates secondary/unique indexes, and emits `OutboxEvent`s.
 
 /// Governance options governing self-approval ("4-eyes") and hotfix break-glass policy.

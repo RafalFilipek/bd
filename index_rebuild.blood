@@ -9,7 +9,7 @@ namespace bd
 // again from the content before it serves anything.
 
 /// Raise when the same schema starts to give other index entries (`index.blood`, `scope_index_update`).
-priv const INDEX_RULES: u64 = 1
+priv const INDEX_RULES: u64 = 2
 priv const REBUILD_BATCH: u64 = 200
 /// Conflicts named in one refusal; there may be more.
 priv const MAX_NAMED_CONFLICTS: u64 = 20
@@ -43,7 +43,7 @@ pub fn ensure_indexes(now: u64, schema_opt: Option<SchemaRegistry>) -> IndexRebu
     Storage.clear_indexes()?
     let after: Option<ScopeEntityKey> = .None
     while true {
-        let heads = Storage.list_heads(after, REBUILD_BATCH)?
+        let heads = Storage.list_heads("", after, REBUILD_BATCH)?
         if heads.is_empty() { break }
         let updates: Vec<EntityIndexUpdate> = []
         for i in 0..heads.len() {
@@ -91,7 +91,11 @@ priv fn head_index_update(head: EntityHead, schema_opt: Option<SchemaRegistry>, 
         })
     }
     let overlays = Storage.list_overlays(head.entity_id, head.scope_key)?
-    .Some(scope_index_update(col, head.entity_id, head.scope_key, head.fields, overlays.view_of(), now)?)
+    // What came due while the program was off belongs to the first scheduler pass: it knows what to do with an
+    // overlay whose value is taken, and a rebuild would only refuse to start.
+    let due = match (head.next_transition_at) { .Some(nt) => nt <= now, .None => false }
+    let at = if due { head.updated_at } else { now }
+    .Some(scope_index_update(col, head.entity_id, head.scope_key, head.fields, overlays.view_of(), at)?)
 }
 
 /// One commit for all of them; when a value repeats, one commit each, to name every entity that repeats one.

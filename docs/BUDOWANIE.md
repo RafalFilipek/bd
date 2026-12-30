@@ -228,11 +228,11 @@ To samo żądanie bez `dry_run` zapisuje wszystko albo nic. Limit to 1000 zapis�
 
 ## Dwie osoby edytują to samo
 
-Odczyt zwraca nagłówek `ETag`, na przykład `"v:3"`. Odeślij go przy zapisie:
+Odczyt zwraca nagłówek `ETag`, na przykład `"v:3-9f86d081884c7d65"`. Odeślij go przy zapisie:
 
 ```bash
 curl -X PATCH "$H/v1/entities/product:runner" -H 'X-Roles: editor' \
-  -H 'If-Match: "v:3"' -d '{"name":"Runner 3"}'
+  -H 'If-Match: "v:3-9f86d081884c7d65"' -d '{"name":"Runner 3"}'
 ```
 
 Jeśli ktoś zapisał coś w międzyczasie, dostaniesz `409` i nic nie nadpiszesz.

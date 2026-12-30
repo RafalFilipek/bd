@@ -9,7 +9,7 @@ namespace bd
 //      \---------------------\--Expire (`effective_until` passed first)--> Expired
 //
 // `next_release_step` + `LiveScope.apply_step` are used by BOTH sides of Wzorzec C: reads replay the due
-// steps in memory (`compute_effective_scope`), the promoter commits the same steps one by one. That is why
+// steps in memory (`compute_effective_scope`), `promoter.blood` commits the same steps. That is why
 // a reader sees the same content whether or not the scheduler has run yet.
 //
 // Guarantees:
@@ -162,7 +162,9 @@ pub fn is_release_group_ready_for_entry(release_group_id: str, as_of: u64) -> bo
 }
 
 /// The earliest step due by `as_of`. At the same moment an end goes before an entry, so back-to-back
-/// release groups hand over cleanly; entries keep the order of `Storage.list_releases`.
+/// release groups hand over cleanly. Then releases without a group go first and groups follow by id, the same
+/// order on every entity, so an atomic group can be let in everywhere at once (`promoter.blood`). The rest keeps
+/// the order of `Storage.list_releases`.
 /// While the entity does not exist (`state`), a release that only changes fields waits for it.
 pub fn next_release_step(
     state: HeadState,
@@ -210,8 +212,7 @@ pub fn next_release_step(
         if cand is .Some(c) && c.at <= as_of {
             let earlier = match (best) {
                 .None => true,
-                .Some(b) => c.at < b.at
-                    || (c.at == b.at && c.kind != ReleaseStepKind.Enter && b.kind == ReleaseStepKind.Enter),
+                .Some(b) => c.at < b.at || (c.at == b.at && goes_first(releases, c, b)),
             }
             if earlier {
                 best = .Some(c)
@@ -219,6 +220,13 @@ pub fn next_release_step(
         }
     }
     best
+}
+
+/// Of two steps at the same moment, whether `c` goes before `b`, which stands earlier in the list.
+priv fn goes_first(releases: [ReleaseRecord], c: ReleaseStep, b: ReleaseStep) -> bool {
+    let c_enters = c.kind == ReleaseStepKind.Enter
+    if c_enters != (b.kind == ReleaseStepKind.Enter) { return !c_enters }
+    (releases[c.index].release_group_id ?? "") < (releases[b.index].release_group_id ?? "")
 }
 
 /// Applies one step. Fields named in `keep` are not given back when a release ends.
@@ -455,7 +463,7 @@ priv fn scope_index_update(
 ) -> EntityIndexUpdate needs { Storage } fails { KernelError } {
     let (own, _) = apply_active_overlays(fields, overlays, now)
     if scope_key == "global" || col.mode != CollectionMode.Versioned {
-        return extract_entity_index_update(col, entity_id, scope_key, own)
+        return with_covered_claims(col, fields, extract_entity_index_update(col, entity_id, scope_key, own))
     }
     let parent = Storage.get_head(entity_id, "global")?
     let shown = match (parent) {
@@ -470,7 +478,28 @@ priv fn scope_index_update(
             out.entries[i] = move e
         }
     }
-    out
+    with_covered_claims(col, fields, out)
+}
+
+/// `out` that also claims the `unique` values an overlay covers right now. Nobody else may take them, or the
+/// content could not come back when the overlay ends.
+priv fn with_covered_claims(col: CollectionSchema, fields: Map<str, Val>, out: EntityIndexUpdate) -> EntityIndexUpdate {
+    let all = out.clone()
+    let under = extract_entity_index_update(col, out.entity_id, out.scope_key, fields)
+    for i in 0..under.entries.len() {
+        let e = under.entries[i].clone()
+        if !e.unique { continue }
+        let shown = for j in 0..out.entries.len() {
+            if out.entries[j].field == e.field && out.entries[j].sort_val == e.sort_val { break true }
+        } else {
+            false
+        }
+        if shown { continue }
+        // Claimed, but not found by a list: readers do not see it.
+        e.indexed = false
+        all.entries.push(move e)
+    }
+    all
 }
 
 /// Stages `live` as the new head of `head`'s scope: CAS, head, revision, timeline event, index, releases
@@ -559,7 +588,7 @@ priv fn stage_scope_write(
             tx.index_updates.push(match (w.indexed) {
                 .Some(shown) => {
                     let (indexed, _) = apply_active_overlays(shown, overlays.view_of(), w.now)
-                    extract_entity_index_update(col, head.entity_id, head.scope_key, indexed)
+                    with_covered_claims(col, live.fields, extract_entity_index_update(col, head.entity_id, head.scope_key, indexed))
                 },
                 .None => scope_index_update(col, head.entity_id, head.scope_key, live.fields, overlays.view_of(), w.now)?,
             })
@@ -688,382 +717,6 @@ priv fn stage_schedule_change(
     tx.head_puts.push(HeadPut { head: next.clone(), live_rev_index: .None, checkpoint_rev_index: .None })
     next
 }
-
-// ---------------------------------------------------------------------------
-// Promoter
-// ---------------------------------------------------------------------------
-
-/// Result of promoting one `(entity_id, scope_key)`.
-priv struct PromoteOutcome {
-    pub changed: bool,
-    pub release_groups: Vec<str>,
-}
-
-priv fn resolve_col_opt(schema_opt: Option<SchemaRegistry>, entity_id: str) -> Option<CollectionSchema> {
-    let .Some(reg) = schema_opt else { return .None }
-    match (try reg.resolve_collection(entity_id)) {
-        .Ok(c) => .Some(move c),
-        .Err(_) => .None,
-    }
-}
-
-priv fn scheduler_event(entity_id: str, scope_key: str, now: u64, meta: AuditEventMeta) -> AuditEvent {
-    build_audit_event(AuditContext.internal("scheduler", "system", now, "temporal.promote"), meta)
-}
-
-/// Commits every step due by `now`, one commit per step. Stops quietly when another writer wins the CAS.
-priv fn promote_entity_steps(
-    entity_id: str,
-    scope_key: str,
-    now: u64,
-    col_opt: Option<CollectionSchema>,
-    mut memo: Map<str, Option<u64>>,
-) -> PromoteOutcome needs { Storage } fails { KernelError } {
-    let out = PromoteOutcome { changed: false, release_groups: [] }
-    let keep: Vec<str> = []
-    while true {
-        let .Some(head) = Storage.get_head(entity_id, scope_key)? else { return out }
-        let due = match (head.next_transition_at) { .Some(nt) => nt <= now, .None => false }
-        if !due { return out }
-        let releases = Storage.list_releases(entity_id, scope_key)?
-        let .Some(step) = next_release_step(head.state, releases.view_of(), now, .None, mut memo)? else {
-            if promote_overlay_boundary(head, releases, now, col_opt)? { out.changed = true }
-            return out
-        }
-        let r = releases[step.index].clone()
-        let live = LiveScope.from_head(head, releases)
-        let change = live.apply_step(step, keep.view_of())
-        let entering = step.kind == ReleaseStepKind.Enter
-        if entering {
-            let entered = live.releases[step.index].clone()
-            entered.entered_base_rev_id = head.live_rev_id
-            live.releases[step.index] = move entered
-        }
-        let detail = match (step.kind) {
-            ReleaseStepKind.Enter => "release_entered",
-            ReleaseStepKind.End => "release_ended",
-            ReleaseStepKind.Expire => "release_expired",
-        }
-
-        let tx = StorageCommit.empty()
-        stage_scope_write(mut tx, head, releases.view_of(), live, change, col_opt, ScopeWrite {
-            kind: if entering { EntryKind.Release } else { EntryKind.ReleaseEnd },
-            release_id: .Some(r.release_id.clone()),
-            author: "scheduler",
-            note: if entering { "release:${r.release_id}" } else { "release_end:${r.release_id}" },
-            at: step.at,
-            now,
-        })?
-        tx.audit_events.push(scheduler_event(entity_id, scope_key, now, AuditEventMeta {
-            action: "temporal.promote",
-            outcome: "ok",
-            target_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            before_ref: .Some("v:${head.version}"),
-            after_ref: .Some("v:${head.version + 1}"),
-            content_rev_ref: .None,
-            detail,
-        }))
-        tx.outbox_events.push(OutboxEvent {
-            seq: 0,
-            event_type: if live.state == HeadState.Visible { "entity.promoted" } else { "entity.withdrawn" },
-            collection: head.collection.clone(),
-            entity_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            rev_id: head.live_rev_id,
-            occurred_at: now,
-        })
-        match (try Storage.commit(move tx)) {
-            .Ok(_) => {
-                out.changed = true
-                keep = []
-                if r.release_group_id is .Some(cid) && !out.release_groups.contains(cid) {
-                    out.release_groups.push(cid.clone())
-                }
-            },
-            .Err(KernelError.CasConflict { .. }) => return out,
-            .Err(KernelError.UniqueViolation { field, .. }) => {
-                // Another entity took a unique value meanwhile. An ending release keeps its value of that
-                // field; an entering one goes back to the editor, so it cannot block writes for ever.
-                if entering {
-                    if !block_release(head, releases, step.index, field, now)? { return out }
-                    if r.release_group_id is .Some(cid) { let _ = memo.remove(cid) }
-                    out.changed = true
-                } else if keep.contains(field) {
-                    return out
-                } else {
-                    keep.push(field.clone())
-                }
-            },
-            .Err(e) => fail e,
-        }
-    }
-    out
-}
-
-/// Sends an armed release back to `Pending` with a conflict on `field`.
-priv fn block_release(
-    head: EntityHead,
-    releases: Vec<ReleaseRecord>,
-    index: u64,
-    field: str,
-    now: u64,
-) -> bool needs { Storage } fails { KernelError } {
-    let r = releases[index].clone()
-    let live_v = head.fields.lookup(field)
-    r.conflicts = [FieldConflict {
-        field: field.clone(),
-        base: live_v.clone(),
-        live: move live_v,
-        target: r.candidate_patch.lookup(field),
-    }]
-    r.status = ReleaseStatus.Pending
-    r.armed_patch = .None
-    r.armed_at = 0
-    let tx = StorageCommit.empty()
-    let rid = r.release_id.clone()
-    tx.release_puts.push(move r)
-    let _ = stage_schedule_change(mut tx, head, .None, now)?
-    tx.audit_events.push(scheduler_event(head.entity_id, head.scope_key, now, AuditEventMeta {
-        action: "release.blocked",
-        outcome: "ok",
-        target_id: head.entity_id.clone(),
-        scope_key: head.scope_key.clone(),
-        before_ref: .Some("v:${head.version}"),
-        after_ref: .Some("release:${rid}:pending"),
-        content_rev_ref: head.live_rev_id,
-        detail: "unique_conflict=${field}",
-    }))
-    match (try Storage.commit(move tx)) {
-        .Ok(_) => true,
-        .Err(KernelError.CasConflict { .. }) => false,
-        .Err(e) => fail e,
-    }
-}
-
-/// Re-indexes a scope whose overlay started or ended, and moves `next_transition_at` past it.
-priv fn promote_overlay_boundary(
-    head: EntityHead,
-    releases: Vec<ReleaseRecord>,
-    now: u64,
-    col_opt: Option<CollectionSchema>,
-) -> bool needs { Storage } fails { KernelError } {
-    let overlays = Storage.list_overlays(head.entity_id, head.scope_key)?
-    let held = for i in 0..releases.len() {
-        if releases[i].status == ReleaseStatus.Armed && releases[i].effective_at <= now { break true }
-    } else {
-        false
-    }
-    let ov_due = for i in 0..overlays.len() {
-        let ov = overlays[i]
-        if ov.approved && ((ov.from_ts <= now && ov.from_ts >= head.updated_at) || (ov.to_ts <= now && ov.to_ts >= head.updated_at)) {
-            break true
-        }
-    } else {
-        false
-    }
-    if held && !ov_due {
-        return false
-    }
-    let live = LiveScope.from_head(head, releases)
-    let none = FieldsChange { patch: Map.new(), removed: false, collisions: [], state_changed: false }
-    let tx = StorageCommit.empty()
-    stage_scope_write(mut tx, head, releases.view_of(), live, none, col_opt, ScopeWrite {
-        kind: EntryKind.Release,
-        release_id: .None,
-        author: "scheduler",
-        note: "overlay_boundary",
-        at: now,
-        now,
-    })?
-    tx.audit_events.push(scheduler_event(head.entity_id, head.scope_key, now, AuditEventMeta {
-        action: "temporal.promote",
-        outcome: "ok",
-        target_id: head.entity_id.clone(),
-        scope_key: head.scope_key.clone(),
-        before_ref: .Some("v:${head.version}"),
-        after_ref: .Some("v:${head.version + 1}"),
-        content_rev_ref: .None,
-        detail: "overlay_boundary",
-    }))
-    tx.outbox_events.push(OutboxEvent {
-        seq: 0,
-        event_type: "entity.promoted",
-        collection: head.collection.clone(),
-        entity_id: head.entity_id.clone(),
-        scope_key: head.scope_key.clone(),
-        rev_id: head.live_rev_id,
-        occurred_at: now,
-    })
-    match (try Storage.commit(move tx)) {
-        .Ok(_) => true,
-        .Err(KernelError.CasConflict { .. }) => false,
-        .Err(e) => fail e,
-    }
-}
-
-/// Promotes everything due by `now` on one `(entity_id, scope_key)`: releases that enter or end, overlay
-/// boundaries, indexes, outbox. Returns `false` when nothing was due, a release group holds it, or another
-/// worker won the CAS.
-pub fn promote_due_entity(
-    entity_id: str,
-    scope_key: str,
-    now: u64,
-    col_opt: Option<CollectionSchema>,
-) -> bool needs { Storage } fails { KernelError } {
-    let memo: Map<str, Option<u64>> = Map.new()
-    let res = promote_entity_steps(entity_id, scope_key, now, col_opt, mut memo)?
-    for i in 0..res.release_groups.len() {
-        let _ = refresh_release_group_status(res.release_groups[i], now)?
-    }
-    res.changed
-}
-
-/// Runs before every write to an entity: the write must see, and land on top of, whatever was already due.
-priv fn settle_entity(
-    entity_id: str,
-    scope_key: str,
-    now: u64,
-    schema_opt: Option<SchemaRegistry>,
-) needs { Storage, ReadCache } fails { KernelError } {
-    if promote_due_entity(entity_id, scope_key, now, resolve_col_opt(schema_opt, entity_id))? {
-        ReadCache.invalidate_entity(entity_id)
-    }
-}
-
-/// Derives the release group status from its members and stores it when it changed.
-pub fn refresh_release_group_status(release_group_id: str, now: u64) -> Option<ReleaseGroupStatus> needs { Storage } fails { KernelError } {
-    for _attempt in 0..3 {
-        let .Some(group) = Storage.get_release_group(release_group_id)? else { return .None }
-        if group.status == ReleaseGroupStatus.Revoked {
-            return .Some(group.status)
-        }
-        let live: u64 = 0
-        let over: u64 = 0
-        let waiting: u64 = 0
-        for i in 0..group.members.len() {
-            let m = group.members[i]
-            let rels = Storage.list_releases(m.entity_id, m.scope_key)?
-            if find_release_by_id(rels.view_of(), m.release_id) is .Some(r) {
-                match (r.status) {
-                    ReleaseStatus.Entered => live += 1,
-                    ReleaseStatus.Ended | ReleaseStatus.Expired => over += 1,
-                    ReleaseStatus.Pending | ReleaseStatus.Armed => waiting += 1,
-                    ReleaseStatus.Revoked => {},
-                }
-            }
-        }
-        let status = if live + over == 0 {
-            group.status
-        } else if waiting > 0 {
-            ReleaseGroupStatus.PartiallyPromoted
-        } else if live == 0 {
-            ReleaseGroupStatus.Ended
-        } else {
-            ReleaseGroupStatus.Promoted
-        }
-        if status == group.status {
-            return .Some(status)
-        }
-        let next = ReleaseGroupRecord.next(group, now)
-        next.status = status
-        let tx = StorageCommit.empty()
-        tx.release_group_puts.push(move next)
-        tx.audit_events.push(build_audit_event(AuditContext.internal("scheduler", "system", now, "release_group.promote"), AuditEventMeta {
-            action: "release_group.promote",
-            outcome: "ok",
-            target_id: "release_group:${release_group_id}",
-            scope_key: "global",
-            before_ref: .Some(release_group_status_to_str(group.status)),
-            after_ref: .Some(release_group_status_to_str(status)),
-            content_rev_ref: .None,
-            detail: "live=${live} over=${over} waiting=${waiting}",
-        }))
-        match (try Storage.commit(move tx)) {
-            .Ok(_) => return .Some(status),
-            .Err(KernelError.CasConflict { .. }) => {},
-            .Err(e) => fail e,
-        }
-    }
-    .None
-}
-
-/// What one scheduler pass did. `entities` lets the caller drop them from its read cache.
-pub struct PromoteBatch {
-    pub promoted: u64,
-    pub entities: Vec<str>,
-}
-
-/// One scheduler pass over `Storage.list_due_transitions`, up to about `limit` promoted scopes.
-/// Scopes held back by a release group stay in that list, so the window grows until it reaches past them.
-pub fn promote_due_batch(
-    now: u64,
-    limit: u64,
-    schema_opt: Option<SchemaRegistry>,
-) -> PromoteBatch needs { Storage } fails { KernelError } {
-    let out = PromoteBatch { promoted: 0, entities: [] }
-    let seen: Set<str> = Set.new()
-    let release_groups: Vec<str> = []
-    let memo: Map<str, Option<u64>> = Map.new()
-    let window = later_of(limit, 1)
-    while true {
-        let due = Storage.list_due_transitions(now, window)?
-        for i in 0..due.len() {
-            let sk = due[i]
-            if !seen.insert("${sk.entity_id}@${sk.scope_key}") { continue }
-            let res = promote_entity_steps(sk.entity_id, sk.scope_key, now, resolve_col_opt(schema_opt, sk.entity_id), mut memo)?
-            if res.changed {
-                out.promoted += 1
-                out.entities.push(sk.entity_id.clone())
-            }
-            for j in 0..res.release_groups.len() {
-                if !release_groups.contains(res.release_groups[j]) { release_groups.push(res.release_groups[j].clone()) }
-            }
-        }
-        if due.len() < window || out.promoted >= limit { break }
-        window = window * 2
-    }
-    for i in 0..release_groups.len() {
-        let _ = refresh_release_group_status(release_groups[i], now)?
-    }
-    out
-}
-
-/// `promote_due_batch` for callers without a read cache; returns the number of promoted scopes.
-pub fn promote_due_transitions(
-    now: u64,
-    limit: u64,
-    schema_opt: Option<SchemaRegistry>,
-) -> u64 needs { Storage } fails { KernelError } {
-    promote_due_batch(now, limit, schema_opt)?.promoted
-}
-
-/// Whether writes work, after trying to bring them back when a disk failure stopped them.
-/// Every HTTP write, `GET /health` and every scheduler tick starts here.
-pub fn ensure_storage_ready() -> bool needs { Storage, ReadCache } {
-    if Storage.is_ready() { return true }
-    let ready = Storage.recover()
-    // A write that failed with an unclear result may have turned out to exist.
-    if ready { ReadCache.invalidate_all() }
-    ready
-}
-
-/// The scheduler tick of a running server: promotes what is due and drops it from `ReadCache`.
-/// `bd serve` calls it every second; an app that embeds `BdApiLive` calls it from its own timer.
-pub fn scheduler_tick(now: u64, schema_opt: Option<SchemaRegistry>) -> u64 needs { Storage, ReadCache } fails { KernelError } {
-    if !ensure_storage_ready() {
-        fail KernelError.StorageError { detail: "the disk refuses writes" }
-    }
-    let res = promote_due_batch(now, SCHEDULER_TICK_LIMIT, schema_opt)?
-    for i in 0..res.entities.len() {
-        ReadCache.invalidate_entity(res.entities[i])
-    }
-    res.promoted
-}
-
-pub const SCHEDULER_TICK_LIMIT: u64 = 1000
-/// How often `bd serve` runs `scheduler_tick`.
-pub const SCHEDULER_TICK_MS: u64 = 1000
 
 // ---------------------------------------------------------------------------
 // Revoke

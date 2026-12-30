@@ -52,8 +52,8 @@ Silnik to biblioteka `bd` w głównym katalogu. Program, który ją uruchamia, t
 | :--- | :--- |
 | Program serwera | [`server/main`](server/main.blood) (tu podłączasz swój schemat), [`serve`](serve.blood) (start i zegar) |
 | Dane i schemat | [`model`](model.blood), [`schema`](schema.blood), [`schema_export`](schema_export.blood), [`time_rule`](time_rule.blood), [`time_zones`](time_zones.blood), [`patches`](patches.blood), [`projection`](projection.blood) (zagnieżdżony JSON na płaskie pola i z powrotem) |
-| Baza | [`storage`](storage.blood) (pamięć i dysk), [`index`](index.blood), [`index_rebuild`](index_rebuild.blood) (indeksy po zmianie schematu), [`read_cache`](read_cache.blood) |
-| Czas | [`engine`](engine.blood), [`temporal`](temporal.blood), [`lifecycle`](lifecycle.blood) (jedyne miejsce, które zaczyna i kończy wydanie), [`consistency`](consistency.blood), [`references`](references.blood) |
+| Baza | [`storage`](storage.blood) (pamięć i dysk), [`index`](index.blood), [`collection_at`](collection_at.blood) (lista na wybraną chwilę), [`index_rebuild`](index_rebuild.blood) (indeksy po zmianie schematu), [`rehearsal`](rehearsal.blood) (baza dla `dry_run`), [`read_cache`](read_cache.blood) |
+| Czas | [`engine`](engine.blood), [`temporal`](temporal.blood), [`lifecycle`](lifecycle.blood) (zasady startu i końca wydania), [`promoter`](promoter.blood) (jedyne miejsce, które je zapisuje), [`consistency`](consistency.blood), [`references`](references.blood) |
 | Reguły | [`validators`](validators.blood), [`rules`](rules.blood) (zgody), [`access`](access.blood), [`audit`](audit.blood) |
 | HTTP | [`writes`](writes.blood) (jedyna droga zapisu), [`gateway`](gateway.blood), [`api_http`](api_http.blood) (adresy), [`api_batch`](api_batch.blood), [`api_releases`](api_releases.blood), [`api_release_groups`](api_release_groups.blood), [`api_withdraw`](api_withdraw.blood), [`api_history`](api_history.blood), [`api_feeds`](api_feeds.blood), [`openapi`](openapi.blood) |
 

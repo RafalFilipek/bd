@@ -104,7 +104,22 @@ priv fn handle_post_batch(req: http.Request, cfg: ApiConfig, server_now: u64) ->
     validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
     let info = match (parse_withdrawal(.None, .None)) { .Ok(x) => x, .Err(resp) => return resp }
     if q.lookup("release_group") is .Some(cid) { return schedule_batch(w, req, cfg, reg, writes.view_of(), info, cid) }
+    // A dry run does everything the batch does, on a storage that forgets it.
+    if query_truthy(w.q, "dry_run") {
+        return provide { Storage.Rehearsal } { store_batch(w, req, cfg, reg, writes.view_of(), info) }
+    }
+    store_batch(w, req, cfg, reg, writes.view_of(), info)
+}
 
+priv fn store_batch(
+    w: OpenWrite,
+    req: http.Request,
+    cfg: ApiConfig,
+    reg: SchemaRegistry,
+    writes: [BatchWrite],
+    info: WithdrawalInfo,
+) -> http.Response needs { Storage, ReadCache } {
+    let scope_key = w.scope_key.clone()
     let tx = StorageCommit.empty()
     let refused: Map<u64, str> = Map.new()
     let siblings: Vec<SiblingWrite> = []
@@ -138,7 +153,7 @@ priv fn handle_post_batch(req: http.Request, cfg: ApiConfig, server_now: u64) ->
         if !errors.is_empty() { let _ = refused.insert(i, refused_write_json(i, writes[i], gw_validation_error_response(move errors))) }
     }
     if !refused.is_empty() {
-        return batch_refused(writes.view_of(), refused)
+        return batch_refused(writes, refused)
     }
 
     let ordered: Vec<BatchWriteResultDto> = Vec.with_capacity(writes.len())

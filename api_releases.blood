@@ -53,6 +53,9 @@ pub struct OverlaySummaryDto {
     pub priority: u64,
     pub approved: bool,
     pub missing_roles: Vec<str>,
+    /// The `unique` field whose value another entity already had when the overlay was to start.
+    @std.Json(omit_empty: true)
+    pub blocked: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -384,25 +387,64 @@ pub fn parse_withdrawal(kind: Option<str>, redirect_hint: Option<str>) -> Result
 /// Overlays cannot be edited, so their approvals always belong to the first version.
 priv const OVERLAY_EPOCH: u64 = 1
 
-/// Evaluates live missing `ApprovalRequirement`s + canonical `PreviewToken` for a `TimeOverlayRecord`.
+/// What `ov` changes at every moment of its window: the content planned for that moment without it against the
+/// content with it. A release that enters earlier, or while the overlay lasts, changes what the overlay does.
+priv fn overlay_changes(head: EntityHead, ov: TimeOverlayRecord, now: u64) -> Vec<Vec<FieldDiff>> needs { Storage } fails { KernelError } {
+    let out: Vec<Vec<FieldDiff>> = []
+    let plan = load_plan(head)?
+    let off = ov.clone()
+    off.approved = false
+    let on = ov.clone()
+    on.approved = true
+    let without = EntityPlan { head: head.clone(), releases: plan.releases.clone(), overlays: replace_overlay_in_list(plan.overlays.view_of(), off) }
+    let with_it = EntityPlan { head: head.clone(), releases: plan.releases.clone(), overlays: replace_overlay_in_list(plan.overlays.view_of(), on) }
+    let guesses: Vec<bool> = [true, false]
+    for g in 0..guesses.len() {
+        let groups = release_group_guess(plan.releases.view_of(), [], guesses[g])?
+        let before = play_plan(without, now, mut groups)?
+        let after = play_plan(with_it, now, mut groups)?
+        for i in 0..after.len() {
+            if after[i].at < ov.from_ts || after[i].at >= ov.to_ts { continue }
+            let under: Option<Map<str, Val>> = .None
+            for j in 0..before.len() { if before[j].at <= after[i].at { under = before[j].doc.clone() } }
+            let (.Some(b), .Some(a)) = (move under, after[i].doc.clone()) else { continue }
+            let diff = compute_delta(b, a)
+            if !diff.is_empty() && !out.contains(diff) { out.push(move diff) }
+        }
+    }
+    // Not live in its whole window, or the window is over: what it would do to the content as it is.
+    if out.is_empty() { out.push(compute_delta(head.fields, apply_patch_map(head.fields, ov.patch))) }
+    out
+}
+
+/// Evaluates live missing `ApprovalRequirement`s + canonical `PreviewToken` for a `TimeOverlayRecord`: everybody
+/// whose rule holds at any moment of its window has to sign. A plan that changes what a waiting overlay does
+/// makes the signatures it has out of date; an approved one stays approved, like a release.
 priv fn compute_overlay_missing(
     head: EntityHead,
     ov: TimeOverlayRecord,
     rules: [ApprovalRule],
     validators: [ContentValidator],
-) -> (Vec<ApprovalRequirement>, str, str, str, str) {
-    let target = apply_patch_map(head.fields, ov.patch)
-    let delta = compute_delta(head.fields, target)
-    let d_hash = delta_hash(delta.view_of())
-    let b_hash = canonical_map_hash(head.fields)
-    let full_tag = "v1|${validators_canonical_tag(validators)}"
-    let cfg_hash = compute_config_hash(rules, full_tag)
+    now: u64,
+) -> (Vec<ApprovalRequirement>, str, str, str, str) needs { Storage } fails { KernelError } {
     let subj = RuleSubject {
         element_id: head.entity_id.clone(),
         type_name: head.collection.clone(),
         tags: [],
     }
-    let reqs = evaluate_required_approvals(rules, subj, "publish", delta.view_of())
+    let changes = overlay_changes(head, ov, now)?
+    let reqs: Vec<ApprovalRequirement> = []
+    let hashes: Vec<str> = []
+    for i in 0..changes.len() {
+        hashes.push(delta_hash(changes[i].view_of()))
+        let more = evaluate_required_approvals(rules, subj, "publish", changes[i].view_of())
+        for j in 0..more.len() { if !reqs.contains(more[j]) { reqs.push(more[j].clone()) } }
+    }
+    hashes.sort()
+    let d_hash = if hashes.len() == 1 { hashes[0].clone() } else { sha256_hex(std.text.join(hashes, "|")) }
+    let b_hash = canonical_map_hash(head.fields)
+    let full_tag = "v1|${validators_canonical_tag(validators)}"
+    let cfg_hash = compute_config_hash(rules, full_tag)
     let missing = unsigned_requirements(reqs.view_of(), ov.approvals.view_of(), OVERLAY_EPOCH, d_hash, cfg_hash)
     let token = compute_preview_token(PreviewTokenContext {
         item_id: "ov:${head.entity_id}:${head.scope_key}:${ov.overlay_id}",
@@ -690,7 +732,8 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
                     ov.to_owned(),
                     rules.view_of(),
                     validators.view_of(),
-                )
+                    server_now,
+                ) catch { err => return kernel_error_response(err) }
                 distinct_roles(missing.view_of())
             }
             ovs.push(OverlaySummaryDto {
@@ -700,6 +743,7 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
                 priority: ov.priority,
                 approved: ov.approved,
                 missing_roles: move mroles,
+                blocked: ov.blocked.clone(),
             })
         }
     }
@@ -1451,7 +1495,7 @@ priv fn handle_post_overlay(req: http.Request, cfg: ApiConfig, server_now: u64) 
         author_sub: w.audit.actor.subject.clone(),
         approvals: [],
     }
-    let (missing, d_hash, _, cfg_hash, _) = compute_overlay_missing(head, ov, rules.view_of(), validators.view_of())
+    let (missing, d_hash, _, cfg_hash, _) = compute_overlay_missing(head, ov, rules.view_of(), validators.view_of(), server_now) catch { err => return kernel_error_response(err) }
     if !cfg.governance.require_distinct_approver && caller_satisfies_all_requirements(w.caller, missing.view_of()) {
         // The caller holds every role that is needed and may approve their own change.
         let _ = sign_requirements(mut ov.approvals, missing.view_of(), .None, ApprovalSignature {
@@ -1487,8 +1531,9 @@ priv fn save_overlay(
 ) -> http.Response needs { Storage, ReadCache } {
     let (rules, validators) = resolve_col_rules_and_validators(cfg, head.collection)
     let saved = ov.clone()
-    let (missing, _, _, _, token) = compute_overlay_missing(head, saved, rules.view_of(), validators.view_of())
+    let (missing, _, _, _, token) = compute_overlay_missing(head, saved, rules.view_of(), validators.view_of(), w.now) catch { err => return kernel_error_response(err) }
     saved.approved = missing.is_empty()
+    if saved.approved { saved.blocked = .None }
     let tx = StorageCommit.empty()
     tx.overlay_puts.push(saved.clone())
     let next = stage_schedule_change(mut tx, head, w.col, w.now) catch { err => return kernel_error_response(err) }
@@ -1547,7 +1592,7 @@ priv fn handle_post_overlay_approve(req: http.Request, cfg: ApiConfig, server_no
     }
 
     let (rules, validators) = resolve_col_rules_and_validators(cfg, head.collection)
-    let (missing, d_hash, _, cfg_hash, expected_token) = compute_overlay_missing(head, ov, rules.view_of(), validators.view_of())
+    let (missing, d_hash, _, cfg_hash, expected_token) = compute_overlay_missing(head, ov, rules.view_of(), validators.view_of(), server_now) catch { err => return kernel_error_response(err) }
     if dto.token is .Some(tok) {
         if tok != expected_token {
             return kernel_error_response(KernelError.StaleToken {

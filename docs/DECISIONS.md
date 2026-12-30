@@ -16,7 +16,7 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 
 - **Decyzja:** Odczyt zwraca same ID odnośników. Na żądanie (`include=`) dokłada wskazane encje raz, w osobnej mapie `refs`, a `Cache-Tag` wymienia wszystkie. `POST /v1/mget` pobiera wiele encji naraz.
 - **Dlaczego:** Rozwijanie w głąb powiela te same obiekty, tworzy cykle i sprawia, że zmiana jednej ceny unieważnia całą stronę. Klient sam dzieli dane na wolnozmienne (`include`) i szybkozmienne (`mget`).
-- **Koszt:** Klient łączy `data` z `refs` sam. `include=*` dołącza cały graf naraz.
+- **Koszt:** Klient łączy `data` z `refs` sam. `include=*` dołącza jeden poziom: to, co wymienia czytana encja.
 
 ## ADR-004: Baza za wąskim `service Storage` z jednym `commit`
 
@@ -62,12 +62,13 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 
 ## ADR-017: Stan wydania z upływem czasu zmienia jedno miejsce
 
-- **Decyzja:** Tylko [`lifecycle.blood`](../lifecycle.blood) wprowadza i kończy wydania. Robi to zegar serwera co sekundę, a zapis do encji najpierw rozlicza to, co zaległe. Odczyt dolicza zaległości sam. Koniec cofa tylko to, co wniosło wydanie. Łatka wydania jest zapisem intencji redaktora i nikt jej nie przelicza.
+- **Decyzja:** Zasady wejścia i końca wydań są tylko w [`lifecycle.blood`](../lifecycle.blood), a zapisuje je tylko [`promoter.blood`](../promoter.blood). Robi to zegar serwera co sekundę, a zapis do encji najpierw rozlicza to, co zaległe. Odczyt dolicza zaległości sam. Koniec cofa tylko to, co wniosło wydanie. Łatka wydania jest zapisem intencji redaktora i nikt jej nie przelicza.
 - **Dlaczego:** Wejście wydania nie może zależeć od tego, czy ktoś akurat zapisze encję, a historia, podgląd i odczyt na żywo muszą pokazywać to samo.
 - **Koszt:**
   - Wejście wydania podnosi wersję encji, więc `If-Match` sprzed startu dostanie `409`.
   - Grupa wydań `Atomic` zatwierdzona po terminie startuje w chwili ostatniej zgody, nie wstecz.
-  - Członkowie grupy wchodzą osobnymi zapisami. Jeśli unikalna wartość jednego jest już zajęta, to wydanie wraca do redaktora, a pozostałe wchodzą.
+  - Członkowie grupy `Atomic` wchodzą i kończą się jednym zapisem, więc jedna zajęta unikalna wartość wstrzymuje całą grupę. Między terminem a przebiegiem zegara (do sekundy) odczyt pokazuje grupę tak, jakby weszła.
+  - Encja, której nie da się wprowadzić, nie zatrzymuje pozostałych ani startu serwera. Zegar próbuje ponownie, a serwer wypisuje przyczynę.
 
 ## ADR-018: Istnienie encji zmienia się jak każde pole
 
