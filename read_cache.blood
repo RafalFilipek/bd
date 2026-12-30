@@ -8,12 +8,13 @@ namespace cms_poc
 // contention. Swappable between `ReadCache.Memory` (bounded in-process cache),
 // `ReadCache.Noop` (CDN-only / benchmark baseline), or a future Redis adapter.
 
-/// Cached serialized HTTP response body with CDN surrogate tags, head version, and optional expiry boundary.
+/// Cached serialized HTTP response body with CDN surrogate tags, `ETag`, and optional expiry boundary.
 pub struct CachedResponse {
     pub json_body: str,
     pub cache_tags_csv: str,
     pub valid_until: Option<u64>,
-    pub version: u64,
+    /// `ETag` of this answer; empty for a part of a bigger one.
+    pub etag: str,
 }
 
 /// Optional ephemeral read-side cache effect (independent of transactional `Storage`).
@@ -27,6 +28,7 @@ pub service ReadCache {
 priv struct MemReadCacheState {
     pub max_entries: u64,
     pub entries: Map<str, CachedResponse>,
+    /// Keys of `entries`, oldest first, each one once.
     pub order: Vec<str>,
     pub dep_to_keys: Map<str, Vec<str>>,
     pub key_to_deps: Map<str, Vec<str>>,
@@ -49,6 +51,11 @@ priv fn drop_rc_mutex(move m: std.sync.Mutex<MemReadCacheState>) {
 
 priv fn mem_rc_remove_key(mut st: MemReadCacheState, key: str) {
     let _ = st.entries.remove(key)
+    let kept_order: Vec<str> = Vec.with_capacity(st.order.len())
+    for i in 0..st.order.len() {
+        if st.order[i] != key { kept_order.push(st.order[i].clone()) }
+    }
+    st.order = move kept_order
     if st.key_to_deps.remove(key) is .Some(old_deps) {
         for i in 0..old_deps.len() {
             let dep = old_deps[i]
@@ -69,6 +76,27 @@ priv fn mem_rc_remove_key(mut st: MemReadCacheState, key: str) {
     }
 }
 
+priv fn mem_rc_put(mut st: MemReadCacheState, key: str, dep_entities: [str], move resp: CachedResponse) {
+    if st.entries.contains(key) {
+        mem_rc_remove_key(mut st, key)
+    } else if st.entries.len() >= st.max_entries && !st.order.is_empty() {
+        mem_rc_remove_key(mut st, st.order[0].clone())
+    }
+    st.entries.insert(key.clone(), move resp)
+    st.order.push(key.clone())
+    let fwd: Vec<str> = []
+    for i in 0..dep_entities.len() {
+        let dep = dep_entities[i]
+        fwd.push(dep.clone())
+        let ks = st.dep_to_keys.lookup(dep) ?? []
+        if !ks.contains(key) {
+            ks.push(key.clone())
+        }
+        st.dep_to_keys.insert(dep.clone(), move ks)
+    }
+    st.key_to_deps.insert(key.clone(), move fwd)
+}
+
 /// Bounded in-process `ReadCache` with reverse-dependency tag invalidation.
 pub layer ReadCache.Memory(max_entries: u64): ReadCache {
     let m: std.sync.Mutex<MemReadCacheState> = mem_rc_new(max_entries)
@@ -79,38 +107,7 @@ pub layer ReadCache.Memory(max_entries: u64): ReadCache {
     }
 
     fn put(key: str, dep_entities: [str], move resp: CachedResponse) {
-        std.sync.Mutex.with(m, { mut st =>
-            if st.entries.contains(key) {
-                mem_rc_remove_key(mut st, key)
-            } else if st.entries.len() >= st.max_entries {
-                // Evict oldest entry to keep cache memory strictly bounded.
-                let evicted = false
-                let next_order: Vec<str> = []
-                for i in 0..st.order.len() {
-                    let ok = st.order[i]
-                    if !evicted && st.entries.contains(ok) {
-                        mem_rc_remove_key(mut st, ok)
-                        evicted = true
-                    } else if st.entries.contains(ok) {
-                        next_order.push(ok.clone())
-                    }
-                }
-                st.order = move next_order
-            }
-            st.entries.insert(key.clone(), move resp)
-            st.order.push(key.clone())
-            let fwd: Vec<str> = []
-            for i in 0..dep_entities.len() {
-                let dep = dep_entities[i]
-                fwd.push(dep.clone())
-                let ks = st.dep_to_keys.lookup(dep) ?? []
-                if !ks.contains(key) {
-                    ks.push(key.clone())
-                }
-                st.dep_to_keys.insert(dep.clone(), move ks)
-            }
-            st.key_to_deps.insert(key.clone(), move fwd)
-        })
+        std.sync.Mutex.with(m, { mut st => mem_rc_put(mut st, key, dep_entities, move resp) })
     }
 
     fn invalidate_entity(entity_id: str) {

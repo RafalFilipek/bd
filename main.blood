@@ -7,7 +7,16 @@ priv fn tick_error_text(err: KernelError) -> str {
     match (err) {
         KernelError.StorageError { detail } => detail.clone(),
         KernelError.CasConflict { key, .. } => "concurrent update on '${key}'",
+        KernelError.UniqueViolation { field, value, owner_entity_id, .. } => "'${field}' = '${value}' belongs to ${owner_entity_id}",
         _ => "a due transition could not be promoted",
+    }
+}
+
+/// Entities a pass had to leave behind; the rest of the data goes on without them.
+priv fn report_failed(res: PromoteBatch) needs { std.sys.Stdio } {
+    for i in 0..res.failed.len() {
+        let f = res.failed[i].clone()
+        std.sys.Stdio.eprintln("scheduler could not promote ${f.entity_id}@${f.scope_key}: ${tick_error_text(f.error)}")
     }
 }
 
@@ -39,12 +48,14 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
             provide { Storage.Kv(db_dir), ReadCache.Memory(4096), BdApiLive(api_cfg) } {
                 let indexes = require_indexes(wall_unix_secs(), schema_for_promote)?
                 if indexes.rebuilt { std.sys.Stdio.eprintln("Indexes built for the current schema (${indexes.scopes} entity scopes)") }
-                let boot_promoted = scheduler_tick(wall_unix_secs(), schema_for_promote)?
-                std.sys.Stdio.eprintln("Serving bd on http://127.0.0.1:${port} (kv=${db_dir}, strict=${strict_mode}, boot_promoted=${boot_promoted})")
+                let boot = scheduler_pass(wall_unix_secs(), schema_for_promote)?
+                report_failed(boot)
+                std.sys.Stdio.eprintln("Serving bd on http://127.0.0.1:${port} (kv=${db_dir}, strict=${strict_mode}, boot_promoted=${boot.promoted})")
                 http.serve_with(port, http.ServeOptions { tick_ms: .Some(SCHEDULER_TICK_MS) }, |_ms: u64| -> http.TickAction {
                     // A failed pass is retried on the next tick; reads show due content meanwhile.
-                    if (try scheduler_tick(wall_unix_secs(), schema_for_promote)) is .Err(err) {
-                        std.sys.Stdio.eprintln("scheduler tick failed: ${tick_error_text(err)}")
+                    match (try scheduler_pass(wall_unix_secs(), schema_for_promote)) {
+                        .Ok(res) => report_failed(res),
+                        .Err(err) => std.sys.Stdio.eprintln("scheduler tick failed: ${tick_error_text(err)}"),
                     }
                     http.TickAction.Continue
                 })?

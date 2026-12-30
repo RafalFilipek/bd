@@ -72,7 +72,7 @@ Każdy zapis przechodzi tę samą drogę: tożsamość, uprawnienia, powtórzone
 | `PUT`, `PATCH /v1/fast/{id}` | treść encji w kolekcji `MutableFast` |
 | `POST /v1/ledger/{id}` | nowy wpis w kolekcji `AppendOnly`: `{ "data": {...}, "content_rev_ref": 12 }`, gdzie nieobowiązkowe `content_rev_ref` wskazuje rewizję treści, której wpis dotyczy |
 
-- **Równoległe zapisy:** `If-Match: "v:3"` odrzuca zapis (`409`), gdy ktoś zmienił encję w międzyczasie.
+- **Równoległe zapisy:** `If-Match: "v:3"` odrzuca zapis (`409`), gdy ktoś zmienił encję w międzyczasie. `If-Match: *` zmienia tylko encję, która istnieje, i nigdy jej nie tworzy.
 - **Powtórzenia:** `X-Idempotency-Key` sprawia, że to samo żądanie wysłane drugi raz dostaje tę samą odpowiedź i niczego nie zmienia. Inna treść pod tym samym kluczem to `409`.
 - **Błędy schematu** wracają wszystkie naraz: `errors: [{ path, code, message }]`.
 
@@ -89,7 +89,7 @@ POST /v1/batch?scope=global&dry_run=true
 
 - Każdy zapis przechodzi te same sprawdzenia, co osobny `PUT`, `PATCH` albo `DELETE`. Usunięcie i wartości `unique` ocenia się według stanu po całej paczce, więc można w niej przepiąć odnośniki albo zamienić wartości miejscami.
 - Odmowa to `422 batch_refused` z listą wszystkich odrzuconych zapisów i powodem każdego.
-- `dry_run=true` niczego nie zapisuje i pokazuje zmiany pole po polu. `version_before` z odpowiedzi można odesłać jako `if_match`, żeby zapisać dokładnie to, co się widziało. Próba nie sprawdza powtórzonych wartości `unique`: te wychodzą dopiero przy zapisie jako `409`.
+- `dry_run=true` niczego nie zapisuje i pokazuje zmiany pole po polu. `version_before` z odpowiedzi można odesłać jako `if_match`, żeby zapisać dokładnie to, co się widziało. Próba przechodzi cały zapis na bazie, która go zapomina ([`rehearsal.blood`](../rehearsal.blood)), więc widzi też wydanie, którego termin właśnie minął. Nie sprawdza powtórzonych wartości `unique`: te wychodzą dopiero przy zapisie jako `409`.
 - Paczka ma do 1000 zapisów, a encja może w niej być raz.
 
 Bez `release_group` zmiany wchodzą od razu. Z `?release_group={cid}` to samo żądanie dodaje je do grupy wydań (sekcja 5) i nic nie zmienia się przed jej startem.
@@ -100,26 +100,30 @@ Import z arkusza i skrypty obsługuje osobna paczka [`script/`](../script/README
 
 Pliki: [`gateway.blood`](../gateway.blood), [`temporal.blood`](../temporal.blood), [`read_cache.blood`](../read_cache.blood)
 
-- **`GET /v1/entities/{id}`** oddaje treść i same ID odnośników. `include=pole1,pole2` dokłada wskazane encje raz, w mapie `refs`, a `include=*` wszystkie po kolei w głąb.
+- **`GET /v1/entities/{id}`** oddaje treść i same ID odnośników. `include=pole1,pole2` dokłada wskazane encje raz, w mapie `refs`, a `include=*` wszystkie, które wymienia czytana encja. Dołączona encja oddaje swoje odnośniki jako same ID: kolejny poziom pobierz przez `mget`.
 - **`POST /v1/mget`** pobiera do 500 encji naraz i wymienia brakujące w `missing`.
 - **`GET /v1/fast/{id}`** oddaje bieżącą wartość z kolekcji `MutableFast`.
 - **`GET /v1/ledger/{id}`** oddaje wpisy z kolekcji `AppendOnly`, a z `?latest=true` tylko ostatni. Wymaga roli, która może pisać, albo `Reviewer`, `Admin` lub `Auditor`.
 - **Dowolna chwila:** `as_of` pokazuje przeszłość i przyszłość, a `overlay`, `pin` i `release_group` dokładają szkic, konkretną rewizję albo grupę wydań przed zgodą. Ten sam wybór obejmuje dołączone encje. Taki podgląd wymaga uprawnienia i nie trafia do cache.
+- **Lista na wybraną chwilę** filtruje, sortuje i stronicuje według stanu z tej chwili ([`collection_at.blood`](../collection_at.blood)). Czyta przy tym całą kolekcję, więc jest do podglądu, nie do ruchu. Lista bez `as_of` korzysta z indeksów, które zegar dogania do sekundy po terminie.
+- **`ETag`** to `"v:3-9f86d081884c7d65"`. Druga część zmienia się z każdą zmianą odpowiedzi, także w dołączonej encji i w zakresie nadrzędnym. Odesłana w `If-None-Match` daje `304`. Pierwsza to wersja najbardziej szczegółowego zakresu z `scope`, więc cały `ETag` nadaje się na `If-Match` przy zapisie do niego. `v:0` znaczy, że ten zakres nie ma jeszcze własnej treści.
+- **`Cache-Control`** pozwala trzymać odpowiedź minutę i podawać starą przez kolejne pięć w trakcie odświeżania. Zaplanowana zmiana skraca cały ten czas. Dla listy liczy się każda zmiana w kolekcji, także encji, której na liście jeszcze nie ma.
+- **Błąd odczytu** dołączonej encji albo pozycji listy kończy całą odpowiedź błędem. Pomijana jest tylko encja, której nie widać na żywo.
 - **Skąd pochodzi pole:** `?meta=origins` podaje zakres, źródło i rewizję każdego pola.
 - **Kto na to wskazuje:** `GET /v1/entities/{id}/used-by`.
 - **Cache:** gotowa odpowiedź pamięta encje, z których powstała, i chwilę, do której jest ważna, więc zmiana dowolnej z nich ją unieważnia. `Cache-Control` kończy się najpóźniej przy następnej zaplanowanej zmianie, a `Cache-Tag` wymienia encje dla CDN.
 
 ## 5. Wydania w czasie
 
-Pliki: [`lifecycle.blood`](../lifecycle.blood), [`temporal.blood`](../temporal.blood), [`api_release_groups.blood`](../api_release_groups.blood)
+Pliki: [`lifecycle.blood`](../lifecycle.blood), [`promoter.blood`](../promoter.blood), [`temporal.blood`](../temporal.blood), [`api_release_groups.blood`](../api_release_groups.blood)
 
-Na jednej encji może czekać wiele zmian naraz. Każde wydanie to osobna, rzadka łata z własnym terminem i własnymi zgodami. Wydanie kładzie swoje wartości, gdy wchodzi, i zabiera tylko swoje, gdy się kończy. **Grupa wydań** łączy wydania wielu encji: mają wspólny początek i koniec, a przy polityce `atomic` wchodzą tylko wszystkie razem.
+Na jednej encji może czekać wiele zmian naraz. Każde wydanie to osobna, rzadka łata z własnym terminem i własnymi zgodami. Wydanie kładzie swoje wartości, gdy wchodzi, i zabiera tylko swoje, gdy się kończy. **Grupa wydań** łączy wydania wielu encji: mają wspólny początek i koniec, a przy polityce `atomic` wchodzą i kończą się jednym zapisem: wszystkie albo żadne.
 
 | Niezmiennik | Co to znaczy |
 | :--- | :--- |
 | **`K2-1` (bramka)** | Wchodzi tylko wydanie z kompletem zgód i bez konfliktu. Wydania nie czekają na siebie nawzajem: późniejsze wejdzie także wtedy, gdy wcześniejsze nie ma zgody, i nie wniesie jego treści, bo zawiera tylko własne pola. Wspólny start daje grupa `Atomic`. |
 | **`K2-2` (poprawka obok wydania)** | Zapis innych pól nie rusza zatwierdzonego wydania, także gdy w międzyczasie weszło wcześniejsze. Zapis pola, które wydanie ustawia, daje konflikt: redaktor decyduje, co ma być, i zgody zbiera się od nowa. Nowych zgód wymaga też zmiana samych reguł. |
-| **`K2-3` (nakładka)** | Nakładka zakrywa pola tylko w swoim oknie `[from_ts, to_ts)`. Zapis zrobiony pod nią trafia do treści, a wartość z nakładki nie. |
+| **`K2-3` (nakładka)** | Nakładka zakrywa pola tylko w swoim oknie `[from_ts, to_ts)`. Zapis zrobiony pod nią trafia do treści, a wartość z nakładki nie. `PUT`, który powtarza wartość z nakładki, zostawia więc treść pod nią i wymienia takie pola w `kept_under_overlay`; żeby zmienić je na stałe, wyślij `PATCH` z tym polem. |
 | **`K2-4` / `K3-3` (koniec i cofnięcie)** | Znikają tylko wartości tego wydania. Poprawka zrobiona ręcznie i treść późniejszego wydania zostają. |
 | **`K2-4.2` (przeszłość)** | Odczyt przeszłej chwili nigdy się nie zmienia. Wydanie zatwierdzone po terminie wchodzi w chwili zgody, nie wstecz. |
 | **`K3-1` (zegar)** | Odczyt pokazuje to samo przed przebiegiem zegara i po nim, a `next_transition` mówi, do kiedy odpowiedź jest ważna. |
@@ -127,7 +131,7 @@ Na jednej encji może czekać wiele zmian naraz. Każde wydanie to osobna, rzadk
 
 ### Wywołania
 
-Wydanie przechodzi `Pending → Armed → Entered → Ended`. Jeśli jego koniec minie, zanim zdąży wejść, dostaje stan `Expired`. Zajmuje się tym wyłącznie [`lifecycle.blood`](../lifecycle.blood): co sekundę w `serve`, przed każdym zapisem do encji i w CLI `promote-due`.
+Wydanie przechodzi `Pending → Armed → Entered → Ended`. Jeśli jego koniec minie, zanim zdąży wejść, dostaje stan `Expired`. Zasady są w [`lifecycle.blood`](../lifecycle.blood), a zapisuje je wyłącznie [`promoter.blood`](../promoter.blood): co sekundę w `serve`, przed każdym zapisem do encji i w CLI `promote-due`.
 
 | Potrzeba | Wywołanie | Zasada |
 | :--- | :--- | :--- |
@@ -153,7 +157,17 @@ Wydanie zmienia dokładnie te pola, które w nim zapisano, także gdy ich warto�
 
 Pole poprawione ręcznie w trakcie grupy zostaje takie, jak je poprawiono: koniec ani odwołanie go nie cofa. Odwołanie wymienia takie pola w `collisions`.
 
-Grupa `Atomic` czeka na wszystkich członków. Wydanie odwołane pojedynczo nadal ją wstrzymuje.
+Grupa `Atomic` czeka na wszystkich członków. Wydanie odwołane pojedynczo nadal ją wstrzymuje. Wspólny zapis pozwala jej członkom zamienić się wartościami `unique`.
+
+**Zgody na nakładkę** liczą się od treści, którą nakładka zakryje w swoim oknie, a nie od dzisiejszej: przy wydaniu podnoszącym cenę ze 100 na 150 nakładka 90 to obniżka o 40%. Zmiana planu unieważnia podpisy nakładki, która jeszcze czeka. Zatwierdzona zostaje zatwierdzona, tak jak wydanie.
+
+**Zajęta wartość `unique`.** Ktoś może zająć wartość, którą ma dopiero wnieść wydanie albo nakładka. W chwili startu:
+
+- wydanie wraca do redaktora z konfliktem, a jego grupa `Atomic` czeka razem z nim,
+- nakładka przestaje być zatwierdzona, a `GET .../releases` podaje pole w `blocked`; po zwolnieniu wartości wystarczy ją zatwierdzić od nowa,
+- inne encje wchodzą normalnie.
+
+Wartości, którą nakładka tylko zakrywa, nikt nie może zająć, więc zawsze jest do czego wrócić.
 
 ## 6. Spójność w całym planie
 

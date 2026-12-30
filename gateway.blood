@@ -25,6 +25,24 @@ pub fn gw_etag_for_version(version: u64) -> str {
     "\"v:${version}\""
 }
 
+/// `ETag` of a rendered answer: `"v:3-9f86d081884c7d65"`. The part before the dash is the version to write
+/// with, the part after it changes with anything in the body, also an included entity or a parent scope.
+pub fn gw_etag_for_answer(version: u64, body: str) -> str {
+    let sum = sha256_hex(body)
+    "\"v:${version}-${sum[0..16]}\""
+}
+
+/// Whether the reader already holds the answer that `etag` names.
+priv fn gw_none_match(req: http.Request, etag: str) -> bool {
+    let .Some(raw) = req.header("If-None-Match") else { return false }
+    let held = raw.split(",")
+    for i in 0..held.len() {
+        let one = held[i].trim()
+        if one == "*" || one == etag || one == "W/${etag}" { return true }
+    }
+    false
+}
+
 /// Builds a structured HTTP `422` response containing EVERY validation error (`[{path, code, message, params}]`).
 pub fn gw_validation_error_response(move errors: Vec<FieldErrorDto>) -> http.Response {
     http.Response.json(422, validation_error_of(move errors))
@@ -45,10 +63,10 @@ priv fn validation_error_of(move errors: Vec<FieldErrorDto>) -> ApiValidationErr
     }
 }
 
-/// Parses an optimistic concurrency version token (`"v:3"`, `v:3`, `W/"v:3"`, or raw `"3"`).
+/// Parses an optimistic concurrency version token (`"v:3"`, `"v:3-<sum>"`, `v:3`, `W/"v:3"`, or raw `"3"`).
 pub fn gw_parse_version_token(raw: str) -> Option<u64> {
     let t = raw.trim().replace("\"", "")
-    let digits = if t.starts_with("W/v:") {
+    let tagged = if t.starts_with("W/v:") {
         t[4..t.len()].clone()
     } else if t.starts_with("W/") {
         t[2..t.len()].clone()
@@ -57,6 +75,8 @@ pub fn gw_parse_version_token(raw: str) -> Option<u64> {
     } else {
         t
     }
+    let dash = tagged.find("-") catch { NotFound { .. } => tagged.len() }
+    let digits = tagged[0..dash]
     if digits.is_empty() {
         return .None
     }
@@ -66,20 +86,30 @@ pub fn gw_parse_version_token(raw: str) -> Option<u64> {
     .Some(parsed)
 }
 
-/// Extracts optional optimistic CAS version from `If-Match` or `X-Expected-Version` (`EntityHead.version`).
-pub fn gw_extract_expected_version(req: http.Request) -> Result<Option<u64>, http.Response> {
+/// What the caller says about the stored state in `If-Match` or `X-Expected-Version`.
+@derive(Copy)
+pub enum ExpectedVersion {
+    /// No header.
+    Any,
+    /// `*`: something has to be stored already, whatever its version.
+    Exists,
+    /// This `EntityHead.version`; `0` stands for nothing stored yet.
+    Version(u64),
+}
+
+pub fn gw_extract_expected_version(req: http.Request) -> Result<ExpectedVersion, http.Response> {
     let raw_opt: Option<str> = match (req.header("If-Match")) {
         .Some(v) => .Some(v),
         .None => req.header("X-Expected-Version"),
     }
     match (raw_opt) {
-        .None => .Ok(.None),
+        .None => .Ok(ExpectedVersion.Any),
         .Some(raw) => {
             if raw.trim() == "*" {
-                return .Ok(.None)
+                return .Ok(ExpectedVersion.Exists)
             }
             match (gw_parse_version_token(raw)) {
-                .Some(v) => .Ok(.Some(v)),
+                .Some(v) => .Ok(ExpectedVersion.Version(v)),
                 .None => .Err(http.Response.json(400, ApiErrorDto {
                     error: "bad_if_match",
                     message: "invalid If-Match / X-Expected-Version header '${raw}' (expected '\"v:<n>\"' or '<n>')",
@@ -315,6 +345,7 @@ pub fn gw_enforce_4eyes(
 /// Behind `GET /v1/entities/{id}`: nested JSON
 /// when `cfg.schema` resolves the collection, or flat `GraphResponseDto` without a schema.
 priv fn qs_render_entity_graph(
+    req: http.Request,
     entity_id: str,
     includes: [str],
     ctx: ReadContext,
@@ -338,9 +369,10 @@ priv fn qs_render_entity_graph(
     let tags_header = std.text.join(cached.cache_tags, ",")
     let hit_hdr = if cached.hit_cache { "HIT" } else { "MISS" }
 
-    http.Response.text(200, cached.json_body)
+    let resp = if gw_none_match(req, cached.etag) { http.Response.text(304, "") } else { http.Response.text(200, cached.json_body) }
+    resp
         .with_content_type("application/json; charset=utf-8")
-        .with_added_header("ETag", gw_etag_for_version(cached.version))
+        .with_added_header("ETag", cached.etag)
         .with_added_header("Cache-Control", cc)
         .with_added_header("Cache-Tag", tags_header)
         .with_added_header("X-Materialized-Cache", hit_hdr)
@@ -451,7 +483,7 @@ priv fn qs_render_mget(
                         json_body: item_s.clone(),
                         cache_tags_csv: "entity:${id}",
                         valid_until: earlier_of(vu, answers.next_change),
-                        version: ent.version,
+                        etag: "",
                     })
                 }
                 if emitted > 0 { out.push_byte(44u8) }
