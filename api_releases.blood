@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Unified Normalized Publishing & Temporal Workflow HTTP Handlers (`api_releases.blood`)

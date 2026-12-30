@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Decoupled Ephemeral Read Cache (`service ReadCache`)

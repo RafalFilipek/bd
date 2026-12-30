@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // Milestone M1 End-to-End Tests:
 // 1. Nested JSON (`GET`, `PUT`, `PATCH`, `?meta=origins`, `?format=flat`, CAS, ApprovalRules)

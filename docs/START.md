@@ -26,13 +26,13 @@ blood --version
 
 ## 1. Opisz dane
 
-Dodaj w głównym katalogu repo plik `catalog.blood`. Kategoria ma nazwę. Produkt ma nazwę, cenę i wskazuje kategorię.
+Silnik jest biblioteką o nazwie `bd`, a program, który ją uruchamia, leży w katalogu `server/`. Tam trafia Twój kod. Dodaj plik `server/catalog.blood`. Nazwy z silnika poprzedza `bd.`. Kategoria ma nazwę. Produkt ma nazwę, cenę i wskazuje kategorię.
 
 ```
-namespace cms_poc
+namespace bd_server
 
-priv fn catalog_field(name: str, field_type: FieldType) -> FieldSpec {
-    FieldSpec {
+priv fn catalog_field(name: str, field_type: bd.FieldType) -> bd.FieldSpec {
+    bd.FieldSpec {
         pattern: name.clone(),
         field_type: field_type.clone(),
         required: true,
@@ -43,18 +43,18 @@ priv fn catalog_field(name: str, field_type: FieldType) -> FieldSpec {
     }
 }
 
-pub fn catalog_schema() -> SchemaRegistry {
-    let text = FieldType.Text { min_len: 1, max_len: 120 }
+pub fn catalog_schema() -> bd.SchemaRegistry {
+    let text = bd.FieldType.Text { min_len: 1, max_len: 120 }
 
-    let category = CollectionSchema.new("category", "category:", CollectionMode.Versioned)
+    let category = bd.CollectionSchema.new("category", "category:", bd.CollectionMode.Versioned)
     category.fields.push(catalog_field("name", text))
 
-    let product = CollectionSchema.new("product", "product:", CollectionMode.Versioned)
+    let product = bd.CollectionSchema.new("product", "product:", bd.CollectionMode.Versioned)
     product.fields.push(catalog_field("name", text))
-    product.fields.push(catalog_field("price", FieldType.Money { allow_negative: false }))
-    product.fields.push(catalog_field("category", FieldType.Ref { target_collection: "category" }))
+    product.fields.push(catalog_field("price", bd.FieldType.Money { allow_negative: false }))
+    product.fields.push(catalog_field("category", bd.FieldType.Ref { target_collection: "category" }))
 
-    let schema = SchemaRegistry.new()
+    let schema = bd.SchemaRegistry.new()
     schema.register(move category)
     schema.register(move product)
     schema
@@ -65,18 +65,19 @@ pub fn catalog_schema() -> SchemaRegistry {
 
 ## 2. Podłącz schemat i uruchom serwer
 
-W [`main.blood`](../main.blood), w części `serve`, znajdź pierwszą z tych linii i dopisz pod nią drugą:
+W [`server/main.blood`](../server/main.blood) funkcja `configure` ustawia Twój system. Zastąp jej treść:
 
 ```
-api_cfg.use_system_clock = true
-api_cfg.schema = .Some(catalog_schema())
+priv fn configure(mut cfg: bd.ApiConfig) {
+    cfg.schema = .Some(catalog_schema())
+}
 ```
 
 Potem sprawdź kod i uruchom serwer:
 
 ```bash
 blood check
-blood run -- serve 8080 ./dane
+blood run bd_server.main -- serve 8080 ./dane
 ```
 
 ## 3. Zapisz i odczytaj
@@ -123,7 +124,8 @@ O wybranej godzinie serwer sam zmieni cenę. Podgląd przyszłości wymaga roli,
 
 ## Co dalej
 
+- [Osobny projekt](BUDOWANIE.md#osobny-projekt): Twój system poza tym repo.
 - [`BUDOWANIE.md`](BUDOWANIE.md): rynki i języki, zgody, uprawnienia, import i inne konkretne zadania.
 - `GET /v1/openapi.json` na działającym serwerze: wszystkie adresy, razem z Twoimi kolekcjami.
 
-Kroki 1 oraz 3–5 sprawdza test [`start_tests.blood`](../start_tests.blood). Gdy zmieniasz ten plik, zmień też test.
+Kroki 1 oraz 3–5 sprawdza test [`server/start_tests.blood`](../server/start_tests.blood). Gdy zmieniasz ten plik, zmień też test.

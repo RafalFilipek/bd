@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Drafts, history and waiting approvals of an entity (`api_history.blood`)

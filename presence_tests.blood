@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Presence Tests (`presence_tests.blood`): releases that bring an entity live or take it off

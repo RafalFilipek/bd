@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // What survives a failing disk, a changed schema and a changed program (ADR-023, ADR-024)
@@ -11,6 +11,7 @@ namespace cms_poc
 //   DU-6: data of a newer format is refused untouched; data without a number is format 1
 //   DU-7: reopening the database may fail too: the next attempt brings it back
 //   DU-8: a scope keeps answering for inherited values after its overlay ends
+//   DU-9: a directory another process holds is named as such
 // ---------------------------------------------------------------------------
 
 /// `plain`: no index at all. Otherwise `title` is unique, `price` indexed.
@@ -458,6 +459,21 @@ test "DU-8: a scope keeps answering for inherited values after its overlay ends"
             let _ = scheduler_tick(now, .Some(du_schema(false)))?
             let got = du_call(false, now, .Get, "/v1/collections/note/entities?scope=PL&filter[price]=5", "")?
             assert got.1.contains("\"count\":1")
+        }
+    }
+}
+
+test "DU-9: a directory another process holds is named as such" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/du9") } {
+            let second = try {
+                provide { Storage.Kv("/du9") } { assert false }
+                Result<(), KernelError>.Ok { value: () }
+            } catch { e => Result<(), KernelError>.Err(e) }
+            match (second) {
+                .Err(KernelError.StorageError { detail }) => assert detail.contains("in use by another bd process"),
+                _ => assert false,
+            }
         }
     }
 }

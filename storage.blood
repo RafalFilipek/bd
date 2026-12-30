@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Slim, Multi-DB-Portable `service Storage`
@@ -1974,7 +1974,10 @@ priv const KV_FORMAT_KEY: str = "meta:format"
 
 /// Opens `dir` and checks that this program knows its data.
 priv fn kv_open_checked(dir: str) -> kv.KvDb needs { std.sys.Fs } fails { KernelError } {
-    let db = kv.KvDb.open(dir) catch { e => fail kv_err("open kv '${dir}'", e) }
+    let db = kv.KvDb.open(dir) catch {
+        kv.Error.Locked => fail KernelError.StorageError { detail: "data directory '${dir}' is in use by another bd process" },
+        e => fail kv_err("open kv '${dir}'", e),
+    }
     if (try kv_check_format(mut db, dir)) is .Err(e) {
         kv.KvDb.close_quiet(move db)
         fail e

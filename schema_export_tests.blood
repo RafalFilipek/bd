@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // One `SchemaRegistry` for several unrelated domains: validation and `GET /v1/schema`.
 

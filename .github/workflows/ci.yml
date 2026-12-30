@@ -33,3 +33,4 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test
+      - run: sh server/check_guides.sh

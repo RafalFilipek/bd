@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Example 12: one release group on your own schema (`example_release_group.blood`)

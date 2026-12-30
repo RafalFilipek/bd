@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Enterprise Audit Trail & External Identity Binding (`PrincipalRef`, `AuditContext`,

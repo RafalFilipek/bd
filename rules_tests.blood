@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Approval rules and content validators, without a store (`rules_tests.blood`)

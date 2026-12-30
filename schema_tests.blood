@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 priv fn build_sample_schema() -> SchemaRegistry {
     let reg = SchemaRegistry.new()
