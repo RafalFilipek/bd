@@ -608,7 +608,7 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
             let ovs = Storage.list_overlays(pref.entity_id, pref.scope_key) catch { err => return kernel_error_response(err) }
             let .Some(ov) = find_overlay_by_id(ovs.view_of(), pref.item_id) else { continue }
             if ov.approved { continue }
-            let (missing, _, _, _, token) = compute_overlay_missing(head, ov, rules.view_of(), validators.view_of())
+            let (missing, _, _, _, token) = compute_overlay_missing(head, ov, rules.view_of(), validators.view_of(), server_now) catch { err => return kernel_error_response(err) }
             let mroles = distinct_roles(missing.view_of())
             let holds_role = for ri in 0..mroles.len() {
                 if caller.can_satisfy_rule_role(mroles[ri]) {
@@ -622,8 +622,8 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
                 && (ov.author_sub == caller.actor.subject || ov.author_sub == caller_canon)
             let can_approve = holds_role && !self_blocked
             if show_all || holds_role {
-                let target_fields = apply_patch_map(head.fields, ov.patch)
-                let diffs = compute_delta(head.fields, target_fields)
+                // What it does when it starts, as `compute_overlay_missing` sees it.
+                let diffs = (overlay_changes(head, ov, server_now) catch { err => return kernel_error_response(err) })[0].clone()
                 items.push(InboxItemDto {
                     kind: "overlay",
                     entity_id: pref.entity_id.clone(),

@@ -620,7 +620,7 @@ priv fn mem_apply_index_updates_unchecked(mut s: MemStore, updates: [EntityIndex
         let new_revrefs: Vec<str> = []
         for j in 0..u.entries.len() {
             if u.entries.get_view(j) is .Some(e) {
-                if e.indexed || e.unique {
+                if e.indexed {
                     let ik = make_idx_key(u, e)
                     s.idx_entries.insert(ik.clone(), u.entity_id.clone())
                     new_idx.push(move ik)
@@ -1553,7 +1553,7 @@ priv fn kv_stage_index_updates(
         }
         for j in 0..u.entries.len() {
             if u.entries.get_view(j) is .Some(e) {
-                if e.indexed || e.unique {
+                if e.indexed {
                     let ik = make_idx_key(u, e)
                     let _ = new_idx_set.insert(move ik)
                 }
@@ -1674,7 +1674,7 @@ priv fn kv_stage_index_updates(
         let new_revrefs: Vec<str> = []
         for j in 0..u.entries.len() {
             if u.entries.get_view(j) is .Some(e) {
-                if e.indexed || e.unique {
+                if e.indexed {
                     let ik = make_idx_key(u, e)
                     let kb = std.bytes.of_str("idx:${ik}")
                     batch.put(kb.view_of(), eid_vb.view_of())

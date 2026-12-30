@@ -66,20 +66,30 @@ pub fn gw_parse_version_token(raw: str) -> Option<u64> {
     .Some(parsed)
 }
 
-/// Extracts optional optimistic CAS version from `If-Match` or `X-Expected-Version` (`EntityHead.version`).
-pub fn gw_extract_expected_version(req: http.Request) -> Result<Option<u64>, http.Response> {
+/// What the caller says about the stored state in `If-Match` or `X-Expected-Version`.
+@derive(Copy)
+pub enum ExpectedVersion {
+    /// No header.
+    Any,
+    /// `*`: something has to be stored already, whatever its version.
+    Exists,
+    /// This `EntityHead.version`; `0` stands for nothing stored yet.
+    Version(u64),
+}
+
+pub fn gw_extract_expected_version(req: http.Request) -> Result<ExpectedVersion, http.Response> {
     let raw_opt: Option<str> = match (req.header("If-Match")) {
         .Some(v) => .Some(v),
         .None => req.header("X-Expected-Version"),
     }
     match (raw_opt) {
-        .None => .Ok(.None),
+        .None => .Ok(ExpectedVersion.Any),
         .Some(raw) => {
             if raw.trim() == "*" {
-                return .Ok(.None)
+                return .Ok(ExpectedVersion.Exists)
             }
             match (gw_parse_version_token(raw)) {
-                .Some(v) => .Ok(.Some(v)),
+                .Some(v) => .Ok(ExpectedVersion.Version(v)),
                 .None => .Err(http.Response.json(400, ApiErrorDto {
                     error: "bad_if_match",
                     message: "invalid If-Match / X-Expected-Version header '${raw}' (expected '\"v:<n>\"' or '<n>')",

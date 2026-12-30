@@ -81,6 +81,10 @@ pub struct EntityWriteAckDto {
     pub overlay: Option<str>,
     pub changed_fields_count: u64,
     pub publish_blockers: Vec<ValidationBlocker>,
+    /// Fields a `PUT` sent with the value an overlay shows right now. The content under the overlay keeps its own
+    /// value there; `PATCH` the field to change that one.
+    @std.Json(omit_empty: true)
+    pub kept_under_overlay: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -1140,6 +1144,7 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
         overlay: want.draft.clone(),
         changed_fields_count: staged.changed,
         publish_blockers: staged.blockers.clone(),
+        kept_under_overlay: staged.kept_under_overlay.clone(),
     })
     let body = if w.q.lookup("return") == .Some("data") {
         let data_json = project_fields_to_json_str(col, staged.shown) catch { err => return kernel_error_response(err) }
@@ -1175,6 +1180,8 @@ priv struct StagedEntity {
     pub shown: Map<str, Val>,
     pub changed: u64,
     pub blockers: Vec<ValidationBlocker>,
+    /// See `EntityWriteAckDto.kept_under_overlay`.
+    pub kept_under_overlay: Vec<str>,
     pub audit: AuditEventMeta,
 }
 
@@ -1218,10 +1225,12 @@ priv fn stage_entity_write(
         },
         .None => base.fields.clone(),
     }
+    let kept_under_overlay: Vec<str> = []
     let delta: Map<str, Val> = if patching {
         dehydrate_patch_json(col, change.content, shown) catch { err => return .Err(kernel_error_response(err)) }
     } else {
         let desired = dehydrate_put_json(col, change.content) catch { err => return .Err(kernel_error_response(err)) }
+        if want.publish { kept_under_overlay = echoed_overlay_fields(base, desired) }
         compute_put_delta(base.fields, desired)
     }
     let next_shown = apply_patch_map(shown, delta)
@@ -1273,8 +1282,25 @@ priv fn stage_entity_write(
         before: move shown,
         shown: move next_shown,
         blockers: move blockers,
+        kept_under_overlay: move kept_under_overlay,
         audit: move audit,
     })
+}
+
+/// Fields that a whole document repeats after an active overlay while the content under it says something else.
+/// A client that read the document and sends it back cannot be told from one that wants the value to stay, and
+/// a price for one weekend must not become the price for good. So the content stays and the answer names them.
+priv fn echoed_overlay_fields(base: ContentBase, desired: Map<str, Val>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(head) = base.head else { return out }
+    if head.state != HeadState.Visible { return out }
+    let ks = desired.keys_view()
+    for i in 0..ks.len() {
+        let sent = desired.lookup(ks[i])
+        if sent == base.fields.lookup(ks[i]) && !same_live_value(sent, head.fields.lookup(ks[i])) { out.push(ks[i].clone()) }
+    }
+    out.sort()
+    out
 }
 
 /// What the query of `PUT`/`PATCH /v1/entities/{id}` asks for.

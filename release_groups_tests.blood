@@ -362,7 +362,7 @@ test "CL-10: the scheduler tick refreshes indexes, cache and release group statu
         cl_approve(1000, "offer:c", "c1")?
 
         // The held release group is first in the queue; a pass of one must still reach `offer:c`.
-        assert promote_due_batch(2200, 1, .Some(reg.clone()))?.entities == ["offer:c"]
+        assert promote_due_batch(2200, 1, .Some(reg.clone())).entities == ["offer:c"]
         assert cl_get(2200, "/v1/collections/offer/entities?filter[price]=71.00")?.contains("offer:c")
 
         cl_approve(2300, "offer:b", "bf_b")?
