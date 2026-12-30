@@ -8,6 +8,9 @@ namespace cms_poc
 //   BA-3: a write that did not see the newest version stops the whole batch
 //   BA-4: a malformed batch is refused before anything is read
 //   BA-5: the same key answers again without a second write
+//   BA-7: `?release_group=`: members point at each other, and nothing shows before the group starts
+//   BA-8: `?release_group=`: a `put` replaces the content of that moment, an earlier release included
+//   BA-9: `?release_group=`: a group that is missing, over or started takes nothing
 //   BA-6: a delete sees the references as the batch leaves them, wherever it stands in the list
 // ---------------------------------------------------------------------------
 
@@ -109,3 +112,61 @@ test "BA-6: a delete sees the references as the batch leaves them, wherever it s
         assert ba_get(1300, "note:a")?.0 == 404
     }
 }
+
+priv fn ba_group(now: u64, id: str, at: u64) needs { Storage, ReadCache } fails { KernelError } {
+    let _ = wr_do(now, http.Method.Post, "/v1/release-groups", "{\"release_group_id\":\"${id}\",\"effective_at\":${at}}", 201)?
+}
+
+priv fn ba_link(to: str) -> str { "\"next\":{\"kind\":\"ref\",\"ref_id\":\"note:${to}\"}" }
+
+test "BA-7: a batch into a release group stores entities that point at each other and shows them together" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        ba_group(1000, "g", 2000)?
+        let pair = "{\"op\":\"put\",\"entity_id\":\"note:a\",\"data\":{\"title\":\"A\",${ba_link("b")}}},{\"op\":\"put\",\"entity_id\":\"note:b\",\"data\":{\"title\":\"B\",${ba_link("a")}}}"
+        let lone = "{\"op\":\"put\",\"entity_id\":\"note:c\",\"data\":{\"title\":\"C\",${ba_link("ghost")}}}"
+        assert ba_post(1100, "k0", "?release_group=g", "${pair},${lone}")?.0 == 422
+        let (_, dry) = ba_post(1100, "k1", "?release_group=g&dry_run=true", pair)?
+        let (status, body) = ba_post(1100, "k2", "?release_group=g", pair)?
+        assert status == 200 && std.json.encode(ba_decode(dry)?.writes) == std.json.encode(ba_decode(body)?.writes)
+        let one = ba_decode(body)?.writes[0].release
+        assert one is .Some(r) && r.release_id == "g" && r.effective_at == 2000 && r.status == "armed" && r.problems.is_empty()
+        assert ba_get(1900, "note:a")?.0 == 404
+        assert ba_get(2000, "note:a")?.0 == 200 && ba_get(2000, "note:b")?.0 == 200
+        // The same key answers again and adds nobody twice.
+        assert ba_post(1200, "k2", "?release_group=g", pair)?.1 == body
+        let .Some(group) = Storage.get_release_group("g")? else { fail KernelError.NotFound { what: "g" } }
+        assert group.members.len() == 2
+    }
+}
+
+test "BA-8: a put into a release group replaces the content of that moment" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        wr_put(1000, "note:a", "{\"title\":\"Old\"}")?
+        wr_put(1000, "note:b", "{\"title\":\"B\"}")?
+        ba_group(1000, "first", 2000)?
+        ba_group(1000, "second", 3000)?
+        assert ba_post(1100, "k1", "?release_group=first", "{\"op\":\"patch\",\"entity_id\":\"note:a\",\"data\":{\"next\":{\"kind\":\"ref\",\"ref_id\":\"note:b\"}}}")?.0 == 200
+        let (status, body) = ba_post(1200, "k2", "?release_group=second", "{\"op\":\"put\",\"entity_id\":\"note:a\",\"data\":{\"title\":\"New\"}}")?
+        // The field an earlier release adds goes away, and the answer says so.
+        assert status == 200 && ba_decode(body)?.writes[0].changes.len() == 2
+        assert ba_get(2500, "note:a")?.1.contains("note:b")
+        let last = ba_get(3000, "note:a")?.1
+        assert last.contains("New") && !last.contains("note:b")
+    }
+}
+
+test "BA-9: a release group that is missing, called off or started takes no batch" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        ba_group(1000, "off", 2000)?
+        ba_group(1000, "soon", 2000)?
+        let _ = wr_do(1100, http.Method.Post, "/v1/release-groups/off/revoke", "", 200)?
+        let write = "{\"op\":\"put\",\"entity_id\":\"note:a\",\"data\":{\"title\":\"A\"}}"
+        assert ba_post(1200, "k1", "?release_group=ghost", write)?.0 == 404
+        let (off, _) = ba_post(1200, "k2", "?release_group=off", write)?
+        assert off >= 400 && off < 500
+        let (late, why) = ba_post(2000, "k3", "?release_group=soon", write)?
+        assert late >= 400 && late < 500 && why.contains("has not started")
+        assert Storage.get_head("note:a", "global")?.is_none()
+    }
+}
+

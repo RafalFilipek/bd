@@ -542,7 +542,7 @@ priv fn save_release(
     tx.release_puts.push(r.clone())
     let next = stage_schedule_change(mut tx, head, w.col, w.now) catch { err => return kernel_error_response(err) }
     let audit = w.audit_of(head_version_ref(head), .Some(trace.after.clone()), head.live_rev_id, trace.detail)
-    let problems = problems_of_release(cfg, next, r, w.q, w.now) catch { err => return kernel_error_response(err) }
+    let problems = problems_of_release(cfg, next, r, w.q, w.now, PlannedWrites.of(tx)) catch { err => return kernel_error_response(err) }
     w.commit(cfg, move tx, WriteDone {
         status: trace.status,
         etag: .Some(gw_etag_for_version(next.version)),
@@ -559,13 +559,18 @@ priv fn parse_target_release_group(jv: std.json.Value, now: u64) -> Result<Optio
         return .Err(http.Response.json(400, ApiErrorDto { error: "bad_json", message: "field 'release_group_id' must be a string" }))
     }
     if cid.trim().is_empty() { return .Ok(.None) }
+    match (load_open_release_group(cid, now)) { .Ok(group) => .Ok(.Some(group)), .Err(resp) => .Err(resp) }
+}
+
+/// The release group `cid`, or why it takes no members.
+priv fn load_open_release_group(cid: str, now: u64) -> Result<ReleaseGroupRecord, http.Response> needs { Storage } {
     validate_ident("release_group_id", cid) catch { err => return .Err(kernel_error_response(err)) }
     let loaded = Storage.get_release_group(cid) catch { err => return .Err(kernel_error_response(err)) }
     let .Some(group) = loaded else {
         return .Err(kernel_error_response(KernelError.NotFound { what: "release group '${cid}'" }))
     }
     release_group_check_accepts_members(group, now) catch { err => return .Err(kernel_error_response(err)) }
-    .Ok(.Some(move group))
+    .Ok(move group)
 }
 
 priv fn parse_expected_version_str(raw: str) -> Option<u64> {
@@ -660,7 +665,7 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
                 approvals_count: r.approvals.len(),
                 release_group_id: r.release_group_id.clone(),
                 effective_until: r.effective_until,
-                problems: release_problems(plan, plan_rule, r.to_owned()) catch { err => return kernel_error_response(err) },
+                problems: release_problems(plan, plan_rule, r.to_owned(), PlannedWrites.none()) catch { err => return kernel_error_response(err) },
                 brings_live: r.brings_live,
                 withdraw: withdrawal_opt_dto(r.withdraw),
                 waits_for: [],
@@ -707,6 +712,139 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
     })
     .with_added_header("ETag", gw_etag_for_version(head.version))
     .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// What a new release does to its entity.
+priv enum ReleaseContent {
+    /// Merged into the content of that moment.
+    Patch(std.json.Value),
+    /// The whole content from that moment on.
+    Put(std.json.Value),
+    Withdraw(WithdrawalInfo),
+}
+
+priv struct ReleaseWant {
+    pub release_id: str,
+    pub effective_at: u64,
+    pub group: Option<ReleaseGroupRecord>,
+    pub content: ReleaseContent,
+}
+
+/// A checked release that is not staged yet.
+priv struct NewRelease {
+    pub head: EntityHead,
+    pub release: ReleaseRecord,
+    /// The content at `effective_at` without and with the release.
+    pub before: Map<str, Val>,
+    pub after: Map<str, Val>,
+}
+
+/// Checks one new release: version, access to the fields, schema and validators at the moment it starts. Used by
+/// `POST /v1/entities/{id}/releases` and by a batch into a release group, so both refuse the same things.
+priv fn new_release(
+    w: OpenWrite,
+    req: http.Request,
+    cfg: ApiConfig,
+    reg: SchemaRegistry,
+    col: CollectionSchema,
+    want: ReleaseWant,
+) -> Result<NewRelease, http.Response> needs { Storage } {
+    let effective_at = want.effective_at
+    let head_opt = Storage.get_head(w.target, w.scope_key) catch { err => return .Err(kernel_error_response(err)) }
+    let head = head_opt ?? EntityHead.planned(w.target, w.scope_key, col.name)
+    if w.refuse_stale(EntityHead.stored_version(head)) is .Some(resp) { return .Err(resp) }
+    let releases = Storage.list_releases(w.target, w.scope_key) catch { err => return .Err(kernel_error_response(err)) }
+    if find_release_by_id(releases.view_of(), want.release_id).is_some() {
+        return .Err(kernel_error_response(KernelError.ChainRejected {
+            reason: "release '${want.release_id}' already exists on '${w.target}@${w.scope_key}'",
+        }))
+    }
+
+    let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
+    let eff_at = compute_effective_scope(w.target, w.scope_key, effective_at, w.now) catch {
+        err => return .Err(kernel_error_response(err)),
+    }
+    let live_then = match (eff_at) { .Some(e) => e.state == HeadState.Visible, .None => false }
+    let base_state: Map<str, Val> = match (eff_at) {
+        .Some(e) => if e.state == HeadState.Visible { e.fields } else { head.fields.clone() },
+        .None => planned_base(w.q, w.target, w.scope_key, effective_at, w.now, w.caller) catch {
+            err => return .Err(kernel_error_response(err)),
+        },
+    }
+    let withdraw: Option<WithdrawalInfo> = match (want.content) { ReleaseContent.Withdraw(info) => .Some(info.clone()), _ => .None }
+    if withdraw.is_some() && !live_then {
+        // A child scope may hide what it only inherits.
+        if eff_at.is_some() || base_state.is_empty() {
+            return .Err(kernel_error_response(KernelError.NotFound {
+                what: "entity '${w.target}' in scope '${w.scope_key}' live at ${effective_at}, so there is nothing to withdraw",
+            }))
+        }
+        // Later approvals look at this scope's own fields, which are none, so the rules are checked here.
+        if gw_enforce_withdrawal_rules(req, w.caller, w.now, w.target, col.name, rules.view_of(), base_state) is .Some(resp) {
+            return .Err(resp)
+        }
+    }
+    let delta: Map<str, Val> = match (want.content) {
+        ReleaseContent.Patch(json) => dehydrate_patch_json(col, json, base_state) catch {
+            err => return .Err(kernel_error_response(err)),
+        },
+        ReleaseContent.Put(json) => {
+            let desired = dehydrate_put_json(col, json) catch { err => return .Err(kernel_error_response(err)) }
+            // Only this scope's own fields are replaced; what it inherits is not its to remove.
+            compute_put_delta(if eff_at.is_some() { base_state.clone() } else { Map.new() }, desired)
+        },
+        ReleaseContent.Withdraw(_) => Map.new(),
+    }
+    let needed = if withdraw.is_some() { AccessAction.Revoke } else { AccessAction.Publish }
+    if w.allow(req, cfg, needed, gw_map_keys(delta)) is .Some(resp) { return .Err(resp) }
+    let after = if withdraw.is_some() { Map.new() } else { apply_patch_map(base_state, delta) }
+    if withdraw.is_none() {
+        let touched: Set<str> = Set.new()
+        let dks = delta.keys_view()
+        for di in 0..dks.len() { let _ = touched.insert(dks[di].clone()) }
+        let whole = !live_then || want.content is ReleaseContent.Put(_)
+        let only_touched: Option<Set<str>> = if whole { .None } else { .Some(move touched) }
+        if gw_validate_document(reg, col, after, only_touched, validators.view_of(), ValidationMode.Strict) is .Err(resp) {
+            return .Err(resp)
+        }
+    }
+
+    let camp_id_opt: Option<str> = match (want.group) { .Some(c) => .Some(c.release_group_id.clone()), .None => .None }
+    let until_opt: Option<u64> = match (want.group) { .Some(c) => c.effective_until, .None => .None }
+    check_release_window(want.release_id, effective_at, until_opt) catch { err => return .Err(kernel_error_response(err)) }
+    let rec = ReleaseRecord {
+        entity_id: w.target.clone(),
+        scope_key: w.scope_key.clone(),
+        release_id: want.release_id.clone(),
+        effective_at,
+        based_on_rev_id: head.live_rev_id,
+        candidate_patch: move delta,
+        armed_patch: .None,
+        armed_at: 0,
+        conflicts: [],
+        approvals: [],
+        epoch: 1,
+        status: ReleaseStatus.Pending,
+        author_sub: w.audit.actor.subject.clone(),
+        entered_base_rev_id: .None,
+        entered_rev_id: .None,
+        release_group_id: move camp_id_opt,
+        effective_until: until_opt,
+        brings_live: !live_then && withdraw.is_none(),
+        withdraw: move withdraw,
+    }
+    arm_when_ready(mut rec, head, rules.view_of(), validators.view_of(), w.now)
+    let before = if live_then || eff_at.is_none() { move base_state } else { Map.new() }
+    .Ok(NewRelease { head, release: move rec, before: move before, after: move after })
+}
+
+priv fn add_member(mut group: ReleaseGroupRecord, r: ReleaseRecord) {
+    let member = ReleaseGroupMember {
+        entity_id: r.entity_id.clone(),
+        scope_key: r.scope_key.clone(),
+        release_id: r.release_id.clone(),
+    }
+    if !group.members.contains(member) { group.members.push(move member) }
 }
 
 /// `POST /v1/entities/{id}/releases?scope=...` schedules a change (`ReleaseRecord`) for `effective_at`.
@@ -756,102 +894,23 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "a release needs either a 'patch' object or 'withdraw'" })
     }
 
-    let head_opt = Storage.get_head(w.target, w.scope_key) catch { err => return kernel_error_response(err) }
-    let head = head_opt ?? EntityHead.planned(w.target, w.scope_key, col.name)
-    if w.refuse_stale(EntityHead.stored_version(head)) is .Some(resp) { return resp }
-    let releases = Storage.list_releases(w.target, w.scope_key) catch { err => return kernel_error_response(err) }
-    if find_release_by_id(releases.view_of(), release_id).is_some() {
-        return kernel_error_response(KernelError.ChainRejected {
-            reason: "release '${release_id}' already exists on '${w.target}@${w.scope_key}'",
-        })
+    let content = match (withdraw) {
+        .Some(info) => ReleaseContent.Withdraw(info),
+        .None => ReleaseContent.Patch(patch_opt ?? std.json.Value.Null),
     }
-
-    let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
-    let eff_at = compute_effective_scope(w.target, w.scope_key, effective_at, server_now) catch {
-        err => return kernel_error_response(err),
+    let staged = match (new_release(w, req, cfg, reg, col, ReleaseWant { release_id: release_id.clone(), effective_at, group: camp_opt.clone(), content })) {
+        .Ok(x) => x,
+        .Err(resp) => return resp,
     }
-    let live_then = match (eff_at) { .Some(e) => e.state == HeadState.Visible, .None => false }
-    let base_state: Map<str, Val> = match (eff_at) {
-        .Some(e) => if e.state == HeadState.Visible { e.fields } else { head.fields.clone() },
-        .None => planned_base(w.q, w.target, w.scope_key, effective_at, server_now, w.caller) catch {
-            err => return kernel_error_response(err),
-        },
-    }
-    if withdraw.is_some() && !live_then {
-        // A child scope may hide what it only inherits.
-        if eff_at.is_some() || base_state.is_empty() {
-            return kernel_error_response(KernelError.NotFound {
-                what: "entity '${w.target}' in scope '${w.scope_key}' live at ${effective_at}, so there is nothing to withdraw",
-            })
-        }
-        // Later approvals look at this scope's own fields, which are none, so the rules are checked here.
-        if gw_enforce_withdrawal_rules(req, w.caller, server_now, w.target, col.name, rules.view_of(), base_state) is .Some(resp) {
-            return resp
-        }
-    }
-    let delta: Map<str, Val> = match (patch_opt) {
-        .Some(patch_jv) => dehydrate_patch_json(col, patch_jv, base_state) catch {
-            err => return kernel_error_response(err),
-        },
-        .None => Map.new(),
-    }
-    let needed = if withdraw.is_some() { AccessAction.Revoke } else { AccessAction.Publish }
-    if w.allow(req, cfg, needed, gw_map_keys(delta)) is .Some(resp) { return resp }
-    if withdraw.is_none() {
-        let next_mat = apply_patch_map(base_state, delta)
-        let touched: Set<str> = Set.new()
-        let dks = delta.keys_view()
-        for di in 0..dks.len() { let _ = touched.insert(dks[di].clone()) }
-        let only_touched: Option<Set<str>> = if live_then { .Some(move touched) } else { .None }
-        if gw_validate_document(reg, col, next_mat, only_touched, validators.view_of(), ValidationMode.Strict) is .Err(resp) {
-            return resp
-        }
-    }
-
-    let camp_id_opt: Option<str> = match (camp_opt) {
-        .Some(c) => .Some(c.release_group_id.clone()),
-        .None => .None,
-    }
-    let until_opt: Option<u64> = match (camp_opt) {
-        .Some(c) => c.effective_until,
-        .None => .None,
-    }
-    check_release_window(release_id, effective_at, until_opt) catch { err => return kernel_error_response(err) }
-    let rec = ReleaseRecord {
-        entity_id: w.target.clone(),
-        scope_key: w.scope_key.clone(),
-        release_id: release_id.clone(),
-        effective_at,
-        based_on_rev_id: head.live_rev_id,
-        candidate_patch: move delta,
-        armed_patch: .None,
-        armed_at: 0,
-        conflicts: [],
-        approvals: [],
-        epoch: 1,
-        status: ReleaseStatus.Pending,
-        author_sub: w.audit.actor.subject.clone(),
-        entered_base_rev_id: .None,
-        entered_rev_id: .None,
-        release_group_id: move camp_id_opt,
-        effective_until: until_opt,
-        brings_live: !live_then && withdraw.is_none(),
-        withdraw: move withdraw,
-    }
-    arm_when_ready(mut rec, head, rules.view_of(), validators.view_of(), server_now)
+    let rec = staged.release.clone()
 
     let tx = StorageCommit.empty()
     if camp_opt is .Some(group) {
-        let mref = ReleaseGroupMember {
-            entity_id: w.target.clone(),
-            scope_key: w.scope_key.clone(),
-            release_id: release_id.clone(),
-        }
         let next_camp = ReleaseGroupRecord.next(group, server_now)
-        if !next_camp.members.contains(mref) { next_camp.members.push(move mref) }
+        add_member(mut next_camp, rec)
         tx.release_group_puts.push(move next_camp)
     }
-    save_release(w, cfg, move tx, head, rec, ReleaseTrace {
+    save_release(w, cfg, move tx, staged.head, rec, ReleaseTrace {
         status: 201,
         after: "release:${release_id}@${effective_at}",
         event: "release.scheduled",
@@ -989,7 +1048,7 @@ priv fn handle_get_release_preview(req: http.Request, cfg: ApiConfig, server_now
         return kernel_error_response(KernelError.NotFound { what: "release '${release_id}' on '${entity_id}@${scope_key}'" })
     }
     let (rules, validators) = resolve_col_rules_and_validators(cfg, head.collection)
-    let problems = problems_of_release(cfg, head, r, q, server_now) catch { err => return kernel_error_response(err) }
+    let problems = problems_of_release(cfg, head, r, q, server_now, PlannedWrites.none()) catch { err => return kernel_error_response(err) }
     let dto = build_release_preview_dto(head, r, rules.view_of(), validators.view_of(), problems.view_of())
     http.Response.json(200, dto)
         .with_added_header("ETag", gw_etag_for_version(head.version))
