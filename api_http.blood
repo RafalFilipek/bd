@@ -47,6 +47,8 @@ priv const ROUTE_GET_MEDIA: u32 = 47
 priv const ROUTE_DELETE_MEDIA: u32 = 48
 priv const ROUTE_PATCH_CAMPAIGN: u32 = 49
 priv const ROUTE_DELETE_ENTITY: u32 = 50
+priv const ROUTE_GET_UPCOMING: u32 = 51
+priv const ROUTE_GET_OUTBOX: u32 = 52
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -2629,6 +2631,8 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_POST_MGET => handle_post_mget(req, cfg, now),
         ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req, cfg, now),
         ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, cfg, now),
+        ROUTE_GET_UPCOMING => handle_get_upcoming(req, cfg, now),
+        ROUTE_GET_OUTBOX => handle_get_outbox(req, cfg, now),
         ROUTE_GET_AUDIT => handle_get_audit(req, cfg, now),
         ROUTE_GET_AUDIT_PAYLOAD => handle_get_audit_payload(req, cfg, now),
         ROUTE_POST_LEDGER => handle_post_ledger(req, cfg, now),
@@ -2705,6 +2709,8 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
     b.add(http.Method.Post, "/v1/batch/plan", ROUTE_POST_BATCH_PLAN)?
     b.add(http.Method.Post, "/v1/batch/apply", ROUTE_POST_BATCH_APPLY)?
+    b.add(http.Method.Get, "/v1/upcoming", ROUTE_GET_UPCOMING)?
+    b.add(http.Method.Get, "/v1/outbox", ROUTE_GET_OUTBOX)?
     b.add(http.Method.Get, "/v1/audit", ROUTE_GET_AUDIT)?
     b.add(http.Method.Get, "/v1/audit/payload/{id}", ROUTE_GET_AUDIT_PAYLOAD)?
     b.add(http.Method.Post, "/v1/ledger/{id}", ROUTE_POST_LEDGER)?

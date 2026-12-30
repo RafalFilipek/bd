@@ -533,6 +533,36 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
             requires_auth: true,
         },
         RouteSpec {
+            method: "get",
+            path: "/v1/upcoming",
+            operation_id: "listUpcomingChanges",
+            tag: "Releases",
+            summary: "Planned changes of all entities in one list, earliest first: releases and overlays that start or end",
+            params: [
+                oa_query_param("until", "Unix seconds; default is 30 days ahead"),
+                limit_q.clone(),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "UpcomingResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/outbox",
+            operation_id: "readOutbox",
+            tag: "Audit",
+            summary: "Committed change events in order, for systems that follow the content; resume with after_seq",
+            params: [
+                oa_query_param("after_seq", "Last seq already handled (default 0)"),
+                limit_q.clone(),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "OutboxResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
             method: "post",
             path: "/v1/campaigns",
             operation_id: "createCampaign",
@@ -1234,6 +1264,8 @@ priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str(",\"UsedByResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"referenced_by\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"count\",\"referenced_by\"]}")
     out.push_str(",\"Withdrawal\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"temporary\",\"permanent\",\"urgent\"]},\"redirect_hint\":{\"type\":\"string\"}}}")
     out.push_str(",\"EntityWithdrawResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"version\":{\"type\":\"integer\"},\"withdrawal\":{\"$$ref\":\"#/components/schemas/Withdrawal\"},\"referenced_by\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"version\",\"withdrawal\",\"referenced_by\"]}")
+    out.push_str(",\"UpcomingResponse\":{\"type\":\"object\",\"properties\":{\"now\":{\"type\":\"integer\"},\"until\":{\"type\":\"integer\"},\"count\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"},\"changes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"at\":{\"type\":\"integer\"},\"change\":{\"type\":\"string\",\"enum\":[\"release_start\",\"release_end\",\"overlay_start\",\"overlay_end\"]},\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"item_id\":{\"type\":\"string\"},\"ready\":{\"type\":\"boolean\"},\"overdue\":{\"type\":\"boolean\"},\"brings_live\":{\"type\":\"boolean\"},\"withdraws\":{\"type\":\"boolean\"},\"campaign_id\":{\"type\":\"string\"}},\"required\":[\"at\",\"change\",\"entity_id\",\"scope_key\",\"collection\",\"item_id\",\"ready\",\"overdue\",\"brings_live\",\"withdraws\"]}}},\"required\":[\"now\",\"until\",\"count\",\"truncated\",\"changes\"]}")
+    out.push_str(",\"OutboxResponse\":{\"type\":\"object\",\"properties\":{\"next_after_seq\":{\"type\":\"integer\"},\"count\":{\"type\":\"integer\"},\"events\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"seq\":{\"type\":\"integer\"},\"event_type\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"rev_id\":{\"type\":\"integer\"},\"occurred_at\":{\"type\":\"integer\"}},\"required\":[\"seq\",\"event_type\",\"collection\",\"entity_id\",\"scope_key\",\"occurred_at\"]}}},\"required\":[\"next_after_seq\",\"count\",\"events\"]}")
     out.push_str(",\"ReleaseCreateRequest\":{\"type\":\"object\",\"description\":\"Exactly one of patch and withdraw. When the entity is not live at effective_at, patch must hold the whole document.\",\"properties\":{\"release_id\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"campaign_id\":{\"type\":\"string\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"},\"withdraw\":{\"oneOf\":[{\"type\":\"boolean\"},{\"$$ref\":\"#/components/schemas/Withdrawal\"}]}},\"required\":[\"release_id\"]}")
     out.push_str(",\"ReleasePatchRequest\":{\"type\":\"object\",\"properties\":{\"effective_at\":{\"type\":\"integer\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}}")
     out.push_str(",\"ReleasePreview\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"release_id\":{\"type\":\"string\"},\"token\":{\"type\":\"string\"},\"delta_hash\":{\"type\":\"string\"},\"armed\":{\"type\":\"boolean\"},\"has_conflict\":{\"type\":\"boolean\"},\"missing_roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"conflicts\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"changes\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"release_id\",\"token\",\"armed\"]}")

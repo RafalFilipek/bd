@@ -106,6 +106,9 @@ pub struct InboxItemDto {
     pub can_approve: bool,
     pub has_conflict: bool,
     pub changes: Vec<FieldChangeDto>,
+    pub brings_live: bool,
+    @std.Json(omit_empty: true)
+    pub withdraw: Option<WithdrawalInfoDto>,
 }
 
 @derive(std.Json)
@@ -838,6 +841,8 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
                     can_approve,
                     has_conflict: prev.has_conflict,
                     changes: prev.changes,
+                    brings_live: prev.brings_live,
+                    withdraw: prev.withdraw,
                 })
             }
         } else if pref.kind == "overlay" {
@@ -881,6 +886,8 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
                     can_approve,
                     has_conflict: false,
                     changes: r3_field_diffs_to_changes(diffs.view_of()),
+                    brings_live: false,
+                    withdraw: .None,
                 })
             }
         }
