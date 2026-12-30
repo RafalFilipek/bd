@@ -1,4 +1,4 @@
-# Tutorial 04: Migracje między środowiskami (`DEV → STAGE → PROD`), `ReleaseChain` i Ops
+# Tutorial 04: Migracje między środowiskami (`DEV → STAGE → PROD`), wydania i Ops
 
 W tym tutorialu zobaczysz, jak na co dzień **migrować zmiany między środowiskami**, **kolejkować przyszłe wydania z regułami akceptacji** oraz **bezpiecznie utrzymywać `bd` na produkcji**.
 
@@ -71,23 +71,27 @@ curl -fS -X POST \
 
 ---
 
-## Krok 2: Kolejkowanie przyszłych zmian (`ReleaseChain`) i sprawdzanie stanu `armed`
+## Krok 2: Planowanie zmian na przyszłość
 
-Gdy na jednej encji planujesz kolejne wersje w czasie (np. Majówka `t=1000`, Wakacje `t=2000`, nakładka weekendowa `t=[500, 1500)`) z regułami akceptacji i możliwością chirurgicznego cofnięcia:
-
-1. Tworzysz/aktualizujesz łańcuch przez [`ReleaseChain`](../../chain.blood) (`add`, `edit`, `preview` → `PreviewToken`, `approve`, `hotfix`, `add_overlay`, `revoke`) i zapisujesz go w `Storage` przez `save_chain_audited(...)`.
-2. Twój frontend / BFF albo job publikujący odpytuje gotowy stan uzbrojony na dowolną chwilę `as_of`:
+Kolejne zmiany jednej encji to osobne wydania. Każde ma swój termin i swoje zgody. Serwer musi mieć schemat encji (`ApiConfig.schema`, konfiguracja w [tutorialu 05](05-build-a-cms-with-ui.md)), a w tym przykładzie także regułę, że spadek ceny podpisuje `cfo`. Terminy to sekundy uniksowe, tutaj skrócone dla czytelności:
 
 ```bash
-# Aktualny stan uzbrojony (Live)
-curl -sS "http://127.0.0.1:8080/v1/chains/offer:main/armed?scope=PL" | jq .
+# Obniżka od t=1000
+curl -sS -X POST "http://127.0.0.1:8080/v1/entities/offer:main/releases?scope=PL" -H "X-Role: Editor" \
+  -d '{"release_id":"may","effective_at":1000,"patch":{"price":"80.00"}}'
 
-# Podgląd stanu uzbrojonego w przyszłości (Editor+) + następny punkt zmiany (next_transition)
-curl -sS "http://127.0.0.1:8080/v1/chains/offer:main/armed?scope=PL&as_of=1200" \
-  -H "X-Role: Editor" | jq .
+# Podgląd: co się zmieni, kto musi podpisać i token do zgody
+curl -sS "http://127.0.0.1:8080/v1/entities/offer:main/releases/may/preview?scope=PL" -H "X-Role: Editor"
+
+# Zgoda dokładnie na to, co było na podglądzie
+curl -sS -X POST "http://127.0.0.1:8080/v1/entities/offer:main/releases/may/approve?scope=PL" -H "X-Roles: cfo" \
+  -d '{"role":"cfo","token":"pt1:..."}'
+
+# Oferta tak, jak będzie wyglądała o t=1200
+curl -sS "http://127.0.0.1:8080/v1/entities/offer:main?scope=PL&as_of=1200" -H "X-Role: Editor"
 ```
 
-Pole `next_transition` w odpowiedzi mówi Ci dokładnie, kiedy nastąpi kolejna zmiana stanu (wejście kolejnego wydania lub wygaśnięcie nakładki) — idealne do ustawienia precyzyjnego `max-age` w cache.
+`Cache-Control: max-age` odpowiedzi na żywo kończy się z chwilą następnej zaplanowanej zmiany. Cały przebieg z konfliktem i cofnięciem pokazuje [przykład 07](../examples/07-releases-and-rules.md).
 
 ---
 

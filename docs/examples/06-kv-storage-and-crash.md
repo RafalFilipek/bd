@@ -1,7 +1,7 @@
 # 06. Trwały `Storage.Kv` (LSM+WAL), atomowe paczki i odtwarzanie po awarii zasilania
 
 > **Uruchom:** `blood run -- example 06` *(lub `blood run -- example storage`)*  
-> **Kod:** [`example_06_storage_cas_and_batch`](../../examples.blood#L375-L429)
+> **Kod:** [`example_06_storage_cas_and_batch`](../../examples.blood#L387-L440)
 
 ---
 
@@ -63,10 +63,10 @@ After simulated power-loss crash -> WAL replay recovered:
 
 ## Gdzie szukać w kodzie
 
-- Scenariusz: [`example_06_storage_cas_and_batch`](../../examples.blood#L375-L429)
+- Scenariusz: [`example_06_storage_cas_and_batch`](../../examples.blood#L387-L440)
 - Definicja efektu `service Storage` i implementacje `Storage.Memory` / `Storage.Kv`: [`storage.blood`](../../storage.blood)
 - Benchmark dyskowy 10 000 rewizji (`blood run --release -- bench-kv`): [`main.blood`](../../main.blood)
 
 ---
 
-[← Poprzedni: 05. Schema-as-Code i 3 tryby](05-schema-and-modes.md) | [Spis przykładów](README.md) | [Następny: 07. ReleaseChain i reguły akceptacji →](07-release-chain.md)
+[← Poprzedni: 05. Schema-as-Code i 3 tryby](05-schema-and-modes.md) | [Spis przykładów](README.md) | [Następny: 07. Wydania i reguły akceptacji →](07-releases-and-rules.md)

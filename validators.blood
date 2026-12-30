@@ -1,0 +1,318 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Content validators (`validators.blood`)
+// ---------------------------------------------------------------------------
+// Rules about a whole document that one field's type cannot express. The engine knows no rule of its own: a
+// collection lists them in `ApiConfig.collection_validators` or in its `BatchProfile`, over any fields it has.
+// They hold for every content a reader can get, now and at any planned moment (`consistency.blood`).
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum ContentValidator {
+    RequiredField { field: str },
+    RequiredIf { when_field: str, equals: Val, requires_field: str },
+    TextMinLen { field: str, min_len: u64 },
+    TextMaxLen { field: str, max_len: u64 },
+    NonNegativeMoney { field: str },
+    IntRange { field: str, min: i64, max: i64 },
+    AllowedValues { field: str, allowed: Vec<Val> },
+    /// Any rule across fields, with its own words for the editor.
+    Rule(ContentRule),
+}
+
+/// When `when` holds (always, without it), `must` has to hold too.
+@derive(Eq)
+pub struct ContentRule {
+    pub id: str,
+    /// The field an editor is sent to when the rule is broken.
+    pub field: str,
+    pub when: Option<Condition> = .None,
+    pub must: Condition,
+    /// What is wrong and how to put it right. `{field_name}` shows the value of that field.
+    pub message: str,
+}
+
+@derive(Eq)
+pub enum Condition {
+    /// The field has a value.
+    Present { field: str },
+    Equals { field: str, value: Val },
+    /// `left op right`. True when either side has no value or their types differ: a field that is not there
+    /// cannot be too big. Say `Present` as well when it has to be there.
+    Compare { left: str, op: CompareOp, right: Operand },
+    All(Vec<Condition>),
+    Any(Vec<Condition>),
+    Not(Vec<Condition>),
+}
+
+@derive(Eq, Copy)
+pub enum CompareOp { Less, AtMost, Equal, NotEqual, AtLeast, More }
+
+@derive(Eq)
+pub enum Operand {
+    Field(str),
+    Value(Val),
+}
+
+priv fn utf8_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in std.text.chars(s) {
+        n += 1
+    }
+    n
+}
+
+priv fn value_of(content: Map<str, Val>, field: str) -> Option<Val> {
+    match (content.lookup(field)) { .Some(Val.Tombstone) => .None, x => x }
+}
+
+/// `.None` for values that have no order between them.
+priv fn compare_vals(a: Val, b: Val) -> Option<Ordering> {
+    match ((a, b)) {
+        (Val.Int(x), Val.Int(y)) => .Some(x.cmp(y)),
+        (Val.Money(x), Val.Money(y)) => .Some(if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal }),
+        (Val.Text(x), Val.Text(y)) => .Some(x.cmp(y)),
+        _ => .None,
+    }
+}
+
+pub fn Condition.holds(c: Condition, content: Map<str, Val>) -> bool {
+    match (c) {
+        Condition.Present { field } => value_of(content, field).is_some(),
+        Condition.Equals { field, value } => value_of(content, field) == .Some(value.clone()),
+        Condition.Compare { left, op, right } => {
+            let .Some(a) = value_of(content, left) else { return true }
+            let b_opt: Option<Val> = match (right) {
+                Operand.Field(f) => value_of(content, f),
+                Operand.Value(v) => .Some(v.clone()),
+            }
+            let .Some(b) = b_opt else { return true }
+            if op == CompareOp.Equal { return a == b }
+            if op == CompareOp.NotEqual { return a != b }
+            let .Some(ord) = compare_vals(a, b) else { return true }
+            match (op) {
+                CompareOp.Less => ord == Ordering.Less,
+                CompareOp.AtMost => ord != Ordering.Greater,
+                CompareOp.AtLeast => ord != Ordering.Less,
+                _ => ord == Ordering.Greater,
+            }
+        },
+        Condition.All(cs) => {
+            for i in 0..cs.len() { if !cs[i].holds(content) { return false } }
+            true
+        },
+        Condition.Any(cs) => {
+            for i in 0..cs.len() { if cs[i].holds(content) { return true } }
+            false
+        },
+        // None of them holds.
+        Condition.Not(cs) => {
+            for i in 0..cs.len() { if cs[i].holds(content) { return false } }
+            true
+        },
+    }
+}
+
+/// Fields a condition looks at, each once.
+priv fn condition_fields(c: Condition, mut out: Vec<str>) {
+    match (c) {
+        Condition.Present { field } => if !out.contains(field) { out.push(field.clone()) },
+        Condition.Equals { field, .. } => if !out.contains(field) { out.push(field.clone()) },
+        Condition.Compare { left, right, .. } => {
+            if !out.contains(left) { out.push(left.clone()) }
+            if right is Operand.Field(f) && !out.contains(f) { out.push(f.clone()) }
+        },
+        Condition.All(cs) => { for i in 0..cs.len() { condition_fields(cs[i], mut out) } },
+        Condition.Any(cs) => { for i in 0..cs.len() { condition_fields(cs[i], mut out) } },
+        Condition.Not(cs) => { for i in 0..cs.len() { condition_fields(cs[i], mut out) } },
+    }
+}
+
+priv fn shown_value(content: Map<str, Val>, field: str) -> str {
+    match (value_of(content, field)) {
+        .None => "-",
+        .Some(Val.Text(s)) => s,
+        .Some(Val.Int(n)) => "${n}",
+        .Some(Val.Money(d)) => d.to_str(),
+        .Some(Val.Bool(b)) => "${b}",
+        .Some(Val.Ref(id)) => id,
+        .Some(Val.Tombstone) => "-",
+    }
+}
+
+priv fn rule_error(field: str, rule: str, message: str) -> FieldErrorDto {
+    FieldErrorDto {
+        path: field.clone(),
+        code: "validator_failed",
+        message: message.clone(),
+        params: [ErrorParamDto { key: "rule", value: rule.clone() }],
+    }
+}
+
+/// Every rule `content` breaks. `params` name the rule and the values it looked at, so a client can write its
+/// own sentence.
+pub fn validator_errors(validators: [ContentValidator], content: Map<str, Val>) -> Vec<FieldErrorDto> {
+    let out: Vec<FieldErrorDto> = []
+    for i in 0..validators.len() {
+        if validator_error(validators[i], content) is .Some(e) { out.push(move e) }
+    }
+    out
+}
+
+priv fn validator_error(v: ContentValidator, content: Map<str, Val>) -> Option<FieldErrorDto> {
+    match (v) {
+        ContentValidator.RequiredField { field } => {
+            if value_of(content, field).is_none() {
+                return .Some(rule_error(field, "required_field", "required field missing"))
+            }
+        },
+        ContentValidator.RequiredIf { when_field, equals, requires_field } => {
+            if content.lookup(when_field) == .Some(equals.clone()) && value_of(content, requires_field).is_none() {
+                return .Some(rule_error(requires_field, "required_if:${when_field}", "required when ${when_field} matches condition"))
+            }
+        },
+        ContentValidator.TextMinLen { field, min_len } => {
+            if content.lookup(field) is .Some(Val.Text(s)) {
+                let clen = utf8_char_count(s)
+                if clen < min_len { return .Some(rule_error(field, "text_min_len", "text length ${clen} < min ${min_len}")) }
+            }
+        },
+        ContentValidator.TextMaxLen { field, max_len } => {
+            if content.lookup(field) is .Some(Val.Text(s)) {
+                let clen = utf8_char_count(s)
+                if clen > max_len { return .Some(rule_error(field, "text_max_len", "text length ${clen} > max ${max_len}")) }
+            }
+        },
+        ContentValidator.NonNegativeMoney { field } => {
+            if content.lookup(field) is .Some(Val.Money(d)) {
+                if d < decimal.Decimal.ZERO { return .Some(rule_error(field, "non_negative_money", "money value ${d.to_str()} must be >= 0")) }
+            }
+        },
+        ContentValidator.IntRange { field, min, max } => {
+            if content.lookup(field) is .Some(Val.Int(n)) {
+                if n < min || n > max { return .Some(rule_error(field, "int_range", "int ${n} outside [${min}, ${max}]")) }
+            }
+        },
+        ContentValidator.AllowedValues { field, allowed } => {
+            if value_of(content, field) is .Some(val) && !allowed.contains(val) {
+                return .Some(rule_error(field, "allowed_values", "value not in allowed set"))
+            }
+        },
+        ContentValidator.Rule(r) => {
+            let applies = match (r.when) { .Some(c) => c.holds(content), .None => true }
+            if applies && !r.must.holds(content) {
+                let fields: Vec<str> = []
+                if r.when is .Some(c) { condition_fields(c, mut fields) }
+                condition_fields(r.must, mut fields)
+                let message = r.message.clone()
+                let e = rule_error(r.field, r.id, "")
+                for i in 0..fields.len() {
+                    let shown = shown_value(content, fields[i])
+                    message = message.replace("{${fields[i]}}", shown)
+                    e.params.push(ErrorParamDto { key: "field:${fields[i]}", value: move shown })
+                }
+                e.message = move message
+                return .Some(move e)
+            }
+        },
+    }
+    .None
+}
+
+/// Fails with the first rule `content` breaks.
+pub fn run_validators(
+    collection: str,
+    validators: [ContentValidator],
+    content: Map<str, Val>,
+) fails { KernelError } {
+    let errors = validator_errors(validators, content)
+    if errors.is_empty() { return }
+    fail KernelError.SchemaViolation {
+        collection: collection.clone(),
+        field: errors[0].path.clone(),
+        reason: errors[0].message.clone(),
+    }
+}
+
+/// `text` with its length in front, so two parts of a tag cannot run into each other.
+priv fn tag_part(text: str) -> str { "${text.len()}:${text}" }
+
+priv fn condition_tag(c: Condition) -> str {
+    match (c) {
+        Condition.Present { field } => "p(${tag_part(field)})",
+        Condition.Equals { field, value } => "e(${tag_part(field)},${tag_part(validator_val_repr(value))})",
+        Condition.Compare { left, op, right } => {
+            let o = match (op) {
+                CompareOp.Less => "<",
+                CompareOp.AtMost => "<=",
+                CompareOp.Equal => "=",
+                CompareOp.NotEqual => "!=",
+                CompareOp.AtLeast => ">=",
+                CompareOp.More => ">",
+            }
+            let r = match (right) { Operand.Field(f) => "f${tag_part(f)}", Operand.Value(v) => "v${tag_part(validator_val_repr(v))}" }
+            "c(${tag_part(left)}${o}${r})"
+        },
+        Condition.All(cs) => "all(${condition_tags(cs.view_of())})",
+        Condition.Any(cs) => "any(${condition_tags(cs.view_of())})",
+        Condition.Not(cs) => "not(${condition_tags(cs.view_of())})",
+    }
+}
+
+priv fn condition_tags(cs: [Condition]) -> str {
+    let out = ""
+    for i in 0..cs.len() { out.push("${condition_tag(cs[i])};") }
+    out
+}
+
+priv fn validator_val_repr(v: Val) -> str {
+    match (v) {
+        Val.Text(s) => "T:${s.len()}:${s}",
+        Val.Int(n) => "I:${n}",
+        Val.Money(d) => "M:${d.normalize().to_str()}",
+        Val.Bool(b) => if b { "B:1" } else { "B:0" },
+        Val.Ref(id) => "R:${id.len()}:${id}",
+        Val.Tombstone => "X",
+    }
+}
+
+/// The same text for the same set of validators in any order. Approvals carry its hash.
+priv fn validators_canonical_tag(validators: [ContentValidator]) -> str {
+    let parts: Vec<str> = []
+    for i in 0..validators.len() {
+        let s = match (validators[i]) {
+            ContentValidator.RequiredField { field } => "req:${field.len()}:${field}",
+            ContentValidator.RequiredIf { when_field, equals, requires_field } =>
+                "reqif:${when_field.len()}:${when_field}=${validator_val_repr(equals)}->${requires_field.len()}:${requires_field}",
+            ContentValidator.TextMinLen { field, min_len } => "tmin:${field.len()}:${field}:${min_len}",
+            ContentValidator.TextMaxLen { field, max_len } => "tmax:${field.len()}:${field}:${max_len}",
+            ContentValidator.NonNegativeMoney { field } => "nnm:${field.len()}:${field}",
+            ContentValidator.Rule(r) => {
+                let when = match (r.when) { .Some(c) => condition_tag(c), .None => "" }
+                "rule:${tag_part(r.id)}${tag_part(r.field)}${tag_part(when)}${condition_tag(r.must)}"
+            },
+            ContentValidator.IntRange { field, min, max } => "ir:${field.len()}:${field}:${min}..${max}",
+            ContentValidator.AllowedValues { field, allowed } => {
+                let vs: Vec<str> = []
+                for j in 0..allowed.len() {
+                    vs.push(validator_val_repr(allowed[j]))
+                }
+                vs.sort()
+                let buf = "av:${field.len()}:${field}["
+                for j in 0..vs.len() {
+                    buf.push("${vs[j].len()}:${vs[j]},")
+                }
+                buf.push("]")
+                buf
+            },
+        }
+        parts.push(move s)
+    }
+    parts.sort()
+    let out = "vals:${parts.len()}:"
+    for i in 0..parts.len() {
+        out.push("${parts[i].len()}:${parts[i]};")
+    }
+    out
+}

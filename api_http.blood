@@ -49,6 +49,7 @@ priv const ROUTE_PATCH_CAMPAIGN: u32 = 49
 priv const ROUTE_DELETE_ENTITY: u32 = 50
 priv const ROUTE_GET_UPCOMING: u32 = 51
 priv const ROUTE_GET_OUTBOX: u32 = 52
+priv const ROUTE_GET_PROBLEMS: u32 = 53
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -237,6 +238,8 @@ priv fn kernel_error_response(err: KernelError) -> http.Response {
             http.Response.json(409, ApiErrorDto { error: "restore_needs_approval", message: reason.clone() }),
         KernelError.ChainRejected { reason } =>
             http.Response.json(400, ApiErrorDto { error: "chain_rejected", message: reason.clone() }),
+        KernelError.InconsistentPlan { body } =>
+            http.Response.text(422, body.clone()).with_content_type("application/json; charset=utf-8"),
         KernelError.UniqueViolation { collection, field, value, owner_entity_id } =>
             http.Response.json(409, ApiErrorDto {
                 error: "unique_violation",
@@ -345,6 +348,8 @@ pub struct ApiConfig {
     pub schema: Option<SchemaRegistry>,
     pub collection_validators: Map<str, Vec<ContentValidator>>,
     pub collection_rules: Map<str, Vec<ApprovalRule>>,
+    /// `ProblemPolicy.Confirm` for a collection not named here (`consistency.blood`).
+    pub problem_policies: Map<str, ProblemPolicy>,
 }
 
 /// Local development / deterministic test config (`DEFAULT_SERVER_NOW = 1500`, `IdentityMode.Dev`, empty registry).
@@ -359,6 +364,7 @@ pub fn ApiConfig.dev() -> ApiConfig {
         schema: .None,
         collection_validators: Map.new(),
         collection_rules: Map.new(),
+        problem_policies: Map.new(),
     }
 }
 
@@ -374,6 +380,7 @@ pub fn ApiConfig.strict(server_now: u64) -> ApiConfig {
         schema: .None,
         collection_validators: Map.new(),
         collection_rules: Map.new(),
+        problem_policies: Map.new(),
     }
 }
 
@@ -389,6 +396,7 @@ pub fn ApiConfig.production() -> ApiConfig {
         schema: .None,
         collection_validators: Map.new(),
         collection_rules: Map.new(),
+        problem_policies: Map.new(),
     }
 }
 
@@ -398,6 +406,11 @@ pub fn ApiConfig.add_validators(mut cfg: ApiConfig, collection: str, move valida
 
 pub fn ApiConfig.add_rules(mut cfg: ApiConfig, collection: str, move rules: Vec<ApprovalRule>) {
     cfg.collection_rules.insert(collection.clone(), move rules)
+}
+
+/// What to do with a write that would break a content rule of `collection` later.
+pub fn ApiConfig.set_problem_policy(mut cfg: ApiConfig, collection: str, policy: ProblemPolicy) {
+    cfg.problem_policies.insert(collection.clone(), policy)
 }
 
 pub fn ApiConfig.with_access_policy(mut cfg: ApiConfig, move policy: AccessPolicy) {
@@ -1017,6 +1030,13 @@ priv fn parse_batch_http_inputs(
         },
     }
 
+    // The profile may add rules of its own, never leave out those of the collection.
+    let (rules, validators) = resolve_col_rules_and_validators(cfg, profile.entity_type)
+    for i in 0..rules.len() { if !profile.rules.contains(rules[i]) { profile.rules.push(rules[i].clone()) } }
+    for i in 0..validators.len() {
+        if !profile.validators.contains(validators[i]) { profile.validators.push(validators[i].clone()) }
+    }
+
     let prog = if format == "script" {
         parse_script_batch(body, profile.dict)
     } else {
@@ -1183,6 +1203,8 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig, server_now: u
         caller: move eff_caller,
         now: server_now,
         target_campaign_id: move target_campaign_id,
+        problem_policy: cfg.problem_policies.lookup(plan.collection_name) ?? ProblemPolicy.Confirm,
+        accept: req.header("X-Accept-Problems"),
     }
     let res = apply_batch_plan_audited(
         plan,
@@ -1279,7 +1301,7 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -
 
     let tx = StorageCommit.empty()
     let audit = stage_ledger_append(mut tx, entity_id, content_rev_ref, payload, w.author, server_now)
-    w.commit(move tx, WriteDone {
+    w.commit(cfg, move tx, WriteDone {
         status: 201,
         body: std.json.encode(LedgerAppendResponseDto {
             entity_id,
@@ -1582,7 +1604,7 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
     } else {
         ack_json
     }
-    w.commit(move tx, WriteDone {
+    w.commit(cfg, move tx, WriteDone {
         status: if base.rev_id.is_none() { 201 } else { 200 },
         etag: if version > 0 { .Some(gw_etag_for_version(version)) } else { .None },
         body,
@@ -1743,7 +1765,7 @@ priv fn handle_post_draft(req: http.Request, cfg: ApiConfig, server_now: u64) ->
     let tx = StorageCommit.empty()
     let audit = w.stage_side_revision(mut tx, base, .Some(draft_name.clone()), delta) catch { err => return kernel_error_response(err) }
     let version = live_version ?? 0
-    w.commit(move tx, WriteDone {
+    w.commit(cfg, move tx, WriteDone {
         status: if base.draft.is_none() { 201 } else { 200 },
         etag: if version > 0 { .Some(gw_etag_for_version(version)) } else { .None },
         body: std.json.encode(EntityWriteAckDto {
@@ -1872,7 +1894,7 @@ priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, server_now: u64, ki
 
     let tx = StorageCommit.empty()
     let audit = stage_fast_write(mut tx, col, w.target, w.scope_key, head, next_doc, server_now)
-    w.commit(move tx, WriteDone {
+    w.commit(cfg, move tx, WriteDone {
         status: 200,
         etag: .Some(gw_etag_for_version((version ?? 0) + 1)),
         body: std.json.encode(FastWriteAckDto {
@@ -2300,6 +2322,7 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, cfg, now),
         ROUTE_GET_UPCOMING => handle_get_upcoming(req, cfg, now),
         ROUTE_GET_OUTBOX => handle_get_outbox(req, cfg, now),
+        ROUTE_GET_PROBLEMS => handle_get_problems(req, cfg, now),
         ROUTE_GET_AUDIT => handle_get_audit(req, cfg, now),
         ROUTE_GET_AUDIT_PAYLOAD => handle_get_audit_payload(req, cfg, now),
         ROUTE_POST_LEDGER => handle_post_ledger(req, cfg, now),
@@ -2378,6 +2401,7 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Post, "/v1/batch/apply", ROUTE_POST_BATCH_APPLY)?
     b.add(http.Method.Get, "/v1/upcoming", ROUTE_GET_UPCOMING)?
     b.add(http.Method.Get, "/v1/outbox", ROUTE_GET_OUTBOX)?
+    b.add(http.Method.Get, "/v1/problems", ROUTE_GET_PROBLEMS)?
     b.add(http.Method.Get, "/v1/audit", ROUTE_GET_AUDIT)?
     b.add(http.Method.Get, "/v1/audit/payload/{id}", ROUTE_GET_AUDIT_PAYLOAD)?
     b.add(http.Method.Post, "/v1/ledger/{id}", ROUTE_POST_LEDGER)?

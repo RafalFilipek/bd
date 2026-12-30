@@ -1,7 +1,7 @@
 # 01. Warstwy (`global → PL → PL/pl-PL`), `Tombstone` i `FieldOrigin`
 
 > **Uruchom:** `blood run -- example 01` *(lub `blood run -- example layers`)*  
-> **Kod:** [`example_01_layered_offer_table`](../../examples.blood#L38-L72)
+> **Kod:** [`example_01_layered_offer_table`](../../examples.blood#L36-L66)
 
 ---
 
@@ -68,7 +68,7 @@ Scope [global -> PL -> PL/pl-PL] (notice Tombstone removed 'row:pro.badge'):
 
 ## Gdzie szukać w kodzie
 
-- Scenariusz: [`example_01_layered_offer_table`](../../examples.blood#L38-L72)
+- Scenariusz: [`example_01_layered_offer_table`](../../examples.blood#L36-L66)
 - Model rewizji, `Val.Tombstone`, `FieldOrigin`: [`model.blood`](../../model.blood)
 - Składanie warstw (`resolve_entity`): [`engine.blood`](../../engine.blood)
 

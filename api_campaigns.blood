@@ -228,7 +228,7 @@ priv fn handle_patch_campaign(req: http.Request, cfg: ApiConfig, server_now: u64
         event: .Some(WriteEvent { kind: "campaign.edited" }),
     }
     tx.campaign_puts.push(move next)
-    w.commit(move tx, move done)
+    w.commit(cfg, move tx, move done)
 }
 
 priv fn missing_campaign_id() -> http.Response {
@@ -355,7 +355,7 @@ priv fn handle_post_campaign_revoke(req: http.Request, cfg: ApiConfig, server_no
         "revoked_releases=${disarmed} rolled_back=${rolled_back} entities_with_collisions=${collisions.len()}",
     )
     tx.campaign_puts.push(move next)
-    w.commit(move tx, WriteDone {
+    w.commit(cfg, move tx, WriteDone {
         status: 200,
         body: std.json.encode(CampaignRevokeResponseDto {
             campaign_id: cid,

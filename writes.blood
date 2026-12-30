@@ -7,7 +7,8 @@ namespace cms_poc
 //   1. `open_write(req, cfg, now, WriteDoor { … })`: who is asking, may they, is this a repeated request.
 //   2. The handler's own work: what changes. It stages that into a `StorageCommit` with the `stage_*`
 //      functions (`lifecycle.blood`, `engine.blood`, `schema.blood`) and touches no storage itself.
-//   3. `OpenWrite.commit(tx, WriteDone { … })`: content, indexes, audit, outbox event and the answer kept for
+//   3. `OpenWrite.commit(cfg, tx, WriteDone { … })`: the check that nothing breaks later (`consistency.blood`),
+//      then content, indexes, audit, outbox event and the answer kept for
 //      `X-Idempotency-Key` go in ONE `Storage.commit`; then the read cache and the response.
 // A handler never calls `Storage.commit`, so none of these can be forgotten or stored apart from the change.
 // ---------------------------------------------------------------------------
@@ -63,6 +64,8 @@ pub struct OpenWrite {
     /// Version from `If-Match` / `X-Expected-Version`.
     pub seen: Option<u64>,
     pub idem: Option<HttpIdemContext>,
+    /// `X-Accept-Problems`: the caller read what this breaks later and wants it anyway.
+    pub accept: Option<str>,
     pub now: u64,
 }
 
@@ -165,6 +168,7 @@ priv fn open_write(
         col,
         seen,
         idem,
+        accept: req.header("X-Accept-Problems"),
         now,
     })
 }
@@ -346,11 +350,19 @@ pub fn OpenWrite.audit_of(
 /// Stores the write and answers. Everything `done` says goes into the same commit as `tx`.
 pub fn OpenWrite.commit(
     w: OpenWrite,
+    cfg: ApiConfig,
     move tx: StorageCommit,
     move done: WriteDone,
 ) -> http.Response needs { Storage, ReadCache } {
+    let kept = keep_consistent(mut tx, cfg, PlanCaller {
+        scope_chain: w.q.lookup("scope_chain"),
+        accept: w.accept.clone(),
+        now: w.now,
+    }) catch { err => return kernel_error_response(err) }
     if done.audit is .Some(meta) {
-        tx.audit_events.push(build_audit_event(w.audit, meta))
+        let noted = meta.clone()
+        if kept.accepted > 0 { noted.detail.push(" accepted_problems=${kept.accepted}") }
+        tx.audit_events.push(build_audit_event(w.audit, noted))
     }
     if done.event is .Some(ev) {
         tx.outbox_events.push(OutboxEvent {
@@ -387,7 +399,9 @@ pub fn OpenWrite.commit(
         NewId.Ledger(_) => res.ledger_seqs,
         _ => res.rev_ids,
     }
-    gw_json_resp_with_etag(done.status, done.etag, fill_new_id(done.body, NewId.field(done.new_id), new_ids.view_of()))
+    let resp = gw_json_resp_with_etag(done.status, done.etag, fill_new_id(done.body, NewId.field(done.new_id), new_ids.view_of()))
+    if kept.held.is_empty() { return resp }
+    resp.with_added_header("X-Held-Releases", std.text.join(kept.held, ","))
 }
 
 /// A handler that left out one of these would store a change nobody can audit, follow or merge with.

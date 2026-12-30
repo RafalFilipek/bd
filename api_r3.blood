@@ -255,7 +255,7 @@ priv fn handle_delete_draft(req: http.Request, cfg: ApiConfig, server_now: u64) 
         draft_name: draft_name.clone(),
     })
     let audit = w.audit_of(.Some("rev:${d.rev_id}"), .None, .Some(d.rev_id), "draft=${draft_name}")
-    w.commit(move tx, WriteDone {
+    w.commit(cfg, move tx, WriteDone {
         status: 200,
         body: std.json.encode(DraftDeleteResponseDto {
             entity_id: w.target.clone(),
@@ -518,7 +518,7 @@ priv fn handle_post_restore(req: http.Request, cfg: ApiConfig, server_now: u64) 
         .Some(target_rev_id),
         "restored_from_rev=${target_rev_id} changed=${diffs.len()}",
     )
-    w.commit(move tx, WriteDone {
+    w.commit(cfg, move tx, WriteDone {
         status: 200,
         etag: .Some(gw_etag_for_version(done.version)),
         body: std.json.encode(RestoreResponseDto {
@@ -634,7 +634,7 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
             let rels = Storage.list_releases(pref.entity_id, pref.scope_key) catch { err => return kernel_error_response(err) }
             let .Some(r) = find_release_by_id(rels.view_of(), pref.item_id) else { continue }
             if r.status != ReleaseStatus.Pending { continue }
-            let prev = build_release_preview_dto(head, r, rules.view_of(), validators.view_of())
+            let prev = build_release_preview_dto(head, r, rules.view_of(), validators.view_of(), [])
             let holds_role = for ri in 0..prev.missing_roles.len() {
                 if caller.can_satisfy_rule_role(prev.missing_roles[ri]) {
                     break true
@@ -792,7 +792,7 @@ priv fn handle_post_campaign(req: http.Request, cfg: ApiConfig, server_now: u64)
     let audit = w.audit_of(.None, .Some("open"), .None, "policy=${campaign_policy_to_str(policy)} effective_at=${effective_at}")
     let tx = StorageCommit.empty()
     tx.campaign_puts.push(move rec)
-    w.commit(move tx, WriteDone {
+    w.commit(cfg, move tx, WriteDone {
         status: 201,
         body: std.json.encode(detail),
         audit: .Some(move audit),
@@ -887,16 +887,9 @@ priv fn handle_get_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) 
             eff_at = r.effective_at
             armed = r.status == ReleaseStatus.Armed
             has_conf = !r.conflicts.is_empty()
-            if (r.status == ReleaseStatus.Pending || r.status == ReleaseStatus.Armed) && head_opt is .Some(h) {
+            if head_opt is .Some(h) {
                 let (rules, validators) = resolve_col_rules_and_validators(cfg, h.collection)
-                let (missing, _, _, _) = compute_release_missing(h.collection, h.entity_id, h.fields, r, rules.view_of(), validators.view_of())
-                for mi in 0..missing.len() {
-                    if missing.get_view(mi) is .Some(mr) {
-                        if !mroles.contains(mr.role) {
-                            mroles.push(mr.role.clone())
-                        }
-                    }
-                }
+                mroles = missing_release_roles(h, r, rules.view_of(), validators.view_of())
             }
         }
         member_dtos.push(CampaignMemberStatusDto {

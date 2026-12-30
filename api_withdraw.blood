@@ -90,7 +90,7 @@ priv fn handle_delete_entity(req: http.Request, cfg: ApiConfig, server_now: u64)
         head.live_rev_id,
         "kind=${shown.kind},referenced_by=${users.len()}",
     )
-    w.commit(move tx, WriteDone {
+    w.commit(cfg, move tx, WriteDone {
         status: 200,
         etag: .Some(gw_etag_for_version(version)),
         body: std.json.encode(EntityWithdrawResponseDto {

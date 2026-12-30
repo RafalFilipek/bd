@@ -35,11 +35,13 @@ test "all 10 runnable examples execute cleanly and prove documented behavior" {
         assert out6.contains("price=29.99")
 
         let out7 = run_example_by_name("07")?
-        assert out7.contains("pt1:")
-        assert out7.contains("price=80.00")
-        assert out7.contains("badge=\"WEEKEND\"")
-        assert out7.contains("next_transition=1500")
-        assert out7.contains("surgical rollback: true")
+        assert out7.contains("june approved with the token from before its edit: 409")
+        assert out7.contains("may waits for: cfo (token pt1:")
+        assert out7.contains("still approved: may=true june=true")
+        assert out7.contains("t=1050 headline=\"Fiber 1Gb\" price=\"80.00\" badge=\"WEEKEND\" promo_note=\"No hidden costs\"")
+        assert out7.contains("june collided on headline; approved again: false")
+        assert out7.contains("t=1300 headline=\"Emergency Fiber\" price=\"100.00\" badge=\"WEEKEND\"")
+        assert out7.contains("t=2000 headline=\"Emergency Summer Fiber\" price=\"100.00\" promo_note=\"No hidden costs\"")
 
         let out8 = run_example_by_name("08")?
         assert out8.contains("GET /v1/rendered/offer:table (LIVE, status=200, cache=MISS, 2nd=HIT)")

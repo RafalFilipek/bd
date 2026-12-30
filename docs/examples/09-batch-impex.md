@@ -1,7 +1,7 @@
 # 09. Headless Batch / ImpEx (TSV z Excela + Skrypt arkuszowy + Dowolne domeny)
 
 > **Uruchom:** `blood run -- example 09` *(lub `blood run -- example batch` / `impex`)*  
-> **Kod:** [`example_09_batch_tsv_and_script`](../../examples.blood#L704-L780)  
+> **Kod:** [`example_09_batch_tsv_and_script`](../../examples.blood#L572-L640)  
 > **Druga domena (Logistyka — dowód braku hardcode'u):** [`logistics_shipping_zones_profile`](../../batch_tests.blood#L602-L742)
 
 ---
@@ -25,7 +25,7 @@ Domyślny `BdApi(ApiConfig.dev())` ma pusty `BatchRegistry` (zwraca `404`). Apli
 | `?collection=` | `offers` | `shipping_zones` |
 | Prefiks ID i lista | `offer:`, lista `Oferty`, ID `Kod oferty` | `zone:`, lista `Strefy`, ID `Kod strefy` |
 | Seria przedziałów (`RangeSeriesSpec`) | `Oferty › Ceny`, prefiks `price:`, typ `Money`, `Od miesiąca`..`Do miesiąca` | `Strefy › Stawki`, prefiks `rate:`, typ `Int`, `Od km`..`Do km` (od `0`!), `default_meta: "PLN"` |
-| Governance | `SchemaRegistry` + `PriceAtMost` + `ApprovalRule` (spadek `>= 30%` → `pricing`) | `SchemaRegistry` + `IntRange(max_kg)` |
+| Governance | `SchemaRegistry` + `ContentRule` (cena promocyjna nie wyższa niż zwykła) + `ApprovalRule` (spadek `>= 30%` → `pricing`) | `SchemaRegistry` + `IntRange(max_kg)` |
 
 ---
 
@@ -100,7 +100,7 @@ Embedded apply_batch_plan (CLI): applied=1, revs=1
 - Konfiguracja demo `offers` + scenariusz: [`examples.blood`](../../examples.blood#L613-L780)
 - Test drugiej domeny (Logistics Shipping Zones): [`batch_tests.blood`](../../batch_tests.blood#L602-L742)
 - Rdzeń Batch (`RangeSeriesSpec`, `BatchProfile`, `BatchRegistry`, parsery, solver): [`batch_model.blood`](../../batch_model.blood), [`batch_table.blood`](../../batch_table.blood), [`batch_script.blood`](../../batch_script.blood), [`batch_engine.blood`](../../batch_engine.blood)
-- Decyzje architektoniczne: [`ADR-012` i `ADR-015`](../DECISIONS.md)
+- Decyzje architektoniczne: [`ADR-006` i `ADR-012`](../DECISIONS.md)
 
 ---
 

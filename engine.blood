@@ -223,6 +223,8 @@ pub struct LivePublishInput {
     pub ctx: AuditContext,
     pub action_label: str,
     pub entry_kind: EntryKind,
+    /// Code from a refused try (`KernelError.InconsistentPlan`), to save although a rule breaks later.
+    pub accept: Option<str> = .None,
 }
 
 /// Single canonical atomic Live publish (`PUT`/`PATCH`, `Hotfix`, embedded API):
@@ -266,6 +268,9 @@ pub fn publish_entity_live_audited(move inp: LivePublishInput) -> (u64, u64, Vec
             actual: seen,
         }
     }
+    let rulebook = ApiConfig.dev()
+    rulebook.add_validators(inp.collection, inp.validators.clone())
+    rulebook.add_rules(inp.collection, inp.rules.clone())
     let tx = StorageCommit.empty()
     let done = stage_live_write(mut tx, head, LiveWrite {
         delta: inp.delta.clone(),
@@ -287,6 +292,7 @@ pub fn publish_entity_live_audited(move inp: LivePublishInput) -> (u64, u64, Vec
         rev_id: .None,
         occurred_at: inp.ctx.at,
     })
+    let _ = keep_consistent(mut tx, rulebook, PlanCaller { accept: inp.accept.clone(), now: inp.ctx.at })?
     let res = Storage.commit(move tx)?
     (res.rev_ids[0], done.version, move done.conflicted)
 }

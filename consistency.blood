@@ -1,0 +1,514 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Consistent content at every planned moment (`consistency.blood`), ADR-021
+// ---------------------------------------------------------------------------
+// The content of an entity changes without anybody at the screen: releases enter and end, overlays start and
+// stop. This module plays the known plan forward and checks what a reader would get at each of those moments
+// against the schema and the collection's `ContentValidator`s, whatever they are.
+//
+// `keep_consistent` runs on every write that touches an entity with a plan, just before its commit:
+// - A write may not add a problem to the plan. Problems that were there before do not stand in its way.
+// - A waiting release that would cause one because of the write goes back to waiting ("held"): the write wins
+//   and the release says what is wrong with it. The write that takes the reason away arms it again, unless
+//   its moment went by in the meantime; then somebody has to give it a new date.
+// - Any other problem (the end of something live, a rollback, the very release or overlay being written) goes
+//   back to the caller with an explanation. `ProblemPolicy` says whether the caller may accept it.
+//
+// The end of a release itself never fails: old content must not stay live because of a rule.
+// ---------------------------------------------------------------------------
+
+/// What happens to a write that would leave the content inconsistent later. Set per collection with
+/// `ApiConfig.set_problem_policy`.
+@derive(Eq, Copy)
+pub enum ProblemPolicy {
+    /// Refused, unless the caller repeats it with `X-Accept-Problems` and the code from the refusal.
+    Confirm,
+    /// Always refused.
+    Refuse,
+}
+
+/// What changes the content at some moment.
+@derive(std.Json, Eq)
+pub struct PlanCauseDto {
+    /// `release_start`, `release_end`, `overlay_start`, `overlay_end`, or `now` for what is live already.
+    pub kind: str,
+    /// Release or overlay id; empty for `now`.
+    pub id: str,
+}
+
+/// One rule the content breaks from `at` on.
+@derive(std.Json, Eq)
+pub struct PlanProblemDto {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub at: u64,
+    /// When a later planned change puts it right; missing when nothing planned does.
+    @std.Json(omit_empty: true)
+    pub until: Option<u64>,
+    pub causes: Vec<PlanCauseDto>,
+    /// The field to look at, the kind of error and the values behind it, as in every `422`.
+    pub path: str,
+    pub code: str,
+    pub message: str,
+    @std.Json(omit_empty: true)
+    pub params: Vec<ErrorParamDto>,
+}
+
+@derive(std.Json)
+pub struct InconsistentPlanDto {
+    pub error: str,
+    pub message: str,
+    pub problems: Vec<PlanProblemDto>,
+    /// Send it as `X-Accept-Problems` to save anyway; missing when the collection does not allow that.
+    @std.Json(omit_empty: true)
+    pub accept: Option<str>,
+}
+
+priv struct PlanMoment {
+    pub at: u64,
+    pub causes: Vec<PlanCauseDto>,
+    /// The scope's own fields as shown; `.None` while the entity is not live.
+    pub doc: Option<Map<str, Val>>,
+}
+
+/// One scope of one entity with everything planned on it.
+priv struct EntityPlan {
+    pub head: EntityHead,
+    pub releases: Vec<ReleaseRecord>,
+    pub overlays: Vec<TimeOverlayRecord>,
+}
+
+/// How to check it: the rules of its collection and what the scope inherits.
+priv struct PlanRules {
+    pub schema: Option<SchemaRegistry>,
+    pub col: Option<CollectionSchema>,
+    pub rules: Vec<ApprovalRule>,
+    pub validators: Vec<ContentValidator>,
+    pub policy: ProblemPolicy,
+    pub inherited: Map<str, Val>,
+    /// The scope may inherit fields nobody told us about, so a missing one is not an error.
+    pub partial: bool,
+    pub now: u64,
+}
+
+priv const END_OF_TIME: u64 = 18_446_744_073_709_551_615
+
+priv fn EntityPlan.is_empty(p: EntityPlan) -> bool {
+    for i in 0..p.releases.len() {
+        match (p.releases[i].status) {
+            ReleaseStatus.Pending | ReleaseStatus.Armed | ReleaseStatus.Entered => return false,
+            _ => {},
+        }
+    }
+    p.overlays.is_empty()
+}
+
+priv fn load_plan(head: EntityHead) -> EntityPlan needs { Storage } fails { KernelError } {
+    EntityPlan {
+        head: head.clone(),
+        releases: Storage.list_releases(head.entity_id, head.scope_key)?,
+        overlays: Storage.list_overlays(head.entity_id, head.scope_key)?,
+    }
+}
+
+/// `scope_chain` is what the caller sent as `?scope_chain=`, if anything.
+priv fn plan_rules(cfg: ApiConfig, head: EntityHead, scope_chain: Option<str>, now: u64) -> PlanRules needs { Storage } fails { KernelError } {
+    let (rules, validators) = resolve_col_rules_and_validators(cfg, head.collection)
+    let inherited: Map<str, Val> = Map.new()
+    if scope_chain is .Some(csv) {
+        let parents: Vec<str> = []
+        let chain = parse_csv(csv)
+        for i in 0..chain.len() { if chain[i] != head.scope_key { parents.push(chain[i].clone()) } }
+        for i in 0..parents.len() {
+            if compute_effective_scope(head.entity_id, parents[i], now, now)? is .Some(eff) {
+                inherited = if eff.state == HeadState.Visible { apply_patch_map(inherited, eff.fields) } else { Map.new() }
+            }
+        }
+    }
+    PlanRules {
+        schema: cfg.schema.clone(),
+        col: resolve_col_opt(cfg.schema, head.entity_id),
+        rules,
+        validators,
+        policy: cfg.problem_policies.lookup(head.collection) ?? ProblemPolicy.Confirm,
+        inherited,
+        partial: head.scope_key != "global" && scope_chain.is_none(),
+        now,
+    }
+}
+
+/// Campaigns decide together when their members enter, so the plan is played twice: once with every campaign
+/// going ahead (`go`) and once with atomic ones held back, which one unapproved member anywhere can do.
+priv fn campaign_guess(releases: [ReleaseRecord], changed: [CampaignRecord], go: bool) -> Map<str, Option<u64>> needs { Storage } fails { KernelError } {
+    let out: Map<str, Option<u64>> = Map.new()
+    for i in 0..releases.len() {
+        let .Some(cid) = releases[i].campaign_id else { continue }
+        if out.contains(cid) { continue }
+        let camp: Option<CampaignRecord> = Storage.get_campaign(cid)?
+        for j in 0..changed.len() {
+            if changed[j].campaign_id == cid { camp = .Some(changed[j].clone()) }
+        }
+        let atomic = match (camp) { .Some(c) => c.policy == CampaignPolicy.Atomic, .None => false }
+        if !atomic {
+            out.insert(cid.clone(), .Some(0))
+        } else if !go {
+            out.insert(cid.clone(), .None)
+        } else {
+            let latest: u64 = 0
+            for j in 0..releases.len() {
+                let waits = releases[j].status == ReleaseStatus.Pending || releases[j].status == ReleaseStatus.Armed
+                if releases[j].campaign_id == .Some(cid.clone()) && waits {
+                    latest = later_of(latest, later_of(releases[j].effective_at, releases[j].armed_at))
+                }
+            }
+            out.insert(cid.clone(), .Some(latest))
+        }
+    }
+    out
+}
+
+/// Every moment from `now` on at which the content changes, with the content from then on. Uses the steps of
+/// `lifecycle.blood`, so it is what readers will really get.
+priv fn play_plan(p: EntityPlan, now: u64, mut campaigns: Map<str, Option<u64>>) -> Vec<PlanMoment> needs { Storage } fails { KernelError } {
+    let live = LiveScope.from_head(p.head, p.releases)
+    let edges: Vec<u64> = []
+    for i in 0..p.overlays.len() {
+        let ov = p.overlays[i]
+        if !ov.approved { continue }
+        if ov.from_ts > now { edges.push(ov.from_ts) }
+        if ov.to_ts > now { edges.push(ov.to_ts) }
+    }
+    edges.sort()
+    let out: Vec<PlanMoment> = []
+    let at = now
+    while true {
+        let causes: Vec<PlanCauseDto> = []
+        while next_release_step(live.state, live.releases.view_of(), at, .None, mut campaigns)? is .Some(step) {
+            let id = live.releases[step.index].release_id.clone()
+            let _ = live.apply_step(step, [])
+            match (step.kind) {
+                ReleaseStepKind.Enter => causes.push(PlanCauseDto { kind: "release_start", id }),
+                ReleaseStepKind.End => causes.push(PlanCauseDto { kind: "release_end", id }),
+                ReleaseStepKind.Expire => {},
+            }
+        }
+        if at > now {
+            for i in 0..p.overlays.len() {
+                let ov = p.overlays[i]
+                if ov.approved && ov.from_ts == at { causes.push(PlanCauseDto { kind: "overlay_start", id: ov.overlay_id.clone() }) }
+                if ov.approved && ov.to_ts == at { causes.push(PlanCauseDto { kind: "overlay_end", id: ov.overlay_id.clone() }) }
+            }
+        }
+        if causes.is_empty() { causes.push(PlanCauseDto { kind: "now", id: "" }) }
+        let doc: Option<Map<str, Val>> = if live.state == HeadState.Visible {
+            .Some(apply_active_overlays(live.fields, p.overlays.view_of(), at).0)
+        } else {
+            .None
+        }
+        out.push(PlanMoment { at, causes: move causes, doc: move doc })
+
+        let next: Option<u64> = .None
+        for i in 0..edges.len() { if edges[i] > at { next = earliest_ts(next, edges[i]) } }
+        if next_release_step(live.state, live.releases.view_of(), END_OF_TIME, .None, mut campaigns)? is .Some(step) {
+            next = earliest_ts(next, step.at)
+        }
+        let .Some(t) = next else { return out }
+        at = t
+    }
+    out
+}
+
+priv fn PlanRules.errors_of(r: PlanRules, own: Map<str, Val>, scope_key: str) -> Vec<FieldErrorDto> needs { Storage } fails { KernelError } {
+    let doc = apply_patch_map(r.inherited, own)
+    let all: Vec<FieldErrorDto> = match ((r.schema, r.col)) {
+        (.Some(reg), .Some(col)) => collect_document_validation(reg, col, doc, .None, r.validators.view_of(), ValidationMode.Strict, false, scope_key)?.errors,
+        _ => validator_errors(r.validators.view_of(), doc),
+    }
+    if !r.partial { return all }
+    let out: Vec<FieldErrorDto> = []
+    for i in 0..all.len() { if own.contains(all[i].path) { out.push(all[i].clone()) } }
+    out
+}
+
+/// The broken rule without the values that broke it, which may change from moment to moment.
+priv fn broken_rule(path: str, code: str, params: [ErrorParamDto]) -> str {
+    for i in 0..params.len() { if params[i].key == "rule" { return "${path}|${code}|${params[i].value}" } }
+    "${path}|${code}"
+}
+
+/// The same problem before and after a write, also when the write moved it to another moment.
+priv fn PlanProblemDto.key(p: PlanProblemDto) -> str {
+    let out = "${p.entity_id}@${p.scope_key}|${broken_rule(p.path, p.code, p.params.view_of())}"
+    for i in 0..p.causes.len() { out.push("|${p.causes[i].kind}:${p.causes[i].id}") }
+    out
+}
+
+priv fn has_problem(problems: [PlanProblemDto], p: PlanProblemDto) -> bool {
+    let key = p.key()
+    for i in 0..problems.len() { if problems[i].key() == key { return true } }
+    false
+}
+
+/// Rules the plan breaks, each where it starts to be broken. `changed`: campaigns about to be stored.
+priv fn plan_problems(p: EntityPlan, r: PlanRules, changed: [CampaignRecord]) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
+    let out: Vec<PlanProblemDto> = []
+    let guesses: Vec<bool> = [true, false]
+    for g in 0..guesses.len() {
+        let campaigns = campaign_guess(p.releases.view_of(), changed, guesses[g])?
+        if !guesses[g] {
+            let held = false
+            let cids = campaigns.keys_view()
+            for i in 0..cids.len() { if campaigns.lookup(cids[i]) == .Some(.None) { held = true } }
+            if !held { break }
+        }
+        let moments = play_plan(p, r.now, mut campaigns)?
+        let open: Vec<PlanProblemDto> = []
+        for i in 0..moments.len() {
+            let m = moments[i].clone()
+            let errors: Vec<FieldErrorDto> = match (m.doc) {
+                .Some(doc) => r.errors_of(doc, p.head.scope_key)?,
+                .None => [],
+            }
+            let still: Vec<PlanProblemDto> = []
+            for j in 0..errors.len() {
+                let e = errors[j].clone()
+                let rule = broken_rule(e.path, e.code, e.params.view_of())
+                let known: Option<PlanProblemDto> = .None
+                for k in 0..open.len() {
+                    if broken_rule(open[k].path, open[k].code, open[k].params.view_of()) == rule { known = .Some(open[k].clone()) }
+                }
+                still.push(known ?? PlanProblemDto {
+                    entity_id: p.head.entity_id.clone(),
+                    scope_key: p.head.scope_key.clone(),
+                    at: m.at,
+                    until: .None,
+                    causes: m.causes.clone(),
+                    path: e.path.clone(),
+                    code: e.code.clone(),
+                    message: e.message.clone(),
+                    params: e.params.clone(),
+                })
+            }
+            for k in 0..open.len() {
+                if !has_problem(still.view_of(), open[k]) && !has_problem(out.view_of(), open[k]) {
+                    let done = open[k].clone()
+                    done.until = .Some(m.at)
+                    out.push(move done)
+                }
+            }
+            open = move still
+        }
+        for k in 0..open.len() { if !has_problem(out.view_of(), open[k]) { out.push(open[k].clone()) } }
+    }
+    out.sort_by { a, b => if a.at != b.at { a.at.cmp(b.at) } else { a.path.cmp(b.path) } }
+    out
+}
+
+priv fn added_problems(after: Vec<PlanProblemDto>, before: [PlanProblemDto]) -> Vec<PlanProblemDto> {
+    let out: Vec<PlanProblemDto> = []
+    for i in 0..after.len() { if !has_problem(before, after[i]) { out.push(after[i].clone()) } }
+    out
+}
+
+priv fn arm_release(mut r: ReleaseRecord, now: u64) {
+    r.armed_patch = .Some(r.candidate_patch.clone())
+    if r.armed_at == 0 { r.armed_at = now }
+    r.status = ReleaseStatus.Armed
+}
+
+priv fn hold_release(mut r: ReleaseRecord) {
+    r.armed_patch = .None
+    r.armed_at = 0
+    r.status = ReleaseStatus.Pending
+}
+
+/// What release `r` would break once it is approved; for one that is approved, what it breaks as it is.
+priv fn release_problems(p: EntityPlan, rules: PlanRules, r: ReleaseRecord) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
+    if (r.status != ReleaseStatus.Pending && r.status != ReleaseStatus.Armed) || !r.conflicts.is_empty() { return [] }
+    let without = r.clone()
+    hold_release(mut without)
+    let with_it = r.clone()
+    arm_release(mut with_it, rules.now)
+    let a = EntityPlan { head: p.head.clone(), releases: replace_release_in_list(p.releases.view_of(), without), overlays: p.overlays.clone() }
+    let b = EntityPlan { head: p.head.clone(), releases: replace_release_in_list(p.releases.view_of(), with_it), overlays: p.overlays.clone() }
+    added_problems(plan_problems(b, rules, [])?, plan_problems(a, rules, [])?.view_of())
+}
+
+/// `release_problems` for `r` as it will be stored on `head`.
+priv fn problems_of_release(cfg: ApiConfig, head: EntityHead, r: ReleaseRecord, q: Map<str, str>, now: u64) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
+    let plan = load_plan(head)?
+    plan.releases = replace_release_in_list(plan.releases.view_of(), r)
+    release_problems(plan, plan_rules(cfg, head, q.lookup("scope_chain"), now)?, r)?
+}
+
+/// What `keep_consistent` did besides letting the write through.
+pub struct KeptPlan {
+    /// Releases of any touched entity that wait again.
+    pub held: Vec<str>,
+    /// Problems the caller accepted.
+    pub accepted: u64,
+}
+
+/// How the caller asks.
+pub struct PlanCaller {
+    pub scope_chain: Option<str> = .None,
+    /// `X-Accept-Problems`.
+    pub accept: Option<str> = .None,
+    pub now: u64,
+}
+
+/// See the top of the file. Changes `tx` when a release has to be held or can be armed again. Fails with
+/// `KernelError.InconsistentPlan`.
+pub fn keep_consistent(mut tx: StorageCommit, cfg: ApiConfig, who: PlanCaller) -> KeptPlan needs { Storage } fails { KernelError } {
+    let kept = KeptPlan { held: [], accepted: 0 }
+    let asked: Vec<PlanProblemDto> = []
+    let may_accept = true
+    let campaigns = tx.campaign_puts.clone()
+    for hi in 0..tx.head_puts.len() {
+        let head = tx.head_puts[hi].head.clone()
+        if head.mode != CollectionMode.Versioned { continue }
+        let stored = Storage.get_head(head.entity_id, head.scope_key)? ?? EntityHead.planned(head.entity_id, head.scope_key, head.collection)
+        let before = load_plan(stored)?
+        let after = EntityPlan { head: head.clone(), releases: before.releases.clone(), overlays: before.overlays.clone() }
+        let written: Vec<str> = []
+        for i in 0..tx.release_puts.len() {
+            let r = tx.release_puts[i].clone()
+            if r.entity_id == head.entity_id && r.scope_key == head.scope_key {
+                written.push(r.release_id.clone())
+                after.releases = replace_release_in_list(after.releases.view_of(), r)
+            }
+        }
+        for i in 0..tx.overlay_puts.len() {
+            let ov = tx.overlay_puts[i].clone()
+            if ov.entity_id == head.entity_id && ov.scope_key == head.scope_key {
+                after.overlays = replace_overlay_in_list(after.overlays.view_of(), ov)
+            }
+        }
+        if before.is_empty() && after.is_empty() { continue }
+        let rules = plan_rules(cfg, head, who.scope_chain, who.now)?
+        if rules.col.is_none() && rules.validators.is_empty() { continue }
+        let known = plan_problems(before, rules, [])?
+
+        // A save of content carries the waiting releases along; everything else is about the releases it writes.
+        let saved = tx.head_puts[hi].live_rev_index.is_some() && head.source_release_id.is_none() && !revokes(before, after)
+        if saved { written = [] }
+        let first = after.releases.clone()
+        settle_plan(mut after, rules, campaigns.view_of(), known.view_of(), written.view_of())?
+        for i in 0..after.releases.len() {
+            let r = after.releases[i].clone()
+            if r == first[i] { continue }
+            if first[i].status == ReleaseStatus.Armed && r.status == ReleaseStatus.Pending {
+                kept.held.push(r.release_id.clone())
+                tx.outbox_events.push(plan_event("release.held", head, who.now))
+            } else {
+                tx.outbox_events.push(plan_event("release.armed", head, who.now))
+            }
+            put_release(mut tx, r)
+        }
+        let next = head.clone()
+        next.next_transition_at = compute_next_transition(who.now, after.releases.view_of(), after.overlays.view_of())
+        tx.head_puts[hi].head = move next
+
+        let left = added_problems(plan_problems(after, rules, campaigns.view_of())?, known.view_of())
+        for i in 0..left.len() {
+            // What a save shows right now was checked by the save itself.
+            if saved && left[i].at <= who.now { continue }
+            asked.push(left[i].clone())
+            if rules.policy == ProblemPolicy.Refuse { may_accept = false }
+        }
+    }
+    if asked.is_empty() { return kept }
+    let seen = ""
+    for i in 0..asked.len() { seen.push("${asked[i].key()}@${asked[i].at}:${asked[i].message};") }
+    let code = "ap1:${sha256_hex(seen)[0..16]}"
+    if may_accept && who.accept == .Some(code.clone()) {
+        kept.accepted = asked.len()
+        return kept
+    }
+    let more = if asked.len() > 1 { " (+${asked.len() - 1} more)" } else { "" }
+    let cause = asked[0].causes[asked[0].causes.len() - 1].clone()
+    let from = if cause.kind == "now" { "right away" } else { "at ${asked[0].at}, ${cause.kind} of '${cause.id}'" }
+    fail KernelError.InconsistentPlan {
+        body: std.json.encode(InconsistentPlanDto {
+            error: "inconsistent_plan",
+            message: "'${asked[0].entity_id}' would break a rule ${from}: ${asked[0].path}: ${asked[0].message}${more}",
+            problems: move asked,
+            accept: if may_accept { .Some(code) } else { .None },
+        }),
+    }
+}
+
+priv fn revokes(before: EntityPlan, after: EntityPlan) -> bool {
+    for i in 0..before.releases.len() {
+        if before.releases[i].status != ReleaseStatus.Revoked && after.releases[i].status == ReleaseStatus.Revoked { return true }
+    }
+    false
+}
+
+priv fn plan_event(kind: str, head: EntityHead, now: u64) -> OutboxEvent {
+    OutboxEvent {
+        seq: 0,
+        event_type: kind.clone(),
+        collection: head.collection.clone(),
+        entity_id: head.entity_id.clone(),
+        scope_key: head.scope_key.clone(),
+        rev_id: head.live_rev_id,
+        occurred_at: now,
+    }
+}
+
+priv fn put_release(mut tx: StorageCommit, r: ReleaseRecord) {
+    for i in 0..tx.release_puts.len() {
+        let o = tx.release_puts[i].clone()
+        if o.entity_id == r.entity_id && o.scope_key == r.scope_key && o.release_id == r.release_id {
+            tx.release_puts[i] = r.clone()
+            return
+        }
+    }
+    tx.release_puts.push(r.clone())
+}
+
+/// Holds armed releases that cause a problem not in `known`, then arms the ones only a problem held back.
+/// Releases in `written` are the caller's own: those stay as they are.
+priv fn settle_plan(mut p: EntityPlan, rules: PlanRules, changed: [CampaignRecord], known: [PlanProblemDto], written: [str]) needs { Storage } fails { KernelError } {
+    let tried: Vec<str> = written.to_vec()
+    while true {
+        let added = added_problems(plan_problems(p, rules, changed)?, known)
+        let culprit: Option<u64> = .None
+        let broken = ""
+        for i in 0..added.len() {
+            for j in 0..added[i].causes.len() {
+                let id = added[i].causes[j].id.clone()
+                for k in 0..p.releases.len() {
+                    if culprit.is_none() && p.releases[k].release_id == id && p.releases[k].status == ReleaseStatus.Armed && !tried.contains(id) {
+                        culprit = .Some(k)
+                        broken = added[i].key()
+                    }
+                }
+            }
+        }
+        let .Some(k) = culprit else { break }
+        tried.push(p.releases[k].release_id.clone())
+        let was = p.releases[k].clone()
+        let r = was.clone()
+        hold_release(mut r)
+        p.releases[k] = move r
+        // Something else at the same moment is to blame: this one stays armed.
+        let rest = added_problems(plan_problems(p, rules, changed)?, known)
+        let helped = for i in 0..rest.len() { if rest[i].key() == broken { break false } } else { true }
+        if !helped { p.releases[k] = move was }
+    }
+    for k in 0..p.releases.len() {
+        let r = p.releases[k].clone()
+        if r.status != ReleaseStatus.Pending || !r.conflicts.is_empty() || tried.contains(r.release_id) { continue }
+        if missed_its_moment(r, rules.now) { continue }
+        let (missing, _, _, _) = compute_release_missing(p.head.collection, p.head.entity_id, p.head.fields, r, rules.rules.view_of(), rules.validators.view_of())
+        if !missing.is_empty() { continue }
+        let was = r.clone()
+        let have = plan_problems(p, rules, changed)?
+        arm_release(mut r, rules.now)
+        p.releases[k] = move r
+        if !added_problems(plan_problems(p, rules, changed)?, have.view_of()).is_empty() { p.releases[k] = move was }
+    }
+}

@@ -16,6 +16,8 @@ namespace cms_poc
 //   CL-10: the scheduler tick keeps indexes, cache and campaign status up to date, past held campaigns
 //   CL-11: a release that would break a unique value goes back to the editor instead of blocking writes
 //   CL-12: a page cached between a due release and its promotion still changes on time
+//   CL-17: a write after an earlier release went live leaves a later approval alone
+//   CL-18: a conflict of an expired release cannot be resolved back to life
 // ---------------------------------------------------------------------------
 
 priv const CL_ED: str = "X-Roles: editor\r\nX-Actor-Sub: editor1\r\n"
@@ -448,5 +450,35 @@ test "CL-16: a write to a field a release returns to today's value asks the edit
         let seen = preview.seen_pred ?? ""
         cl_ok(cl_at(1600, http.Method.Post, "/v1/entities/offer:a/releases/back/resolve-conflict", CL_ED, "{\"seen_pred\":\"${seen}\",\"patch\":{\"hero\":\"Old A\"}}")?, 200)?
         assert cl_get(3500, "/v1/entities/offer:a")?.contains("Old A")
+    }
+}
+
+test "CL-17: a write after an earlier release went live keeps the approval of the later one" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_seed_offers()?
+        let post = http.Method.Post
+        cl_ok(cl_at(1000, post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_id\":\"first\",\"effective_at\":2000,\"patch\":{\"price\":\"45.00\"}}")?, 201)?
+        cl_ok(cl_at(1000, post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_id\":\"second\",\"effective_at\":3000,\"patch\":{\"price\":\"40.00\"}}")?, 201)?
+        cl_approve(1100, "offer:a", "first")?
+        cl_approve(1100, "offer:a", "second")?
+        // `first` is live. The hero has nothing to do with the price the CFO signed for `second`.
+        cl_ok(cl_at(2500, http.Method.Patch, "/v1/entities/offer:a", CL_ED, "{\"hero\":\"New hero\"}")?, 200)?
+        assert cl_get(3500, "/v1/entities/offer:a")?.contains("\"price\":\"40.00\"")
+    }
+}
+
+test "CL-18: a conflict of an expired release cannot be resolved, so the release does not come back" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_seed_offers()?
+        cl_hero_campaign("bf", 2000, 3000, "BF")?
+        cl_ok(cl_at(1500, http.Method.Patch, "/v1/entities/offer:a", CL_ED, "{\"hero\":\"By hand\"}")?, 200)?
+        cl_ok(cl_at(3500, http.Method.Patch, "/v1/entities/offer:a", CL_ED, "{\"name\":\"Renamed\"}")?, 200)?
+        let raw = cl_get(3500, "/v1/entities/offer:a/releases/bf_r/preview")?
+        let dto = std.json.decode<ReleasePreviewResponseDto>(raw) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad preview" },
+        }
+        let body = "{\"seen_pred\":\"${dto.seen_pred ?? "v:3"}\",\"patch\":{}}"
+        cl_ok(cl_at(3500, http.Method.Post, "/v1/entities/offer:a/releases/bf_r/resolve-conflict", CL_ED, body)?, 400)?
+        assert cl_get(3500, "/v1/entities/offer:a/releases")?.contains("\"status\":\"expired\"")
     }
 }

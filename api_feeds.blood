@@ -5,6 +5,7 @@ namespace cms_poc
 // ---------------------------------------------------------------------------
 // - `GET /v1/upcoming`: every planned change of every entity in one list ordered by time, so an editor sees
 //   what is coming without opening entities one by one.
+// - `GET /v1/problems`: content rules that are or will be broken, so they can be put right in time.
 // - `GET /v1/outbox`: events of committed changes in commit order. Another system (search, CDN, mail) keeps
 //   the last `seq` it handled and asks for what came after; an event is never lost or reordered.
 // ---------------------------------------------------------------------------
@@ -235,6 +236,87 @@ priv fn handle_get_outbox(req: http.Request, cfg: ApiConfig, server_now: u64) ->
         next_after_seq: if events.is_empty() { after } else { events[events.len() - 1].seq },
         count: events.len(),
         events: move events,
+    })
+    .with_added_header("Cache-Control", "private, no-store")
+}
+
+@derive(std.Json)
+pub struct ProblemsResponseDto {
+    pub now: u64,
+    pub checked: u64,
+    pub problems: Vec<PlanProblemDto>,
+    /// More entities to check: ask again with `?cursor=`.
+    @std.Json(omit_empty: true)
+    pub next_cursor: Option<str>,
+}
+
+/// `GET /v1/problems?collection=&scope=&cursor=&limit=` checks up to `limit` entities, with everything planned
+/// on them, against the rules as they are configured now. It also finds content that was right until a rule
+/// changed, and problems somebody accepted.
+priv fn handle_get_problems(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
+    if require_strict_identity(req, cfg) is .Err(resp) {
+        return resp
+    }
+    let caller = extract_http_caller(req)
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    let .Some(collection) = q.lookup("collection") else {
+        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'collection' is required" })
+    }
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: collection.clone(),
+            entity_id: "problems",
+            scope_key: scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_preview() {
+        if record_http_security_denial(req, caller, server_now, "problems.read", "problems", "Viewer denied the list of problems") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "listing problems requires Editor or higher role" })
+    }
+    let limit = match (query_limit(q, 100)) {
+        .Ok(n) => n,
+        .Err(r) => return r,
+    }
+    let cursor = q.lookup("cursor")
+    let page = Storage.query_collection(IndexQuery {
+        collection: collection.clone(),
+        scope_key: scope_key.clone(),
+        filters: [],
+        sort_field: .None,
+        sort_desc: false,
+        cursor: cursor.clone(),
+        limit,
+    }) catch { err => return kernel_error_response(err) }
+    let ids = page.entity_ids.clone()
+    if cursor.is_none() {
+        // The index knows live entities only; these are the ones a release will bring live.
+        let planned = Storage.list_due_transitions(END_OF_TIME, UPCOMING_PENDING_CAP) catch { err => return kernel_error_response(err) }
+        for i in 0..planned.len() {
+            if planned[i].scope_key != scope_key { continue }
+            let head_opt = Storage.get_head(planned[i].entity_id, scope_key) catch { err => return kernel_error_response(err) }
+            if head_opt is .Some(h) && h.collection == collection && h.state != HeadState.Visible { ids.push(h.entity_id.clone()) }
+        }
+    }
+    let problems: Vec<PlanProblemDto> = []
+    for i in 0..ids.len() {
+        let head_opt = Storage.get_head(ids[i], scope_key) catch { err => return kernel_error_response(err) }
+        let .Some(head) = head_opt else { continue }
+        let plan = load_plan(head) catch { err => return kernel_error_response(err) }
+        let rules = plan_rules(cfg, head, q.lookup("scope_chain"), server_now) catch { err => return kernel_error_response(err) }
+        let found = plan_problems(plan, rules, []) catch { err => return kernel_error_response(err) }
+        for j in 0..found.len() { problems.push(found[j].clone()) }
+    }
+    http.Response.json(200, ProblemsResponseDto {
+        now: server_now,
+        checked: ids.len(),
+        problems: move problems,
+        next_cursor: page.next_cursor.clone(),
     })
     .with_added_header("Cache-Control", "private, no-store")
 }

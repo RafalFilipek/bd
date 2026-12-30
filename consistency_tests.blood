@@ -1,0 +1,319 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Consistent content at every planned moment (`consistency_tests.blood`), ADR-021
+// ---------------------------------------------------------------------------
+//   CC-1: a write that breaks a rule when something live ends is refused with the moment, the cause and the
+//         values; the caller may accept it, and it stays on the list of problems
+//   CC-2: a waiting release that no longer fits is held, says why, and is armed again when the reason is gone
+//   CC-3: a rollback, an approval and an overlay are checked the same way
+//   CC-4: `ProblemPolicy.Refuse` lets nobody accept
+//   CC-5: a required field that leaves with a release is found without any validator
+//   CC-6: an atomic campaign is checked both going ahead and held back
+//   CC-7: an import is checked too
+//   CC-8: conditions of `ContentRule`
+//   CC-9: a child scope is checked with what it inherits
+// The rules here are about events and seats on purpose: the engine knows nothing about them.
+// ---------------------------------------------------------------------------
+
+priv fn cc_rules() -> Vec<ContentValidator> {
+    [
+        ContentValidator.Rule(ContentRule {
+            id: "booked_within_seats",
+            field: "booked",
+            must: Condition.Compare { left: "booked", op: CompareOp.AtMost, right: Operand.Field("seats") },
+            message: "{booked} booked, but only {seats} seats: raise seats or lower booked",
+        }),
+        ContentValidator.Rule(ContentRule {
+            id: "open_needs_link",
+            field: "link",
+            when: .Some(Condition.Equals { field: "status", value: Val.Text("open") }),
+            must: Condition.Present { field: "link" },
+            message: "an open event needs a link",
+        }),
+    ]
+}
+
+priv fn cc_cfg(now: u64, policy: ProblemPolicy) -> ApiConfig {
+    let text = FieldType.Text { min_len: 1, max_len: 80 }
+    let num = FieldType.Int { min: 0, max: 1000 }
+    let col = CollectionSchema.new("event", "event:", CollectionMode.Versioned)
+    col.fields = [
+        wr_field("title", text, true, false),
+        wr_field("seats", num, false, false),
+        wr_field("booked", num, false, false),
+        wr_field("status", text, false, false),
+        wr_field("link", text, false, false),
+    ]
+    let reg = SchemaRegistry.new()
+    reg.register(move col)
+    let cfg = ApiConfig.dev()
+    cfg.server_now = now
+    cfg.schema = .Some(move reg)
+    cfg.add_validators("event", cc_rules())
+    cfg.add_rules("event", [ApprovalRule {
+        id: "status",
+        version: 1,
+        actions: ["publish"],
+        selector: RuleSelector { types: ["event"], elements: [], tags: [], paths: ["status"] },
+        condition: .None,
+        role: "lead",
+    }])
+    cfg.set_problem_policy("event", policy)
+    cfg
+}
+
+priv struct CcAnswer {
+    pub status: u16,
+    pub body: str,
+    pub held: str,
+}
+
+priv fn cc_ask(cfg: ApiConfig, method: http.Method, path: str, headers: str, body: str) -> CcAnswer needs { Storage, ReadCache } fails { KernelError } {
+    provide { BdApi(cfg) } {
+        let resp = http.call(method, path, headers, body)
+        let held = ""
+        for line in resp.headers.split("\r\n") {
+            if line.starts_with("X-Held-Releases: ") { held = line.replace("X-Held-Releases: ", "") }
+        }
+        CcAnswer { status: resp.status, body: r3_body(resp)?, held }
+    }
+}
+
+priv fn cc_do(now: u64, method: http.Method, path: str, headers: str, body: str) -> CcAnswer needs { Storage, ReadCache } fails { KernelError } {
+    cc_ask(cc_cfg(now, ProblemPolicy.Confirm), method, "/v1${path}", headers, body)?
+}
+
+priv fn cc_ok(a: CcAnswer) -> str fails { KernelError } {
+    if a.status >= 300 { fail KernelError.StorageError { detail: "answered ${a.status}: ${a.body}" } }
+    a.body.clone()
+}
+
+priv fn cc_refusal(a: CcAnswer) -> InconsistentPlanDto fails { KernelError } {
+    if a.status != 422 { fail KernelError.StorageError { detail: "expected 422, got ${a.status}: ${a.body}" } }
+    std.json.decode<InconsistentPlanDto>(a.body) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "not a refusal: ${a.body}" },
+    }
+}
+
+priv fn cc_list(now: u64) -> ReleaseListResponseDto needs { Storage, ReadCache } fails { KernelError } {
+    let raw = cc_ok(cc_do(now, http.Method.Get, "/entities/event:a/releases", CL_ED, "")?)?
+    std.json.decode<ReleaseListResponseDto>(raw) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad list" },
+    }
+}
+
+/// `at cause path` of each problem.
+priv fn cc_rows(ps: [PlanProblemDto]) -> str {
+    let out = ""
+    for i in 0..ps.len() {
+        out.push("${ps[i].at} ")
+        for j in 0..ps[i].causes.len() { out.push("${ps[i].causes[j].kind}:${ps[i].causes[j].id} ") }
+        out.push("${ps[i].path};")
+    }
+    out
+}
+
+/// `event:a` has 50 seats and 40 booked. Release `big` gives it 100 seats from 200 to 300.
+priv fn cc_seed() needs { Storage, ReadCache } fails { KernelError } {
+    let _ = cc_ok(cc_do(100, http.Method.Put, "/entities/event:a", CL_ADMIN, "{\"title\":\"A\",\"seats\":50,\"booked\":40}")?)?
+    let _ = cc_ok(cc_do(100, http.Method.Post, "/campaigns", CL_ED, "{\"campaign_id\":\"hall\",\"name\":\"Hall\",\"effective_at\":200,\"effective_until\":300,\"policy\":\"partial\"}")?)?
+    let _ = cc_ok(cc_do(100, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"big\",\"campaign_id\":\"hall\",\"patch\":{\"seats\":100}}")?)?
+}
+
+test "CC-1: a write that breaks a rule when a live release ends is explained, and can be accepted" {
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        cc_seed()?
+        let patch = http.Method.Patch
+        let no = cc_refusal(cc_do(250, patch, "/entities/event:a", CL_ADMIN, "{\"booked\":80}")?)?
+        assert cc_rows(no.problems.view_of()) == "300 release_end:big booked;"
+        assert no.problems[0].message == "80 booked, but only 50 seats: raise seats or lower booked"
+        assert no.problems[0].params == [
+            ErrorParamDto { key: "rule", value: "booked_within_seats" },
+            ErrorParamDto { key: "field:booked", value: "80" },
+            ErrorParamDto { key: "field:seats", value: "50" },
+        ]
+        assert no.message == "'event:a' would break a rule at 300, release_end of 'big': booked: 80 booked, but only 50 seats: raise seats or lower booked"
+        // Nothing was stored, and a code for other problems does not help.
+        assert cc_rows(cc_list(250)?.problems.view_of()) == ""
+        assert cc_do(250, patch, "/entities/event:a", "${CL_ADMIN}X-Accept-Problems: ap1:0\r\n", "{\"booked\":80}")?.status == 422
+        let code = no.accept ?? ""
+        assert cc_do(250, patch, "/entities/event:a", "${CL_ADMIN}X-Accept-Problems: ${code}\r\n", "{\"booked\":80}")?.status == 200
+        assert cc_rows(cc_list(250)?.problems.view_of()) == "300 release_end:big booked;"
+        // An accepted problem does not stand in the way of other work.
+        assert cc_do(251, patch, "/entities/event:a", CL_ADMIN, "{\"title\":\"A2\"}")?.status == 200
+        // After the end it is on the list of the whole collection until somebody fixes it.
+        let _ = scheduler_tick(300, cc_cfg(300, ProblemPolicy.Confirm).schema)?
+        assert cc_ok(cc_do(301, http.Method.Get, "/problems?collection=event", CL_ED, "")?)?.contains("\"at\":301,\"causes\":[{\"kind\":\"now\"")
+        assert cc_do(302, patch, "/entities/event:a", CL_ADMIN, "{\"seats\":90}")?.status == 200
+        assert cc_ok(cc_do(303, http.Method.Get, "/problems?collection=event", CL_ED, "")?)? == "{\"now\":303,\"checked\":1,\"problems\":[]}"
+    }
+}
+
+test "CC-2: a waiting release that no longer fits is held with the reason and comes back by itself" {
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        let _ = cc_ok(cc_do(100, http.Method.Put, "/entities/event:a", CL_ADMIN, "{\"title\":\"A\",\"seats\":50,\"booked\":10}")?)?
+        let _ = cc_ok(cc_do(100, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"small\",\"effective_at\":200,\"patch\":{\"seats\":20}}")?)?
+        assert cc_list(100)?.releases[0].armed
+        let saved = cc_do(110, http.Method.Patch, "/entities/event:a", CL_ADMIN, "{\"booked\":40}")?
+        assert saved.status == 200 && saved.held == "small"
+        let l = cc_list(111)?
+        assert !l.releases[0].armed && l.releases[0].missing_roles.is_empty()
+        assert cc_rows(l.releases[0].problems.view_of()) == "200 release_start:small booked;"
+        assert l.problems.is_empty() && l.next_transition.is_none()
+        let back = cc_do(120, http.Method.Patch, "/entities/event:a", CL_ADMIN, "{\"booked\":15}")?
+        assert back.status == 200 && back.held == ""
+        assert cc_list(121)?.releases[0].armed && cc_list(121)?.next_transition == .Some(200)
+
+        // Held again until after its moment: it does not go live late behind anybody's back.
+        assert cc_do(130, http.Method.Patch, "/entities/event:a", CL_ADMIN, "{\"booked\":40}")?.held == "small"
+        assert cc_list(131)?.releases[0].waits_for == ["problems"]
+        assert cc_do(210, http.Method.Patch, "/entities/event:a", CL_ADMIN, "{\"booked\":15}")?.status == 200
+        assert cc_list(211)?.releases[0].waits_for == ["new_date"]
+        let _ = cc_ok(cc_do(212, http.Method.Patch, "/entities/event:a/releases/small", CL_ED, "{\"effective_at\":300}")?)?
+        assert cc_list(213)?.releases[0].armed && cc_list(213)?.releases[0].waits_for == []
+    }
+}
+
+test "CC-3: a rollback, an approval and an overlay are checked the same way" {
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        cc_seed()?
+        // `more` fits only while `big` gives the seats.
+        let _ = cc_ok(cc_do(100, http.Method.Post, "/campaigns", CL_ED, "{\"campaign_id\":\"m\",\"name\":\"M\",\"effective_at\":220,\"effective_until\":280,\"policy\":\"partial\"}")?)?
+        let _ = cc_ok(cc_do(101, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"more\",\"campaign_id\":\"m\",\"patch\":{\"booked\":90}}")?)?
+        // Both are live by now, so the rollback itself is what breaks the rule.
+        let off = cc_do(230, http.Method.Post, "/entities/event:a/releases/big/revoke", CL_ADMIN, "{}")?
+        assert cc_rows(cc_refusal(off)?.problems.view_of()) == "230 now: booked;"
+
+        // `open` was right when it was written. The link goes before the lead approves it: the preview says
+        // so, and the approval is refused with the same words.
+        let post = http.Method.Post
+        let _ = cc_ok(cc_do(231, http.Method.Patch, "/entities/event:a", CL_ADMIN, "{\"link\":\"x\"}")?)?
+        let _ = cc_ok(cc_do(232, post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"open\",\"effective_at\":260,\"patch\":{\"status\":\"open\"}}")?)?
+        let _ = cc_ok(cc_do(233, http.Method.Patch, "/entities/event:a", CL_ADMIN, "{\"link\":null}")?)?
+        let raw = cc_ok(cc_do(234, http.Method.Get, "/entities/event:a/releases/open/preview", CL_ED, "")?)?
+        let seen = std.json.decode<ReleasePreviewResponseDto>(raw) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad preview" },
+        }
+        assert seen.problems.len() == 1 && seen.problems[0].message == "an open event needs a link"
+        let sign = "{\"role\":\"lead\",\"token\":\"${seen.token}\"}"
+        let no = cc_do(235, post, "/entities/event:a/releases/open/approve", LIFE_LEAD, sign)?
+        assert cc_rows(cc_refusal(no)?.problems.view_of()) == "260 release_start:open link;"
+
+        // An overlay is measured against what is live when it starts: 40 booked after `more`, 90 before.
+        let tight = cc_do(237, http.Method.Post, "/entities/event:a/overlays", CL_ADMIN, "{\"overlay_id\":\"t\",\"from_ts\":285,\"to_ts\":320,\"priority\":1,\"patch\":{\"seats\":60}}")?
+        let _ = cc_ok(tight)?
+        let low = cc_do(238, http.Method.Post, "/entities/event:a/overlays", CL_ADMIN, "{\"overlay_id\":\"l\",\"from_ts\":270,\"to_ts\":320,\"priority\":2,\"patch\":{\"seats\":60}}")?
+        assert low.status == 422 && low.body.contains("90 booked, but only 60 seats")
+    }
+}
+
+test "CC-4: with ProblemPolicy.Refuse nobody can accept, and the plan stays right" {
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        cc_seed()?
+        let no = cc_refusal(cc_ask(cc_cfg(250, ProblemPolicy.Refuse), http.Method.Patch, "/v1/entities/event:a", CL_ADMIN, "{\"booked\":80}")?)?
+        assert no.accept.is_none() && no.problems.len() == 1
+    }
+}
+
+test "CC-5: a required field that leaves with a release is found from the schema alone" {
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        let seats: Map<str, Val> = Map.new()
+        seats.insert("seats", Val.Int(5))
+        // Stored before `title` became required.
+        let _ = publish_entity_live_audited(LivePublishInput {
+            entity_id: "event:a",
+            scope_key: "global",
+            collection: "event",
+            expected_version: .None,
+            delta: seats.clone(),
+            next_fields: seats,
+            rules: [],
+            validators: [],
+            caller: CallerIdentity.admin("root"),
+            ctx: AuditContext.internal("root", "system", 90, "seed"),
+            action_label: "seed",
+            entry_kind: EntryKind.Initial,
+        })?
+        assert cc_rows(cc_list(100)?.problems.view_of()) == "100 now: title;"
+        let _ = cc_ok(cc_do(100, http.Method.Post, "/campaigns", CL_ED, "{\"campaign_id\":\"c\",\"name\":\"C\",\"effective_at\":200,\"effective_until\":300,\"policy\":\"partial\"}")?)?
+        let no = cc_refusal(cc_do(101, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"t\",\"campaign_id\":\"c\",\"patch\":{\"title\":\"T\"}}")?)?
+        assert cc_rows(no.problems.view_of()) == "300 release_end:t title;"
+        assert no.problems[0].code == "required"
+    }
+}
+
+test "CC-6: a release that fits only next to an atomic campaign is held to the case where it does not start" {
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        let _ = cc_ok(cc_do(100, http.Method.Put, "/entities/event:a", CL_ADMIN, "{\"title\":\"A\",\"seats\":50,\"booked\":40}")?)?
+        let _ = cc_ok(cc_do(100, http.Method.Post, "/campaigns", CL_ED, "{\"campaign_id\":\"all\",\"name\":\"All\",\"effective_at\":200,\"policy\":\"atomic\"}")?)?
+        let _ = cc_ok(cc_do(100, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"big\",\"campaign_id\":\"all\",\"patch\":{\"seats\":100}}")?)?
+        let _ = cc_ok(cc_do(101, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"low\",\"campaign_id\":\"all\",\"patch\":{\"title\":\"Low\"}}")?)?
+        let no = cc_refusal(cc_do(102, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"more\",\"effective_at\":210,\"patch\":{\"booked\":90}}")?)?
+        assert cc_rows(no.problems.view_of()) == "210 release_start:more booked;"
+    }
+}
+
+priv fn cc_cmp(doc: Map<str, Val>, left: str, op: CompareOp, right: str) -> bool {
+    Condition.Compare { left: left.clone(), op, right: Operand.Field(right.clone()) }.holds(doc)
+}
+
+test "CC-7: an import is checked like every other write" {
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        cl_seed_offers()?
+        // A `hero` lasts until 3000; the import below may only go with one.
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"c\",\"name\":\"C\",\"effective_at\":2000,\"effective_until\":3000,\"policy\":\"partial\"}")?, 201)?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"campaign_id\":\"c\",\"release_id\":\"r\",\"patch\":{\"hero\":\"Sale\"}}")?, 201)?
+        let cfg = r3_api_cfg(2500, GovernanceOptions.standard())
+        cfg.add_validators("offer", [ContentValidator.Rule(ContentRule {
+            id: "sale_name",
+            field: "name",
+            when: .Some(Condition.Equals { field: "name", value: Val.Text("Sale offer") }),
+            must: Condition.Equals { field: "hero", value: Val.Text("Sale") },
+            message: "'{name}' needs the sale hero, not '{hero}'",
+        })])
+        let hdr = "X-Roles: editor\r\nX-Actor-Sub: editor1\r\nX-Idempotency-Key: "
+        let script = "Zmiana: Nazwa\na\n  nazwa: Sale offer\n"
+        let path = "/v1/batch/apply?profile=offers&scope=global&format=script"
+        let first = cc_ask(cfg, http.Method.Post, path, "${hdr}k1\r\n", script)?
+        let no = cc_refusal(first)?
+        assert cc_rows(no.problems.view_of()) == "3000 release_end:r name;"
+        let code = no.accept ?? ""
+        let _ = cc_ok(cc_ask(cfg, http.Method.Post, path, "${hdr}k2\r\nX-Accept-Problems: ${code}\r\n", script)?)?
+        assert cl_get(2600, "/v1/entities/offer:a")?.contains("Sale offer")
+    }
+}
+
+test "CC-8: conditions compare fields of any type and skip what is not there" {
+    let doc: Map<str, Val> = Map.new()
+    doc.insert("n", Val.Int(5))
+    doc.insert("m", Val.Int(7))
+    doc.insert("from", Val.Text("2027-01-02"))
+    doc.insert("to", Val.Text("2027-01-10"))
+    doc.insert("flag", Val.Bool(true))
+    doc.insert("gone", Val.Tombstone)
+    assert cc_cmp(doc, "n", CompareOp.Less, "m") && !cc_cmp(doc, "m", CompareOp.AtMost, "n") && cc_cmp(doc, "m", CompareOp.More, "n")
+    assert cc_cmp(doc, "from", CompareOp.AtMost, "to") && !cc_cmp(doc, "from", CompareOp.AtLeast, "to")
+    assert cc_cmp(doc, "n", CompareOp.NotEqual, "m") && !cc_cmp(doc, "n", CompareOp.Equal, "m")
+    assert cc_cmp(doc, "n", CompareOp.More, "gone") && cc_cmp(doc, "n", CompareOp.More, "from")
+    let present = Condition.Present { field: "n" }
+    let absent = Condition.Present { field: "gone" }
+    assert !Condition.All([present.clone(), absent.clone()]).holds(doc)
+    assert Condition.Any([present.clone(), absent.clone()]).holds(doc)
+    assert Condition.Not([absent.clone()]).holds(doc) && !Condition.Not([present]).holds(doc)
+    assert Condition.Equals { field: "flag", value: Val.Bool(true) }.holds(doc)
+}
+
+test "CC-9: a scope is checked together with what it inherits, when the caller says from where" {
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        cc_seed()?
+        let rel = "/entities/event:a/releases?scope=PL&scope_chain=global,PL"
+        let body = "{\"release_id\":\"pl\",\"effective_at\":250,\"patch\":{\"booked\":90}}"
+        // 90 fits the hall `big` gives at 250, and no longer does when `big` ends: only today's parent is known
+        // to the plan of a child, so this is judged by the 50 seats of now.
+        assert cc_do(110, http.Method.Post, rel, CL_ED, body)?.status == 422
+        assert cc_do(210, http.Method.Post, rel, CL_ED, body)?.status == 201
+        let raw = cc_ok(cc_do(211, http.Method.Get, rel, CL_ED, "")?)?
+        assert raw.contains("\"status\":\"armed\"") && raw.contains("\"problems\":[]")
+    }
+}

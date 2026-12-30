@@ -186,9 +186,33 @@ pub fn head_state_from_str(s: str) -> HeadState {
     if s == "withdrawn" { HeadState.Withdrawn } else if s == "planned" { HeadState.Planned } else { HeadState.Visible }
 }
 
+/// What a history entry (`TimelineEventRecord`) records.
+@derive(Eq, Copy)
+pub enum EntryKind {
+    Initial,
+    Release,
+    Hotfix,
+    Rollback,
+    Withdrawal,
+    /// A release reached its `effective_until` and its fields went back.
+    ReleaseEnd,
+}
+
+@derive(Eq, Copy)
+pub enum WithdrawalKind {
+    Temporary,
+    Permanent,
+    Urgent,
+}
+
+@derive(Eq)
+pub struct WithdrawalInfo {
+    pub kind: WithdrawalKind,
+    pub redirect_hint: Option<str>,
+}
+
 /// Single Source of Truth for the current live state of `(entity_id, scope_key)`
 /// covering BOTH `CollectionMode.Versioned` AND `CollectionMode.MutableFast`.
-/// - Eliminates `ref:live` vs `ReleaseChain` split-brain.
 /// - Provides O(1) live reads without walking revision lineage (kills the 256-depth cliff!).
 /// - Carries per-entity optimistic CAS `version` (zero global lock in PostgreSQL/MongoDB!).
 /// - Carries `next_transition_at` for Wzorzec C (*Scheduled Publisher + Read-Catch-Up*).
@@ -598,6 +622,8 @@ pub enum KernelError {
     IdempotencyConflict { key: str },
     RestoreNeedsApproval { reason: str },
     ChainRejected { reason: str },
+    /// The write would break a content rule at a planned moment; `body` is an `InconsistentPlanDto`.
+    InconsistentPlan { body: str },
     UniqueViolation { collection: str, field: str, value: str, owner_entity_id: str },
     StorageError { detail: str },
 }
@@ -892,6 +918,24 @@ pub fn LedgerEntry.from_dto(dto: LedgerEntryDto) -> LedgerEntry fails { KernelEr
 // ---------------------------------------------------------------------------
 // Normalized Storage DTOs (EntityHead, TimelineEventRecord, ReleaseRecord, TimeOverlayRecord)
 // ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct WithdrawalInfoDto {
+    pub kind: str,
+    @std.Json(omit_empty: true)
+    pub redirect_hint: Option<str>,
+}
+
+@derive(std.Json)
+pub struct FieldConflictDto {
+    pub field: str,
+    @std.Json(omit_empty: true)
+    pub base: Option<ValDto>,
+    @std.Json(omit_empty: true)
+    pub live: Option<ValDto>,
+    @std.Json(omit_empty: true)
+    pub target: Option<ValDto>,
+}
 
 pub fn withdrawal_to_dto(w: WithdrawalInfo) -> WithdrawalInfoDto {
     let k = match (w.kind) {

@@ -1,0 +1,395 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Formal model of an entity that comes and goes (`presence_verify_tests.blood`), ADR-021
+// ---------------------------------------------------------------------------
+// Companion of `lifecycle_verify_tests.blood` for the question "is it there at all?". Again the model thinks
+// in layers and the engine in undo values: at the bottom lies what somebody did by hand, on it one layer per
+// live release that changes the presence of the entity.
+//
+//   PV-1: no reachable state of the model breaks a rule of `there_judge`
+//   PV-2: every rule can fail: a model with one rule removed is caught
+//   PV-3: the HTTP API answers like the model after every action, in every state
+//
+// The world: `doc:1` does not exist yet.
+//   release N creates it at 100 with f0=1 and takes it away at 300
+//   release W hides it from 200 to 400
+// By hand: PUT with f0=3, and DELETE. The clock stands at 0, 100, 200, 300 or 400.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ThereAct {
+    Put,
+    Delete,
+    RevokeN,
+    RevokeW,
+    Scheduler,
+    Tick,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ThereBase {
+    Never,
+    Live,
+    Deleted,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ThereBreach {
+    None,
+    /// Content somebody deleted is back without a PUT or a release that was still to come.
+    CameBack,
+    /// Content somebody wrote after the entity was taken off is gone without a DELETE or a release to come.
+    Vanished,
+    PastChanged,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct ThereState {
+    pub clock: u8,
+    pub settled: bool,
+    pub n: LifeRelease,
+    pub w: LifeRelease,
+    pub base: ThereBase,
+    /// Value by hand under the layer of N; `0` for none.
+    pub value: u8,
+    /// Whether N still shows its own value, not one written over it.
+    pub n_value: bool,
+    pub past: u8,
+    pub breach: ThereBreach,
+}
+
+/// `keeps_layers`: a hand write that changes the presence leaves the layers of live releases where they are.
+@derive(Copy)
+pub struct ThereModel {
+    pub keeps_layers: bool = false,
+    pub late_past: bool = false,
+}
+
+impl verify.Named<ThereAct> for ThereModel {
+    fn action_name(_m: Self, a: ThereAct) -> str { there_name(a) }
+}
+
+priv fn there_name(a: ThereAct) -> str {
+    match (a) {
+        ThereAct.Put => "put",
+        ThereAct.Delete => "delete",
+        ThereAct.RevokeN => "revoke_n",
+        ThereAct.RevokeW => "revoke_w",
+        ThereAct.Scheduler => "scheduler",
+        ThereAct.Tick => "tick",
+    }
+}
+
+priv fn there_start() -> ThereState {
+    ThereState {
+        clock: 0,
+        settled: true,
+        n: LifeRelease.Armed,
+        w: LifeRelease.Armed,
+        base: ThereBase.Never,
+        value: 0,
+        n_value: false,
+        past: 0,
+        breach: ThereBreach.None,
+    }
+}
+
+priv fn ThereState.visible(s: ThereState) -> bool {
+    if s.w == LifeRelease.Entered { return false }
+    s.n == LifeRelease.Entered || s.base == ThereBase.Live
+}
+
+/// `0` when a reader gets nothing.
+priv fn ThereState.seen(s: ThereState) -> u8 {
+    if !s.visible() { 0 } else if s.n_value { 1 } else { s.value }
+}
+
+/// Takes one layer off. When nothing is left under it, everything else that lay on the entity is over too.
+priv fn there_leave(s: ThereState, n: bool, to: LifeRelease) -> ThereState {
+    let t = s
+    if n {
+        t.n = to
+        t.n_value = false
+    } else {
+        t.w = to
+    }
+    if t.base == ThereBase.Never && t.n != LifeRelease.Entered && t.w != LifeRelease.Entered { t.value = 0 }
+    t
+}
+
+priv fn there_due(s: ThereState) -> ThereState {
+    let t = s
+    if t.clock >= 3 {
+        if t.n == LifeRelease.Entered { t = there_leave(t, true, LifeRelease.Over) } else if t.n.waits() { t.n = LifeRelease.Over }
+    }
+    if t.clock >= 4 {
+        if t.w == LifeRelease.Entered { t = there_leave(t, false, LifeRelease.Over) } else if t.w.waits() { t.w = LifeRelease.Over }
+    }
+    if t.clock >= 1 && t.n == LifeRelease.Armed {
+        t.n = LifeRelease.Entered
+        t.n_value = true
+    }
+    if t.clock >= 2 && t.w == LifeRelease.Armed { t.w = LifeRelease.Entered }
+    t
+}
+
+priv fn ThereModel.next(m: ThereModel, s: ThereState, a: ThereAct) -> Option<ThereState> {
+    let t = s
+    match (a) {
+        ThereAct.Put => {
+            if s.seen() == 3 { return .None }
+            if !s.visible() {
+                t.base = ThereBase.Live
+                if !m.keeps_layers { t = there_detach(t) }
+            }
+            if t.n.waits() { t.n = LifeRelease.Conflict }
+            t.value = 3
+            t.n_value = false
+            t.settled = true
+        },
+        ThereAct.Delete => {
+            if !s.visible() { return .None }
+            t.base = ThereBase.Deleted
+            if !m.keeps_layers { t = there_detach(t) }
+            t.settled = true
+        },
+        ThereAct.RevokeN => {
+            if s.n == LifeRelease.Over || s.n == LifeRelease.Revoked { return .None }
+            t = if s.n == LifeRelease.Entered { there_leave(t, true, LifeRelease.Revoked) } else { t }
+            t.n = LifeRelease.Revoked
+            t.settled = true
+        },
+        ThereAct.RevokeW => {
+            if s.w == LifeRelease.Over || s.w == LifeRelease.Revoked { return .None }
+            t = if s.w == LifeRelease.Entered { there_leave(t, false, LifeRelease.Revoked) } else { t }
+            t.w = LifeRelease.Revoked
+            t.settled = true
+        },
+        ThereAct.Scheduler => {
+            if s.settled { return .None }
+            t.settled = true
+        },
+        ThereAct.Tick => {
+            if s.clock >= 4 { return .None }
+            t.past = s.seen()
+            t.clock += 1
+            t.settled = false
+            t = there_due(t)
+        },
+    }
+    if m.late_past && a == ThereAct.RevokeN { t.past = 0 }
+    if t.breach == ThereBreach.None { t.breach = there_judge(s, a, t) }
+    .Some(t)
+}
+
+/// Somebody took the entity off or brought it back: releases that lay on the old one are over.
+priv fn there_detach(s: ThereState) -> ThereState {
+    let t = s
+    if t.n == LifeRelease.Entered { t.n = LifeRelease.Over }
+    if t.w == LifeRelease.Entered { t.w = LifeRelease.Over }
+    t.n_value = false
+    t
+}
+
+priv fn there_judge(s: ThereState, a: ThereAct, t: ThereState) -> ThereBreach {
+    let entering = (s.n != LifeRelease.Entered && t.n == LifeRelease.Entered) || (s.w != LifeRelease.Entered && t.w == LifeRelease.Entered)
+    if s.base == ThereBase.Deleted && a != ThereAct.Put && !entering && s.seen() == 0 && t.seen() != 0 && s.w != LifeRelease.Entered {
+        return ThereBreach.CameBack
+    }
+    if s.base == ThereBase.Live && a != ThereAct.Delete && !entering && s.seen() != 0 && t.seen() == 0 { return ThereBreach.Vanished }
+    if a == ThereAct.Put && t.seen() != 3 { return ThereBreach.Vanished }
+    if a == ThereAct.Delete && t.seen() != 0 { return ThereBreach.CameBack }
+    if a != ThereAct.Tick && s.past != t.past { return ThereBreach.PastChanged }
+    ThereBreach.None
+}
+
+priv const THERE_ACTS: [ThereAct; 6] = [
+    ThereAct.Put,
+    ThereAct.Delete,
+    ThereAct.RevokeN,
+    ThereAct.RevokeW,
+    ThereAct.Scheduler,
+    ThereAct.Tick,
+]
+
+impl verify.Model<ThereState, ThereAct> for ThereModel {
+    fn init(_m: Self, mut out: Vec<ThereState>) { out.push(there_start()) }
+
+    fn actions(m: Self, s: ThereState, mut out: Vec<ThereAct>) {
+        for i in 0..THERE_ACTS.len() {
+            // Deleting what is not there is offered too, so that the API is seen refusing it.
+            let nothing = THERE_ACTS[i] == ThereAct.Delete && s.settled && !s.visible()
+            if nothing || m.next(s, THERE_ACTS[i]).is_some() { out.push(THERE_ACTS[i]) }
+        }
+    }
+
+    fn step(m: Self, s: ThereState, a: ThereAct) -> Option<ThereState> { m.next(s, a) }
+
+    fn check(_m: Self, s: ThereState, mut broken: Vec<verify.FailureId>) {
+        let what = match (s.breach) {
+            ThereBreach.None => return,
+            ThereBreach.CameBack => "came-back",
+            ThereBreach.Vanished => "vanished",
+            ThereBreach.PastChanged => "past-changed",
+        }
+        broken.push(verify.FailureId.invariant("presence", verify.FailureKind.Custom(what)))
+    }
+}
+
+priv fn there_verdict(m: ThereModel, name: str) -> verify.Proof<ThereAct> {
+    verify.spec<ThereModel, ThereState, ThereAct>(m).try_explore(.{ name: name.clone() }).verdict
+}
+
+test "PV-1: every reachable state of the presence model keeps the rules" {
+    assert there_verdict(ThereModel {}, "presence") is verify.Proof.Proved { stats: .Graph { states: n, .. } } && n > 80
+}
+
+test "PV-2: a model with a rule removed is caught" {
+    verify.assert_all_break([
+        verify.breaks("came-back", there_verdict(ThereModel { keeps_layers: true }, "keeps_layers"), op: .Some("presence"), kind: .Some(verify.FailureKind.Custom("came-back"))),
+        verify.breaks("past-changed", there_verdict(ThereModel { late_past: true }, "late_past"), op: .Some("presence"), kind: .Some(verify.FailureKind.Custom("past-changed"))),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// The real engine under the model
+// ---------------------------------------------------------------------------
+
+priv fn there_seed(cfg: ApiConfig) needs { Storage, ReadCache } fails { KernelError } {
+    let post = http.Method.Post
+    let releases = "/v1/entities/doc:1/releases"
+    let _ = life_must(life_call(cfg, 1, post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"cn\",\"name\":\"N\",\"effective_at\":100,\"effective_until\":300,\"policy\":\"partial\"}")?, "campaign n")?
+    let _ = life_must(life_call(cfg, 2, post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"cw\",\"name\":\"W\",\"effective_at\":200,\"effective_until\":400,\"policy\":\"partial\"}")?, "campaign w")?
+    let _ = life_must(life_call(cfg, 3, post, releases, CL_ED, "{\"release_id\":\"n\",\"campaign_id\":\"cn\",\"patch\":{\"f0\":1,\"f1\":0,\"f2\":0}}")?, "release n")?
+    let _ = life_must(life_call(cfg, 4, post, releases, CL_ED, "{\"release_id\":\"w\",\"campaign_id\":\"cw\",\"withdraw\":true}")?, "release w")?
+}
+
+priv fn there_do(cfg: ApiConfig, now: u64, a: ThereAct) -> bool needs { Storage, ReadCache } fails { KernelError } {
+    let entity = "/v1/entities/doc:1"
+    let done: Option<str> = match (a) {
+        ThereAct.Put => life_call(cfg, now, http.Method.Put, entity, CL_ADMIN, "{\"f0\":3,\"f1\":0,\"f2\":0}")?,
+        ThereAct.Delete => life_call(cfg, now, http.Method.Delete, entity, CL_ADMIN, "")?,
+        ThereAct.RevokeN => life_call(cfg, now, http.Method.Post, "${entity}/releases/n/revoke", CL_ADMIN, "{}")?,
+        ThereAct.RevokeW => life_call(cfg, now, http.Method.Post, "${entity}/releases/w/revoke", CL_ADMIN, "{}")?,
+        ThereAct.Scheduler => {
+            let _ = scheduler_tick(now, cfg.schema)?
+            .Some("")
+        },
+        ThereAct.Tick => .Some(""),
+    }
+    done.is_some()
+}
+
+/// `f0` for a reader, `0` when there is nothing to read, `9` when the document is not whole.
+priv fn there_read(cfg: ApiConfig, now: u64, as_of: u64) -> u8 needs { Storage, ReadCache } fails { KernelError } {
+    if life_call(cfg, now, http.Method.Get, "/v1/entities/doc:1?as_of=${as_of}", CL_ED, "")?.is_none() { return 0 }
+    let (f0, f1, f2) = life_read(cfg, now, as_of)?
+    if f1 == 0 && f2 == 0 { f0 } else { 9 }
+}
+
+/// What can be seen of a state from outside: statuses and content now, right before the last tick, and at
+/// every later clock. The layers show in what comes later.
+@derive(Eq, Ord, Hash, Copy)
+pub struct ThereView {
+    pub n: LifeRelease,
+    pub w: LifeRelease,
+    pub past: u8,
+    pub now: u8,
+    pub next1: u8,
+    pub next2: u8,
+    pub next3: u8,
+    pub next4: u8,
+}
+
+priv fn there_expected(s: ThereState) -> ThereView {
+    let later: Vec<u8> = []
+    let t = s
+    for _ in 0..4 {
+        t.clock += 1
+        t = there_due(t)
+        later.push(t.seen())
+    }
+    ThereView { n: s.n, w: s.w, past: s.past, now: s.seen(), next1: later[0], next2: later[1], next3: later[2], next4: later[3] }
+}
+
+priv fn there_shown(cfg: ApiConfig, clock: u8) -> ThereView needs { Storage, ReadCache } fails { KernelError } {
+    let now = clock.to_u64() * 100 + 50
+    let n = LifeRelease.Over
+    let w = LifeRelease.Over
+    let head = Storage.get_head("doc:1", "global")? ?? EntityHead.planned("doc:1", "global", "doc")
+    let rels = releases_at(head, Storage.list_releases("doc:1", "global")?, now)?
+    for i in 0..rels.len() { if rels[i].release_id == "n" { n = life_status(rels[i]) } else { w = life_status(rels[i]) } }
+    let past: u8 = if clock == 0 { 0 } else { there_read(cfg, now, clock.to_u64() * 100 - 1)? }
+    let seen = there_read(cfg, now, now)?
+    let later: Vec<u8> = []
+    for i in 1..5 { later.push(there_read(cfg, now + i * 100, now + i * 100)?) }
+    ThereView { n, w, past, now: seen, next1: later[0], next2: later[1], next3: later[2], next4: later[3] }
+}
+
+/// Walks every state of the model and compares it with the engine; the first difference, or `""`.
+priv fn there_compare() -> (u64, str) fails { KernelError } {
+    let cfg = life_cfg()
+    cfg.collection_rules = Map.new()
+    let m = ThereModel {}
+    let seen: Set<ThereState> = Set.new()
+    let queue: Vec<(ThereState, Vec<ThereAct>)> = [(there_start(), [])]
+    let _ = seen.insert(there_start())
+    let next = 0
+    while next < queue.len() {
+        let (s, path) = queue[next].clone()
+        next += 1
+        for i in 0..THERE_ACTS.len() {
+            let a = THERE_ACTS[i]
+            let want = m.next(s, a)
+            if want.is_none() && !(a == ThereAct.Delete && !s.visible()) { continue }
+            let acts = path.clone()
+            acts.push(a)
+            let got = there_replay(cfg, acts.view_of())?
+            let expected: Option<ThereView> = match (want) { .Some(t) => .Some(there_expected(t)), .None => .None }
+            if got != expected {
+                let story = ""
+                for j in 0..acts.len() { story.push("${there_name(acts[j])} ") }
+                return (seen.len(), "${story}: the model ${there_text(expected)}, the engine ${there_text(got)}")
+            }
+            let .Some(t) = want else { continue }
+            if seen.insert(t) { queue.push((t, move acts)) }
+        }
+    }
+    (seen.len(), "")
+}
+
+priv fn there_text(v: Option<ThereView>) -> str {
+    let .Some(x) = v else { return "refuses" }
+    "n=${rel_life_label(x.n)} w=${rel_life_label(x.w)} past ${x.past} now ${x.now} later ${x.next1}${x.next2}${x.next3}${x.next4}"
+}
+
+priv fn rel_life_label(r: LifeRelease) -> str {
+    match (r) {
+        LifeRelease.Pending => "pending",
+        LifeRelease.Conflict => "conflict",
+        LifeRelease.Armed => "armed",
+        LifeRelease.Entered => "live",
+        LifeRelease.Over => "over",
+        LifeRelease.Revoked => "revoked",
+    }
+}
+
+priv fn there_replay(cfg: ApiConfig, acts: [ThereAct]) -> Option<ThereView> fails { KernelError } {
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        there_seed(cfg)?
+        let clock: u8 = 0
+        for i in 0..acts.len() {
+            if acts[i] == ThereAct.Tick { clock += 1 }
+            let now = clock.to_u64() * 100 + (if clock == 0 { 10 } else { 0 }) + (if acts[i] == ThereAct.Tick { 0 } else { i + 1 })
+            if !there_do(cfg, now, acts[i])? { return .None }
+        }
+        .Some(there_shown(cfg, clock)?)
+    }
+}
+
+test "PV-3: the engine answers like the model after every action in every state" {
+    let (states, difference) = there_compare()?
+    assert difference == ""
+    assert states > 80
+}

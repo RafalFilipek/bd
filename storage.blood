@@ -5,7 +5,7 @@ namespace cms_poc
 // ---------------------------------------------------------------------------
 // Strictly transactional persistence layer — zero derived HTTP caches (`ReadCache`
 // lives outside `Storage`), zero legacy `ScheduledRef`/`ApprovalPolicy`/`Attestation`,
-// zero monolithic `ReleaseChain` blobs, zero global `publish_epoch` or `meta:audit_head`
+// zero global `publish_epoch` or `meta:audit_head`
 // bottlenecks. Maps 1:1 to `Storage.Memory`, `Storage.Kv` (LSM+WAL), PostgreSQL,
 // and MongoDB Replica Set.
 

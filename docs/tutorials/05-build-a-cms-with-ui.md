@@ -6,7 +6,7 @@ W tym tutorialu zbudujesz na `bd` **kompletny, działający system CMS** spełni
 2. **Strony (`page:*`):** każda ma `title`, **unikalny `path`** (np. `/`, `/oferty/swiatlowod`) i `description`.
 3. **Lista komponentów na stronie:** dowolna kolejność komponentów trzech typów: **Banner**, **Karuzela** oraz **Oferta z ceną**.
 4. **Reguła akceptacji cen:** `Editor` może zmieniać i publikować wszystko (tytuły, opisy, banery, karuzele), **ale jeśli doda albo zmieni dowolną cenę (`comp:*.price`)**, publikacja musi uzyskać **akceptację `Admin`**.
-5. **Publikacja od razu albo w przyszłości:** natychmiast na Live (`POST /v1/batch/apply`) albo zaplanowana na konkretną datę (`ReleaseChain` + `GET /v1/chains/{id}/armed?as_of=...`).
+5. **Publikacja od razu albo w przyszłości:** natychmiast na Live (`POST /v1/batch/apply`) albo zaplanowana na konkretną datę (`POST /v1/entities/{id}/releases`, podgląd przez `?as_of=...`).
 6. **Ustawienia globalne serwisu (`site:global`):** globalne SEO (`site_name`, `seo_title_suffix`, `default_og_image`) oraz plik **`robots.txt`**.
 7. **Super proste UI w przeglądarce:** gotowy, 1-plikowy panel bez frameworków ([`examples/cms-ui/index.html`](../../examples/cms-ui/index.html)).
 8. **Renderowanie stron w aplikacji frontowej:** odczyt po unikalnym `path` w 1 strzale + `/robots.txt` + render komponentów.
@@ -22,7 +22,7 @@ flowchart LR
     UI["Super proste UI\n(examples/cms-ui/index.html)\nEdytor / Admin"]
     FE["Aplikacja frontowa\n(Next.js / SSR / Express)\nGET /:path + /robots.txt"]
     GW["Bramka OIDC / BFF\nWstrzykuje X-Role + X-Actor-*"]
-    BD["Serwer bd (Storage.Kv + BdApi)\n- page:* (strony + comp:* + natywne unique: true na path)\n- site:global (SEO + robots.txt)\n- ApprovalRule: comp:*.price -> admin\n- ReleaseChain (przyszle publikacje)"]
+    BD["Serwer bd (Storage.Kv + BdApi)\n- page:* (strony + comp:* + natywne unique: true na path)\n- site:global (SEO + robots.txt)\n- ApprovalRule: comp:*.price -> admin\n- wydania (przyszle publikacje)"]
 
     UI --> GW --> BD
     FE --> BD
@@ -172,7 +172,7 @@ Pełny kod obu profili (`cms_tut_pages_profile`, `cms_tut_settings_profile`), te
 
 ---
 
-## Krok 4: Publikacja od razu vs w przyszłości (`ReleaseChain`)
+## Krok 4: Publikacja od razu vs w przyszłości
 
 ### Wariant A — Publikacja od razu (`POST /v1/batch/apply`)
 
@@ -188,25 +188,21 @@ curl -X POST "http://127.0.0.1:8080/v1/batch/apply?format=script&scope=PL&collec
 
 Edytor próbuje zmienić cenę (`comp:offer_pro.price: 89,99`) → **`409 Conflict`**, bo reguła `cms_price_change_requires_admin` wymaga `Admin`. Admin wysyła (lub akceptuje w UI) tę samą zmianę z `X-Role: Admin` → **`200 OK`**!
 
-### Wariant B — Publikacja w przyszłości (`ReleaseChain`)
+### Wariant B — Publikacja w przyszłości (wydanie)
 
 Jeśli zmiana ma wejść w przyszłości (np. baner wiosenny o `t = 2000`, a obniżka ceny na `69.99` o `t = 3000`):
-1. Dodajesz oba wydania do `ReleaseChain` dla `page:fiber` (z tą samą tablicą `cms_price_approval_rules()`!).
-2. Wydanie banerowe (`rel-spring-banner`, `effective_at = 2000`) **nie wymaga podpisu Admina** — uzbraja się automatycznie.
-3. Wydanie cenowe (`rel-may-price`, `effective_at = 3000`) **wymaga podpisu Admina z `PreviewToken`**:
-   ```blood
-   let prev = ch.preview("rel-may-price")?   // prev.missing[0].role == "admin"
-   let _ = ch.approve(1520, ApprovalRequest {
-       release_id: "rel-may-price",
-       actor: "adm-1",
-       role: "admin",
-       token: prev.token,
-   })?
-   save_chain(ch, "PL")?
-   ```
-4. Zarówno redaktor w podglądzie, jak i aplikacja frontowa odczytują uzbrojony stan na dowolną chwilę `as_of`:
+1. Tworzysz oba wydania przez `POST /v1/entities/page:fiber/releases?scope=PL`.
+2. Wydanie banerowe (`rel-spring-banner`, `effective_at = 2000`) **nie wymaga podpisu Admina**, więc jest gotowe od razu.
+3. Wydanie cenowe (`rel-may-price`, `effective_at = 3000`) **wymaga podpisu Admina** z tokenem z podglądu:
    ```bash
-   curl "http://127.0.0.1:8080/v1/chains/page:fiber/armed?scope=PL&as_of=3500" \
+   curl "http://127.0.0.1:8080/v1/entities/page:fiber/releases/rel-may-price/preview?scope=PL" \
+     -H "X-Role: Editor"        # "missing_roles": ["admin"], "token": "pt1:..."
+   curl -X POST "http://127.0.0.1:8080/v1/entities/page:fiber/releases/rel-may-price/approve?scope=PL" \
+     -H "X-Role: Admin" -d '{"role":"admin","token":"pt1:..."}'
+   ```
+4. Redaktor ogląda stronę na dowolną chwilę `as_of`:
+   ```bash
+   curl "http://127.0.0.1:8080/v1/entities/page:fiber?scope=PL&as_of=3500" \
      -H "X-Role: Editor"
    ```
 
@@ -339,7 +335,7 @@ export function PageView({ data }: { data: Awaited<ReturnType<typeof loadPageFor
 
 ```bash
 # Uruchom test end-to-end weryfikujący wszystkie 9 wymagań tego tutorialu:
-blood test 'cms_poc.Tutorial 05 CMS end-to-end: Editor/Admin, components, price-only approval, future ReleaseChain, native unique path, global SEO/robots.txt, frontend render'
+blood test 'cms_poc.Tutorial 05 CMS end-to-end: Editor/Admin, components, price-only approval, future releases, native unique path, global SEO/robots.txt, frontend render'
 ```
 
 ---

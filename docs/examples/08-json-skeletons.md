@@ -1,7 +1,7 @@
 # 08. JSON Byte Skeletons i `GET /v1/rendered/{id}` (składanie bez parsowania JSON)
 
 > **Uruchom:** `blood run -- example 08` *(lub `blood run -- example skeleton`)*  
-> **Kod:** [`example_08_json_skeleton_rendering`](../../examples.blood#L575-L608)
+> **Kod:** [`example_08_json_skeleton_rendering`](../../examples.blood#L442-L464)
 
 ---
 
@@ -56,10 +56,10 @@ GET /v1/rendered/offer:table (as_of=2500, status=200, Cache-Control=private, no-
 
 ## Gdzie szukać w kodzie
 
-- Scenariusz: [`example_08_json_skeleton_rendering`](../../examples.blood#L575-L608)
+- Scenariusz: [`example_08_json_skeleton_rendering`](../../examples.blood#L442-L464)
 - `ReadCache` i zbuforowane renderowanie `GET /v1/rendered/{id}`: [`read_cache.blood`](../../read_cache.blood), [`engine.blood`](../../engine.blood)
 - Endpoint `GET /v1/rendered/{id}`: [`api_http.blood`](../../api_http.blood)
 
 ---
 
-[← Poprzedni: 07. ReleaseChain](07-release-chain.md) | [Spis przykładów](README.md) | [Następny: 09. Headless Batch / ImpEx →](09-batch-impex.md)
+[← Poprzedni: 07. Wydania i reguły](07-releases-and-rules.md) | [Spis przykładów](README.md) | [Następny: 09. Headless Batch / ImpEx →](09-batch-impex.md)

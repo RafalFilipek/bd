@@ -1,0 +1,154 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Example 07: several releases of one offer (`example_releases.blood`)
+// ---------------------------------------------------------------------------
+// Two releases, an overlay and two urgent edits meet on one entity. Everything goes through the HTTP API,
+// on a clock the example moves itself. Docs: `docs/examples/07-releases-and-rules.md`
+// ---------------------------------------------------------------------------
+
+/// The configuration of Example 07: who has to approve what, and one rule about the whole document.
+priv fn ex07_config(now: u64) -> ApiConfig {
+    let text = FieldType.Text { min_len: 1, max_len: 80 }
+    let money = FieldType.Money { allow_negative: false }
+    let offer = CollectionSchema.new("offer", "offer:", CollectionMode.Versioned)
+    let fields: Vec<(str, FieldType, bool)> = [
+        ("headline", text.clone(), true),
+        ("price", money.clone(), true),
+        ("promo_price", money, false),
+        ("promo_note", text.clone(), false),
+        ("badge", text, false),
+    ]
+    for i in 0..fields.len() {
+        offer.fields.push(FieldSpec {
+            pattern: fields[i].0.clone(),
+            field_type: fields[i].1.clone(),
+            required: fields[i].2,
+            allow_tombstone: !fields[i].2,
+            indexed: false,
+            unique: false,
+            unique_per_scope: false,
+        })
+    }
+    let schema = SchemaRegistry.new()
+    schema.register(move offer)
+
+    let cfg = ApiConfig.dev()
+    cfg.server_now = now
+    cfg.schema = .Some(move schema)
+    cfg.collection_rules.insert("offer", [
+        ApprovalRule {
+            id: "big_price_drop",
+            version: 1,
+            actions: ["publish"],
+            selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["price"] },
+            condition: .Some(RuleCondition.PctChange { path: "price", min_pct: 10, direction: PctDirection.Down }),
+            role: "cfo",
+        },
+        ApprovalRule {
+            id: "headline_editor",
+            version: 1,
+            actions: ["publish"],
+            selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["headline"] },
+            condition: .Some(RuleCondition.Changed { path: "headline" }),
+            role: "editor_lead",
+        },
+    ])
+    cfg.collection_validators.insert("offer", [
+        ContentValidator.Rule(ContentRule {
+            id: "promo_price_at_most_price",
+            field: "promo_price",
+            must: Condition.Compare { left: "promo_price", op: CompareOp.AtMost, right: Operand.Field("price") },
+            message: "promo_price {promo_price} is above price {price}",
+        }),
+    ])
+    cfg
+}
+
+/// Sends one request to `/v1/entities/offer:main<path>` at `now`; the example fails unless it answers `want`.
+priv fn ex07_call(now: u64, role: str, method: http.Method, path: str, body: str, want: u16) -> str needs { Storage, ReadCache } fails { KernelError } {
+    provide { BdApi(ex07_config(now)) } {
+        let resp = http.call(method, "/v1/entities/offer:main${path}", "X-Actor-Sub: ${role}1\r\nX-Roles: ${role}\r\n", body)
+        let status = resp.status
+        let text = ex_body_str(resp) catch {
+            std.Malformed { .. } => fail KernelError.StorageError { detail: "answer is not UTF-8" },
+        }
+        if status != want {
+            fail KernelError.StorageError { detail: "${path} at t=${now}: expected ${want}, got ${status}: ${text}" }
+        }
+        text
+    }
+}
+
+priv fn ex07_preview(now: u64, release: str) -> ReleasePreviewResponseDto needs { Storage, ReadCache } fails { KernelError } {
+    let raw = ex07_call(now, "editor", http.Method.Get, "/releases/${release}/preview", "", 200)?
+    std.json.decode<ReleasePreviewResponseDto>(raw) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad preview: ${raw}" },
+    }
+}
+
+/// What the approver does: looks at the preview and signs exactly that.
+priv fn ex07_approve(now: u64, release: str, role: str) needs { Storage, ReadCache } fails { KernelError } {
+    let token = ex07_preview(now, release)?.token
+    let _ = ex07_call(now, role, http.Method.Post, "/releases/${release}/approve", "{\"role\":\"${role}\",\"token\":\"${token}\"}", 200)?
+}
+
+/// The offer as a reader gets it at `now`.
+priv fn ex07_offer(now: u64) -> str needs { Storage, ReadCache } fails { KernelError } {
+    let raw = ex07_call(now, "editor", http.Method.Get, "", "", 200)?
+    let root = std.json.decode<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad offer: ${raw}" },
+    }
+    let .Some(data) = rel_jget(root, "data") else { fail KernelError.StorageError { detail: "offer without data: ${raw}" } }
+    let out = ""
+    let names: Vec<str> = ["headline", "price", "badge", "promo_note"]
+    for i in 0..names.len() {
+        if rel_jget(data, names[i]) is .Some(v) && v.as_str() is .Some(s) { out.push(" ${names[i]}=\"${s}\"") }
+    }
+    out.trim()
+}
+
+/// Example 07: releases that wait for the right people, an overlay, an edit that collides with a release,
+/// and calling a release off after it went live.
+pub fn example_07_releases_and_rules() -> str fails { KernelError } {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        let post = http.Method.Post
+        let patch = http.Method.Patch
+        let out = "=== Example 07: Releases, ApprovalRules, PreviewToken & rollback ===\n"
+        let _ = ex07_call(1, "admin", http.Method.Put, "", "{\"headline\":\"Fiber 1Gb\",\"price\":\"100.00\",\"promo_price\":\"95.00\"}", 201)?
+
+        // 1. Two releases. The price drop needs the CFO, the headline the lead editor.
+        let _ = ex07_call(10, "editor", post, "/releases", "{\"release_id\":\"may\",\"effective_at\":1000,\"patch\":{\"price\":\"80.00\",\"promo_price\":\"75.00\"}}", 201)?
+        let _ = ex07_call(20, "editor", post, "/releases", "{\"release_id\":\"june\",\"effective_at\":2000,\"patch\":{\"headline\":\"Summer Fiber\"}}", 201)?
+        let seen = ex07_preview(25, "june")?.token
+        let _ = ex07_call(26, "editor", patch, "/releases/june", "{\"patch\":{\"headline\":\"Summer Fiber 2027\"}}", 200)?
+        let _ = ex07_call(27, "editor_lead", post, "/releases/june/approve", "{\"role\":\"editor_lead\",\"token\":\"${seen}\"}", 409)?
+        out.push("t=27   june approved with the token from before its edit: 409\n")
+        let may = ex07_preview(30, "may")?
+        out.push("t=30   may waits for: ${may.missing_roles[0]} (token ${may.token})\n")
+        ex07_approve(30, "may", "cfo")?
+        ex07_approve(35, "june", "editor_lead")?
+
+        // 2. An urgent edit of another field and a weekend overlay. Both approvals stay.
+        let _ = ex07_call(100, "editor", patch, "", "{\"promo_note\":\"No hidden costs\"}", 200)?
+        let _ = ex07_call(110, "admin", post, "/overlays", "{\"overlay_id\":\"weekend\",\"from_ts\":500,\"to_ts\":1500,\"priority\":10,\"patch\":{\"badge\":\"WEEKEND\"}}", 201)?
+        out.push("t=110  still approved: may=${ex07_preview(110, "may")?.armed} june=${ex07_preview(110, "june")?.armed}\n")
+
+        // 3. `may` enters by itself, under the overlay.
+        out.push("t=1050 ${ex07_offer(1050)?}\n")
+
+        // 4. An urgent edit of the field `june` sets. The editor has to decide, and the lead signs again.
+        let _ = ex07_call(1100, "admin", patch, "", "{\"headline\":\"Emergency Fiber\"}", 200)?
+        let clash = ex07_preview(1110, "june")?
+        let resolve = "{\"seen_pred\":\"${clash.seen_pred ?? ""}\",\"patch\":{\"headline\":\"Emergency Summer Fiber\"}}"
+        let _ = ex07_call(1150, "editor", post, "/releases/june/resolve-conflict", resolve, 200)?
+        out.push("t=1150 june collided on ${clash.conflicts[0].field}; approved again: ${ex07_preview(1155, "june")?.armed}\n")
+        ex07_approve(1160, "june", "editor_lead")?
+
+        // 5. `may` is called off while it is live. The edits made since stay.
+        let _ = ex07_call(1300, "admin", post, "/releases/may/revoke", "{}", 200)?
+        out.push("t=1300 ${ex07_offer(1300)?}\n")
+        out.push("t=2000 ${ex07_offer(2000)?}\n")
+        out
+    }
+}
