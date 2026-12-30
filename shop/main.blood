@@ -1,0 +1,17 @@
+namespace bd_shop
+
+priv fn env(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? other }
+priv fn port(name: str, other: u16) -> u16 needs { std.sys.Env } { try { std.num.parse_u64(env(name, ""))?.to_u16() } catch { std.Malformed | std.Overflow => other } }
+
+/// The example shop on http://127.0.0.1:$BD_PORT, with its data in the Postgres that PGPORT, PGUSER, PGPASSWORD and
+/// PGDATABASE point at. BD_LISTS=none runs it without lists, to see what they cost.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let model = catalog()
+    let bad = rule_mistakes(model)
+    if bad.len() > 0 { std.sys.Stdio.eprintln("rule ${bad[0].path}: ${bad[0].message}"); return 1u8 }
+    let wanted: Vec<bd_core.IndexDef> = if env("BD_LISTS", "") == "none" { [] } else if env("BD_LISTS", "") == "few" { few_lists() } else { lists() }
+    let set = bd_core.Settings { port: port("BD_PORT", 8080), db_port: port("PGPORT", 5432), user: env("PGUSER", "postgres"), password: env("PGPASSWORD", ""), database: env("PGDATABASE", "bd_shop") }
+    provide { std.tasks.PoolTasks, Rules.Catalog(model, wanted) } {
+        try { bd_core.run_server(set)?; 0u8 } catch { bd_core.Stop { message } => { std.sys.Stdio.eprintln("bd_shop: ${message}"); 1u8 } }
+    }
+}

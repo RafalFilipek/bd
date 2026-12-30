@@ -117,3 +117,9 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 - **Decyzja:** Paczka `bd` nie ma `main`. Program z `main` to paczka [`server/`](../server/main.blood), która ustawia schemat i woła `bd.run_server` ([`serve.blood`](../serve.blood)).
 - **Dlaczego:** Blood nie pozwala dodać do zależności paczki, której `main` dostaje dostęp do całego systemu. Dopóki silnik miał `main`, żaden inny projekt nie mógł go użyć.
 - **Koszt:** Komendy są dłuższe (`blood run bd_server.main -- serve`), a w kodzie aplikacji nazwy silnika mają przedrostek `bd.`.
+
+## ADR-026: Nowe core powstaje obok obecnego silnika
+
+- **Decyzja:** Paczka [`core/`](../core/README.md) zaczyna od nowa: treść to drzewo JSON w Postgresie, a szkic, plan, cofnięcie i zmiana masowa to jeden rodzaj rzeczy, zestaw zmian. Obecny silnik zostaje bez zmian, dopóki nowe core go nie zastąpi. Decyzje z numerami do ADR-025 dotyczą obecnego.
+- **Dlaczego:** Obecny model płaskich pól ma limit zagnieżdżenia, a koszt zapisu rośnie z wielkością treści. Osobne mechanizmy wydań, nakładek i wycofań trzeba było uzgadniać parami i tam powstawały błędy.
+- **Koszt:** Przez pewien czas są dwa silniki o różnych API, bez przenoszenia danych między nimi. Nowe core wymaga Postgresa.

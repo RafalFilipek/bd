@@ -1,0 +1,99 @@
+namespace order_check
+
+// Reads what clients saw while they wrote at the same time, and asks whether there is one order of all requests, true
+// to the clock, in which every answer makes sense. Three offers, each with a price, an address nobody else may have
+// and a brand; one brand, which can be deleted while nobody uses it.
+
+@derive(Eq, Hash)
+pub struct State { price: Vec<i64>, slug: Vec<i64>, brand: Vec<bool>, alive: bool }
+
+/// Every request with the answer it got.
+@derive(Eq)
+pub enum Op {
+    Price { o: u64, to: i64 },
+    /// Both prices in one set.
+    Two { a: u64, b: u64, to: i64 },
+    /// Scripts, which count from what they find: one price from another, and all three up by one.
+    Copy { a: u64, b: u64 }, Raise,
+    Slug { o: u64, to: i64, ok: bool },
+    Brand { o: u64, on: bool, ok: bool },
+    Kill { ok: bool }, Make,
+    See { o: u64, price: i64, slug: i64, brand: bool },
+    /// A list shows all three as they were at one moment.
+    List { price: Vec<i64> },
+}
+
+pub struct Rules {}
+impl verify.Named<Op> for Rules { fn action_name(_m: Self, a: Op) -> str { match a { .Price { o, to } => "price ${o} ${to}", .Two { a: x, b: y, to } => "two ${x} ${y} ${to}", .Copy { a: x, b: y } => "copy ${x} ${y}", .Raise => "raise", .Slug { o, to, ok } => "slug ${o} ${to} ${ok}", .Brand { o, on, ok } => "brand ${o} ${on} ${ok}", .Kill { ok } => "kill ${ok}", .Make => "make", .See { o, price, slug, brand } => "see ${o} ${price} ${slug} ${brand}", .List { .. } => "list" } } }
+impl verify.Model<State, Op> for Rules {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(State { price: [0, 0, 0], slug: [0, 0, 0], brand: [false, false, false], alive: true }) }
+    fn actions(_m: Self, _s: State, mut _out: Vec<Op>) {}
+    fn step(_m: Self, s: State, a: Op) -> Option<State> {
+        let n = s.clone()
+        match a {
+            .Price { o, to } => n.price[o] = to,
+            .Two { a: x, b: y, to } => { n.price[x] = to; n.price[y] = to },
+            .Copy { a: x, b: y } => n.price[x] = s.price[y] + 1,
+            .Raise => { for i in 0..3 { n.price[i] = s.price[i] + 1 } },
+            .Slug { o, to, ok } => {
+                let free = true
+                for i in 0..3 { if i != o && to != 0 && s.slug[i] == to { free = false } }
+                if free != ok { return .None }
+                if ok { n.slug[o] = to }
+            },
+            .Brand { o, on, ok } => { if (!on || s.alive) != ok { return .None }; if ok { n.brand[o] = on } },
+            .Kill { ok } => { if (s.alive && !s.brand[0] && !s.brand[1] && !s.brand[2]) != ok { return .None }; if ok { n.alive = false } },
+            .Make => n.alive = true,
+            .See { o, price, slug, brand } => { if s.price[o] != price || s.slug[o] != slug || s.brand[o] != brand { return .None } },
+            .List { price } => { if s.price != price { return .None } },
+        }
+        .Some(n)
+    }
+}
+
+priv fn int(v: std.json.Value, at: u64) -> i64 { match (v.at_view(at)) { .Some(x) => x.as_i64() ?? -1, .None => -1 } }
+priv fn yes(v: std.json.Value, at: u64) -> bool { int(v, at) == 1 }
+priv fn nums(v: std.json.Value, from: u64) -> Vec<i64> { [int(v, from), int(v, from + 1), int(v, from + 2)] }
+
+/// `[client, from, to or null, kind, ...]`
+priv fn call_of(v: std.json.Value) -> verify.Call<Op> {
+    let kind: str = match (v.at_view(3)) { .Some(x) => x.as_str() ?? "", .None => "" }
+    let o = int(v, 4)
+    let o: u64 = if o < 0 { 0 } else { o.to_u64() }
+    let op: Op = match kind {
+        "price" => Op.Price { o, to: int(v, 5) }, "two" => Op.Two { a: o, b: int(v, 5).to_u64(), to: int(v, 6) },
+        "copy" => Op.Copy { a: o, b: int(v, 5).to_u64() }, "raise" => Op.Raise,
+        "slug" => Op.Slug { o, to: int(v, 5), ok: yes(v, 6) }, "brand" => Op.Brand { o, on: yes(v, 5), ok: yes(v, 6) },
+        "kill" => Op.Kill { ok: yes(v, 4) }, "make" => Op.Make,
+        "see" => Op.See { o, price: int(v, 5), slug: int(v, 6), brand: yes(v, 7) }, _ => Op.List { price: nums(v, 4) },
+    }
+    let from = int(v, 1).to_u64()
+    let to = int(v, 2)
+    if to < 0 { verify.Call.indeterminate(int(v, 0).to_u16(), from, 0u64, move op) } else { verify.Call.completed(int(v, 0).to_u16(), from, to.to_u64(), 0u64, move op) }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let raw = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut raw) catch { std.sys.IoError { .. } => return 2u8 }) > 0 { }
+    let text = raw.to_str() ?? ""
+    let lines = text.split("\n")
+    let good = 0u64
+    let bad = 0u64
+    let open = 0u64
+    let calls = 0u64
+    for i in 0..lines.len() {
+        if lines[i].is_empty() { continue }
+        let v = std.json.Value.parse(lines[i]) catch { std.json.Bad { .. } => return 3u8 }
+        let cs: Vec<verify.Call<Op>> = []
+        for k in 0..v.len() { if v.at_view(k) is .Some(x) { cs.push(call_of(x)) } }
+        calls += cs.len()
+        let sp = verify.spec<Rules, State, Op>(Rules {})
+        match (sp.try_linearizable(move cs, .{ name: "order", max_configs: 20000000u64 })) {
+            .Proved { .. } => good += 1,
+            .Violated { detail, .. } => { bad += 1; if bad < 4 { std.sys.Stdio.eprintln("history ${i}: ${detail}") } },
+            _ => open += 1,
+        }
+    }
+    std.sys.Stdio.eprintln("histories in order ${good}, impossible ${bad}, undecided ${open}, requests ${calls}")
+    if bad > 0 || open > 0 { 1u8 } else { 0u8 }
+}

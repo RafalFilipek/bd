@@ -1,0 +1,481 @@
+namespace bd_core
+
+// The language of batch changes. A script says which entities and what happens to them:
+//
+//     in offer where status is "active", price above 100
+//       price = price - 15%
+//       variants[color is "red"].prices[*].promo = round(amount * 0.9, 0) - 0.01
+//     change offer:b
+//       price = @offer:a.price + 20
+//     create offer:c like offer:a
+//       name = "C"
+//     delete offer:d
+//
+// Everything on the right side, and every condition, sees the content from before the script. So the order of lines
+// means nothing, and two lines that say something about one place are a mistake, not a race.
+
+/// One step of a path: a name, and for a list which of its rows.
+pub struct Way { pub name: str, pub rows: Which = Which.One }
+pub enum Which {
+    /// Not a list: the value itself.
+    One,
+    All,
+    Id(str),
+    Where(Vec<Check>),
+}
+/// `field` is a path of names inside the row.
+pub struct Check { pub field: str, pub how: str, pub to: std.json.Value }
+pub enum From { Here, Top, Other(str) }
+pub enum Expr {
+    Lit(Doc),
+    /// `15%`: a part of what it is added to or taken from, a plain 0.15 anywhere else.
+    Percent(decimal.Decimal),
+    Read { from: From, path: Vec<Way> },
+    /// One of `+ - * /`, `round`, `min`, `max`.
+    Do { what: str, of: Vec<Expr> },
+}
+pub struct Line { pub line: u64, pub path: Vec<Way>, pub to: Expr }
+pub enum Who { In(Ask4List), One(str), Create { id: str, like: Option<str> }, Delete(str) }
+pub struct Block { pub line: u64, pub who: Who, pub lines: Vec<Line> }
+
+// --- Reading a script -----------------------------------------------------------------------------------
+
+enum Tok { Name(str), Num(decimal.Decimal), Text(str), Ref(str), Sign(str), End }
+struct Reader { toks: Vec<Tok>, at: u64, line: u64 }
+
+priv fn wrong(line: u64, code: str, message: str) -> Problem { problem("line ${line}", code, message) }
+priv fn is_name(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (b >= '0' && b <= '9') || b >= 128 }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_id(b: u8) -> bool { is_name(b) || b == ':' || b == '-' }
+
+priv fn tokens(s: str, line: u64) -> Reader fails { Problem } {
+    let b: [u8] = s
+    let out: Vec<Tok> = []
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == '#' { break }
+        let from = i
+        if c == '"' {
+            i += 1
+            while i < b.len() && b[i] != '"' { if b[i] == '\\' { i += 1 }; i += 1 }
+            if i >= b.len() { fail wrong(line, "syntax", "a text without its closing quote") }
+            i += 1
+            let v = std.json.Value.parse(s[from..i]) catch { _ => fail wrong(line, "syntax", "this text is not written correctly") }
+            out.push(Tok.Text(v.as_str() ?? ""))
+            continue
+        }
+        if is_digit(c) {
+            while i < b.len() && (is_digit(b[i]) || (b[i] == '.' && i + 1 < b.len() && is_digit(b[i + 1]))) { i += 1 }
+            if i < b.len() && is_name(b[i]) { fail wrong(line, "syntax", "a name cannot start with a digit") }
+            out.push(Tok.Num(decimal.Decimal.parse_exact(s[from..i]) catch { _ => fail wrong(line, "syntax", "this number is too long") }))
+            continue
+        }
+        if is_name(c) { while i < b.len() && is_name(b[i]) { i += 1 }; out.push(Tok.Name(s[from..i].clone())); continue }
+        if c == '@' {
+            i += 1
+            while i < b.len() && is_id(b[i]) { i += 1 }
+            out.push(Tok.Ref(s[(from + 1)..i].clone()))
+            continue
+        }
+        i += 1
+        let one = s[from..i]
+        if !"+-*/%()[].,=$$".contains(one) { fail wrong(line, "syntax", "unexpected ${one}") }
+        out.push(Tok.Sign(one.clone()))
+    }
+    Reader { toks: move out, at: 0, line }
+}
+
+priv fn peek(r: Reader) -> Tok { if r.at < r.toks.len() { r.toks[r.at].clone() } else { Tok.End } }
+priv fn next(mut r: Reader) -> Tok { let t = peek(r); r.at += 1; t }
+priv fn takes(mut r: Reader, sign: str) -> bool { if peek(r) is .Sign(s) && s == sign { r.at += 1; true } else { false } }
+priv fn wants(mut r: Reader, sign: str) fails { Problem } { if !takes(mut r, sign) { fail wrong(r.line, "syntax", "expected ${sign}") } }
+priv fn name_of(mut r: Reader) -> str fails { Problem } { if next(mut r) is .Name(n) { n } else { fail wrong(r.line, "syntax", "expected a name") } }
+priv fn at_end(r: Reader) fails { Problem } { if r.at < r.toks.len() { fail wrong(r.line, "syntax", "something is left at the end of this line") } }
+
+priv const TESTS: [str; 8] = ["is", "not", "in", "below", "at_most", "above", "at_least", "has"]
+
+/// `field how value`. A value is a number, a text, true, false or null; after `in`, a list of them.
+priv fn check_from(mut r: Reader) -> Check fails { Problem } {
+    let field = name_of(mut r)?
+    while takes(mut r, ".") { field = "${field}.${name_of(mut r)?}" }
+    let how = name_of(mut r)?
+    let known = false
+    for i in 0..TESTS.len() { if TESTS[i] == how { known = true } }
+    if !known { fail wrong(r.line, "unknown_test", "${how}: expected one of: is, not, in, below, at_most, above, at_least, has") }
+    if how == "in" {
+        wants(mut r, "[")?
+        let vs = constant(mut r)?
+        while takes(mut r, ",") { vs = "${vs},${constant(mut r)?}" }
+        wants(mut r, "]")?
+        return Check { field, how, to: value_of("[${vs}]") }
+    }
+    let raw = constant(mut r)?
+    if raw == "null" {
+        if how != "is" && how != "not" { fail wrong(r.line, "unknown_test", "null goes with is and not") }
+        return Check { field, how: "empty", to: std.json.Value.Bool(how == "is") }
+    }
+    Check { field, how, to: value_of(raw) }
+}
+
+priv fn value_of(raw: str) -> std.json.Value { try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+/// A constant as JSON.
+priv fn constant(mut r: Reader) -> str fails { Problem } {
+    let minus = takes(mut r, "-")
+    match (next(mut r)) {
+        .Num(d) => if minus { "-${d.to_str()}" } else { d.to_str() },
+        .Text(s) => std.json.encode(s),
+        .Name(n) => if n == "true" || n == "false" || n == "null" { n } else { fail wrong(r.line, "syntax", "${n}: a text needs quotes") },
+        _ => fail wrong(r.line, "syntax", "expected a value"),
+    }
+}
+
+/// `first`: the name already read.
+priv fn path_from(mut r: Reader, first: Option<str>) -> Vec<Way> fails { Problem } {
+    let out: Vec<Way> = []
+    let name: str = match first { .Some(n) => n, .None => name_of(mut r)? }
+    loop {
+        let w = Way { name: name.clone() }
+        if takes(mut r, "[") {
+            if takes(mut r, "*") { w.rows = Which.All }
+            else if peek(r) is .Text(id) { r.at += 1; w.rows = Which.Id(id) }
+            else {
+                let cs: Vec<Check> = []
+                loop { cs.push(check_from(mut r)?); if !takes(mut r, ",") { break } }
+                w.rows = Which.Where(move cs)
+            }
+            wants(mut r, "]")?
+        }
+        out.push(move w)
+        if !takes(mut r, ".") { break }
+        name = name_of(mut r)?
+    }
+    out
+}
+
+priv fn sum(mut r: Reader, deep: u64) -> Expr fails { Problem } {
+    if deep > 50 { fail wrong(r.line, "syntax", "too many brackets") }
+    let left = product(mut r, deep)?
+    loop {
+        let what: str = if takes(mut r, "+") { "+" } else if takes(mut r, "-") { "-" } else { return left }
+        let right = product(mut r, deep)?
+        left = Expr.Do { what: what.clone(), of: [move left, move right] }
+    }
+}
+
+priv fn product(mut r: Reader, deep: u64) -> Expr fails { Problem } {
+    let left = atom(mut r, deep)?
+    loop {
+        let what: str = if takes(mut r, "*") { "*" } else if takes(mut r, "/") { "/" } else { return left }
+        let right = atom(mut r, deep)?
+        left = Expr.Do { what: what.clone(), of: [move left, move right] }
+    }
+}
+
+priv fn atom(mut r: Reader, deep: u64) -> Expr fails { Problem } {
+    match (next(mut r)) {
+        .Num(d) => {
+            if !takes(mut r, "%") { return Expr.Lit(Doc.Val(std.json.encode(d.to_str()))) }
+            let part = try { d.checked_mul(decimal.Decimal.parse("0.01")?)? } catch { _ => fail wrong(r.line, "syntax", "this number is too long") }
+            Expr.Percent(part)
+        },
+        .Text(s) => Expr.Lit(Doc.Val(std.json.encode(s))),
+        .Ref(id) => { wants(mut r, ".")?; Expr.Read { from: From.Other(id), path: one_value(r.line, path_from(mut r, .None)?)? } },
+        .Sign(s) => {
+            if s == "(" { let e = sum(mut r, deep + 1)?; wants(mut r, ")")?; return e }
+            if s == "-" { return Expr.Do { what: "-", of: [Expr.Lit(Doc.Val("0")), atom(mut r, deep + 1)?] } }
+            if s == "$$" { wants(mut r, ".")?; return Expr.Read { from: From.Top, path: one_value(r.line, path_from(mut r, .None)?)? } }
+            fail wrong(r.line, "syntax", "unexpected ${s}")
+        },
+        .Name(n) => {
+            if n == "true" || n == "false" { return Expr.Lit(Doc.Val(n)) }
+            if n == "null" { return Expr.Lit(Doc.Null) }
+            if takes(mut r, "(") {
+                if n != "round" && n != "min" && n != "max" { fail wrong(r.line, "syntax", "${n}: expected round, min or max") }
+                let of: Vec<Expr> = []
+                loop { of.push(sum(mut r, deep + 1)?); if !takes(mut r, ",") { break } }
+                wants(mut r, ")")?
+                if of.len() != 2 { fail wrong(r.line, "syntax", "${n} takes two values") }
+                return Expr.Do { what: n, of: move of }
+            }
+            Expr.Read { from: From.Here, path: one_value(r.line, path_from(mut r, .Some(n))?)? }
+        },
+        .End => fail wrong(r.line, "syntax", "something is missing at the end of this line"),
+    }
+}
+
+priv fn one_value(line: u64, move p: Vec<Way>) -> Vec<Way> fails { Problem } {
+    for i in 0..p.len() { if p[i].rows is .All || p[i].rows is .Where(_) { fail wrong(line, "many_values", "on the right side a row is chosen by its id: ${p[i].name}[\"id\"]") } }
+    p
+}
+
+priv fn id_word(ws: [str], i: u64, line: u64) -> str fails { Problem } {
+    if i >= ws.len() || !ws[i].contains(":") { fail wrong(line, "syntax", "expected an id, such as offer:a") }
+    ws[i].clone()
+}
+
+pub fn script_from(text: str, at: Option<i64>, mut bad: Vec<Problem>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let t = l.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        try {
+            if l.starts_with(" ") || l.starts_with("\t") {
+                if out.is_empty() { fail wrong(i + 1, "syntax", "first say what to change: in, change, create or delete") }
+                let last = out.len() - 1
+                if out[last].who is .Delete(_) { fail wrong(i + 1, "syntax", "nothing can be said about what is deleted") }
+                let r = tokens(t, i + 1)?
+                let path = path_from(mut r, .None)?
+                wants(mut r, "=")?
+                let to = sum(mut r, 0)?
+                at_end(r)?
+                out[last].lines.push(Line { line: i + 1, path: move path, to: move to })
+            } else { out.push(Block { line: i + 1, who: who_from(t, i + 1, at)?, lines: [] }) }
+        } catch { p => bad.push(p) }
+    }
+    for i in 0..out.len() { if out[i].lines.is_empty() && !(out[i].who is .Delete(_)) && !(out[i].who is .Create { .. }) { bad.push(wrong(out[i].line, "syntax", "nothing is said about what to change")) } }
+    if out.is_empty() && bad.is_empty() { bad.push(wrong(1, "syntax", "the script is empty")) }
+    out
+}
+
+priv fn who_from(t: str, line: u64, at: Option<i64>) -> Who fails { Problem } {
+    let ws: Vec<str> = []
+    let parts = t.split(" ")
+    for i in 0..parts.len() { if parts[i].starts_with("#") { break }; if !parts[i].is_empty() { ws.push(parts[i].clone()) } }
+    match (ws[0]) {
+        "change" => { if ws.len() != 2 { fail wrong(line, "syntax", "expected one id") }; Who.One(id_word(ws, 1, line)?) },
+        "delete" => { if ws.len() != 2 { fail wrong(line, "syntax", "expected one id") }; Who.Delete(id_word(ws, 1, line)?) },
+        "create" => {
+            let id = id_word(ws, 1, line)?
+            if ws.len() == 2 { return Who.Create { id, like: .None } }
+            if ws.len() != 4 || ws[2] != "like" { fail wrong(line, "syntax", "expected: create ID like ID") }
+            Who.Create { id, like: .Some(id_word(ws, 3, line)?) }
+        },
+        "in" => {
+            let r = tokens(t, line)?
+            r.at = 1
+            let ask = Ask4List { index: name_of(mut r)?, all_of: [], parts: [], search: "", sort: "", desc: false, limit: 0, after: .None, at, full: false }
+            if peek(r) is .End { return Who.In(move ask) }
+            if name_of(mut r)? != "where" { fail wrong(line, "syntax", "expected where") }
+            loop {
+                if peek(r) is .Name(n) && n == "some" {
+                    r.at += 1
+                    let part = Part { each: name_of(mut r)?, all_of: [] }
+                    wants(mut r, "(")?
+                    loop { part.all_of.push(as_test(check_from(mut r)?)); if !takes(mut r, ",") { break } }
+                    wants(mut r, ")")?
+                    ask.parts.push(move part)
+                } else { ask.all_of.push(as_test(check_from(mut r)?)) }
+                if !takes(mut r, ",") { break }
+            }
+            at_end(r)?
+            Who.In(move ask)
+        },
+        _ => fail wrong(line, "syntax", "expected in, change, create or delete"),
+    }
+}
+
+priv fn as_test(c: Check) -> Test { Test { field: c.field.clone(), how: c.how.clone(), to: c.to.clone() } }
+
+/// The entities that right sides read by name.
+pub fn others_of(bs: [Block]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..bs.len() {
+        if bs[i].who is .Create { like: .Some(l), .. } && !has(out, l) { out.push(l.clone()) }
+        for k in 0..bs[i].lines.len() { others_in(bs[i].lines[k].to, mut out) }
+    }
+    out
+}
+
+priv fn others_in(e: Expr, mut out: Vec<str>) {
+    match e {
+        .Read { from: .Other(id), .. } => { if !has(out, id) { out.push(id.clone()) } },
+        .Do { of, .. } => { for i in 0..of.len() { others_in(of[i], mut out) } },
+        _ => (),
+    }
+}
+
+// --- What a script does to one entity -------------------------------------------------------------------
+
+/// The change these lines make to `doc`. `used` marks the lines that found anything to say something about.
+pub fn patch_of(id: str, doc: Doc, lines: [Line], others: Map<str, Doc>, mut used: Set<u64>, mut bad: Vec<Problem>) -> Doc {
+    let .Obj(top) = doc else { return Doc.Obj([]) }
+    let out: Doc = Doc.Obj([])
+    for i in 0..lines.len() {
+        let l = lines[i]
+        try {
+            let p = inside(top, l, 0, top, others, mut used)?
+            if says_nothing(p) { continue }
+            if !apart(out, p) { fail wrong(l.line, "twice", "another line already says something about this place") }
+            out = compose(out, p)
+        } catch { p => { if bad.len() < 50 { bad.push(problem(p.path, p.code, "${id}: ${p.message}")) } } }
+    }
+    out
+}
+
+priv fn inside(here: [Member], l: Line, at: u64, top: [Member], others: Map<str, Doc>, mut used: Set<u64>) -> Doc fails { Problem } {
+    let w = l.path[at]
+    let old = get(here, w.name)
+    let last = at + 1 == l.path.len()
+    if w.rows is .One {
+        if last {
+            let _ = used.insert(l.line)
+            let new = value(l.to, l.line, here, top, others)?
+            if same_value(old, new) { return Doc.Obj([]) }
+            return Doc.Obj([Member { key: w.name.clone(), val: as_change(new) }])
+        }
+        let sub: Doc = match old {
+            .Null => inside([], l, at + 1, top, others, mut used)?,
+            .Obj(ms) => inside(ms, l, at + 1, top, others, mut used)?,
+            _ => fail wrong(l.line, "wrong_place", "${w.name} is not an object; choose its rows with [*], [\"id\"] or [field is value]"),
+        }
+        return if says_nothing(sub) { sub } else { Doc.Obj([Member { key: w.name.clone(), val: move sub }]) }
+    }
+    let rs: Vec<Row> = match old { .Rows(x) => x.clone(), .Null => [], _ => fail wrong(l.line, "wrong_place", "${w.name} is not a list of rows") }
+    let out: Vec<Row> = []
+    let found = false
+    for i in 0..rs.len() {
+        let mine: bool = match (w.rows) { .Id(id) => rs[i].id == id, .Where(cs) => meets(rs[i].fields, cs, l.line)?, _ => true }
+        if !mine { continue }
+        found = true
+        if last {
+            let _ = used.insert(l.line)
+            if !(value(l.to, l.line, rs[i].fields, top, others)? is .Null) { fail wrong(l.line, "wrong_place", "a whole row can only become null, which removes it") }
+            out.push(Row { id: rs[i].id.clone(), gone: true, fields: [] })
+            continue
+        }
+        if inside(rs[i].fields, l, at + 1, top, others, mut used)? is .Obj(ms) && ms.len() > 0 { out.push(Row { id: rs[i].id.clone(), fields: ms.clone() }) }
+    }
+    if !found && w.rows is .Id(id) { fail wrong(l.line, "no_row", "there is no ${w.name}[\"${id}\"]") }
+    if out.is_empty() { return Doc.Obj([]) }
+    out.sort_by(|a: Row, b: Row| -> std.Ordering { a.id.cmp(b.id) })
+    Doc.Obj([Member { key: w.name.clone(), val: Doc.Rows(move out) }])
+}
+
+priv fn as_change(d: Doc) -> Doc { match d { .Obj(_) => Doc.New([d.clone()]), .Rows(_) => Doc.New([d.clone()]), _ => d.clone() } }
+
+/// Whether two changes say nothing about the same place, so their order does not matter.
+pub fn apart(p: Doc, q: Doc) -> bool {
+    match p {
+        .Obj(ps) => {
+            let .Obj(qs) = q else { return false }
+            for i in 0..qs.len() { let (both, at) = find_member(ps, qs[i].key); if both && !apart(ps[at].val, qs[i].val) { return false } }
+            true
+        },
+        .Rows(ps) => {
+            let .Rows(qs) = q else { return false }
+            let k = 0u64
+            for i in 0..qs.len() {
+                while k < ps.len() && ps[k].id < qs[i].id { k += 1 }
+                if k == ps.len() { break }
+                if ps[k].id != qs[i].id { continue }
+                if ps[k].gone || ps[k].fresh || qs[i].gone || qs[i].fresh || !apart(Doc.Obj(ps[k].fields.clone()), Doc.Obj(qs[i].fields.clone())) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn raw_text(d: Doc) -> Option<str> { match d { .Val(s) => .Some(if s.starts_with("\"") { value_of(s).as_str() ?? "" } else { s.clone() }), _ => .None } }
+priv fn number(d: Doc) -> Option<decimal.Decimal> {
+    let .Some(s) = raw_text(d) else { return .None }
+    try { .Some(decimal.Decimal.parse_exact(s)?) } catch { std.Malformed | std.Overflow | decimal.Inexact => .None }
+}
+
+/// `10` and `10.00` are one price.
+priv fn same_value(a: Doc, b: Doc) -> bool {
+    if a == b { return true }
+    let .Some(x) = number(a) else { return false }
+    let .Some(y) = number(b) else { return false }
+    x == y
+}
+
+priv fn meets(ms: [Member], cs: [Check], line: u64) -> bool fails { Problem } {
+    for i in 0..cs.len() {
+        let c = cs[i]
+        let parts = c.field.split(".")
+        let d: Doc = Doc.Obj(ms.to_vec())
+        for k in 0..parts.len() { d = match d { .Obj(x) => get(x, parts[k]), _ => Doc.Null } }
+        if c.how == "empty" { if (d is .Null) != (c.to.as_bool() ?? true) { return false }; continue }
+        if c.how == "not" { if equal(d, c.to) { return false }; continue }
+        if d is .Null { return false }
+        let ok: bool = match (c.how) {
+            "is" => equal(d, c.to),
+            "in" => { let any = false; for k in 0..c.to.len() { if c.to.at_view(k) is .Some(v) && equal(d, v) { any = true } }; any },
+            "has" => match (raw_text(d)) { .Some(s) => s.contains(c.to.as_str() ?? ""), .None => false },
+            _ => {
+                let .Some(x) = number(d) else { fail wrong(line, "not_a_number", "${c.field} is not a number") }
+                let .Some(y) = number(Doc.Val(std.json.encode(c.to))) else { fail wrong(line, "not_a_number", "${c.how} needs a number") }
+                match (c.how) { "below" => x < y, "at_most" => x <= y, "above" => x > y, _ => x >= y }
+            },
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// A number in a script means the same amount however the content writes it.
+priv fn equal(d: Doc, v: std.json.Value) -> bool {
+    if v.as_str() is .Some(s) { return d is .Val(x) && x == std.json.encode(s) }
+    same_value(d, Doc.Val(std.json.encode(v)))
+}
+
+priv fn value(e: Expr, line: u64, here: [Member], top: [Member], others: Map<str, Doc>) -> Doc fails { Problem } {
+    match e {
+        .Lit(d) => d.clone(),
+        .Percent(p) => Doc.Val(std.json.encode(p.to_str())),
+        .Read { from, path } => {
+            let d: Doc = match from {
+                .Here => Doc.Obj(here.to_vec()),
+                .Top => Doc.Obj(top.to_vec()),
+                .Other(id) => { let .Some(o) = others.get_view(id) else { fail wrong(line, "not_found", "there is no ${id}") }; o.to_owned() },
+            }
+            for i in 0..path.len() {
+                d = match d { .Obj(ms) => get(ms, path[i].name), _ => Doc.Null }
+                if path[i].rows is .Id(id) { d = match d { .Rows(rs) => match (find_row(rs, id, 0)) { .Some(k) => Doc.Obj(rs[k].fields.clone()), .None => Doc.Null }, _ => Doc.Null } }
+                if d is .Null { fail wrong(line, "no_value", "${path[i].name} has no value") }
+            }
+            d
+        },
+        .Do { .. } => {
+            let x = calc(e, line, here, top, others)?
+            // An amount has two places unless the script rounds it itself.
+            let shown = if e is .Do { what, .. } && what == "round" { x } else { rounded(x, 2, line)? }
+            Doc.Val(std.json.encode(shown.to_str()))
+        },
+    }
+}
+
+priv fn calc(e: Expr, line: u64, here: [Member], top: [Member], others: Map<str, Doc>) -> decimal.Decimal fails { Problem } {
+    let .Do { what, of } = e else {
+        let .Some(x) = number(value(e, line, here, top, others)?) else { fail wrong(line, "not_a_number", "only numbers can be counted with") }
+        return x
+    }
+    let a = calc(of[0], line, here, top, others)?
+    if what == "round" {
+        let n = calc(of[1], line, here, top, others)?
+        let places = n.to_i64_trunc() catch { std.Overflow => 99 }
+        if !n.is_integer() || places < 0 || places > 6 { fail wrong(line, "syntax", "round takes 0 to 6 places") }
+        return rounded(a, places.to_u8(), line)?
+    }
+    let b = calc(of[1], line, here, top, others)?
+    try {
+        match what {
+            "+" => if of[1] is .Percent(_) { a.checked_add(a.checked_mul(b)?)? } else { a.checked_add(b)? },
+            "-" => if of[1] is .Percent(_) { a.checked_sub(a.checked_mul(b)?)? } else { a.checked_sub(b)? },
+            "*" => a.checked_mul(b)?,
+            "/" => a.div_with(b, decimal.Rounding.HalfAwayFromZero)?,
+            "min" => a.min(b),
+            _ => a.max(b),
+        }
+    } catch { std.DivByZero => fail wrong(line, "not_a_number", "division by zero"), _ => fail wrong(line, "not_a_number", "the result is too large") }
+}
+
+priv fn rounded(x: decimal.Decimal, places: u8, line: u64) -> decimal.Decimal fails { Problem } {
+    x.mul_rounded(decimal.Decimal.ONE, places, decimal.Rounding.HalfAwayFromZero) catch { _ => fail wrong(line, "not_a_number", "the result is too large") }
+}

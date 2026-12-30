@@ -1,0 +1,577 @@
+namespace bd_shop
+
+// The application's side: its model and its rules, as data. The engine knows none of this, only the service `Rules`.
+
+@derive(Eq)
+pub enum Kind {
+    Text, Money, Bool, Enum(Vec<str>), Ref(str),
+    /// Any JSON, as one value.
+    Any,
+    Obj(Vec<Field>),
+    List { fields: Vec<Field>, min: u64, max: u64 },
+    /// Rows that differ by their `type`.
+    Blocks { shapes: Vec<Shape>, max: u64 },
+}
+@derive(Eq)
+pub struct Shape { pub name: str, pub fields: Vec<Field> }
+@derive(Eq)
+pub struct Field { pub name: str, pub kind: Kind, pub required: bool = false }
+
+pub fn field_at(fields: [Field], name: str) -> Option<u64> {
+    for i in 0..fields.len() { if fields[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Where a rule looks, starting from the object it stands on. `up` climbs to the objects around it. A name that
+/// holds a reference goes on into the entity it points at: `["brand", "active"]`.
+@derive(Eq)
+pub struct Look { pub up: u64 = 0, pub names: Vec<str> }
+
+@derive(Eq, Copy)
+pub enum Op { Same, Less, AtMost, More, AtLeast }
+
+@derive(Eq)
+pub enum Cond {
+    Present(Look),
+    Is { look: Look, value: bd_core.Doc },
+    /// True when a side is missing: whether a field has to be there is said with `Present`.
+    /// The text `look` contains the text `part`. True when a side is missing.
+    Contains { look: Look, part: Look },
+    Compare { left: Look, op: Op, right: Look },
+    /// The value is the id of an element of this list of the same document.
+    IdIn { look: Look, list: Vec<str> },
+    All(Vec<Cond>),
+    Any(Vec<Cond>),
+    Not(Vec<Cond>),
+}
+
+@derive(Eq)
+pub enum Demand {
+    Must(Cond),
+    /// No two elements of the list the rule stands on have the same values here. Only elements that meet `when`
+    /// count, and a list is compared without regard to the order of its elements.
+    UniqueInList(Vec<str>),
+}
+
+/// `on` names the lists and objects to walk into; the rule then holds for every element there.
+@derive(Eq)
+pub struct Rule {
+    pub id: str,
+    pub on: Vec<str>,
+    pub when: Option<Cond> = .None,
+    pub demand: Demand,
+    /// The field an editor is sent to.
+    pub field: str,
+    pub message: str,
+}
+
+@derive(Eq)
+pub struct Collection { pub name: str, pub fields: Vec<Field>, pub rules: Vec<Rule>,
+    /// Text fields of the entity whose value no other entity of the collection may have at the same time.
+    pub unique: Vec<str> = [] }
+
+pub fn collection_of(cols: [Collection], id: str) -> Option<u64> {
+    for i in 0..cols.len() { if id.starts_with("${cols[i].name}:") { return .Some(i) } }
+    .None
+}
+
+// --- A rule that can never look at anything is a mistake, told at start -----------------------------------
+
+pub fn rule_mistakes(cols: [Collection]) -> Vec<bd_core.Problem> {
+    let bad: Vec<bd_core.Problem> = []
+    for i in 0..cols.len() {
+        for j in 0..cols[i].rules.len() {
+            let r = cols[i].rules[j]
+            let around: Vec<Vec<Field>> = [cols[i].fields.clone()]
+            let ok = true
+            for k in 0..r.on.len() {
+                let here = around[around.len() - 1].clone()
+                let next: Option<Vec<Field>> = match (field_at(here, r.on[k])) {
+                    .Some(f) => match (here[f].kind) { .Obj(fs) => .Some(fs.clone()), .List { fields, .. } => .Some(fields.clone()), .Blocks { shapes, .. } => .Some(all_shapes(shapes)), _ => .None },
+                    .None => .None,
+                }
+                let .Some(fs) = next else { ok = false; break }
+                around.push(move fs)
+            }
+            if !ok { bad.push(bd_core.problem(r.id, "bad_rule", "'on' does not lead to an object or a list")); continue }
+            if r.when is .Some(c) { check_cond(c, cols, around, r.id, mut bad) }
+            match (r.demand) {
+                .Must(c) => check_cond(c, cols, around, r.id, mut bad),
+                .UniqueInList(names) => for k in 0..names.len() { check_look(Look { names: [names[k].clone()] }, cols, around, r.id, mut bad) },
+            }
+        }
+    }
+    bad
+}
+
+/// Every field some type of element has.
+priv fn all_shapes(shapes: [Shape]) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for i in 0..shapes.len() { for j in 0..shapes[i].fields.len() {
+        if field_at(out, shapes[i].fields[j].name) is .None { out.push(shapes[i].fields[j].clone()) }
+    } }
+    out
+}
+
+priv fn check_cond(c: Cond, cols: [Collection], around: [Vec<Field>], id: str, mut bad: Vec<bd_core.Problem>) {
+    match c {
+        .Present(l) => check_look(l, cols, around, id, mut bad),
+        .Is { look, .. } => check_look(look, cols, around, id, mut bad),
+        .IdIn { look, list } => {
+            check_look(look, cols, around, id, mut bad)
+            check_look(Look { up: around.len() - 1, names: list.clone() }, cols, around, id, mut bad)
+        },
+        .Contains { look, part } => { check_look(look, cols, around, id, mut bad); check_look(part, cols, around, id, mut bad) },
+        .Compare { left, right, .. } => { check_look(left, cols, around, id, mut bad); check_look(right, cols, around, id, mut bad) },
+        .All(cs) | .Any(cs) | .Not(cs) => for i in 0..cs.len() { check_cond(cs[i], cols, around, id, mut bad) },
+    }
+}
+
+priv fn check_look(l: Look, cols: [Collection], around: [Vec<Field>], id: str, mut bad: Vec<bd_core.Problem>) {
+    if l.up >= around.len() { bad.push(bd_core.problem(id, "bad_rule", "climbs too far")); return }
+    let here = around[around.len() - 1 - l.up].clone()
+    let hops = 0u64
+    for i in 0..l.names.len() {
+        let .Some(f) = field_at(here, l.names[i]) else {
+            bad.push(bd_core.problem(id, "bad_rule", "there is no field '${l.names[i]}'"))
+            return
+        }
+        if i + 1 == l.names.len() { return }
+        if here[f].kind is .Ref(_) { hops += 1 }
+        if hops > 1 { bad.push(bd_core.problem(id, "bad_rule", "a rule may follow one reference, not a chain")); return }
+        let next: Option<Vec<Field>> = match (here[f].kind) {
+            .Obj(fs) => .Some(fs.clone()),
+            .Ref(c) => match (collection_of(cols, "${c}:")) { .Some(k) => .Some(cols[k].fields.clone()), .None => .None },
+            _ => .None,
+        }
+        let .Some(fs) = next else { bad.push(bd_core.problem(id, "bad_rule", "cannot look into '${l.names[i]}'")); return }
+        here = move fs
+    }
+}
+
+// --- Checking content against the model ------------------------------------------------------------------
+
+/// Collects problems. The first look only asks whether there are any; places are spelled out in a second one, which
+/// good content never needs.
+pub struct Report { pub quiet: bool, pub n: u64, pub bad: Vec<bd_core.Problem> }
+
+priv fn note(mut r: Report, at: str, key: str, code: str, message: str) {
+    r.n += 1
+    if !r.quiet { r.bad.push(bd_core.problem(if key.is_empty() { at } else { bd_core.join(at, key) }, code, message)) }
+}
+priv fn below(r: Report, at: str, key: str) -> str { if r.quiet { "" } else { bd_core.join(at, key) } }
+priv fn at_row(r: Report, at: str, id: str) -> str { if r.quiet { "" } else { "${at}[${id}]" } }
+
+
+/// `touched`: which places to look at. Whether required fields are there is asked of every object on the way.
+priv fn check_fields(ms: [bd_core.Member], fields: [Field], extra: str, touched: bd_core.Doc, at: str, mut r: Report) {
+    let known = 0u64
+    for i in 0..fields.len() {
+        let (is_there, p) = bd_core.find_member(ms, fields[i].name)
+        if !is_there { if fields[i].required { note(mut r, at, fields[i].name, "required", "this field is required") }; continue }
+        known += 1
+        if touched is .Obj(ts) {
+            let (said, t) = bd_core.find_member(ts, fields[i].name)
+            if said { check_value(ms[p].val, fields[i], ts[t].val, below(r, at, fields[i].name), mut r) }
+        } else { check_value(ms[p].val, fields[i], bd_core.all_of(), below(r, at, fields[i].name), mut r) }
+    }
+    if known == ms.len() { return }
+    for i in 0..ms.len() {
+        if ms[i].key == bd_core.POS || ms[i].key == extra || field_at(fields, ms[i].key) is .Some(_) { continue }
+        note(mut r, at, ms[i].key, "unknown_field", "no such field")
+    }
+}
+
+priv fn is_quoted(d: bd_core.Doc) -> bool { d is .Val(s) && s.len() >= 2 && s.byte(0) == '"' }
+priv fn quoted_is(d: bd_core.Doc, prefix: str) -> bool { d is .Val(s) && s.len() > prefix.len() + 2 && s.byte(0) == '"' && s[1..].starts_with(prefix) && s.byte(prefix.len() + 1) == ':' }
+
+priv fn check_value(d: bd_core.Doc, f: Field, touched: bd_core.Doc, at: str, mut r: Report) {
+    let ok: bool = match (f.kind) {
+        .Any => true,
+        .Text => is_quoted(d),
+        .Bool => d is .Val(s) && (s == "true" || s == "false"),
+        .Money => amount(d) is .Some(_),
+        .Enum(allowed) => is_quoted(d) && one_of(d, allowed),
+        .Ref(col) => quoted_is(d, col),
+        .Obj(fs) => {
+            if d is .Obj(ms) { check_fields(ms, fs, "", touched, at, mut r); true } else { false }
+        },
+        .List { fields, min, max } => {
+            let .Rows(rows) = d else { note(mut r, at, "", "type_mismatch", "expected rows with ids"); return }
+            if rows.len() < min || rows.len() > max { note(mut r, at, "", "count", "between ${min} and ${max} rows") }
+            if touched is .Rows(ts) {
+                for i in 0..ts.len() {
+                    let .Some(k) = bd_core.find_row(rows, ts[i].id, i) else { continue }
+                    let whole = ts[i].gone || ts[i].fresh
+                    check_row(rows[k], fields, "", ts[i], whole, at_row(r, at, rows[k].id), mut r)
+                }
+            } else { for i in 0..rows.len() { check_fields(rows[i].fields, fields, "", bd_core.all_of(), at_row(r, at, rows[i].id), mut r) } }
+            true
+        },
+        .Blocks { shapes, max } => {
+            let .Rows(rows) = d else { note(mut r, at, "", "type_mismatch", "expected rows with ids"); return }
+            if rows.len() > max { note(mut r, at, "", "count", "at most ${max} rows") }
+            for i in 0..rows.len() {
+                if touched is .Rows(ts) { if bd_core.find_row(ts, rows[i].id, 0) is .None { continue } }
+                let here = at_row(r, at, rows[i].id)
+                let kind = text_of(bd_core.get(rows[i].fields, "type"))
+                let found = false
+                // A row with another type is another thing altogether, so a touched one is looked at in full.
+                for k in 0..shapes.len() { if shapes[k].name == kind { found = true; check_fields(rows[i].fields, shapes[k].fields, "type", bd_core.all_of(), here, mut r) } }
+                if !found { note(mut r, here, "type", "invalid_enum", "unknown type") }
+            }
+            true
+        },
+    }
+    if !ok { note(mut r, at, "", "type_mismatch", "this value does not fit the field") }
+}
+
+priv fn check_row(row: bd_core.Row, fields: [Field], extra: str, t: bd_core.Row, whole: bool, at: str, mut r: Report) {
+    if whole { check_fields(row.fields, fields, extra, bd_core.all_of(), at, mut r) } else { check_fields(row.fields, fields, extra, bd_core.Doc.Obj(t.fields.clone()), at, mut r) }
+}
+
+priv fn one_of(d: bd_core.Doc, allowed: [str]) -> bool {
+    let .Val(s) = d else { return false }
+    for i in 0..allowed.len() { if s.len() == allowed[i].len() + 2 && s[1..(s.len() - 1)] == allowed[i] { return true } }
+    false
+}
+
+pub fn text_of(d: bd_core.Doc) -> str { if d is .Val(s) && s.len() >= 2 && s.starts_with("\"") { s[1..(s.len() - 1)].clone() } else { "" } }
+priv fn amount(d: bd_core.Doc) -> Option<decimal.Decimal> {
+    if d is .Val(s) && s.starts_with("\"") { return try { Option.Some(decimal.Decimal.parse(s[1..(s.len() - 1)])?) } catch { std.Malformed | std.Overflow => .None } }
+    .None
+}
+
+/// Ids this content points at, as the model says.
+pub fn collect_refs(ms: [bd_core.Member], fields: [Field], mut out: Vec<str>) {
+    for i in 0..fields.len() {
+        if !can_point(fields[i].kind) { continue }
+        let (is_there, p) = bd_core.find_member(ms, fields[i].name)
+        if !is_there { continue }
+        match (fields[i].kind) {
+            .Ref(_) => { let id = text_of(ms[p].val); if !id.is_empty() && !out.contains(id) { out.push(id) } },
+            .Obj(fs) => if ms[p].val is .Obj(inner) { collect_refs(inner, fs, mut out) },
+            .List { fields: fs, .. } => if ms[p].val is .Rows(rows) { for k in 0..rows.len() { collect_refs(rows[k].fields, fs, mut out) } },
+            .Blocks { shapes, .. } => if ms[p].val is .Rows(rows) { for k in 0..rows.len() {
+                let kind = text_of(bd_core.get(rows[k].fields, "type"))
+                for n in 0..shapes.len() { if shapes[n].name == kind { collect_refs(rows[k].fields, shapes[n].fields, mut out) } }
+            } },
+            _ => (),
+        }
+    }
+}
+
+priv fn can_point(k: Kind) -> bool {
+    match k {
+        .Ref(_) => true,
+        .Obj(fs) => any_points(fs),
+        .List { fields, .. } => any_points(fields),
+        .Blocks { shapes, .. } => { let yes = false; for i in 0..shapes.len() { if any_points(shapes[i].fields) { yes = true } }; yes },
+        _ => false,
+    }
+}
+priv fn any_points(fs: [Field]) -> bool { for i in 0..fs.len() { if can_point(fs[i].kind) { return true } }; false }
+
+pub layer Rules.Catalog(cols: Vec<Collection>, lists: Vec<bd_core.IndexDef>): bd_core.Rules {
+    fn check(id: str, doc: bd_core.Doc, others: [bd_core.Seen], touched: bd_core.Doc) -> Vec<bd_core.Problem> {
+        let .Some(c) = collection_of(cols, id) else { return [bd_core.problem("", "no_model", "there is no such collection")] }
+        let quick = Report { quiet: true, n: 0, bad: [] }
+        examine(cols[c], doc, others, touched, mut quick)
+        if quick.n == 0 { return [] }
+        let full = Report { quiet: false, n: 0, bad: [] }
+        examine(cols[c], doc, others, touched, mut full)
+        full.bad
+    }
+    fn refs(id: str, doc: bd_core.Doc) -> Vec<str> {
+        let out: Vec<str> = []
+        if collection_of(cols, id) is .Some(c) && doc is .Obj(ms) { collect_refs(ms, cols[c].fields, mut out) }
+        out
+    }
+    fn seen_from_outside(id: str) -> Vec<str> { read_from_outside(cols, id) }
+    fn keys(id: str, doc: bd_core.Doc) -> Vec<str> {
+        let out: Vec<str> = []
+        let .Some(c) = collection_of(cols, id) else { return out }
+        let .Obj(ms) = doc else { return out }
+        for i in 0..cols[c].unique.len() { if bd_core.get(ms, cols[c].unique[i]) is .Val(s) { out.push("${cols[c].name}.${cols[c].unique[i]}=${s}") } }
+        out
+    }
+    fn key_fields(id: str) -> Vec<str> { match (collection_of(cols, id)) { .Some(c) => cols[c].unique.clone(), .None => [] } }
+    fn indexes() -> Vec<bd_core.IndexDef> { lists.clone() }
+    /// Two people for a price that moves by a fifth or more, one for any other change of a price. A first price: none.
+    fn trusted(author: str) -> bool { author == "import" }
+    fn view(doc: bd_core.Doc, who: str) -> bd_core.Doc { let none: Vec<str> = []; resolve(doc, reader_from(who), mut none) }
+    fn approvals(_id: str, was: bd_core.Doc, change: bd_core.Doc) -> u64 { consent(was, change) }
+}
+
+priv fn examine(col: Collection, doc: bd_core.Doc, others: [bd_core.Seen], touched: bd_core.Doc, mut r: Report) {
+    let .Obj(ms) = doc else { note(mut r, "", "", "type_mismatch", "expected an object"); return }
+    check_fields(ms, col.fields, "", touched, "", mut r)
+    if r.n > 0 { return }
+    // The rules hold for every reader, not only for the one without a market.
+    let (varied, _) = bd_core.find_member(ms, "variants_for")
+    if !varied { check_rules(col, ms, others, touched, mut r); return }
+    let .Some(who) = readers(doc, 200) else { note(mut r, "", "variants_for", "too_many", "more than 200 kinds of readers"); return }
+    for i in 0..who.len() {
+        let misses: Vec<str> = []
+        let seen = resolve(doc, who[i], mut misses)
+        let here = Report { quiet: r.quiet, n: 0, bad: [] }
+        for k in 0..misses.len() { note(mut here, "", misses[k], "nowhere", "it points at something that is not there") }
+        if seen is .Obj(sm) {
+            // An override can also put a wrong kind of value in place.
+            if i > 0 { check_fields(sm, col.fields, "", bd_core.all_of(), "", mut here) }
+            if here.n == 0 { check_rules(col, sm, others, bd_core.all_of(), mut here) }
+        }
+        r.n += here.n
+        if r.quiet { if r.n > 0 { return }; continue }
+        let tag = std.bytes.Bytes.new()
+        for n in 0..who[i].len() { tag.push_str("${who[i][n].dim}=${who[i][n].value} ") }
+        for k in 0..here.bad.len() { if r.bad.len() < 20 { r.bad.push(bd_core.problem("${tag.to_str() ?? ""}${here.bad[k].path}", here.bad[k].code, here.bad[k].message)) } }
+    }
+}
+
+/// `was` and `change` speak about the same places, or are whole contents.
+priv fn consent(was: bd_core.Doc, change: bd_core.Doc) -> u64 {
+    if was is .New(v) { return consent(v[0], change) }
+    if change is .New(v) { return consent(was, v[0]) }
+    if was is .Rows(_) || change is .Rows(_) {
+        let a: Vec<bd_core.Row> = match was { .Rows(rs) => rs.clone(), _ => [] }
+        let b: Vec<bd_core.Row> = match change { .Rows(rs) => rs.clone(), _ => [] }
+        let most = 0u64
+        for i in 0..a.len() {
+            let there: [bd_core.Member] = match (bd_core.find_row(b, a[i].id, i)) { .Some(k) => b[k].fields, .None => [] }
+            most = larger(most, consent_fields(a[i].fields, there))
+        }
+        for i in 0..b.len() { if bd_core.find_row(a, b[i].id, i) is .None { most = larger(most, consent_fields([], b[i].fields)) } }
+        return most
+    }
+    let none: Vec<bd_core.Member> = []
+    let a: [bd_core.Member] = if was is .Obj(ms) { ms } else { none }
+    let b: [bd_core.Member] = if change is .Obj(ms) { ms } else { none }
+    consent_fields(a, b)
+}
+
+priv fn consent_fields(a: [bd_core.Member], b: [bd_core.Member]) -> u64 {
+    let most = 0u64
+    for i in 0..a.len() { most = larger(most, consent_field(a[i].key, a[i].val, bd_core.get(b, a[i].key))) }
+    for i in 0..b.len() { let (seen, _) = bd_core.find_member(a, b[i].key); if !seen { most = larger(most, consent_field(b[i].key, bd_core.Doc.Null, b[i].val)) } }
+    most
+}
+
+priv fn consent_field(key: str, was: bd_core.Doc, now: bd_core.Doc) -> u64 {
+    if key == "variants_for" { return if was == now { 0 } else { 1 } }
+    if key != "price" && key != "amount" { return consent(was, now) }
+    let .Some(x) = amount(was) else { return 0 }
+    let .Some(y) = amount(now) else { return 1 }
+    if x == y { return 0 }
+    // A sum too large to compare is a large change.
+    try {
+        let gap = if x > y { decimal.Decimal.checked_sub(x, y)? } else { decimal.Decimal.checked_sub(y, x)? }
+        if decimal.Decimal.checked_mul(gap, decimal.Decimal.from_i64(5))? >= x { 2u64 } else { 1u64 }
+    } catch { std.Overflow => 2u64 }
+}
+
+priv fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// The fields rules of other entities read in this one through a reference.
+priv fn read_from_outside(cols: [Collection], id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(mine) = collection_of(cols, id) else { return out }
+    for i in 0..cols.len() { for j in 0..cols[i].rules.len() {
+        let looks: Vec<Look> = []
+        if cols[i].rules[j].when is .Some(c) { looks_of(c, mut looks) }
+        if cols[i].rules[j].demand is .Must(c) { looks_of(c, mut looks) }
+        for k in 0..looks.len() { for n in 1..looks[k].names.len() {
+            let f: str = looks[k].names[n].clone()
+            if field_at(cols[mine].fields, f) is .Some(_) && !out.contains(f) { out.push(move f) }
+        } }
+    } }
+    out
+}
+
+priv fn looks_of(c: Cond, mut out: Vec<Look>) {
+    match c {
+        .Present(l) => out.push(l.clone()),
+        .Is { look, .. } | .IdIn { look, .. } => out.push(look.clone()),
+        .Contains { look, part } => { out.push(look.clone()); out.push(part.clone()) },
+        .Compare { left, right, .. } => { out.push(left.clone()); out.push(right.clone()) },
+        .All(cs) | .Any(cs) | .Not(cs) => for i in 0..cs.len() { looks_of(cs[i], mut out) },
+    }
+}
+
+// --- Checking a document --------------------------------------------------------------------------------
+
+/// One step down from an object: which member, and which element when that member is a list.
+@derive(Copy)
+priv struct Down { member: u64, item: u64 }
+
+/// The object a rule stands on is `root` after `steps`; the objects around it are the shorter ways.
+pub fn check_rules(col: Collection, root: [bd_core.Member], known: [bd_core.Seen], touched: bd_core.Doc, mut rep: Report) {
+    for i in 0..col.rules.len() {
+        let steps: Vec<Down> = []
+        walk(col.rules[i], root, root, mut steps, touched, "", known, mut rep)
+    }
+}
+
+/// Whether the rule reads one of the touched places directly in the object `depth` levels down its way.
+priv fn reads(r: Rule, depth: u64, touched: bd_core.Doc) -> bool {
+    let .Obj(ts) = touched else { return true }
+    if r.when is .Some(c) { if cond_reads(c, r.on.len(), depth, ts) { return true } }
+    match (r.demand) {
+        .Must(c) => cond_reads(c, r.on.len(), depth, ts),
+        .UniqueInList(names) => { if depth == r.on.len() { for i in 0..names.len() { let (yes, _) = bd_core.find_member(ts, names[i]); if yes { return true } } }; false },
+    }
+}
+
+priv fn cond_reads(c: Cond, deep: u64, depth: u64, ts: [bd_core.Member]) -> bool {
+    match c {
+        .Present(l) => look_reads(l, deep, depth, ts),
+        .Is { look, .. } => look_reads(look, deep, depth, ts),
+        .IdIn { look, list } => { let (yes, _) = if depth == 0 { bd_core.find_member(ts, list[0]) } else { (false, 0u64) }; yes || look_reads(look, deep, depth, ts) },
+        .Contains { look, part } => look_reads(look, deep, depth, ts) || look_reads(part, deep, depth, ts),
+        .Compare { left, right, .. } => look_reads(left, deep, depth, ts) || look_reads(right, deep, depth, ts),
+        .All(cs) | .Any(cs) | .Not(cs) => { for i in 0..cs.len() { if cond_reads(cs[i], deep, depth, ts) { return true } }; false },
+    }
+}
+
+priv fn look_reads(l: Look, deep: u64, depth: u64, ts: [bd_core.Member]) -> bool {
+    if deep - l.up != depth { return false }
+    let (yes, _) = bd_core.find_member(ts, l.names[0])
+    yes
+}
+
+/// `touched` belongs to `here`. Once the rule reads a touched place in an object around, everything below counts.
+priv fn walk(r: Rule, root: [bd_core.Member], here: [bd_core.Member], mut steps: Vec<Down>, touched: bd_core.Doc, at: str, known: [bd_core.Seen], mut rep: Report) {
+    let depth = steps.len()
+    let all = reads(r, depth, touched)
+    if depth == r.on.len() { if all { check_one(r, root, steps, at, known, mut rep) }; return }
+    let .Some(p) = at_key(here, r.on[depth]) else { return }
+    let part: bd_core.Doc = if all { bd_core.all_of() } else if touched is .Obj(ts) { let (said, t) = bd_core.find_member(ts, r.on[depth]); if said { ts[t].val.clone() } else { return } } else { bd_core.all_of() }
+    let path = below(rep, at, r.on[depth])
+    match (here[p].val) {
+        .Obj(ms) => {
+            steps.push(Down { member: p, item: 0 })
+            walk(r, root, ms, mut steps, part, path, known, mut rep)
+            steps.truncate(depth)
+        },
+        .Rows(items) => {
+            let unique = depth + 1 == r.on.len() && r.demand is .UniqueInList(_)
+            if !unique && part is .Rows(ts) {
+                for n in 0..ts.len() {
+                    let .Some(i) = bd_core.find_row(items, ts[n].id, n) else { continue }
+                    steps.push(Down { member: p, item: i })
+                    let inner = if ts[n].gone || ts[n].fresh { bd_core.all_of() } else { bd_core.Doc.Obj(ts[n].fields.clone()) }
+                    walk(r, root, items[i].fields, mut steps, inner, at_row(rep, path, items[i].id), known, mut rep)
+                    steps.truncate(depth)
+                }
+                return
+            }
+            if unique && part is .Rows(ts) {
+                let any = false
+                for n in 0..ts.len() { if ts[n].fresh || reads(r, depth + 1, bd_core.Doc.Obj(ts[n].fields.clone())) { any = true } }
+                if !any { return }
+            }
+            let seen: Set<str> = Set.new()
+            for i in 0..items.len() {
+                steps.push(Down { member: p, item: i })
+                if unique {
+                    if repeats(r, root, items[i].fields, steps, known, mut seen) { note(mut rep, at_row(rep, path, items[i].id), r.field, r.id, r.message) }
+                } else { walk(r, root, items[i].fields, mut steps, bd_core.all_of(), at_row(rep, path, items[i].id), known, mut rep) }
+                steps.truncate(depth)
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn repeats(r: Rule, root: [bd_core.Member], here: [bd_core.Member], steps: [Down], known: [bd_core.Seen], mut seen: Set<str>) -> bool {
+    let .UniqueInList(names) = r.demand else { return false }
+    if r.when is .Some(c) && !holds(c, root, steps, known) { return false }
+    let b = std.bytes.Bytes.new()
+    let any = false
+    for k in 0..names.len() {
+        if at_key(here, names[k]) is .Some(p) { any = true; write_sorted(here[p].val, mut b) }
+        b.push_byte(0u8)
+    }
+    any && !seen.insert(b.to_str() ?? "")
+}
+
+priv fn write_sorted(d: bd_core.Doc, mut out: std.bytes.Bytes) {
+    let .Rows(items) = d else { bd_core.write_doc(d, false, mut out); return }
+    let parts: Vec<str> = []
+    for i in 0..items.len() {
+        let b = std.bytes.Bytes.new()
+        bd_core.write_doc(bd_core.Doc.Obj(items[i].fields.clone()), false, mut b)
+        parts.push(b.to_str() ?? "")
+    }
+    parts.sort()
+    for i in 0..parts.len() { out.push_str(parts[i]); out.push_byte(1u8) }
+}
+
+priv fn check_one(r: Rule, root: [bd_core.Member], steps: [Down], at: str, known: [bd_core.Seen], mut rep: Report) {
+    let .Must(c) = r.demand else { return }
+    if r.when is .Some(w) && !holds(w, root, steps, known) { return }
+    if !holds(c, root, steps, known) { note(mut rep, at, r.field, r.id, r.message) }
+}
+
+priv fn holds(c: Cond, root: [bd_core.Member], steps: [Down], known: [bd_core.Seen]) -> bool {
+    match c {
+        .Present(l) => look_up(l, root, steps, known).is_some(),
+        .Is { look, value } => match (look_up(look, root, steps, known)) { .Some(v) => v == value, .None => false },
+        .IdIn { look, list } => {
+            let .Some(.Val(id)) = look_up(look, root, steps, known) else { return true }
+            match (follow(list, 0, root, known)) { .Some(.Rows(items)) => bd_core.find_row(items, text_of(bd_core.Doc.Val(id)), 0).is_some(), _ => false }
+        },
+        .Contains { look, part } => {
+            let .Some(a) = look_up(look, root, steps, known) else { return true }
+            let .Some(b) = look_up(part, root, steps, known) else { return true }
+            text_of(a).contains(text_of(b))
+        },
+        .Compare { left, op, right } => {
+            let .Some(a) = look_up(left, root, steps, known) else { return true }
+            let .Some(b) = look_up(right, root, steps, known) else { return true }
+            compare_amounts(a, op, b)
+        },
+        .All(cs) => count_true(cs, root, steps, known) == cs.len(),
+        .Any(cs) => count_true(cs, root, steps, known) > 0,
+        .Not(cs) => count_true(cs, root, steps, known) == 0,
+    }
+}
+
+priv fn compare_amounts(a: bd_core.Doc, op: Op, b: bd_core.Doc) -> bool {
+    let .Some(x) = amount(a) else { return if op is .Same { a == b } else { true } }
+    let .Some(y) = amount(b) else { return false }
+    match op { .Same => x == y, .Less => x < y, .AtMost => x <= y, .More => x > y, .AtLeast => x >= y }
+}
+
+priv fn count_true(cs: [Cond], root: [bd_core.Member], steps: [Down], known: [bd_core.Seen]) -> u64 {
+    let n = 0u64
+    for i in 0..cs.len() { if holds(cs[i], root, steps, known) { n += 1 } }
+    n
+}
+
+priv fn look_up(l: Look, root: [bd_core.Member], steps: [Down], known: [bd_core.Seen]) -> Option<bd_core.Doc> {
+    descend(l.names, root, steps, 0, steps.len() - l.up, known)
+}
+
+priv fn descend(names: [str], here: [bd_core.Member], steps: [Down], i: u64, to: u64, known: [bd_core.Seen]) -> Option<bd_core.Doc> {
+    if i == to { return follow(names, 0, here, known) }
+    match (here[steps[i].member].val) {
+        .Obj(ms) => descend(names, ms, steps, i + 1, to, known),
+        .Rows(items) => descend(names, items[steps[i].item].fields, steps, i + 1, to, known),
+        _ => .None,
+    }
+}
+
+priv fn follow(names: [str], i: u64, ms: [bd_core.Member], known: [bd_core.Seen]) -> Option<bd_core.Doc> {
+    let .Some(p) = at_key(ms, names[i]) else { return .None }
+    if i + 1 == names.len() { return if ms[p].val is .Null { .None } else { .Some(ms[p].val.clone()) } }
+    match (ms[p].val) {
+        .Obj(inner) => follow(names, i + 1, inner, known),
+        .Val(_) => match (bd_core.doc_at(known, text_of(ms[p].val))) { .Some(d) => if known[d].doc is .Obj(m2) { follow(names, i + 1, m2, known) } else { .None }, .None => .None },
+        _ => .None,
+    }
+}
+
+priv fn at_key(ms: [bd_core.Member], key: str) -> Option<u64> { let (is_there, at) = bd_core.find_member(ms, key); if is_there { .Some(at) } else { .None } }
+
+

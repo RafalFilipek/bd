@@ -8,3 +8,4 @@
 *.obj
 /bd_server
 /bd_data/
+__pycache__/

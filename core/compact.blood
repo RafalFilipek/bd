@@ -1,0 +1,146 @@
+namespace bd_core
+
+// How content is kept in the database: JSON as `to_json` writes it, with one addition. A list that is one value is
+// written `{"$v":[..]}`, so a reader knows from the first character what it is looking at. Only this file writes
+// it and only this file reads it, which is why the reader does not check the grammar again.
+
+pub fn pack(d: Doc) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    pack_into(d, mut out)
+    out.to_str() ?? "null"
+}
+
+pub fn pack_into(d: Doc, mut out: std.bytes.Bytes) {
+    match d {
+        .Null => out.push_str("null"),
+        .Val(s) => if s.starts_with("[") { out.push_str("{\"$$v\":"); out.push_str(s); out.push_byte('}') } else { out.push_str(s) },
+        .New(v) => { out.push_str("{\"$$new\":"); pack_into(v[0], mut out); out.push_byte('}') },
+        .Obj(ms) => { out.push_byte('{'); pack_members(ms, true, mut out); out.push_byte('}') },
+        .Rows(rows) => {
+            out.push_byte('[')
+            for i in 0..rows.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("{\"id\":")
+                push_quoted(mut out, rows[i].id)
+                if rows[i].gone { out.push_str(",\"$$gone\":true") }
+                if rows[i].fresh { out.push_str(",\"$$new\":true") }
+                pack_members(rows[i].fields, false, mut out)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        },
+    }
+}
+
+priv fn pack_members(ms: [Member], start: bool, mut out: std.bytes.Bytes) {
+    for i in 0..ms.len() {
+        if i > 0 || !start { out.push_byte(',') }
+        push_quoted(mut out, ms[i].key)
+        out.push_byte(':')
+        pack_into(ms[i].val, mut out)
+    }
+}
+
+/// A JSON string; almost every key and id needs no escaping.
+pub fn push_quoted(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    for i in 0..b.len() { if b[i] < 32 || b[i] == '"' || b[i] == '\\' { out.push_str(std.json.encode(s)); return } }
+    out.push_byte('"')
+    out.push_str(s)
+    out.push_byte('"')
+}
+
+pub fn unpack(raw: str) -> Doc {
+    let at = 0u64
+    let b: [u8] = raw
+    if b.len() == 0 { return Doc.Null }
+    unpack_at(raw, b, mut at)
+}
+
+/// The end of the string that starts at `from`.
+priv fn string_end(b: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while b[i] != '"' { if b[i] == '\\' { i += 1 }; i += 1 }
+    i + 1
+}
+
+priv fn string_at(raw: str, b: [u8], mut at: u64) -> str {
+    let from: u64 = at
+    at = string_end(b, from)
+    let plain = true
+    for i in from..at { if b[i] == '\\' { plain = false; break } }
+    if plain { return raw[(from + 1)..(at - 1)].clone() }
+    std.json.decode<str>(raw[from..at]) ?? ""
+}
+
+priv fn unpack_at(raw: str, b: [u8], mut at: u64) -> Doc {
+    let from: u64 = at
+    let c = b[at]
+    if c == '"' { at = string_end(b, from); return Doc.Val(raw[from..at].clone()) }
+    if c == '[' {
+        let rows: Vec<Row> = []
+        at += 1
+        while b[at] != ']' {
+            if b[at] == ',' { at += 1 }
+            rows.push(unpack_row(raw, b, mut at))
+        }
+        at += 1
+        return Doc.Rows(move rows)
+    }
+    if c == '{' {
+        if b[at + 1] == '"' && b[at + 2] == '$' {
+            // `{"$v":[..]}` or `{"$new":x}`
+            if b[at + 3] == 'v' {
+                at += 6
+                let start: u64 = at
+                skip_value(b, mut at)
+                let v = Doc.Val(raw[start..at].clone())
+                at += 1
+                return v
+            }
+            at += 8
+            let inner = unpack_at(raw, b, mut at)
+            at += 1
+            return Doc.New([move inner])
+        }
+        let ms: Vec<Member> = []
+        at += 1
+        unpack_members(raw, b, mut at, mut ms)
+        return Doc.Obj(move ms)
+    }
+    while at < b.len() && b[at] != ',' && b[at] != '}' && b[at] != ']' { at += 1 }
+    if c == 'n' { return Doc.Null }
+    Doc.Val(raw[from..at].clone())
+}
+
+/// Up to and past the closing brace.
+priv fn unpack_members(raw: str, b: [u8], mut at: u64, mut ms: Vec<Member>) {
+    while b[at] != '}' {
+        if b[at] == ',' { at += 1 }
+        let key = string_at(raw, b, mut at)
+        at += 1
+        ms.push(Member { key: move key, val: unpack_at(raw, b, mut at) })
+    }
+    at += 1
+}
+
+priv fn unpack_row(raw: str, b: [u8], mut at: u64) -> Row {
+    at += 6
+    let r = Row { id: string_at(raw, b, mut at), fields: [] }
+    while b[at] == ',' && b[at + 2] == '$' && (b[at + 3] == 'g' || b[at + 3] == 'n') {
+        if b[at + 3] == 'g' { r.gone = true; at += 13 } else { r.fresh = true; at += 12 }
+    }
+    unpack_members(raw, b, mut at, mut r.fields)
+    r
+}
+
+priv fn skip_value(b: [u8], mut at: u64) {
+    let depth = 0u64
+    loop {
+        let c = b[at]
+        if c == '"' { at = string_end(b, at); if depth == 0 { return }; continue }
+        if c == '[' || c == '{' { depth += 1 }
+        if c == ']' || c == '}' { depth -= 1; if depth == 0 { at += 1; return } }
+        at += 1
+    }
+}
