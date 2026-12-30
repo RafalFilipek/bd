@@ -2,6 +2,7 @@
 
 Każda część odpowiada na jedno pytanie i można czytać je osobno. Zakładam, że znasz [`START.md`](START.md). Zmienna `$H` to adres serwera, na przykład `http://127.0.0.1:8080`.
 
+- [Schemat do przykładów](#schemat-do-przykładów)
 - [Wybierz tryb kolekcji](#wybierz-tryb-kolekcji)
 - [Podziel system na kolekcje](#podziel-system-na-kolekcje)
 - [Rynki i języki](#rynki-i-języki)
@@ -14,6 +15,57 @@ Każda część odpowiada na jedno pytanie i można czytać je osobno. Zakładam
 - [Dwie osoby edytują to samo](#dwie-osoby-edytują-to-samo)
 - [Powiadamianie innych systemów](#powiadamianie-innych-systemów)
 - [Osobny projekt](#osobny-projekt)
+
+## Schemat do przykładów
+
+Polecenia w tym dokumencie działają na katalogu ze `START.md`, rozszerzonym o kilka rzeczy: `status` i `promo_price` w produkcie, indeks na cenie i kolekcję zgód. Żeby je uruchomić, zastąp treść `server/catalog.blood` i uruchom serwer ponownie. Dane zapisane w `START.md` zostają.
+
+```
+namespace bd_server
+
+priv fn catalog_field(name: str, field_type: bd.FieldType, required: bool, indexed: bool) -> bd.FieldSpec {
+    bd.FieldSpec {
+        pattern: name.clone(),
+        field_type: field_type.clone(),
+        required,
+        allow_tombstone: !required,
+        indexed,
+        unique: false,
+        unique_per_scope: false,
+    }
+}
+
+pub fn catalog_schema() -> bd.SchemaRegistry {
+    let text = bd.FieldType.Text { min_len: 1, max_len: 120 }
+    let money = bd.FieldType.Money { allow_negative: false }
+
+    let category = bd.CollectionSchema.new("category", "category:", bd.CollectionMode.Versioned)
+    category.fields.push(catalog_field("name", text, true, false))
+
+    let product = bd.CollectionSchema.new("product", "product:", bd.CollectionMode.Versioned)
+    product.fields.push(catalog_field("name", text, true, false))
+    product.fields.push(catalog_field("price", money, true, true))
+    product.fields.push(catalog_field("category", bd.FieldType.Ref { target_collection: "category" }, true, false))
+    product.fields.push(catalog_field("status", text, false, true))
+    product.fields.push(catalog_field("promo_price", money, false, false))
+
+    let consent = bd.CollectionSchema.new("consent", "consent:", bd.CollectionMode.AppendOnly)
+    consent.fields.push(catalog_field("granted", bd.FieldType.Bool, true, false))
+    consent.fields.push(catalog_field("channel", text, true, false))
+
+    let schema = bd.SchemaRegistry.new()
+    schema.register(move category)
+    schema.register(move product)
+    schema.register(move consent)
+    schema
+}
+```
+
+Nowe pola nie są obowiązkowe, więc zapisany wcześniej produkt nadal jest poprawny. Ustaw mu status, bo przykład z filtrem go szuka:
+
+```bash
+curl -X PATCH "$H/v1/entities/product:runner" -H 'X-Roles: editor' -d '{"status":"active"}'
+```
 
 ## Wybierz tryb kolekcji
 
@@ -76,7 +128,7 @@ Opcja `-g` jest potrzebna tylko w `curl`, żeby przyjął nawiasy kwadratowe. Na
 
 ## Własna reguła
 
-Schemat sprawdza pojedyncze pola. Regułę, która porównuje pola ze sobą, dodaj w `server/main.blood`, w funkcji `configure`, pod linią ze schematem. Tu cena promocyjna nie może przekroczyć zwykłej. Przykład zakłada, że produkt ma w schemacie nieobowiązkowe pole `promo_price` typu `Money`.
+Schemat sprawdza pojedyncze pola. Regułę, która porównuje pola ze sobą, dodaj w `server/main.blood`, w funkcji `configure`, pod linią ze schematem. Tu cena promocyjna nie może przekroczyć zwykłej.
 
 ```
 cfg.add_validators("product", [

@@ -7,6 +7,8 @@ blood run bd_server.main -- example 09    # jeden
 blood run bd_server.main -- examples      # wszystkie po kolei
 ```
 
+Przykłady poza `06` nie zależą od rodzaju bazy. Test uruchamia każdy w pamięci i na dysku i sprawdza, że wynik jest ten sam.
+
 Dane w przykładach (oferty, strony, zgody) są zmyślone i silnik nic o nich nie wie. Własny system krok po kroku budujesz w [`START.md`](../START.md), a z przykładów najbliżej tego są `05` i `12`.
 
 | # | Co pokazuje | Kod |
