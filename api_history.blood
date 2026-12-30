@@ -421,7 +421,7 @@ priv fn handle_post_restore(req: http.Request, cfg: ApiConfig, server_now: u64) 
     for i in 0..diffs.len() { changed.push(diffs[i].path.clone()) }
     if w.allow(req, cfg, AccessAction.Publish, move changed) is .Some(resp) { return resp }
     if cfg.schema is .Some(reg) && w.col is .Some(col) {
-        if gw_validate_document(reg, col, target_fields, .None, validators.view_of(), ValidationMode.Strict, w.scope_key) is .Err(resp) {
+        if gw_validate_document(reg, col, target_fields, .None, validators.view_of(), ValidationMode.Strict) is .Err(resp) {
             return resp
         }
     }

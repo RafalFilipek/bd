@@ -267,9 +267,7 @@ priv fn validate_val(
     field: str,
     spec: FieldSpec,
     val: Val,
-    verify_refs_exist: bool,
-    ref_scope: str,
-) needs { Storage } fails { KernelError } {
+) fails { KernelError } {
     if val == Val.Tombstone {
         if !spec.allow_tombstone {
             fail KernelError.SchemaViolation {
@@ -355,23 +353,6 @@ priv fn validate_val(
                         collection: col_name.clone(),
                         field: field.clone(),
                         reason: "ref '${target_id}' must target collection '${target_collection}' (prefix '${target_col.id_prefix}')",
-                    }
-                }
-                if verify_refs_exist {
-                    let exists = match (target_col.mode) {
-                        CollectionMode.Versioned => match (Storage.get_head(target_id, ref_scope)?) {
-                            .Some(h) => h.state == HeadState.Visible,
-                            .None => false,
-                        },
-                        CollectionMode.MutableFast => Storage.get_head(target_id, ref_scope)?.is_some(),
-                        CollectionMode.AppendOnly => !Storage.query_ledger(target_id, .None, true, 1)?.entries.is_empty(),
-                    }
-                    if !exists {
-                        fail KernelError.SchemaViolation {
-                            collection: col_name.clone(),
-                            field: field.clone(),
-                            reason: "dangling ref '${target_id}' not found in scope '${ref_scope}'",
-                        }
                     }
                 }
             },
@@ -496,23 +477,6 @@ priv fn validate_val(
                                 reason: "ref '${rid}' in RefList must target collection '${target_collection}' (prefix '${target_col.id_prefix}')",
                             }
                         }
-                        if verify_refs_exist {
-                            let exists = match (target_col.mode) {
-                                CollectionMode.Versioned => match (Storage.get_head(rid, ref_scope)?) {
-                                    .Some(h) => h.state == HeadState.Visible,
-                                    .None => false,
-                                },
-                                CollectionMode.MutableFast => Storage.get_head(rid, ref_scope)?.is_some(),
-                                CollectionMode.AppendOnly => !Storage.query_ledger(rid, .None, true, 1)?.entries.is_empty(),
-                            }
-                            if !exists {
-                                fail KernelError.SchemaViolation {
-                                    collection: col_name.clone(),
-                                    field: field.clone(),
-                                    reason: "dangling ref '${rid}' in RefList not found in scope '${ref_scope}'",
-                                }
-                            }
-                        }
                         ids.push(move rid)
                     }
                 }
@@ -539,8 +503,6 @@ priv fn validate_val(
                     raw_json,
                     max_objects,
                     allowed_ref_collections.view_of(),
-                    verify_refs_exist,
-                    ref_scope,
                 )?
             },
             _ => fail KernelError.SchemaViolation {
@@ -641,9 +603,7 @@ priv fn validate_json_field(
     raw_json: str,
     max_objects: u64,
     allowed_ref_collections: [str],
-    verify_refs_exist: bool,
-    ref_scope: str,
-) needs { Storage } fails { KernelError } {
+) fails { KernelError } {
     let jv = std.json.decode<std.json.Value>(raw_json) catch {
         std.json.Bad { .. } => fail json_violation(col_name, field, "invalid JSON"),
     }
@@ -663,17 +623,6 @@ priv fn validate_json_field(
         }
         if !allowed_ref_collections.is_empty() && !str_in(allowed_ref_collections, target_col.name) {
             fail json_violation(col_name, field, "reference '${rid}' (collection '${target_col.name}') not in allowed_ref_collections")
-        }
-        if verify_refs_exist {
-            let exists = match (target_col.mode) {
-                CollectionMode.Versioned => match (Storage.get_head(rid, ref_scope)?) {
-                    .Some(h) => h.state == HeadState.Visible,
-                    .None => false,
-                },
-                CollectionMode.MutableFast => Storage.get_head(rid, ref_scope)?.is_some(),
-                CollectionMode.AppendOnly => !Storage.query_ledger(rid, .None, true, 1)?.entries.is_empty(),
-            }
-            if !exists { fail json_violation(col_name, field, "dangling reference '${rid}' not found in scope '${ref_scope}'") }
         }
         if json_member(nodes[i], "field") is .Some(fv) {
             let target = fv.as_str() ?? ""
@@ -847,9 +796,7 @@ priv fn validate_fields_collect(
     only_touched: Option<Set<str>>,
     check_required: bool,
     collect_blockers_only: bool,
-    verify_refs_exist: bool,
-    ref_scope: str,
-) -> ValidationOutcome needs { Storage } fails { KernelError } {
+) -> ValidationOutcome fails { KernelError } {
     let errors: Vec<FieldErrorDto> = []
     let blockers: Vec<ValidationBlocker> = []
     let present_groups: Set<str> = Set.new()
@@ -918,7 +865,7 @@ priv fn validate_fields_collect(
                         let .Some(val) = patch.lookup(field) else { break true }
                         match (find_field_spec_in(km.fields.view_of(), sub)) {
                             .Some(spec) => {
-                                let r_v = try validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)
+                                let r_v = try validate_val(reg, col.name, field, spec, val)
                                 if r_v is .Err(e) {
                                     push_kernel_validation_err(mut errors, e.clone())?
                                 }
@@ -958,7 +905,7 @@ priv fn validate_fields_collect(
                         let sub = field[gpref.len()..field.len()].clone()
                         match (find_field_spec_in(grp.fields.view_of(), sub)) {
                             .Some(spec) => {
-                                let r_v = try validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)
+                                let r_v = try validate_val(reg, col.name, field, spec, val)
                                 if r_v is .Err(e) {
                                     push_kernel_validation_err(mut errors, e.clone())?
                                 }
@@ -989,7 +936,7 @@ priv fn validate_fields_collect(
             let .Some(val) = patch.lookup(field) else { continue }
             match (find_field_spec_in(col.fields.view_of(), field)) {
                 .Some(spec) => {
-                    let r_v = try validate_val(reg, col.name, field, spec, val, verify_refs_exist, ref_scope)
+                    let r_v = try validate_val(reg, col.name, field, spec, val)
                     if r_v is .Err(e) {
                         push_kernel_validation_err(mut errors, e.clone())?
                     }
@@ -1067,7 +1014,7 @@ priv fn validate_fields_collect(
                                     if should_check_val(only_touched, full_k) {
                                         match (find_field_spec_in(sl.fields.view_of(), item_field)) {
                                             .Some(spec) => {
-                                                let r_v = try validate_val(reg, col.name, full_k, spec, sv, verify_refs_exist, ref_scope)
+                                                let r_v = try validate_val(reg, col.name, full_k, spec, sv)
                                                 if r_v is .Err(e) {
                                                     push_kernel_validation_err(mut errors, e.clone())?
                                                 }
@@ -1096,7 +1043,7 @@ priv fn validate_fields_collect(
                         if !should_check_val(only_touched, full_k) { continue }
                         match (find_field_spec_in(bschema.fields.view_of(), sub)) {
                             .Some(spec) => {
-                                let r_v = try validate_val(reg, col.name, full_k, spec, sv, verify_refs_exist, ref_scope)
+                                let r_v = try validate_val(reg, col.name, full_k, spec, sv)
                                 if r_v is .Err(e) {
                                     push_kernel_validation_err(mut errors, e.clone())?
                                 }
@@ -1206,7 +1153,7 @@ priv fn validate_fields_collect(
                             }
                             match (matched_spec) {
                                 .Some(spec) => {
-                                    let r_v = try validate_val(reg, col.name, full_k, spec, sv, verify_refs_exist, ref_scope)
+                                    let r_v = try validate_val(reg, col.name, full_k, spec, sv)
                                     if r_v is .Err(e) {
                                         push_kernel_validation_err(mut errors, e.clone())?
                                     }
@@ -1334,9 +1281,7 @@ pub fn collect_document_validation(
     only_touched: Option<Set<str>>,
     validators: [ContentValidator],
     mode: ValidationMode,
-    verify_refs_exist: bool,
-    ref_scope: str,
-) -> ValidationOutcome needs { Storage } fails { KernelError } {
+) -> ValidationOutcome fails { KernelError } {
     let draft_only = mode == ValidationMode.Draft
     let out = validate_fields_collect(
         reg,
@@ -1345,8 +1290,6 @@ pub fn collect_document_validation(
         only_touched,
         true,
         draft_only,
-        verify_refs_exist,
-        ref_scope,
     )?
     let broken = validator_errors(validators, materialized)
     for i in 0..broken.len() {
@@ -1366,9 +1309,7 @@ priv fn validate_fields_core(
     only_touched: Option<Set<str>>,
     check_required: bool,
     collect_blockers_only: bool,
-    verify_refs_exist: bool,
-    ref_scope: str,
-) -> Vec<ValidationBlocker> needs { Storage } fails { KernelError } {
+) -> Vec<ValidationBlocker> fails { KernelError } {
     let out = validate_fields_collect(
         reg,
         col,
@@ -1376,8 +1317,6 @@ priv fn validate_fields_core(
         only_touched,
         check_required,
         collect_blockers_only,
-        verify_refs_exist,
-        ref_scope,
     )?
     if !out.errors.is_empty() {
         fail KernelError.SchemaViolation {
@@ -1394,10 +1333,8 @@ priv fn validate_fields(
     col: CollectionSchema,
     patch: Map<str, Val>,
     check_required: bool,
-    verify_refs_exist: bool,
-    ref_scope: str,
-) needs { Storage } fails { KernelError } {
-    let _ = validate_fields_core(reg, col, patch, .None, check_required, false, verify_refs_exist, ref_scope)?
+) fails { KernelError } {
+    let _ = validate_fields_core(reg, col, patch, .None, check_required, false)?
 }
 
 /// Validates a full materialized entity state in either `ValidationMode.Strict` (fails `422` on any missing
@@ -1408,11 +1345,9 @@ pub fn validate_fields_with_mode(
     col: CollectionSchema,
     materialized: Map<str, Val>,
     mode: ValidationMode,
-    verify_refs_exist: bool,
-    ref_scope: str,
-) -> Vec<ValidationBlocker> needs { Storage } fails { KernelError } {
+) -> Vec<ValidationBlocker> fails { KernelError } {
     let draft_only = mode == ValidationMode.Draft
-    validate_fields_core(reg, col, materialized, .None, true, draft_only, verify_refs_exist, ref_scope)?
+    validate_fields_core(reg, col, materialized, .None, true, draft_only)?
 }
 
 /// Delta-aware validation for `PATCH` on large documents (e.g. 600 KB+, 120+ blocks):
@@ -1424,16 +1359,14 @@ pub fn validate_fields_delta_with_mode(
     materialized: Map<str, Val>,
     delta: Map<str, Val>,
     mode: ValidationMode,
-    verify_refs_exist: bool,
-    ref_scope: str,
-) -> Vec<ValidationBlocker> needs { Storage } fails { KernelError } {
+) -> Vec<ValidationBlocker> fails { KernelError } {
     let touched: Set<str> = Set.new()
     let dks = delta.keys_view()
     for i in 0..dks.len() {
         let _ = touched.insert(dks[i].clone())
     }
     let draft_only = mode == ValidationMode.Draft
-    validate_fields_core(reg, col, materialized, .Some(move touched), true, draft_only, verify_refs_exist, ref_scope)?
+    validate_fields_core(reg, col, materialized, .Some(move touched), true, draft_only)?
 }
 
 /// Validates a materialized entity document against its registered `CollectionSchema` (types, strict fields, required fields).
@@ -1442,17 +1375,9 @@ pub fn SchemaRegistry.validate_entity_doc(
     reg: SchemaRegistry,
     entity_id: str,
     doc: Map<str, Val>,
-    ref_scope: str,
-) needs { Storage } fails { KernelError } {
+) fails { KernelError } {
     let col = reg.resolve_collection(entity_id)?
-    validate_fields(reg, col, doc, true, false, ref_scope)?
-}
-
-/// Explicit validation options for `schema_commit_rev` (avoids ambiguous positional booleans).
-pub struct CommitCheckOptions {
-    pub is_base_scope: bool,
-    pub verify_refs_exist: bool,
-    pub ref_scope: str,
+    validate_fields(reg, col, doc, true)?
 }
 
 /// Schema-validated commit for `CollectionMode.Versioned` collections.
@@ -1465,7 +1390,7 @@ pub fn schema_commit_rev(
     author: str,
     created_at: u64,
     note: str,
-    opts: CommitCheckOptions,
+    is_base_scope: bool,
 ) -> u64 needs { Storage } fails { KernelError } {
     let col = reg.resolve_collection(entity_id)?
     if col.mode != CollectionMode.Versioned {
@@ -1475,8 +1400,8 @@ pub fn schema_commit_rev(
             actual: "Versioned",
         }
     }
-    let check_req = opts.is_base_scope && parent.is_none()
-    validate_fields(reg, col, patch, check_req, opts.verify_refs_exist, opts.ref_scope)?
+    let check_req = is_base_scope && parent.is_none()
+    validate_fields(reg, col, patch, check_req)?
     commit_rev_audited(
         entity_id,
         scope_key,
@@ -1560,7 +1485,7 @@ pub fn schema_put_fast_audited(
             actual: "MutableFast",
         }
     }
-    validate_fields(reg, col, fields, true, false, scope_key)?
+    validate_fields(reg, col, fields, true)?
     let head = Storage.get_head(entity_id, scope_key)?
     let tx = StorageCommit.empty()
     if stage_fast_write(mut tx, col, entity_id, scope_key, head, fields, ctx.at) is .Some(meta) {
@@ -1678,7 +1603,7 @@ pub fn schema_append_ledger_audited(
             fail KernelError.NotFound { what: "referenced content revision #${rid}" }
         }
     }
-    validate_fields(reg, col, payload, true, false, "global")?
+    validate_fields(reg, col, payload, true)?
     let tx = StorageCommit.empty()
     let meta = stage_ledger_append(mut tx, entity_id, content_rev_ref, payload, PrincipalRef.canonical_id(ctx.actor), ctx.at)
     tx.audit_events.push(build_audit_event(ctx, meta))

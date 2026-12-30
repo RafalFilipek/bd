@@ -261,19 +261,36 @@ pub fn field_spec_of(col: CollectionSchema, fields: Map<str, Val>, key: str) -> 
 /// objects with `ref_id`), used for O(log N + K) `used-by` & graph resolution.
 pub fn extract_outbound_refs(col: CollectionSchema, fields: Map<str, Val>) -> Vec<str> {
     let refs: Vec<str> = []
+    let by_field = references_by_field(col, fields)
+    for i in 0..by_field.len() { idx_push_unique_ref(mut refs, by_field[i].ref_id) }
+    refs.sort()
+    refs
+}
+
+/// One field naming one entity.
+@derive(Eq)
+pub struct FieldRef {
+    pub field: str,
+    pub ref_id: str,
+}
+
+/// Every reference in `fields` with the field it stands in.
+pub fn references_by_field(col: CollectionSchema, fields: Map<str, Val>) -> Vec<FieldRef> {
+    let out: Vec<FieldRef> = []
     let ks = fields.keys_view()
     for i in 0..ks.len() {
         let .Some(v) = fields.lookup(ks[i]) else { continue }
         if v == Val.Tombstone { continue }
+        let here: Vec<str> = []
         // `Val.Ref` counts anywhere, also in a field without a spec.
         if v is Val.Ref(rid) {
-            idx_push_unique_ref(mut refs, rid)
+            idx_push_unique_ref(mut here, rid)
         } else if field_spec_of(col, fields, ks[i]) is .Some(fs) {
-            idx_collect_refs_by_spec(fs, v, mut refs)
+            idx_collect_refs_by_spec(fs, v, mut here)
         }
+        for j in 0..here.len() { out.push(FieldRef { field: ks[i].clone(), ref_id: here[j].clone() }) }
     }
-    refs.sort()
-    refs
+    out
 }
 
 /// Extracts all declared `indexed` and `unique` fields (top-level + `GroupSchema`) plus `outbound_refs` from `fields`.

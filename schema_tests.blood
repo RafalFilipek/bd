@@ -87,45 +87,36 @@ priv fn build_sample_schema() -> SchemaRegistry {
     reg
 }
 
-test "Schema-as-Code validates Offer Table row patterns, rejects typos, negative money, and wrong/dangling refs" {
+test "Schema-as-Code validates Offer Table row patterns, rejects typos, negative money, and wrong refs" {
     provide { Storage.Memory } {
         let reg = build_sample_schema()
-        let strict_refs = CommitCheckOptions { is_base_scope: true, verify_refs_exist: true, ref_scope: "PL" }
-        let no_ref_check = CommitCheckOptions { is_base_scope: true, verify_refs_exist: false, ref_scope: "PL" }
 
         // Valid product commit + live publish.
         let p_prod: Map<str, Val> = Map.new()
         p_prod.insert("name", Val.Text("Fiber 1Gb"))
         p_prod.insert("price", Val.Money(decimal.Decimal.parse("99.99")?))
-        let _ = schema_commit_rev(reg, "prod:fiber", "PL", .None, p_prod.clone(), "alice", 10, "init", strict_refs)?
+        let _ = schema_commit_rev(reg, "prod:fiber", "PL", .None, p_prod.clone(), "alice", 10, "init", true)?
         let _ = publish_live_fields("prod:fiber", "PL", move p_prod, "alice", 10, "init")?
 
         // Reject negative price.
         let bad_price: Map<str, Val> = Map.new()
         bad_price.insert("name", Val.Text("Bad"))
         bad_price.insert("price", Val.Money(decimal.Decimal.parse("-5.00")?))
-        assert (try schema_commit_rev(reg, "prod:bad", "PL", .None, move bad_price, "a", 11, "neg", no_ref_check))
+        assert (try schema_commit_rev(reg, "prod:bad", "PL", .None, move bad_price, "a", 11, "neg", true))
             is .Err(KernelError.SchemaViolation { field: "price", .. })
 
         // Reject typo field (`row:pro.pirce`) in strict Offer Table schema.
         let typo_tbl: Map<str, Val> = Map.new()
         typo_tbl.insert("headline", Val.Text("Offers"))
         typo_tbl.insert("row:pro.pirce", Val.Money(decimal.Decimal.parse("199.00")?))
-        assert (try schema_commit_rev(reg, "offer:1", "PL", .None, move typo_tbl, "a", 12, "typo", no_ref_check))
+        assert (try schema_commit_rev(reg, "offer:1", "PL", .None, move typo_tbl, "a", 12, "typo", true))
             is .Err(KernelError.SchemaViolation { field: "row:pro.pirce", .. })
 
         // Reject Ref pointing to wrong collection (`offer:other` instead of `prod:*`).
         let wrong_ref: Map<str, Val> = Map.new()
         wrong_ref.insert("headline", Val.Text("Offers"))
         wrong_ref.insert("row:pro.product", Val.Ref("offer:other"))
-        assert (try schema_commit_rev(reg, "offer:1", "PL", .None, move wrong_ref, "a", 13, "wrong ref", strict_refs))
-            is .Err(KernelError.SchemaViolation { field: "row:pro.product", .. })
-
-        // Reject dangling Ref to non-existent `prod:ghost`.
-        let ghost_ref: Map<str, Val> = Map.new()
-        ghost_ref.insert("headline", Val.Text("Offers"))
-        ghost_ref.insert("row:pro.product", Val.Ref("prod:ghost"))
-        assert (try schema_commit_rev(reg, "offer:1", "PL", .None, move ghost_ref, "a", 14, "ghost ref", strict_refs))
+        assert (try schema_commit_rev(reg, "offer:1", "PL", .None, move wrong_ref, "a", 13, "wrong ref", true))
             is .Err(KernelError.SchemaViolation { field: "row:pro.product", .. })
 
         // Valid Offer Table with keyed row fields + existing `prod:fiber` reference passes!
@@ -133,7 +124,7 @@ test "Schema-as-Code validates Offer Table row patterns, rejects typos, negative
         ok_tbl.insert("headline", Val.Text("Oferta 2027"))
         ok_tbl.insert("row:pro.product", Val.Ref("prod:fiber"))
         ok_tbl.insert("row:pro.price", Val.Money(decimal.Decimal.parse("199.00")?))
-        let rt = schema_commit_rev(reg, "offer:1", "PL", .None, move ok_tbl, "a", 15, "ok", strict_refs)?
+        let rt = schema_commit_rev(reg, "offer:1", "PL", .None, move ok_tbl, "a", 15, "ok", true)?
         assert rt > 0
     }
 }
@@ -144,14 +135,13 @@ test "3 generic collection modes enforce strict mode isolation and persist acros
         defer std.r#test.TempDir.close(move tmp)?
         let db_dir = std.path.join(tmp.path(), "db")
         let reg = build_sample_schema()
-        let no_ref_check = CommitCheckOptions { is_base_scope: true, verify_refs_exist: false, ref_scope: "PL" }
         let legal_v1_rev: u64 = 0
 
         provide { Storage.Kv(db_dir) } {
             // Mode isolation: cannot use `schema_commit_rev` on MutableFast or AppendOnly collections.
             let s_try: Map<str, Val> = Map.new()
             s_try.insert("available", Val.Int(10))
-            assert (try schema_commit_rev(reg, "stock:sku1", "PL", .None, move s_try, "a", 1, "bad", no_ref_check))
+            assert (try schema_commit_rev(reg, "stock:sku1", "PL", .None, move s_try, "a", 1, "bad", true))
                 is .Err(KernelError.ModeMismatch { expected: "MutableFast", actual: "Versioned", .. })
 
             // Mode isolation: cannot use `schema_put_fast` on AppendOnly collection!

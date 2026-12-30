@@ -108,6 +108,15 @@ priv fn handle_post_batch(req: http.Request, cfg: ApiConfig, server_now: u64) ->
             }
         }
     }
+    // References are asked about last, against everything the batch stores.
+    let missing = missing_references(tx, cfg, w.q.lookup("scope_chain"), w.now) catch { err => return kernel_error_response(err) }
+    for i in 0..writes.len() {
+        let errors: Vec<FieldErrorDto> = []
+        for j in 0..missing.len() {
+            if missing[j].entity_id == writes[i].entity_id { errors.push(missing[j].error.clone()) }
+        }
+        if !errors.is_empty() { let _ = refused.insert(i, refused_write_json(i, writes[i], gw_validation_error_response(move errors))) }
+    }
     if !refused.is_empty() {
         let listed: Vec<str> = []
         for i in 0..writes.len() {

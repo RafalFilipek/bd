@@ -1,0 +1,109 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// References point at something (`references.blood`)
+//   RF-1: a save that adds a reference to nothing is refused, whatever kind of field holds it
+//   RF-2: a reference that broke earlier does not stand in the way of another change
+//   RF-3: a batch may store entities that point at each other, and lists every reference to nothing
+//   RF-4: planned content may point at what appears with it, and nothing else that is missing
+//   RF-5: a draft keeps the reference and says it cannot go live
+//   RF-6: a market may point at global content, global content not at one market
+//   RF-7: a reference broken by a forced delete is on the list of problems
+// ---------------------------------------------------------------------------
+
+priv const RF_ARTICLE: str = "\"title\":\"News\",\"published_at\":\"2026-01-01T00:00:00Z\""
+
+priv fn rf_ref(id: str) -> str { "{\"kind\":\"ref\",\"ref_id\":\"${id}\"}" }
+
+priv fn rf_put(now: u64, target: str, body: str) -> (u16, str) needs { Storage, ReadCache } fails { KernelError } {
+    cl_at(now, http.Method.Put, "/v1/entities/${target}", CL_ED, body)?
+}
+
+test "RF-1: a save that adds a reference to nothing is refused, whatever kind of field holds it" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        let one = rf_put(1000, "article:a", "{${RF_ARTICLE},\"featured_offer\":${rf_ref("offer:x")}}")?
+        assert one.0 == 422 && one.1.contains("\"path\":\"featured_offer\",\"code\":\"ref_not_found\"") && one.1.contains("offer:x")
+        let many = rf_put(1000, "article:a", "{${RF_ARTICLE},\"related_offers\":[${rf_ref("offer:y")}],\"body\":{\"type\":\"doc\",\"content\":[{\"type\":\"ref_link\",\"ref_id\":\"offer:z\"}]}}")?
+        assert many.0 == 422 && many.1.contains("offer:y") && many.1.contains("offer:z")
+        assert cl_at(1000, http.Method.Get, "/v1/entities/article:a", CL_ED, "")?.0 == 404
+
+        cl_ok(rf_put(1100, "offer:x", "{\"name\":\"Offer X\"}")?, 201)?
+        cl_ok(rf_put(1100, "article:a", "{${RF_ARTICLE},\"featured_offer\":${rf_ref("offer:x")}}")?, 201)?
+        assert cl_at(1200, http.Method.Patch, "/v1/entities/article:a", CL_ED, "{\"featured_offer\":${rf_ref("offer:y")}}")?.0 == 422
+        assert cl_at(1200, http.Method.Post, "/v1/entities/article:a/hotfix", CL_ADMIN, "{\"seen_head\":\"v:1\",\"patch\":{\"featured_offer\":${rf_ref("offer:y")}},\"reason\":\"now\"}")?.0 == 422
+    }
+}
+
+test "RF-2: a reference that broke earlier does not stand in the way of another change" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_ok(rf_put(1000, "offer:x", "{\"name\":\"Offer X\"}")?, 201)?
+        cl_ok(rf_put(1000, "article:a", "{${RF_ARTICLE},\"featured_offer\":${rf_ref("offer:x")}}")?, 201)?
+        cl_ok(cl_at(1100, http.Method.Delete, "/v1/entities/offer:x?force=true", CL_ADMIN, "")?, 200)?
+        cl_ok(cl_at(1200, http.Method.Patch, "/v1/entities/article:a", CL_ED, "{\"title\":\"Fixed\"}")?, 200)?
+        cl_ok(cl_at(1300, http.Method.Patch, "/v1/entities/article:a", CL_ED, "{\"featured_offer\":null}")?, 200)?
+        // Once it is gone, it is a new reference again.
+        assert cl_at(1400, http.Method.Patch, "/v1/entities/article:a", CL_ED, "{\"featured_offer\":${rf_ref("offer:x")}}")?.0 == 422
+    }
+}
+
+test "RF-3: a batch may store entities that point at each other, and lists every reference to nothing" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        let a = "{\"op\":\"put\",\"entity_id\":\"note:a\",\"data\":{\"title\":\"A\",\"next\":${rf_ref("note:b")}}}"
+        let b = "{\"op\":\"put\",\"entity_id\":\"note:b\",\"data\":{\"title\":\"B\",\"next\":${rf_ref("note:a")}}}"
+        let lost = "{\"op\":\"put\",\"entity_id\":\"note:c\",\"data\":{\"title\":\"C\",\"next\":${rf_ref("note:x")}}}"
+        let bad = "{\"op\":\"put\",\"entity_id\":\"note:d\",\"data\":{\"titel\":\"D\"}}"
+        let refused = ba_post(1000, "k1", "", "${a},${b},${lost},${bad}")?
+        assert refused.0 == 422 && refused.1.contains("2 of 4 writes refused") && refused.1.contains("ref_not_found") && refused.1.contains("titel")
+        assert ba_post(1000, "k2", "?dry_run=true", lost)?.0 == 422
+        assert ba_post(1000, "k3", "", "${a},${b}")?.0 == 200
+    }
+}
+
+test "RF-4: planned content may point at what appears with it, and nothing else that is missing" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_ok(rf_put(1000, "article:a", "{${RF_ARTICLE}}")?, 201)?
+        let points = "\"patch\":{\"featured_offer\":${rf_ref("offer:new")}}"
+        let alone = cl_at(1000, http.Method.Post, "/v1/entities/article:a/releases", CL_ED, "{\"release_id\":\"alone\",\"effective_at\":2000,${points}}")?
+        assert alone.0 == 422 && alone.1.contains("inconsistent_plan") && alone.1.contains("ref_not_found") && alone.1.contains("\"at\":2000")
+
+        pr_release_group("c", 2000, 3000)?
+        let _ = pr_post(1000, "/v1/entities/offer:new/releases", "{\"release_group_id\":\"c\",\"release_id\":\"o\",\"patch\":{\"name\":\"New\"}}", 201)?
+        let _ = pr_post(1000, "/v1/entities/article:a/releases", "{\"release_group_id\":\"c\",\"release_id\":\"a\",${points}}", 201)?
+        assert cl_get(2500, "/v1/entities/article:a?include=*")?.contains("\"New\"")
+        // The offer leaves at the end of the group; this reference would outlive it.
+        let longer = cl_at(1100, http.Method.Post, "/v1/entities/article:a/releases", CL_ED, "{\"release_id\":\"longer\",\"effective_at\":3500,${points}}")?
+        assert longer.0 == 422 && longer.1.contains("\"at\":3500")
+    }
+}
+
+test "RF-5: a draft keeps the reference and says it cannot go live" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        let doc = "{${RF_ARTICLE},\"featured_offer\":${rf_ref("offer:x")}}"
+        let saved = cl_at(1000, http.Method.Post, "/v1/entities/article:a/drafts", CL_ED, "{\"name\":\"d\",\"data\":${doc}}")?
+        assert saved.0 == 201 && saved.1.contains("\"publish_blockers\":[{\"field\":\"featured_offer\"")
+    }
+}
+
+test "RF-6: a market may point at global content, global content not at one market" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_ok(rf_put(1000, "offer:g", "{\"name\":\"Global\"}")?, 201)?
+        cl_ok(rf_put(1000, "offer:pl?scope=PL", "{\"name\":\"PL\"}")?, 201)?
+        cl_ok(rf_put(1000, "article:pl?scope=PL", "{${RF_ARTICLE},\"featured_offer\":${rf_ref("offer:g")}}")?, 201)?
+        let up = rf_put(1000, "article:g", "{${RF_ARTICLE},\"featured_offer\":${rf_ref("offer:pl")}}")?
+        assert up.0 == 422 && up.1.contains("not live in global")
+        // A shop below a market sees the market when the request says so.
+        let shop = "{${RF_ARTICLE},\"featured_offer\":${rf_ref("offer:pl")}}"
+        assert rf_put(1000, "article:shop?scope=PL/shop", shop)?.0 == 422
+        cl_ok(rf_put(1000, "article:shop?scope=PL/shop&scope_chain=global,PL,PL/shop", shop)?, 201)?
+    }
+}
+
+test "RF-7: a reference broken by a forced delete is on the list of problems" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_ok(rf_put(1000, "offer:x", "{\"name\":\"Offer X\"}")?, 201)?
+        cl_ok(rf_put(1000, "article:a", "{${RF_ARTICLE},\"featured_offer\":${rf_ref("offer:x")}}")?, 201)?
+        assert !cl_get(1050, "/v1/problems?collection=article")?.contains("ref_not_found")
+        cl_ok(cl_at(1100, http.Method.Delete, "/v1/entities/offer:x?force=true", CL_ADMIN, "")?, 200)?
+        assert cl_get(1200, "/v1/problems?collection=article")?.contains("ref_not_found")
+    }
+}

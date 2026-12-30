@@ -28,7 +28,7 @@ Typy pól: `Text`, `Int`, `Money`, `Bool`, `Enum`, `StringList`, `DateTime`, `Re
 
 - **Struktury:** grupa pól (`GroupSchema`), mapa po kluczu (`KeyedMapSchema`) i uporządkowana lista bloków różnych rodzajów (`BlockGroupSchema`) z podlistami. Klient widzi zagnieżdżony JSON, a silnik trzyma płaskie klucze, więc warstwy, konflikty i reguły działają na pojedynczym polu także wewnątrz bloku.
 - **`Json`** to dowolny obiekt albo lista, do której silnik nie zagląda, z jednym wyjątkiem: obiekt z `ref_id` jest odnośnikiem do encji, a `field` obok wskazuje jedno jej pole. Takie odnośniki działają jak `Ref`: są w `used-by` i w `refs`. Co znaczy reszta, na przykład tekst z formatowaniem, wie aplikacja.
-- **Odnośnik** musi wskazywać dozwoloną kolekcję. Zapis nie sprawdza jeszcze, czy wskazana encja istnieje; pilnowane jest tylko usuwanie.
+- **Odnośnik** musi wskazywać dozwoloną kolekcję i encję, która jest na żywo (sekcja 6).
 - **`unique`** (globalnie albo w zakresie) i **`indexed`** działają w tej samej transakcji co zapis. Lista `GET /v1/collections/{col}/entities` filtruje i sortuje tylko po polach z indeksem.
 - `GET /v1/schema` oddaje schemat jako JSON, z którego aplikacja może zbudować typy albo formularz.
 
@@ -156,7 +156,22 @@ O tym, czy można zapisać mimo problemu, decyduje kolekcja: `cfg.set_problem_po
 
 **Koniec wydania nigdy nie jest blokowany**, bo stara treść zostałaby na żywo. Zaakceptowane problemy, a także treść, która przestała pasować po zmianie reguł, pokazują `GET /v1/problems?collection=...`, lista wydań i podgląd wydania. Lista wydań mówi też w `waits_for`, na co czeka każde z nich.
 
-Ograniczenia: zmiana w scopie nadrzędnym nie sprawdza podrzędnych, a scope podrzędny jest sprawdzany razem z odziedziczoną treścią tylko przy `?scope_chain=`, według jej stanu z chwili zapisu. Dla grupy `Atomic` plan jest liczony dwa razy: gdy wchodzi w terminie i gdy nie wchodzi wcale.
+### Odnośniki
+
+Plik: [`references.blood`](../references.blood), testy: [`references_tests.blood`](../references_tests.blood)
+
+- **Zapis** nie może dodać odnośnika do encji, której nie ma. Odpowiedź to `422` z kodem `ref_not_found`, polem i ID. Zepsute wcześniej odnośniki nie blokują innych poprawek.
+- **Paczka** jest oceniana jako całość, więc dwie nowe encje mogą wskazywać na siebie nawzajem.
+- **Wydanie** może wskazywać encję, która pojawi się najpóźniej razem z nim, na przykład w tej samej grupie. Brak jest zwykłym problemem planu: `inconsistent_plan` z chwilą, w której odnośnik będzie prowadził donikąd.
+- **Szkic** przyjmuje taki odnośnik i wymienia go w `publish_blockers`.
+- **Zakresy:** encja musi być na żywo w zapisywanym zakresie, w `global` albo w zakresie z `?scope_chain=`.
+- **Usunięcie** wskazywanej encji zatrzymuje `409 entity_in_use`. Po `?force=true` zepsute odnośniki pokazuje `GET /v1/problems`.
+
+Zaplanowane wycofanie nie sprawdza, kto na encję wskazuje. Skutek widać w `GET /v1/problems`, gdy wejdzie w życie.
+
+### Ograniczenia
+
+Zmiana w scopie nadrzędnym nie sprawdza podrzędnych, a scope podrzędny jest sprawdzany razem z odziedziczoną treścią tylko przy `?scope_chain=`, według jej stanu z chwili zapisu. Dla grupy `Atomic` plan jest liczony dwa razy: gdy wchodzi w terminie i gdy nie wchodzi wcale.
 
 ## 7. Reguły, uprawnienia i audyt
 

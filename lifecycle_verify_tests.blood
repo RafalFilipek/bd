@@ -688,6 +688,8 @@ priv fn life_conform(atomic: bool) -> verify.Proof<LifeAct> needs { std.test.Ass
     sp.try_conform(space, mut engine, .{ name: "lifecycle_engine" })
 }
 
+// Every path of the model on a fresh store takes about half a minute.
+@timeout(ms: 120000)
 test "LV-3: the engine answers like the model after every action in every state" {
     life_conform(false).assert_proved()
 }

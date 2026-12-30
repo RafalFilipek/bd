@@ -323,8 +323,6 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
             ],
         })
 
-        let opts_plain = CommitCheckOptions { is_base_scope: true, verify_refs_exist: false, ref_scope: "PL" }
-        let opts_refs = CommitCheckOptions { is_base_scope: true, verify_refs_exist: true, ref_scope: "PL" }
 
         let pp: Map<str, Val> = Map.new()
         pp.insert("name", Val.Text("Fiber 1Gb"))
@@ -334,14 +332,14 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
         let bad_typo: Map<str, Val> = Map.new()
         bad_typo.insert("headline", Val.Text("Oferta"))
         bad_typo.insert("row:pro.pirce", ex_money("99.00")?)
-        let typo_caught = (try schema_commit_rev(reg, "offer:1", "PL", .None, move bad_typo, "ed", 11, "typo", opts_refs))
+        let typo_caught = (try schema_commit_rev(reg, "offer:1", "PL", .None, move bad_typo, "ed", 11, "typo", true))
             is .Err(KernelError.SchemaViolation { field: "row:pro.pirce", .. })
 
         let good_tbl: Map<str, Val> = Map.new()
         good_tbl.insert("headline", Val.Text("Oferta 2027"))
         good_tbl.insert("row:pro.product", Val.Ref("prod:1"))
         good_tbl.insert("row:pro.price", ex_money("199.00")?)
-        let rt = schema_commit_rev(reg, "offer:1", "PL", .None, move good_tbl, "ed", 12, "ok", opts_refs)?
+        let rt = schema_commit_rev(reg, "offer:1", "PL", .None, move good_tbl, "ed", 12, "ok", true)?
 
         let s1: Map<str, Val> = Map.new()
         s1.insert("available", Val.Int(120))
@@ -352,7 +350,7 @@ pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
 
         let leg: Map<str, Val> = Map.new()
         leg.insert("body", Val.Text("Polityka prywatnosci v1.0"))
-        let r_leg = schema_commit_rev(reg, "legal:rodo", "PL", .None, move leg, "legal", 20, "v1", opts_plain)?
+        let r_leg = schema_commit_rev(reg, "legal:rodo", "PL", .None, move leg, "legal", 20, "v1", true)?
         let e1: Map<str, Val> = Map.new()
         e1.insert("channel", Val.Text("email"))
         e1.insert("granted", Val.Bool(true))

@@ -73,7 +73,7 @@ priv struct PlanMoment {
 }
 
 /// One scope of one entity with everything planned on it.
-priv struct EntityPlan {
+pub struct EntityPlan {
     pub head: EntityHead,
     pub releases: Vec<ReleaseRecord>,
     pub overlays: Vec<TimeOverlayRecord>,
@@ -89,12 +89,14 @@ priv struct PlanRules {
     pub inherited: Map<str, Val>,
     /// The scope may inherit fields nobody told us about, so a missing one is not an error.
     pub partial: bool,
+    /// Scopes a reference may lead to (`references.blood`).
+    pub scopes: Vec<str>,
     pub now: u64,
 }
 
 priv const END_OF_TIME: u64 = 18_446_744_073_709_551_615
 
-priv fn EntityPlan.is_empty(p: EntityPlan) -> bool {
+pub fn EntityPlan.is_empty(p: EntityPlan) -> bool {
     for i in 0..p.releases.len() {
         match (p.releases[i].status) {
             ReleaseStatus.Pending | ReleaseStatus.Armed | ReleaseStatus.Entered => return false,
@@ -134,6 +136,7 @@ priv fn plan_rules(cfg: ApiConfig, head: EntityHead, scope_chain: Option<str>, n
         policy: cfg.problem_policies.lookup(head.collection) ?? ProblemPolicy.Confirm,
         inherited,
         partial: head.scope_key != "global" && scope_chain.is_none(),
+        scopes: read_scopes(head.scope_key, scope_chain),
         now,
     }
 }
@@ -219,10 +222,17 @@ priv fn play_plan(p: EntityPlan, now: u64, mut release_groups: Map<str, Option<u
     out
 }
 
-priv fn PlanRules.errors_of(r: PlanRules, own: Map<str, Val>, scope_key: str) -> Vec<FieldErrorDto> needs { Storage } fails { KernelError } {
+/// What is wrong with the content shown at `at`; `going` are the release groups in by then.
+priv fn PlanRules.errors_of(r: PlanRules, own: Map<str, Val>, at: u64, going: [str], written: PlannedWrites) -> Vec<FieldErrorDto> needs { Storage } fails { KernelError } {
     let doc = apply_patch_map(r.inherited, own)
     let all: Vec<FieldErrorDto> = match ((r.schema, r.col)) {
-        (.Some(reg), .Some(col)) => collect_document_validation(reg, col, doc, .None, r.validators.view_of(), ValidationMode.Strict, false, scope_key)?.errors,
+        (.Some(reg), .Some(col)) => {
+            let found = collect_document_validation(reg, col, doc, .None, r.validators.view_of(), ValidationMode.Strict)?.errors
+            let view = RefView { scopes: r.scopes.clone(), at, now: r.now, going: going.to_vec() }
+            let broken = broken_references(reg, references_by_field(col, doc).view_of(), view, written)?
+            for i in 0..broken.len() { found.push(broken[i].clone()) }
+            found
+        },
         _ => validator_errors(r.validators.view_of(), doc),
     }
     if !r.partial { return all }
@@ -233,7 +243,7 @@ priv fn PlanRules.errors_of(r: PlanRules, own: Map<str, Val>, scope_key: str) ->
 
 /// The broken rule without the values that broke it, which may change from moment to moment.
 priv fn broken_rule(path: str, code: str, params: [ErrorParamDto]) -> str {
-    for i in 0..params.len() { if params[i].key == "rule" { return "${path}|${code}|${params[i].value}" } }
+    for i in 0..params.len() { if params[i].key == "rule" || params[i].key == "ref_id" { return "${path}|${code}|${params[i].value}" } }
     "${path}|${code}"
 }
 
@@ -250,24 +260,25 @@ priv fn has_problem(problems: [PlanProblemDto], p: PlanProblemDto) -> bool {
     false
 }
 
-/// Rules the plan breaks, each where it starts to be broken. `changed`: release groups about to be stored.
-priv fn plan_problems(p: EntityPlan, r: PlanRules, changed: [ReleaseGroupRecord]) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
+/// Rules the plan breaks, each where it starts to be broken. `written`: what is about to be stored.
+priv fn plan_problems(p: EntityPlan, r: PlanRules, written: PlannedWrites) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
     let out: Vec<PlanProblemDto> = []
     let guesses: Vec<bool> = [true, false]
     for g in 0..guesses.len() {
-        let release_groups = release_group_guess(p.releases.view_of(), changed, guesses[g])?
+        let release_groups = release_group_guess(p.releases.view_of(), written.release_groups.view_of(), guesses[g])?
+        let going: Vec<str> = []
+        let cids = release_groups.keys_view()
+        for i in 0..cids.len() { if release_groups.lookup(cids[i]) != .Some(.None) { going.push(cids[i].clone()) } }
         if !guesses[g] {
-            let held = false
-            let cids = release_groups.keys_view()
-            for i in 0..cids.len() { if release_groups.lookup(cids[i]) == .Some(.None) { held = true } }
-            if !held { break }
+            // No atomic group to hold back: the first round said it all.
+            if going.len() == cids.len() { break }
         }
         let moments = play_plan(p, r.now, mut release_groups)?
         let open: Vec<PlanProblemDto> = []
         for i in 0..moments.len() {
             let m = moments[i].clone()
             let errors: Vec<FieldErrorDto> = match (m.doc) {
-                .Some(doc) => r.errors_of(doc, p.head.scope_key)?,
+                .Some(doc) => r.errors_of(doc, m.at, going.view_of(), written)?,
                 .None => [],
             }
             let still: Vec<PlanProblemDto> = []
@@ -332,7 +343,7 @@ priv fn release_problems(p: EntityPlan, rules: PlanRules, r: ReleaseRecord) -> V
     arm_release(mut with_it, rules.now)
     let a = EntityPlan { head: p.head.clone(), releases: replace_release_in_list(p.releases.view_of(), without), overlays: p.overlays.clone() }
     let b = EntityPlan { head: p.head.clone(), releases: replace_release_in_list(p.releases.view_of(), with_it), overlays: p.overlays.clone() }
-    added_problems(plan_problems(b, rules, [])?, plan_problems(a, rules, [])?.view_of())
+    added_problems(plan_problems(b, rules, PlannedWrites.none())?, plan_problems(a, rules, PlannedWrites.none())?.view_of())
 }
 
 /// `release_problems` for `r` as it will be stored on `head`.
@@ -364,7 +375,13 @@ pub fn keep_consistent(mut tx: StorageCommit, cfg: ApiConfig, who: PlanCaller) -
     let kept = KeptPlan { held: [], accepted: 0 }
     let asked: Vec<PlanProblemDto> = []
     let may_accept = true
-    let release_groups = tx.release_group_puts.clone()
+    let missing = missing_references(tx, cfg, who.scope_chain, who.now)?
+    if !missing.is_empty() {
+        let errors: Vec<FieldErrorDto> = []
+        for i in 0..missing.len() { errors.push(missing[i].error.clone()) }
+        fail KernelError.InvalidContent { body: std.json.encode(validation_error_of(move errors)) }
+    }
+    let to_store: Option<PlannedWrites> = .None
     for hi in 0..tx.head_puts.len() {
         let head = tx.head_puts[hi].head.clone()
         if head.mode != CollectionMode.Versioned { continue }
@@ -388,13 +405,14 @@ pub fn keep_consistent(mut tx: StorageCommit, cfg: ApiConfig, who: PlanCaller) -
         if before.is_empty() && after.is_empty() { continue }
         let rules = plan_rules(cfg, head, who.scope_chain, who.now)?
         if rules.col.is_none() && rules.validators.is_empty() { continue }
-        let known = plan_problems(before, rules, [])?
+        let known = plan_problems(before, rules, PlannedWrites.none())?
+        let written_now = to_store ?? PlannedWrites.of(tx)
 
         // A save of content carries the waiting releases along; everything else is about the releases it writes.
         let saved = tx.head_puts[hi].live_rev_index.is_some() && head.source_release_id.is_none() && !revokes(before, after)
         if saved { written = [] }
         let first = after.releases.clone()
-        settle_plan(mut after, rules, release_groups.view_of(), known.view_of(), written.view_of())?
+        settle_plan(mut after, rules, written_now, known.view_of(), written.view_of())?
         for i in 0..after.releases.len() {
             let r = after.releases[i].clone()
             if r == first[i] { continue }
@@ -410,7 +428,8 @@ pub fn keep_consistent(mut tx: StorageCommit, cfg: ApiConfig, who: PlanCaller) -
         next.next_transition_at = compute_next_transition(who.now, after.releases.view_of(), after.overlays.view_of())
         tx.head_puts[hi].head = move next
 
-        let left = added_problems(plan_problems(after, rules, release_groups.view_of())?, known.view_of())
+        let left = added_problems(plan_problems(after, rules, written_now)?, known.view_of())
+        to_store = .Some(move written_now)
         for i in 0..left.len() {
             // What a save shows right now was checked by the save itself.
             if saved && left[i].at <= who.now { continue }
@@ -470,11 +489,11 @@ priv fn put_release(mut tx: StorageCommit, r: ReleaseRecord) {
 }
 
 /// Holds armed releases that cause a problem not in `known`, then arms the ones only a problem held back.
-/// Releases in `written` are the caller's own: those stay as they are.
-priv fn settle_plan(mut p: EntityPlan, rules: PlanRules, changed: [ReleaseGroupRecord], known: [PlanProblemDto], written: [str]) needs { Storage } fails { KernelError } {
-    let tried: Vec<str> = written.to_vec()
+/// Releases in `own` are the caller's own: those stay as they are.
+priv fn settle_plan(mut p: EntityPlan, rules: PlanRules, written: PlannedWrites, known: [PlanProblemDto], own: [str]) needs { Storage } fails { KernelError } {
+    let tried: Vec<str> = own.to_vec()
     while true {
-        let added = added_problems(plan_problems(p, rules, changed)?, known)
+        let added = added_problems(plan_problems(p, rules, written)?, known)
         let culprit: Option<u64> = .None
         let broken = ""
         for i in 0..added.len() {
@@ -495,7 +514,7 @@ priv fn settle_plan(mut p: EntityPlan, rules: PlanRules, changed: [ReleaseGroupR
         hold_release(mut r)
         p.releases[k] = move r
         // Something else at the same moment is to blame: this one stays armed.
-        let rest = added_problems(plan_problems(p, rules, changed)?, known)
+        let rest = added_problems(plan_problems(p, rules, written)?, known)
         let helped = for i in 0..rest.len() { if rest[i].key() == broken { break false } } else { true }
         if !helped { p.releases[k] = move was }
     }
@@ -506,9 +525,9 @@ priv fn settle_plan(mut p: EntityPlan, rules: PlanRules, changed: [ReleaseGroupR
         let (missing, _, _, _) = compute_release_missing(p.head.collection, p.head.entity_id, p.head.fields, r, rules.rules.view_of(), rules.validators.view_of())
         if !missing.is_empty() { continue }
         let was = r.clone()
-        let have = plan_problems(p, rules, changed)?
+        let have = plan_problems(p, rules, written)?
         arm_release(mut r, rules.now)
         p.releases[k] = move r
-        if !added_problems(plan_problems(p, rules, changed)?, have.view_of()).is_empty() { p.releases[k] = move was }
+        if !added_problems(plan_problems(p, rules, written)?, have.view_of()).is_empty() { p.releases[k] = move was }
     }
 }

@@ -178,43 +178,43 @@ test "Rich Schema validation across CMS, PIM, CRM, and Consents (Enum, StringLis
         p_ok.insert("comp:o1.type", Val.Text("offer"))
         p_ok.insert("comp:o1.name", Val.Text("Fiber 1Gb"))
         p_ok.insert("comp:o1.price", tg_money("99.99")?)
-        validate_fields(reg, page_col, p_ok, true, false, "PL")?
+        validate_fields(reg, page_col, p_ok, true)?
 
         // Negative: unknown field inside seo group
         let p_bad_grp = p_ok.clone()
         p_bad_grp.insert("seo.unknown", Val.Text("x"))
-        assert (try validate_fields(reg, page_col, p_bad_grp, true, false, "PL")) is .Err(KernelError.SchemaViolation { .. })
+        assert (try validate_fields(reg, page_col, p_bad_grp, true)) is .Err(KernelError.SchemaViolation { .. })
 
         // Negative: unknown block type
         let p_bad_blk = p_ok.clone()
         p_bad_blk.insert("comp:x1.type", Val.Text("spaceship"))
-        assert (try validate_fields(reg, page_col, p_bad_blk, true, false, "PL")) is .Err(KernelError.SchemaViolation { .. })
+        assert (try validate_fields(reg, page_col, p_bad_blk, true)) is .Err(KernelError.SchemaViolation { .. })
 
         // Negative: foreign field (`price`) attached to `banner` block
         let p_bad_foreign = p_ok.clone()
         p_bad_foreign.insert("comp:hero.price", tg_money("10.00")?)
-        assert (try validate_fields(reg, page_col, p_bad_foreign, true, false, "PL")) is .Err(KernelError.SchemaViolation { .. })
+        assert (try validate_fields(reg, page_col, p_bad_foreign, true)) is .Err(KernelError.SchemaViolation { .. })
 
         // Negative: missing required `price` on `offer` block
         let p_missing_req = p_ok.clone()
         p_missing_req.insert("comp:o2.type", Val.Text("offer"))
         p_missing_req.insert("comp:o2.name", Val.Text("Incomplete"))
-        assert (try validate_fields(reg, page_col, p_missing_req, true, false, "PL")) is .Err(KernelError.SchemaViolation { .. })
+        assert (try validate_fields(reg, page_col, p_missing_req, true)) is .Err(KernelError.SchemaViolation { .. })
 
         // Negative: `components_order` references non-existent block ID
         let p_dangling_ord = p_ok.clone()
         p_dangling_ord.insert("components_order", Val.Text("hero,ghost_block"))
-        assert (try validate_fields(reg, page_col, p_dangling_ord, true, false, "PL")) is .Err(KernelError.SchemaViolation { .. })
+        assert (try validate_fields(reg, page_col, p_dangling_ord, true)) is .Err(KernelError.SchemaViolation { .. })
 
         // Negative: `components_order` has duplicate block ID
         let p_dup_ord = p_ok.clone()
         p_dup_ord.insert("components_order", Val.Text("hero,hero"))
-        assert (try validate_fields(reg, page_col, p_dup_ord, true, false, "PL")) is .Err(KernelError.SchemaViolation { .. })
+        assert (try validate_fields(reg, page_col, p_dup_ord, true)) is .Err(KernelError.SchemaViolation { .. })
 
         // Negative: `StringList` empty element `"A||B"`
         let p_bad_list = p_ok.clone()
         p_bad_list.insert("comp:c1.items", Val.Text("A||B"))
-        assert (try validate_fields(reg, page_col, p_bad_list, true, false, "PL")) is .Err(KernelError.SchemaViolation { .. })
+        assert (try validate_fields(reg, page_col, p_bad_list, true)) is .Err(KernelError.SchemaViolation { .. })
 
         // --- PIM Product: Enum + KeyedMapSchema ---
         let prod_col = reg.resolve_collection("prod:sku1")?
@@ -225,22 +225,22 @@ test "Rich Schema validation across CMS, PIM, CRM, and Consents (Enum, StringLis
         pr_ok.insert("tier:retail.price", tg_money("299.00")?)
         pr_ok.insert("tier:b2b.price", tg_money("249.00")?)
         pr_ok.insert("tier:b2b.min_qty", Val.Int(10))
-        validate_fields(reg, prod_col, pr_ok, true, false, "PL")?
+        validate_fields(reg, prod_col, pr_ok, true)?
 
         // Negative: invalid Enum currency
         let pr_bad_enum = pr_ok.clone()
         pr_bad_enum.insert("currency", Val.Text("BTC"))
-        assert (try validate_fields(reg, prod_col, pr_bad_enum, true, false, "PL")) is .Err(KernelError.SchemaViolation { .. })
+        assert (try validate_fields(reg, prod_col, pr_bad_enum, true)) is .Err(KernelError.SchemaViolation { .. })
 
         // Negative: KeyedMap entry missing required `price`
         let pr_bad_km = pr_ok.clone()
         pr_bad_km.insert("tier:vip.min_qty", Val.Int(50))
-        assert (try validate_fields(reg, prod_col, pr_bad_km, true, false, "PL")) is .Err(KernelError.SchemaViolation { .. })
+        assert (try validate_fields(reg, prod_col, pr_bad_km, true)) is .Err(KernelError.SchemaViolation { .. })
 
         // Negative: unknown field inside KeyedMap entry
         let pr_bad_km2 = pr_ok.clone()
         pr_bad_km2.insert("tier:retail.bogus", Val.Text("nope"))
-        assert (try validate_fields(reg, prod_col, pr_bad_km2, true, false, "PL")) is .Err(KernelError.SchemaViolation { .. })
+        assert (try validate_fields(reg, prod_col, pr_bad_km2, true)) is .Err(KernelError.SchemaViolation { .. })
 
         // --- CRM Lead: required GroupSchema `contact` + Enum + Ref ---
         let lead_col = reg.resolve_collection("lead:42")?
@@ -249,17 +249,17 @@ test "Rich Schema validation across CMS, PIM, CRM, and Consents (Enum, StringLis
         l_ok.insert("interested_in", Val.Ref("prod:sku1"))
         l_ok.insert("tags", Val.Text("enterprise,q4"))
         l_ok.insert("contact.email", Val.Text("cto@acme.pl"))
-        validate_fields(reg, lead_col, l_ok, true, false, "PL")?
+        validate_fields(reg, lead_col, l_ok, true)?
 
         // Negative: required GroupSchema `contact` completely omitted
         let l_no_contact: Map<str, Val> = Map.new()
         l_no_contact.insert("stage", Val.Text("new"))
-        assert (try validate_fields(reg, lead_col, l_no_contact, true, false, "PL")) is .Err(KernelError.SchemaViolation { .. })
+        assert (try validate_fields(reg, lead_col, l_no_contact, true)) is .Err(KernelError.SchemaViolation { .. })
 
         // Negative: Ref pointing to wrong collection (`page:home` instead of `prod:*`)
         let l_bad_ref = l_ok.clone()
         l_bad_ref.insert("interested_in", Val.Ref("page:home"))
-        assert (try validate_fields(reg, lead_col, l_bad_ref, true, false, "PL")) is .Err(KernelError.SchemaViolation { .. })
+        assert (try validate_fields(reg, lead_col, l_bad_ref, true)) is .Err(KernelError.SchemaViolation { .. })
     }
 }
 
