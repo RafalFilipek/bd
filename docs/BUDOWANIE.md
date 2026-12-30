@@ -58,12 +58,12 @@ curl "$H/v1/entities/product:runner?scope=global,PL"
 ```
 
 - `scope` w zapisie to miejsce zapisu. W odczycie to lista warstw od ogólnej do szczegółowej.
-- `scope_chain` w zapisie mówi, po czym rynek dziedziczy. Bez niego pierwszy zapis na rynku musiałby zawierać wszystkie wymagane pola.
+- `scope_chain` w zapisie mówi, skąd rynek bierze resztę pól: tu cenę i kategorię z `global`. Bez niego pierwszy zapis na rynku musiałby zawierać wszystkie wymagane pola.
 - `?meta=origins` w odczycie pokazuje, z której warstwy pochodzi każde pole.
 
 ## Lista z filtrem i sortowaniem
 
-Filtrować i sortować można tylko po polach, które mają w schemacie `indexed: true` albo `unique: true`.
+Filtrować i sortować można tylko po polach, które mają w schemacie `indexed: true` albo `unique: true`. W tym przykładzie są to `status` i `price`.
 
 ```bash
 curl -g "$H/v1/collections/product/entities?filter[status]=active&sort=price:asc&limit=20"
@@ -73,7 +73,7 @@ Opcja `-g` jest potrzebna tylko w `curl`, żeby przyjął nawiasy kwadratowe. Na
 
 ## Własna reguła
 
-Schemat sprawdza pojedyncze pola. Regułę, która porównuje pola ze sobą, dodaj do konfiguracji serwera. Tu cena promocyjna nie może przekroczyć zwykłej:
+Schemat sprawdza pojedyncze pola. Regułę, która porównuje pola ze sobą, dodaj w `main.blood`, pod linią ze schematem. Tu cena promocyjna nie może przekroczyć zwykłej. Przykład zakłada, że produkt ma w schemacie nieobowiązkowe pole `promo_price` typu `Money`.
 
 ```
 api_cfg.add_validators("product", [
@@ -86,11 +86,20 @@ api_cfg.add_validators("product", [
 ])
 ```
 
-Reguła działa też w przyszłości: nie zapiszesz dziś czegoś, co złamie ją po starcie zaplanowanej zmiany. Szczegóły: [`CONCEPTS.md`, sekcja 6](CONCEPTS.md#6-spójność-w-całym-planie).
+Serwer pilnuje tej reguły także dla zmian zaplanowanych na później. Przykład: jest poniedziałek, buty kosztują 299 zł, a na piątek ktoś zaplanował obniżkę do 199 zł.
+
+| Co robisz w poniedziałek | Co się stanie |
+| :--- | :--- |
+| ustawiasz cenę promocyjną 179 zł | Zapis przechodzi. W piątek 179 zł nadal jest niższe niż 199 zł, więc obniżka wejdzie. |
+| ustawiasz cenę promocyjną 249 zł | Zapis przechodzi, bo dziś 249 zł jest niższe niż 299 zł. W piątek promocja byłaby jednak droższa niż zwykła cena, więc serwer **wstrzymuje obniżkę**. Odpowiedź wymienia ją w nagłówku `X-Held-Releases`. |
+
+Wstrzymana obniżka sama wróci do planu, gdy przed piątkiem zmienisz promocję na przykład na 179 zł. Jeśli poprawisz ją dopiero po terminie, trzeba podać obniżce nową datę.
+
+W drugą stronę jest prościej. Gdy cena promocyjna 249 zł już jest, a ktoś dopiero planuje obniżkę do 199 zł, serwer od razu odmawia (`422`) i podaje powód. Można wtedy zaplanować obie ceny w jednej zmianie: zwykłą 199 zł i promocyjną 179 zł.
 
 ## Zgoda na zmianę
 
-Reguła mówi, zmiana którego pola wymaga czyjego podpisu. Tu każda zmiana ceny wymaga roli `cfo`:
+Możesz ustalić, że zmianę wybranego pola musi ktoś zatwierdzić. Tu każdą zmianę ceny zatwierdza osoba z rolą `cfo`. Kod dodaj w `main.blood`, pod linią ze schematem:
 
 ```
 api_cfg.add_rules("product", [
@@ -109,7 +118,7 @@ api_cfg.add_rules("product", [
 2. Osoba z rolą `cfo` widzi ją w `GET /v1/approvals/inbox`, razem ze zmianami i polem `token`.
 3. Zgoda to `POST /v1/entities/{id}/releases/{rid}/approve` z `{"role":"cfo","token":"..."}`.
 
-Token pilnuje, żeby podpis dotyczył dokładnie tego, co ktoś widział. Gdy treść się zmieni, trzeba pobrać go jeszcze raz. Redaktor znajdzie to samo w `GET /v1/entities/{id}/releases/{rid}/preview`, ale sama rola `cfo` tego adresu nie otworzy.
+Token pilnuje, żeby podpis dotyczył dokładnie tego, co ktoś widział. Jeśli `cfo` ogląda obniżkę do 199 zł, a redaktor zmieni ją w tym czasie na 99 zł, zgoda ze starym tokenem dostanie `409` i trzeba obejrzeć zmianę jeszcze raz. Redaktor znajdzie to samo w `GET /v1/entities/{id}/releases/{rid}/preview`, ale sama rola `cfo` tego adresu nie otworzy.
 
 ## Wiele zmian od–do
 
@@ -125,7 +134,7 @@ curl -X POST "$H/v1/entities/product:runner/releases" -H 'X-Roles: editor' \
 curl -H 'X-Roles: editor' "$H/v1/entities/product:runner?release_group=lato"
 ```
 
-Ostatnie zapytanie pokazuje produkt tak, jak będzie wyglądał w kampanii. Po końcu wracają poprzednie wartości. Polityka `atomic` znaczy, że zmiany wchodzą tylko wszystkie razem. Cały przebieg uruchomisz przez `blood run -- example 12`.
+Ostatnie zapytanie pokazuje produkt tak, jak będzie wyglądał w kampanii. Po końcu wracają poprzednie wartości. Polityka `atomic` znaczy, że zmiany wchodzą tylko wszystkie razem: jeśli kampania ma dziesięć zmian, a jedna czeka na zgodę, nie wejdzie żadna. Cały przebieg uruchomisz przez `blood run -- example 12`.
 
 ## Uprawnienia i logowanie
 
