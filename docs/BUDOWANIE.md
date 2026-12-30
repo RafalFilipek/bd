@@ -93,7 +93,28 @@ Serwer pilnuje tej reguły także dla zmian zaplanowanych na później. Przykła
 | ustawiasz cenę promocyjną 179 zł | Zapis przechodzi. W piątek 179 zł nadal jest niższe niż 199 zł, więc obniżka wejdzie. |
 | ustawiasz cenę promocyjną 249 zł | Zapis przechodzi, bo dziś 249 zł jest niższe niż 299 zł. W piątek promocja byłaby jednak droższa niż zwykła cena, więc serwer **wstrzymuje obniżkę**. Odpowiedź wymienia ją w nagłówku `X-Held-Releases`. |
 
-Wstrzymana obniżka sama wróci do planu, gdy przed piątkiem zmienisz promocję na przykład na 179 zł. Jeśli poprawisz ją dopiero po terminie, trzeba podać obniżce nową datę.
+**Co zrobić, żeby dziś było 249 zł, a w piątek wszystko weszło poprawnie?** Są dwa sposoby.
+
+*Promocja ma obowiązywać tylko do piątku.* Dodaj ją jako nakładkę, czyli wartość widoczną od–do. Wystarczy jedno żądanie, a plan na piątek zostaje bez zmian. `$PIATEK` to ta sama chwila, w której wchodzi obniżka.
+
+```bash
+curl -X POST "$H/v1/entities/product:runner/overlays" -H 'X-Roles: editor' \
+  -d "{\"overlay_id\":\"promo\",\"from_ts\":$(date +%s),\"to_ts\":$PIATEK,\"patch\":{\"promo_price\":\"249.00\"}}"
+```
+
+*Od piątku ma być nowa promocja, na przykład 179 zł.* Najpierw zmień cenę na dziś, a potem dopisz nową promocję do piątkowego planu (tu o nazwie `obnizka`). Drugie żądanie odblokuje plan i w piątek obie ceny wejdą razem.
+
+```bash
+curl -X PATCH "$H/v1/entities/product:runner" -H 'X-Roles: editor' \
+  -d '{"promo_price":"249.00"}'
+
+curl -X PATCH "$H/v1/entities/product:runner/releases/obnizka" -H 'X-Roles: editor' \
+  -d '{"patch":{"promo_price":"179.00"}}'
+```
+
+Zachowaj tę kolejność. Gdy plan już zawiera promocję, a ktoś zmieni ją na dziś, plan czeka na decyzję, która wartość ma wejść. Podejmuje się ją przez `POST .../releases/{rid}/resolve-conflict`.
+
+Z planu można też zrezygnować: `POST .../releases/{rid}/revoke`, z rolą `reviewer` albo `admin`. Jeśli poprawisz wstrzymany plan dopiero po terminie, trzeba podać mu nową datę.
 
 W drugą stronę jest prościej. Gdy cena promocyjna 249 zł już jest, a ktoś dopiero planuje obniżkę do 199 zł, serwer od razu odmawia (`422`) i podaje powód. Można wtedy zaplanować obie ceny w jednej zmianie: zwykłą 199 zł i promocyjną 179 zł.
 
