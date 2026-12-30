@@ -17,11 +17,11 @@ High-performance, headless data management engine written in [Blood](https://blo
   - [05. Kompletny CMS od zera + Proste UI w przeglądarce](docs/tutorials/05-build-a-cms-with-ui.md) (Edytor/Admin, strony + unikalny `path`, `BlockGroupSchema` banner/karuzela/oferta z ceną, akceptacja tylko cen, SEO/`robots.txt`, TypeScript/Zod codegen, [`examples/cms-ui/index.html`](examples/cms-ui/index.html))
 - **[`docs/examples/README.md`](docs/examples/README.md)** — **punkt wejścia do przykładów**: ścieżki czytania (CMS, Backend, Batch/ImpEx, Security/RODO) oraz osobne przewodniki krok po kroku (`01`..`10`) z diagramami, danymi wejściowymi i wynikami.
 - **[`docs/CONCEPTS.md`](docs/CONCEPTS.md)** — szczegółowy przewodnik po wszystkich mechanizmach, kompozytowym Schema-as-Code + TypeScript/Zod codegen, niezmiennikach (`K2-1`..`K3-3`), generycznym silniku wsadowym TSV/skrypt (`RangeSeriesSpec` + `BatchRegistry`), audycie i podwójnej tożsamości (z diagramami Mermaid).
-- **[`docs/DECISIONS.md`](docs/DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-016`): dlaczego wybraliśmy dane rozwiązania, alternatywy i trade-offy.
+- **[`docs/DECISIONS.md`](docs/DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-017`): dlaczego wybraliśmy dane rozwiązania, alternatywy i trade-offy.
 
 ## Runnable, Tested Examples ([`docs/examples/`](docs/examples/README.md) & [`examples.blood`](examples.blood))
 
-Every concept has both a **human-readable walkthrough guide (`docs/examples/01..10.md`)** and a **compiled, test-verified runnable scenario** in [`examples.blood`](examples.blood):
+Every concept has both a **human-readable walkthrough guide (`docs/examples/`)** and a **compiled, test-verified runnable scenario** in [`examples.blood`](examples.blood):
 
 | Guide | Command | Scenario |
 | :--- | :--- | :--- |
@@ -37,7 +37,8 @@ Every concept has both a **human-readable walkthrough guide (`docs/examples/01..
 | [10. Audyt & Tożsamość](docs/examples/10-audit-and-identity.md) | `blood run -- example 10` | **Enterprise Audit Trail, Dual Identity & Hash-Chain Verification** — `PrincipalRef` (`actor` + `on_behalf_of`), `BdApi(ApiConfig.strict(...))` (`401`), Day 1 customer self-service grant → Day 2 call-center consultant revocation (`call-rec:...`), `GET /v1/audit?principal_sub=...&verify=true` |
 | Example 11 (code) | `blood run -- example 11` | **Declarative RBAC/ABAC `AccessPolicy` & OpenAPI 3.1** — claim-based `AccessRule`, scope globs (`PL`, `PL/*`), field-level `Deny` (`price`), zero-trust `strict_zero_trust`, and live `GET /v1/openapi.json` |
 | Example 12 (code) | `blood run -- example 12` | **Media (`FieldType.Media` + `BlobStore` + `/v1/media/*`)** — `BlobStore.LocalFs` + `BlobStore.PresignContract` (S3/GCS), binary PNG upload, typed `MediaRef` validation, and `409 media_in_use` delete guard |
-| [Spis i ścieżki czytania](docs/examples/README.md) | `blood run -- examples` | Runs the complete guided tour (`01` through `12`) |
+| [13. Cykl życia kampanii](docs/examples/13-campaign-lifecycle.md) | `blood run -- example 13` | **Campaign Lifecycle on Your Own Schema** — a two-collection schema, start and end, `?campaign=` preview before approval, `PATCH` that moves the whole campaign, and revoke while live |
+| [Spis i ścieżki czytania](docs/examples/README.md) | `blood run -- examples` | Runs the complete guided tour (`01` through `13`) |
 
 ## Core Layout
 
@@ -74,7 +75,7 @@ blood check
 blood test
 blood lint
 
-# Run guided runnable examples (01..12)
+# Run guided runnable examples (01..13)
 blood run -- examples
 
 # Promote due scheduled transitions once (`serve` does this every second by itself)

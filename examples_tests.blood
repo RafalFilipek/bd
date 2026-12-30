@@ -57,11 +57,19 @@ test "all 10 runnable examples execute cleanly and prove documented behavior" {
         assert out10.contains("Day 1 self-service grant")
         assert out10.contains("on_behalf_of=ciam:cust-7781")
         assert out10.contains("chain_valid=true")
+
+        let out13 = run_example_by_name("13")?
+        assert out13.contains("t=1000 live:             headline=\"Welcome\" price=60.00")
+        assert out13.contains("t=1000 ?campaign=summer: headline=\"Summer sale\" price=45.00")
+        assert out13.contains("t=2000 promoted=0:       headline=\"Welcome\" price=60.00")
+        assert out13.contains("t=2500 promoted=2:       headline=\"Summer sale\" price=45.00")
+        assert out13.contains("t=3500 promoted=2:       headline=\"Welcome\" price=60.00")
+        assert out13.contains("t=4100 after revoke:     headline=\"Welcome\" price=60.00")
     }
 
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         let all_out = run_example_by_name("all")?
         assert all_out.contains("Example 01")
-        assert all_out.contains("Example 10")
+        assert all_out.contains("Example 13")
     }
 }

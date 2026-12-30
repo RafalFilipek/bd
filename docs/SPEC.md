@@ -232,6 +232,6 @@ Każdy kamień milowy jest pionowym, kompletnym przyrostem kończonym pełną br
   - **Codegen & Weryfikacja M5 ([`typegen.blood`](../typegen.blood), [`openapi.blood`](../openapi.blood), [`m5_media_tests.blood`](../m5_media_tests.blood), Przykład 12 w [`examples.blood`](../examples.blood)):** `MediaRef` (TS), `MediaRefSchema` (Zod), `allowed_mimes`/`max_bytes` w introspect JSON i OpenAPI 3.1 (47 tras), 5 testów E2E + działający `example 12`.
 - **M5.1 — Cykl życia kampanii (początek, koniec, przesunięcie, podgląd, odwołanie)** — ✅ **ZREALIZOWANE (`100/100` testów, `0` lintów)**
   - Jedna maszyna stanów wydania w [`lifecycle.blood`](../lifecycle.blood) i zegar w `serve`; `effective_until`, `PATCH /v1/campaigns/{cid}` i `?campaign=` w [`api_campaigns.blood`](../api_campaigns.blood). Zasady: [ADR-017](DECISIONS.md), opis: [`CONCEPTS.md`, sekcja 12](CONCEPTS.md).
-  - Testy: [`campaign_lifecycle_tests.blood`](../campaign_lifecycle_tests.blood).
+  - Testy: [`campaign_lifecycle_tests.blood`](../campaign_lifecycle_tests.blood) + [Przykład 13](examples/13-campaign-lifecycle.md).
 - **M6 — Transakcyjny Outbox i Migracje między środowiskami (`DEV → STAGE → PROD`)**
   - Pełny konsument/endpoint `GET /v1/outbox` + `ChangeBundle` (`export` / `plan` / `apply` z `schema_fingerprint`, wykrywaniem konfliktów i idempotentnością).

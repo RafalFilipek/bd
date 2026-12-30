@@ -2,13 +2,13 @@
 
 Sam kod w [`examples.blood`](../../examples.blood) pokazuje *jak wywołać API w Bloodzie*, ale nie tłumaczy **dlaczego dany mechanizm istnieje** ani **jakie problemy z prawdziwego CMS / PIM / CRM / RODO rozwiązuje**.
 
-Ten katalog jest **ludzkim punktem wejścia** do wszystkich 10 uruchamialnych scenariuszy. Każdy przewodnik:
+Ten katalog jest **ludzkim punktem wejścia** do uruchamialnych scenariuszy. Przykłady 11 i 12 mają na razie sam kod. Każdy przewodnik:
 - zaczyna od **konkretnego problemu z życia**,
 - pokazuje **dane wejściowe i efekt krok po kroku** (tabele, diagramy, requesty HTTP, TSV, skrypty),
 - prezentuje **prawdziwy wynik z terminala** (`blood run -- example XX`),
 - linkuje dokładnie do odpowiednich linii w [`examples.blood`](../../examples.blood) i plikach rdzenia.
 
-> Wszystkie 10 przykładów są automatycznie weryfikowane przez `blood test` ([`examples_tests.blood`](../../examples_tests.blood)), więc dokumentacja opisuje wyłącznie działający, przetestowany kod.
+> Przykłady są automatycznie weryfikowane przez `blood test` ([`examples_tests.blood`](../../examples_tests.blood)), więc dokumentacja opisuje wyłącznie działający, przetestowany kod.
 
 ---
 
@@ -18,14 +18,14 @@ Wybierz ścieżkę zależnie od tego, co chcesz najpierw zrozumieć:
 
 | Jeśli interesuje Cię… | Przeczytaj w tej kolejności |
 | :--- | :--- |
-| **Model treści, wersjonowanie, akceptacje i kampanie** *(CMS / e-commerce)* | [01 Warstwy](01-layered-overlays.md) → [02 Workflow & Hotfix](02-approvals-and-hotfixes.md) → [03 Podgląd w przyszłości](03-time-travel-preview.md) → [07 ReleaseChain](07-release-chain.md) |
+| **Model treści, wersjonowanie, akceptacje i kampanie** *(CMS / e-commerce)* | [01 Warstwy](01-layered-overlays.md) → [02 Workflow & Hotfix](02-approvals-and-hotfixes.md) → [03 Podgląd w przyszłości](03-time-travel-preview.md) → [07 ReleaseChain](07-release-chain.md) → [13 Cykl życia kampanii](13-campaign-lifecycle.md) |
 | **Wydajność odczytu, HTTP API, cache i trwałość dyskowa** *(Backend / Infra)* | [04 HTTP & Cache](04-http-cache-and-mget.md) → [05 Schemat & 3 tryby](05-schema-and-modes.md) → [06 Storage.Kv & Crash](06-kv-storage-and-crash.md) → [08 JSON Skeletons](08-json-skeletons.md) |
 | **Edycja masowa z Excela / skrypty (następca ImpEx)** *(Ops / Power-User)* | [09 Batch / ImpEx (TSV + Skrypt + dowolne domeny)](09-batch-impex.md) |
 | **Bezpieczeństwo, zgody RODO, BOK i 100% audytowalność** *(Security / Compliance)* | [05 Schemat & 3 tryby](05-schema-and-modes.md) → [10 Audyt Enterprise i Podwójna Tożsamość](10-audit-and-identity.md) |
 
 ---
 
-## Mapa wszystkich 10 przykładów
+## Mapa przykładów
 
 | # | Przewodnik | Jaki problem rozwiązuje? | Komenda | Kod |
 | :---: | :--- | :--- | :--- | :--- |
@@ -39,6 +39,7 @@ Wybierz ścieżkę zależnie od tego, co chcesz najpierw zrozumieć:
 | **08** | [JSON Byte Skeletons i `GET /v1/rendered/{id}`](08-json-skeletons.md) | Składanie gotowego JSON-a z bajtów bez ponownego parsowania (`~473 ns` z cache) dla Live i podglądu w przyszłości | `blood run -- example 08` | [`example_08`](../../examples.blood#L575-L608) |
 | **09** | [Headless Batch / ImpEx (TSV + Skrypt + dowolna domena)](09-batch-impex.md) | Masowe zmiany z Excela i skryptu arkuszowego bez zahardkodowanych domen (`RangeSeriesSpec`, `BatchRegistry`, plan/diff, atomowy apply) | `blood run -- example 09` | [`example_09`](../../examples.blood#L704-L780) |
 | **10** | [Audyt Enterprise, podwójna tożsamość i łańcuch hashy](10-audit-and-identity.md) | 100% audytowalność (CMS + RODO/BOK): kto działał, w czyim imieniu, z jakiego kanału, na jakiej wersji regulaminu + wykrywanie manipulacji na dysku | `blood run -- example 10` | [`example_10`](../../examples.blood#L785-L836) |
+| **13** | [Cykl życia kampanii na własnym schemacie](13-campaign-lifecycle.md) | Kampania od–do na całej stronie: podgląd przed akceptacją, przesunięcie w jednym miejscu, samoczynny koniec i odwołanie w trakcie | `blood run -- example 13` | [`example_13`](../../examples.blood#L981-L1102) |
 
 ---
 
@@ -49,8 +50,9 @@ Wybierz ścieżkę zależnie od tego, co chcesz najpierw zrozumieć:
 blood run -- example 01        # albo: blood run -- example layers
 blood run -- example 09        # albo: blood run -- example batch
 blood run -- example 10        # albo: blood run -- example audit
+blood run -- example 13        # albo: blood run -- example campaign
 
-# Uruchom cały przegląd 01..10 naraz
+# Uruchom cały przegląd 01..13 naraz
 blood run -- examples
 ```
 
@@ -59,4 +61,4 @@ Chcesz teraz podłączyć `bd` w **swoim własnym projekcie**? Przejdź do tutor
 
 Jeśli szukasz pełnej specyfikacji architektury i uzasadnień projektowych, zajrzyj również do:
 - [`docs/CONCEPTS.md`](../CONCEPTS.md) — zbiorcze omówienie mechanizmów i niezmienników (`K2-1`..`K3-3`),
-- [`docs/DECISIONS.md`](../DECISIONS.md) — dziennik decyzji architektonicznych (`ADR-001`..`ADR-015`).
+- [`docs/DECISIONS.md`](../DECISIONS.md) — dziennik decyzji architektonicznych (`ADR-001`..`ADR-017`).

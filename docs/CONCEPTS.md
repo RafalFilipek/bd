@@ -279,4 +279,6 @@ Wydanie przechodzi `Pending → Armed → Entered → Ended`. Jeśli jego koniec
 
 Pole poprawione ręcznie w trakcie kampanii zostaje takie, jak je poprawiono: koniec ani odwołanie go nie cofa. Odwołanie wymienia takie pola w `collisions`.
 
+> Zobacz przykład: `blood run -- example 13` ([opis](examples/13-campaign-lifecycle.md)).
+
 Kampania `Atomic` czeka na wszystkich członków. Wydanie odwołane pojedynczo nadal ją wstrzymuje.
