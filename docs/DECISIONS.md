@@ -201,6 +201,8 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
   3. **Koniec i odwołanie cofają tylko to, co wniosło wydanie.** Pole zmienione później przez kogoś innego zostaje, a przy odwołaniu wraca w `collisions`.
   4. **Czas kampanii zmienia się w jednym miejscu** (`PATCH /v1/campaigns/{cid}`). Zmiana samego czasu nie kasuje akceptacji, bo treść się nie zmieniła.
   5. **Kampania ma wersję (CAS), a `PUT`/`PATCH` zawsze porównuje wersję, którą odczytał**, także bez `If-Match`.
+  6. **Łatka wydania jest zapisem intencji redaktora.** Zapis na żywo i przesunięcie wydania nie liczą jej od nowa względem Live, bo wtedy znikałyby pola równe dzisiejszej wartości.
+  7. **Wydanie dodaje się jedną drogą:** `POST /v1/entities/{id}/releases`, w kampanii z `campaign_id`. Nie ma osobnego wywołania, które promuje kampanię: robi to zegar serwera.
 - **Konsekwencje:**
   - `+` Historia, podróż w czasie i odczyt na żywo pokazują to samo.
   - `−` Wejście wydania podbija wersję encji: `If-Match` pobrany tuż przed startem dostanie `409` i trzeba odczytać ją ponownie. Równoległy zapis bez `If-Match` też może dostać `409`.

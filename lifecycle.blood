@@ -765,41 +765,6 @@ pub fn refresh_campaign_status(campaign_id: str, now: u64) -> Option<CampaignSta
     .None
 }
 
-/// Promotes the due members of a campaign, respecting `Atomic` vs `Partial`.
-/// Returns `(status, live_member_keys, held_member_keys)`.
-pub fn promote_due_campaign(
-    campaign_id: str,
-    schema_opt: Option<SchemaRegistry>,
-    now: u64,
-) -> (CampaignStatus, Vec<str>, Vec<str>) needs { Storage } fails { KernelError } {
-    let .Some(camp) = Storage.get_campaign(campaign_id)? else {
-        fail KernelError.NotFound { what: "campaign '${campaign_id}'" }
-    }
-    if camp.status == CampaignStatus.Revoked {
-        fail KernelError.InvalidSchedule { reason: "campaign '${campaign_id}' is revoked" }
-    }
-    let promoted: Vec<str> = []
-    let held: Vec<str> = []
-    let memo: Map<str, Option<u64>> = Map.new()
-    for i in 0..camp.members.len() {
-        let m = camp.members[i]
-        let _ = promote_entity_steps(m.entity_id, m.scope_key, now, resolve_col_opt(schema_opt, m.entity_id), mut memo)?
-        let label = "${m.entity_id}@${m.scope_key}:${m.release_id}"
-        let rels = Storage.list_releases(m.entity_id, m.scope_key)?
-        let st: ReleaseStatus = match (find_release_by_id(rels.view_of(), m.release_id)) {
-            .Some(r) => r.status,
-            .None => ReleaseStatus.Pending,
-        }
-        match (st) {
-            ReleaseStatus.Entered => promoted.push(move label),
-            ReleaseStatus.Ended | ReleaseStatus.Expired => {},
-            ReleaseStatus.Pending | ReleaseStatus.Armed | ReleaseStatus.Revoked => held.push(move label),
-        }
-    }
-    let status = refresh_campaign_status(campaign_id, now)? ?? camp.status
-    (status, move promoted, move held)
-}
-
 /// What one scheduler pass did. `entities` lets the caller drop them from its read cache.
 pub struct PromoteBatch {
     pub promoted: u64,

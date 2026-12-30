@@ -15,7 +15,7 @@ namespace cms_poc
 //   R3-5: `GET /used-by` (O(log N + K) across `Ref`, `RefList`, `RichText` + cleanup)
 //         & `GET /v1/approvals/inbox` (live role filtering, 4-eyes, token, cleanup)
 //   R3-6: Multi-Entity Campaigns (`Atomic` vs `Partial`), `POST /v1/batch/apply?campaign_id=...`
-//         atomic campaign staging, `promote`, `revoke`, and `Storage.Kv` persistence!
+//         atomic campaign staging, the scheduler tick, `revoke`, and `Storage.Kv` persistence!
 // ---------------------------------------------------------------------------
 
 priv fn r3_body(resp: http.Response) -> str fails { KernelError } {
@@ -554,29 +554,16 @@ test "R3-6: Multi-Entity Campaigns (Atomic vs Partial), Batch->Campaign staging,
             assert a_held_s.contains("Old A")
             assert !a_held_s.contains("Black Friday A")
 
-            // Promote attempt holds ALL members because Atomic policy is unsatisfied!
-            let r_p1 = http.call(http.Method.Post, "/v1/campaigns/bf2026/promote", ed_h, "")
-            assert r_p1.status == 200
-            let p1_s = r3_body(r_p1)?
-            let p1 = std.json.decode<CampaignPromoteResponseDto>(p1_s) catch {
-                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad promote 1" },
-            }
-            assert p1.promoted.is_empty()
-            assert p1.held.len() == 2
+            // The scheduler holds ALL members because the Atomic policy is unsatisfied!
+            assert scheduler_tick(2100, .Some(r3_build_schema()))? == 0
+            assert r3_body(http.call(http.Method.Get, "/v1/entities/offer:b?scope=PL", vw_h, ""))?.contains("60.00")
 
             // Now CFO approves Offer B's release!
             assert http.call(http.Method.Post, "/v1/entities/offer:b/releases/${pending_rel_id}/approve?scope=PL", cfo_h, "{\"role\":\"cfo\",\"token\":\"${pending_token}\"}").status == 200
 
-            // Promote campaign -> BOTH Offer A & Offer B enter live atomically!
-            let r_p2 = http.call(http.Method.Post, "/v1/campaigns/bf2026/promote", ed_h, "")
-            assert r_p2.status == 200
-            let p2_s = r3_body(r_p2)?
-            let p2 = std.json.decode<CampaignPromoteResponseDto>(p2_s) catch {
-                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad promote 2" },
-            }
-            assert p2.status == "promoted"
-            assert p2.promoted.len() == 2
-            assert p2.held.is_empty()
+            // The next tick takes BOTH Offer A & Offer B live!
+            assert scheduler_tick(2100, .Some(r3_build_schema()))? == 2
+            assert r3_body(http.call(http.Method.Get, "/v1/campaigns/bf2026", ed_h, ""))?.contains("\"status\":\"promoted\"")
 
             let r_a_live = http.call(http.Method.Get, "/v1/entities/offer:a?scope=PL", vw_h, "")
             assert r3_body(r_a_live)?.contains("Black Friday A")
@@ -585,22 +572,15 @@ test "R3-6: Multi-Entity Campaigns (Atomic vs Partial), Batch->Campaign staging,
 
             // Partial policy campaign: armed member promotes while pending CFO member waits; then revoke!
             assert http.call(http.Method.Post, "/v1/campaigns", ed_h, "{\"campaign_id\":\"spring2027\",\"name\":\"Spring\",\"effective_at\":2500,\"policy\":\"partial\"}").status == 201
-            assert http.call(http.Method.Post, "/v1/campaigns/spring2027/releases", ed_h, "{\"entity_id\":\"offer:a\",\"scope_key\":\"PL\",\"release_id\":\"sp_a\",\"patch\":{\"hero\":\"Spring A\"}}").status == 201
-            assert http.call(http.Method.Post, "/v1/campaigns/spring2027/releases", ed_h, "{\"entity_id\":\"offer:b\",\"scope_key\":\"PL\",\"release_id\":\"sp_b\",\"patch\":{\"price\":\"39.00\"}}").status == 201
+            assert http.call(http.Method.Post, "/v1/entities/offer:a/releases?scope=PL", ed_h, "{\"campaign_id\":\"spring2027\",\"release_id\":\"sp_a\",\"patch\":{\"hero\":\"Spring A\"}}").status == 201
+            assert http.call(http.Method.Post, "/v1/entities/offer:b/releases?scope=PL", ed_h, "{\"campaign_id\":\"spring2027\",\"release_id\":\"sp_b\",\"patch\":{\"price\":\"39.00\"}}").status == 201
         }
 
         // Phase 3 (t=2600): Partial campaign promotes `offer:a` while holding `offer:b`, then revokes!
         let cfg3 = r3_api_cfg(2600, GovernanceOptions.standard())
         provide { Storage.Kv(db_dir), ReadCache.Memory(128), BdApi(cfg3) } {
-            let r_pp = http.call(http.Method.Post, "/v1/campaigns/spring2027/promote", ed_h, "")
-            assert r_pp.status == 200
-            let pp_s = r3_body(r_pp)?
-            let pp = std.json.decode<CampaignPromoteResponseDto>(pp_s) catch {
-                std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad partial promote" },
-            }
-            assert pp.status == "partially_promoted"
-            assert pp.promoted.len() == 1
-            assert pp.held.len() == 1
+            assert scheduler_tick(2600, .Some(r3_build_schema()))? == 1
+            assert r3_body(http.call(http.Method.Get, "/v1/campaigns/spring2027", ed_h, ""))?.contains("\"status\":\"partially_promoted\"")
 
             let r_a_sp = http.call(http.Method.Get, "/v1/entities/offer:a?scope=PL", vw_h, "")
             assert r3_body(r_a_sp)?.contains("Spring A")

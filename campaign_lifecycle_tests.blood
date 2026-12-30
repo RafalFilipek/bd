@@ -53,8 +53,8 @@ priv fn cl_seed_offers() needs { Storage, ReadCache } fails { KernelError } {
 /// Campaign `bf`: `offer:a` changes `hero` (armed at once), `offer:b` changes `price` (waits for the CFO).
 priv fn cl_seed_campaign(policy: str, extra: str) needs { Storage, ReadCache } fails { KernelError } {
     cl_ok(cl_at(1000, http.Method.Post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"bf\",\"name\":\"BF\",\"effective_at\":2000,\"policy\":\"${policy}\"${extra}}")?, 201)?
-    cl_ok(cl_at(1000, http.Method.Post, "/v1/campaigns/bf/releases", CL_ED, "{\"entity_id\":\"offer:a\",\"release_id\":\"bf_a\",\"patch\":{\"hero\":\"BF A\"}}")?, 201)?
-    cl_ok(cl_at(1000, http.Method.Post, "/v1/campaigns/bf/releases", CL_ED, "{\"entity_id\":\"offer:b\",\"release_id\":\"bf_b\",\"patch\":{\"price\":\"45.00\"}}")?, 201)?
+    cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"campaign_id\":\"bf\",\"release_id\":\"bf_a\",\"patch\":{\"hero\":\"BF A\"}}")?, 201)?
+    cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:b/releases", CL_ED, "{\"campaign_id\":\"bf\",\"release_id\":\"bf_b\",\"patch\":{\"price\":\"45.00\"}}")?, 201)?
 }
 
 priv fn cl_approve(now: u64, entity_id: str, release_id: str) needs { Storage, ReadCache } fails { KernelError } {
@@ -213,7 +213,7 @@ priv fn cl_campaign_end_scenario() needs { Storage, ReadCache } fails { KernelEr
     assert scheduler_tick(3700, .Some(r3_build_schema()))? == 0
 
     // An ended campaign takes no new members and cannot be called off.
-    cl_ok(cl_at(3700, http.Method.Post, "/v1/campaigns/bf/releases", CL_ED, "{\"entity_id\":\"offer:a\",\"release_id\":\"late\",\"effective_at\":4000,\"patch\":{\"hero\":\"Late\"}}")?, 400)?
+    cl_ok(cl_at(3700, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"campaign_id\":\"bf\",\"release_id\":\"late\",\"effective_at\":4000,\"patch\":{\"hero\":\"Late\"}}")?, 400)?
     cl_ok(cl_at(3700, http.Method.Post, "/v1/campaigns/bf/revoke", CL_ADMIN, "")?, 400)?
 }
 
@@ -226,7 +226,7 @@ test "CL-6: a campaign with an end gives the previous content back" {
 
 priv fn cl_hero_campaign(id: str, from: u64, until: u64, hero: str) needs { Storage, ReadCache } fails { KernelError } {
     cl_ok(cl_at(1000, http.Method.Post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"${id}\",\"effective_at\":${from},\"effective_until\":${until}}")?, 201)?
-    cl_ok(cl_at(1000, http.Method.Post, "/v1/campaigns/${id}/releases", CL_ED, "{\"entity_id\":\"offer:a\",\"release_id\":\"${id}_r\",\"patch\":{\"hero\":\"${hero}\"}}")?, 201)?
+    cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"campaign_id\":\"${id}\",\"release_id\":\"${id}_r\",\"patch\":{\"hero\":\"${hero}\"}}")?, 201)?
 }
 
 test "CL-7: overlapping campaigns end in any order without bringing back old content" {
@@ -285,7 +285,7 @@ test "CL-7b: a field the campaign added disappears at its end instead of hiding 
         cl_seed_offers()?
         cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/offer:a?scope=PL", CL_ADMIN, "{\"name\":\"Oferta A\"}")?, 201)?
         cl_ok(cl_at(1000, http.Method.Post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"pl\",\"effective_at\":2000,\"effective_until\":3000}")?, 201)?
-        cl_ok(cl_at(1000, http.Method.Post, "/v1/campaigns/pl/releases", CL_ED, "{\"entity_id\":\"offer:a\",\"scope_key\":\"PL\",\"release_id\":\"pl_a\",\"patch\":{\"hero\":\"PL hero\"}}")?, 201)?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases?scope=PL", CL_ED, "{\"campaign_id\":\"pl\",\"release_id\":\"pl_a\",\"patch\":{\"hero\":\"PL hero\"}}")?, 201)?
         assert cl_get(2500, "/v1/entities/offer:a?scope=global,PL")?.contains("PL hero")
         assert cl_get(3500, "/v1/entities/offer:a?scope=global,PL")?.contains("Old A")
         let _ = scheduler_tick(3500, .None)?

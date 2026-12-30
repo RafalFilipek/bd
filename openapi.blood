@@ -561,30 +561,6 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
         },
         RouteSpec {
             method: "post",
-            path: "/v1/campaigns/{cid}/releases",
-            operation_id: "addCampaignRelease",
-            tag: "Campaigns",
-            summary: "Schedule a member release directly into a campaign",
-            params: [oa_path_param("cid", "Campaign identifier"), idem_h.clone()],
-            request_schema: .Some("CampaignReleaseRequest"),
-            response_status: 201,
-            response_schema: "ReleasePreview",
-            requires_auth: true,
-        },
-        RouteSpec {
-            method: "post",
-            path: "/v1/campaigns/{cid}/promote",
-            operation_id: "promoteCampaign",
-            tag: "Campaigns",
-            summary: "Promote due campaign members atomically or partially according to campaign policy",
-            params: [oa_path_param("cid", "Campaign identifier"), idem_h.clone()],
-            request_schema: .None,
-            response_status: 200,
-            response_schema: "CampaignPromoteResponse",
-            requires_auth: true,
-        },
-        RouteSpec {
-            method: "post",
             path: "/v1/campaigns/{cid}/revoke",
             operation_id: "revokeCampaign",
             tag: "Campaigns",
@@ -1250,8 +1226,6 @@ priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str(",\"CampaignCreateRequest\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":\"integer\"},\"policy\":{\"type\":\"string\",\"enum\":[\"atomic\",\"partial\"]}},\"required\":[\"campaign_id\",\"effective_at\"]}")
     out.push_str(",\"CampaignDetail\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":\"integer\"},\"policy\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"ready_to_promote\":{\"type\":\"boolean\"},\"members\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"campaign_id\",\"status\",\"members\"]}")
     out.push_str(",\"CampaignListResponse\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"},\"campaigns\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"count\",\"campaigns\"]}")
-    out.push_str(",\"CampaignReleaseRequest\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"release_id\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"required\":[\"entity_id\",\"release_id\",\"patch\"]}")
-    out.push_str(",\"CampaignPromoteResponse\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"policy\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"promoted\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"held\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"campaign_id\",\"status\",\"promoted\",\"held\"]}")
     out.push_str(",\"CampaignRevokeResponse\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"revoked_releases\":{\"type\":\"integer\"},\"rolled_back_releases\":{\"type\":\"integer\"},\"collisions\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"campaign_id\",\"status\",\"revoked_releases\",\"rolled_back_releases\",\"collisions\"]}")
     out.push_str(",\"CampaignPatchRequest\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":[\"integer\",\"null\"]}}}")
     out.push_str(",\"CampaignPatchResponse\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"effective_until\":{\"type\":\"integer\"},\"status\":{\"type\":\"string\"},\"rescheduled_releases\":{\"type\":\"integer\"}},\"required\":[\"campaign_id\",\"name\",\"effective_at\",\"status\",\"rescheduled_releases\"]}")

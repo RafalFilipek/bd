@@ -100,6 +100,10 @@ Pole `next_transition` w odpowiedzi mówi Ci dokładnie, kiedy nastąpi kolejna 
 curl -sS -X POST "http://127.0.0.1:8080/v1/campaigns" -H "X-Role: Editor" \
   -d '{"campaign_id":"summer","name":"Lato","effective_at":2000,"effective_until":3000,"policy":"Atomic"}'
 
+# Zmiana nagłówka jako część kampanii
+curl -sS -X POST "http://127.0.0.1:8080/v1/entities/page:home/releases" -H "X-Role: Editor" \
+  -d '{"campaign_id":"summer","release_id":"summer_page","patch":{"headline":"Lato"}}'
+
 # Cała strona tak, jak będzie wyglądała w kampanii, jeszcze przed akceptacją
 curl -sS "http://127.0.0.1:8080/v1/rendered/page:home?campaign=summer" -H "X-Role: Editor"
 

@@ -272,10 +272,13 @@ Wydanie przechodzi `Pending → Armed → Entered → Ended`. Jeśli jego koniec
 | Potrzeba redakcji | Wywołanie | Zasada |
 | :--- | :--- | :--- |
 | Kampania od–do | `POST /v1/campaigns` z `effective_at` i `effective_until` | po końcu wracają wartości sprzed kampanii |
+| Zmiana na stronie w ramach kampanii | `POST /v1/entities/{id}/releases` z `campaign_id` | bez `effective_at` bierze start kampanii; kampania musi być jeszcze otwarta |
 | Przesunięcie całości | `PATCH /v1/campaigns/{cid}` z nowym `effective_at` | czekające wydania przesuwają się o tyle samo, akceptacje zostają; gdy kampania już działa: `409 campaign_started` |
 | Zmiana lub usunięcie końca | `PATCH /v1/campaigns/{cid}` z `effective_until` (`null` usuwa) | działa także w trakcie kampanii |
 | Podgląd przed akceptacją | `?campaign={cid}` w `GET` encji, `/v1/rendered/{id}` i liście kolekcji, `campaign` w `mget` | wymaga prawa do podglądu, odpowiedź nie trafia do cache |
 | Odwołanie | `POST /v1/campaigns/{cid}/revoke` | czekające wydania są rozbrajane, działające cofane |
+
+Wydanie zmienia dokładnie te pola, które wpisał redaktor, także gdy ich wartość jest dziś taka sama jak na żywo. Dzięki temu można zaplanować powrót do obecnej treści po innym wydaniu. Gdy ktoś w międzyczasie zmieni to samo pole na żywo, wydanie czeka na decyzję (`resolve-conflict`).
 
 Pole poprawione ręcznie w trakcie kampanii zostaje takie, jak je poprawiono: koniec ani odwołanie go nie cofa. Odwołanie wymienia takie pola w `collisions`.
 

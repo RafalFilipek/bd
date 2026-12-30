@@ -39,8 +39,6 @@ priv const ROUTE_GET_APPROVALS_INBOX: u32 = 37
 priv const ROUTE_POST_CAMPAIGN: u32 = 38
 priv const ROUTE_LIST_CAMPAIGNS: u32 = 39
 priv const ROUTE_GET_CAMPAIGN: u32 = 40
-priv const ROUTE_POST_CAMPAIGN_RELEASE: u32 = 41
-priv const ROUTE_POST_CAMPAIGN_PROMOTE: u32 = 42
 priv const ROUTE_POST_CAMPAIGN_REVOKE: u32 = 43
 priv const ROUTE_GET_OPENAPI: u32 = 44
 priv const ROUTE_POST_MEDIA_UPLOAD: u32 = 45
@@ -2660,8 +2658,6 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_LIST_CAMPAIGNS => handle_list_campaigns(req, cfg, now),
         ROUTE_GET_CAMPAIGN => handle_get_campaign(req, cfg, now),
         ROUTE_PATCH_CAMPAIGN => handle_patch_campaign(req, cfg, now),
-        ROUTE_POST_CAMPAIGN_RELEASE => handle_post_campaign_release(req, cfg, now),
-        ROUTE_POST_CAMPAIGN_PROMOTE => handle_post_campaign_promote(req, cfg, now),
         ROUTE_POST_CAMPAIGN_REVOKE => handle_post_campaign_revoke(req, cfg, now),
         ROUTE_POST_MEDIA_UPLOAD => handle_post_media_upload(req, cfg, now),
         ROUTE_POST_MEDIA_PRESIGN => handle_post_media_presign(req, cfg, now),
@@ -2700,8 +2696,6 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Get, "/v1/campaigns", ROUTE_LIST_CAMPAIGNS)?
     b.add(http.Method.Get, "/v1/campaigns/{cid}", ROUTE_GET_CAMPAIGN)?
     b.add(http.Method.Patch, "/v1/campaigns/{cid}", ROUTE_PATCH_CAMPAIGN)?
-    b.add(http.Method.Post, "/v1/campaigns/{cid}/releases", ROUTE_POST_CAMPAIGN_RELEASE)?
-    b.add(http.Method.Post, "/v1/campaigns/{cid}/promote", ROUTE_POST_CAMPAIGN_PROMOTE)?
     b.add(http.Method.Post, "/v1/campaigns/{cid}/revoke", ROUTE_POST_CAMPAIGN_REVOKE)?
     b.add(http.Method.Get, "/v1/rendered/{id}", ROUTE_GET_RENDERED)?
     b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
