@@ -39,7 +39,7 @@ Wybierz ścieżkę zależnie od tego, co chcesz najpierw zrozumieć:
 | **08** | [JSON Byte Skeletons i `GET /v1/rendered/{id}`](08-json-skeletons.md) | Składanie gotowego JSON-a z bajtów bez ponownego parsowania (`~473 ns` z cache) dla Live i podglądu w przyszłości | `blood run -- example 08` | [`example_08`](../../examples.blood#L575-L608) |
 | **09** | [Headless Batch / ImpEx (TSV + Skrypt + dowolna domena)](09-batch-impex.md) | Masowe zmiany z Excela i skryptu arkuszowego bez zahardkodowanych domen (`RangeSeriesSpec`, `BatchRegistry`, plan/diff, atomowy apply) | `blood run -- example 09` | [`example_09`](../../examples.blood#L704-L780) |
 | **10** | [Audyt Enterprise, podwójna tożsamość i łańcuch hashy](10-audit-and-identity.md) | 100% audytowalność (CMS + RODO/BOK): kto działał, w czyim imieniu, z jakiego kanału, na jakiej wersji regulaminu + wykrywanie manipulacji na dysku | `blood run -- example 10` | [`example_10`](../../examples.blood#L785-L836) |
-| **13** | [Cykl życia kampanii na własnym schemacie](13-campaign-lifecycle.md) | Kampania od–do na całej stronie: podgląd przed akceptacją, przesunięcie w jednym miejscu, samoczynny koniec i odwołanie w trakcie | `blood run -- example 13` | [`example_13`](../../examples.blood#L981-L1102) |
+| **13** | [Cykl życia kampanii na własnym schemacie](13-campaign-lifecycle.md) | Kampania od–do na całej stronie: podgląd przed akceptacją, przesunięcie w jednym miejscu, samoczynny koniec i odwołanie w trakcie | `blood run -- example 13`, w przeglądarce `blood run -- campaign-demo` | [`example_13`](../../example_campaign.blood#L28-L151) |
 
 ---
 
