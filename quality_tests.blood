@@ -307,81 +307,40 @@ test "Chaos SimFs: randomized disk faults + power-loss crashes preserve every ac
     }
 }
 
-test "Storage.Kv + SimFs crash chaos: atomic Storage.commit batch (create+update+delete+idempotency)" {
+test "Storage.Kv + SimFs crash chaos: a batch survives whole and its key still answers" {
+    let reg = SchemaRegistry.new()
+    let offer = CollectionSchema.new("offer", "offer:", CollectionMode.Versioned)
+    offer.fields = [FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false, indexed: true, unique: false, unique_per_scope: false }]
+    reg.register(move offer)
+    let cfg = ApiConfig.dev()
+    cfg.server_now = 600
+    cfg.schema = .Some(move reg)
+    let hdr = "X-Roles: admin\r\nX-Actor-Sub: ops\r\nX-Idempotency-Key: "
+    let body = "{\"writes\":[{\"op\":\"patch\",\"entity_id\":\"offer:a\",\"data\":{\"name\":\"A2\"}},{\"op\":\"put\",\"entity_id\":\"offer:new\",\"data\":{\"name\":\"New\"}},{\"op\":\"delete\",\"entity_id\":\"offer:old\"}]}"
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         let db_dir = "/chaos_commit_batch"
-        let saved_rev_ids: Vec<u64> = []
-        let saved_plan_hash = ""
-
-        provide { Storage.Kv(db_dir), ReadCache.Memory(1024) } {
-            let o1: Map<str, Val> = Map.new()
-            o1.insert("name", Val.Text("Love 24"))
-            o1.insert("price", Val.Money(decimal.Decimal.parse("100.00") catch { std.Malformed { .. } | std.Overflow { .. } => decimal.Decimal.ZERO }))
-            let _ = publish_live_fields("offer:love-24", "PL", move o1, "seed", 100, "init")?
-
-            let o2: Map<str, Val> = Map.new()
-            o2.insert("name", Val.Text("Old Offer"))
-            let _ = publish_live_fields("offer:old", "PL", move o2, "seed", 100, "init")?
-
-            // Warm ReadCache before batch commit.
-            let snap_before = resolve_graph_cached("offer:love-24", [], ReadContext.live(500, ["PL"]), .None, false, true)?
-            assert !snap_before.hit_cache
-            assert snap_before.json_body.contains("100.00")
-            let snap_hit = resolve_graph_cached("offer:love-24", [], ReadContext.live(500, ["PL"]), .None, false, true)?
-            assert snap_hit.hit_cache
-
-            let dict = demo_offer_batch_dictionary()
-            let script = "Zmiana: KV-ATOMIC-1\nlove-24\n  cena: 89,99\n+love-new\n  nazwa: Nowa\n  cena: 59,99\n-old\n"
-            let prog = parse_script_batch(script, dict)
-            let plan = plan_batch_program(prog, BatchContext.simple("PL", "offer", 600, "ops"))?
-            assert plan.dto.ok
-            saved_plan_hash = plan.dto.plan_hash.clone()
-
-            let res = apply_batch_plan(plan, BatchApplyRequest {
-                idempotency_key: "kv-idem-1",
-                expected_plan_hash: .Some(plan.dto.plan_hash.clone()),
-                caller: CallerIdentity.editor("ops"),
-                now: 600,
-                target_campaign_id: .None,
-            })?
-            assert !res.replayed
-            assert res.applied_count == 3
-            saved_rev_ids = res.rev_ids.clone()
+        let answer = ""
+        provide { Storage.Kv(db_dir), ReadCache.Memory(1024), BdApi(cfg) } {
+            assert http.call(http.Method.Put, "/v1/entities/offer:a", "${hdr}s1\r\n", "{\"name\":\"A1\"}").status == 201
+            assert http.call(http.Method.Put, "/v1/entities/offer:old", "${hdr}s2\r\n", "{\"name\":\"Old\"}").status == 201
+            // The read below must not come from a cache warmed before the batch.
+            assert r3_body(http.call(http.Method.Get, "/v1/entities/offer:a", hdr, ""))?.contains("A1")
+            let done = http.call(http.Method.Post, "/v1/batch", "${hdr}k\r\n", body)
+            assert done.status == 200
+            answer = r3_body(done)?
+            assert r3_body(http.call(http.Method.Get, "/v1/entities/offer:a", hdr, ""))?.contains("A2")
         }
 
         std.sim.Disk.crash(4242)
 
-        provide { Storage.Kv(db_dir), ReadCache.Memory(1024) } {
-            let fresh = resolve_graph_cached("offer:love-24", [], ReadContext.live(700, ["PL"]), .None, false, true)?
-            assert !fresh.hit_cache
-            assert fresh.json_body.contains("89.99")
-
-            let new_ent = resolve_entity("offer:love-new", ReadContext.live(700, ["PL"]))?
-            assert new_ent.fields.lookup("name") == .Some(Val.Text("Nowa"))
-
-            let .Some(old) = Storage.get_head("offer:old", "PL")? else { fail KernelError.NotFound { what: "offer:old" } }
-            assert old.state == HeadState.Withdrawn
-            let listed = Storage.query_collection(IndexQuery {
-                collection: "offer",
-                scope_key: "PL",
-                filters: [],
-                sort_field: .None,
-                sort_desc: false,
-                cursor: .None,
-                limit: 50,
-            })?
-            assert !listed.entity_ids.contains("offer:old")
-            assert listed.entity_ids.contains("offer:love-24")
-            assert listed.entity_ids.contains("offer:love-new")
-
-            let rec_opt = Storage.get_idempotency("kv-idem-1")?
-            assert rec_opt is .Some(rec) && rec.request_hash == saved_plan_hash && rec.audit_label == "batch.apply"
-            if rec_opt is .Some(rec) {
-                let decoded = std.json.decode<BatchApplyResultDto>(rec.result_json) catch {
-                    std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad json" },
-                }
-                assert decoded.rev_ids == saved_rev_ids
-            }
+        provide { Storage.Kv(db_dir), ReadCache.Memory(1024), BdApi(cfg) } {
+            assert r3_body(http.call(http.Method.Get, "/v1/entities/offer:a", hdr, ""))?.contains("A2")
+            assert http.call(http.Method.Get, "/v1/entities/offer:old", hdr, "").status == 404
+            let listed = r3_body(http.call(http.Method.Get, "/v1/collections/offer/entities", hdr, ""))?
+            assert listed.contains("offer:a") && listed.contains("offer:new") && !listed.contains("offer:old")
+            // The same request again is the same answer, not a second change.
+            let again = http.call(http.Method.Post, "/v1/batch", "${hdr}k\r\n", body)
+            assert again.status == 200 && r3_body(again)? == answer
         }
     }
 }

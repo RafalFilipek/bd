@@ -1,13 +1,11 @@
 namespace cms_poc
 
 // ---------------------------------------------------------------------------
-// Slim, Multi-DB-Portable `service Storage` (16 DB-Native Methods)
+// Slim, Multi-DB-Portable `service Storage`
 // ---------------------------------------------------------------------------
 // Strictly transactional persistence layer — zero derived HTTP caches (`ReadCache`
-// lives outside `Storage`), zero legacy `ScheduledRef`/`ApprovalPolicy`/`Attestation`,
-// zero global `publish_epoch` or `meta:audit_head`
-// bottlenecks. Maps 1:1 to `Storage.Memory`, `Storage.Kv` (LSM+WAL), PostgreSQL,
-// and MongoDB Replica Set.
+// lives outside `Storage`). Two adapters: `Storage.Memory` and `Storage.Kv` (LSM+WAL).
+// The operations are narrow enough for PostgreSQL or MongoDB, which have no adapter yet.
 
 /// Per-entity optimistic CAS check verified atomically inside `Storage.commit`.
 pub struct HeadCasCheck {
@@ -52,19 +50,18 @@ pub struct StorageCommit {
     pub overlay_puts: Vec<TimeOverlayRecord>,
     pub draft_puts: Vec<DraftPut>,
     pub draft_deletes: Vec<DraftKey>,
-    pub campaign_puts: Vec<CampaignRecord>,
+    pub release_group_puts: Vec<ReleaseGroupRecord>,
     pub ledger_puts: Vec<LedgerEntry>,
     pub index_updates: Vec<EntityIndexUpdate>,
     pub audit_events: Vec<AuditEvent>,
-    pub audit_payloads: Vec<AuditPayloadPut>,
     pub outbox_events: Vec<OutboxEvent>,
 }
 
-/// Campaign writes are compare-and-set in both backends (see `CampaignRecord.version`).
-priv fn check_campaign_put(put: CampaignRecord, stored: Option<CampaignRecord>) fails { KernelError } {
-    if !CampaignRecord.follows(put, stored) {
+/// Release group writes are compare-and-set in both backends (see `ReleaseGroupRecord.version`).
+priv fn check_release_group_put(put: ReleaseGroupRecord, stored: Option<ReleaseGroupRecord>) fails { KernelError } {
+    if !ReleaseGroupRecord.follows(put, stored) {
         fail KernelError.CasConflict {
-            key: "campaign:${put.campaign_id}",
+            key: "release_group:${put.release_group_id}",
             expected: put.version,
             actual: match (stored) { .Some(s) => s.version, .None => .None },
         }
@@ -114,11 +111,10 @@ pub fn StorageCommit.empty() -> StorageCommit {
         overlay_puts: [],
         draft_puts: [],
         draft_deletes: [],
-        campaign_puts: [],
+        release_group_puts: [],
         ledger_puts: [],
         index_updates: [],
         audit_events: [],
-        audit_payloads: [],
         outbox_events: [],
     }
 }
@@ -150,18 +146,17 @@ pub service Storage {
     fn query_collection(q: IndexQuery) -> IndexPage fails { KernelError }
     fn list_due_transitions(now: u64, limit: u64) -> Vec<ScopeEntityKey> fails { KernelError }
 
-    // --- Multi-Entity Campaigns, Reverse-Refs (`used-by`), & Pending Approvals Inbox (R3) ---
-    fn get_campaign(campaign_id: str) -> Option<CampaignRecord> fails { KernelError }
-    fn list_campaigns(limit: u64) -> Vec<CampaignRecord> fails { KernelError }
+    // --- Multi-Entity Release groups, Reverse-Refs (`used-by`), & Pending Approvals Inbox (R3) ---
+    fn get_release_group(release_group_id: str) -> Option<ReleaseGroupRecord> fails { KernelError }
+    fn list_release_groups(limit: u64) -> Vec<ReleaseGroupRecord> fails { KernelError }
     fn list_reverse_refs(target_entity_id: str, limit: u64) -> Vec<ScopeEntityKey> fails { KernelError }
     fn list_pending_approvals(limit: u64) -> Vec<PendingApprovalRef> fails { KernelError }
 
     // --- Cursor-Paginated Append-Only Ledger ---
     fn query_ledger(entity_id: str, cursor_seq: Option<u64>, desc: bool, limit: u64) -> LedgerPage fails { KernelError }
 
-    // --- Cursor-Paginated Audit, Archived Payloads, Idempotency & Transactional Outbox ---
+    // --- Cursor-Paginated Audit, Idempotency & Transactional Outbox ---
     fn query_audit(q: AuditQuery, cursor_seq: Option<u64>) -> AuditPage fails { KernelError }
-    fn get_audit_payload(payload_id: str) -> Option<str> fails { KernelError }
     fn get_idempotency(key: str) -> Option<IdempotencyRecord> fails { KernelError }
     fn poll_outbox(after_seq: u64, limit: u64) -> Vec<OutboxEvent> fails { KernelError }
 }
@@ -378,7 +373,6 @@ priv fn patch_audit_after_ref(move ev: AuditEvent, ids: AllocatedIds) -> AuditEv
         before_ref: ev.before_ref,
         after_ref: move fixed_after,
         content_rev_ref: ev.content_rev_ref,
-        payload_ref: ev.payload_ref,
         detail: ev.detail,
     }
 }
@@ -422,13 +416,12 @@ pub struct MemStore {
     pub idempotency: Map<str, IdempotencyRecord>,
     pub ledger_by_entity: Map<str, Vec<LedgerEntry>>,
     pub audit_events: Vec<AuditEvent>,
-    pub audit_payloads: Map<str, str>,
     pub outbox_events: Vec<OutboxEvent>,
     pub col_entities: Map<str, bool>,
     pub idx_entries: Map<str, str>,
     pub uniq_claims: Map<str, UniqueClaim>,
     pub ent_idx_state: Map<str, StoredEntIdx>,
-    pub campaigns: Map<str, CampaignRecord>,
+    pub release_groups: Map<str, ReleaseGroupRecord>,
     pub revrefs: Map<str, ScopeEntityKey>,
     pub pending_approvals: Map<str, PendingApprovalRef>,
 }
@@ -450,13 +443,12 @@ pub fn MemStore.new() -> MemStore {
         idempotency: Map.new(),
         ledger_by_entity: Map.new(),
         audit_events: [],
-        audit_payloads: Map.new(),
         outbox_events: [],
         col_entities: Map.new(),
         idx_entries: Map.new(),
         uniq_claims: Map.new(),
         ent_idx_state: Map.new(),
-        campaigns: Map.new(),
+        release_groups: Map.new(),
         revrefs: Map.new(),
         pending_approvals: Map.new(),
     }
@@ -680,9 +672,9 @@ priv fn mem_commit(mut s: MemStore, move tx: StorageCommit) -> CommitResult fail
         }
     }
 
-    for i in 0..tx.campaign_puts.len() {
-        if tx.campaign_puts.get_view(i) is .Some(c) {
-            check_campaign_put(c, s.campaigns.lookup(c.campaign_id))?
+    for i in 0..tx.release_group_puts.len() {
+        if tx.release_group_puts.get_view(i) is .Some(c) {
+            check_release_group_put(c, s.release_groups.lookup(c.release_group_id))?
         }
     }
     for i in 0..tx.draft_puts.len() {
@@ -869,10 +861,10 @@ priv fn mem_commit(mut s: MemStore, move tx: StorageCommit) -> CommitResult fail
             s.drafts.insert(move hk, move m)
         }
     }
-    for i in 0..tx.campaign_puts.len() {
-        if tx.campaign_puts.get_view(i) is .Some(cv) {
+    for i in 0..tx.release_group_puts.len() {
+        if tx.release_group_puts.get_view(i) is .Some(cv) {
             let c = cv.to_owned()
-            s.campaigns.insert(c.campaign_id.clone(), move c)
+            s.release_groups.insert(c.release_group_id.clone(), move c)
         }
     }
     let ledger_seqs: Vec<u64> = []
@@ -897,11 +889,6 @@ priv fn mem_commit(mut s: MemStore, move tx: StorageCommit) -> CommitResult fail
     if tx.idempotency_key is .Some(ik) {
         if tx.idempotency_record is .Some(irec) {
             s.idempotency.insert(move ik, ids.fill_record(irec))
-        }
-    }
-    for i in 0..tx.audit_payloads.len() {
-        if tx.audit_payloads.get_view(i) is .Some(ap) {
-            s.audit_payloads.insert(ap.payload_id.clone(), ap.body.clone())
         }
     }
     for i in 0..tx.audit_events.len() {
@@ -1167,21 +1154,21 @@ pub layer Storage.Memory: Storage {
         })
     }
 
-    fn get_campaign(campaign_id: str) -> Option<CampaignRecord> fails { KernelError } {
-        std.sync.Mutex.with(m, { mut s => s.campaigns.lookup(campaign_id) })
+    fn get_release_group(release_group_id: str) -> Option<ReleaseGroupRecord> fails { KernelError } {
+        std.sync.Mutex.with(m, { mut s => s.release_groups.lookup(release_group_id) })
     }
 
-    fn list_campaigns(limit: u64) -> Vec<CampaignRecord> fails { KernelError } {
+    fn list_release_groups(limit: u64) -> Vec<ReleaseGroupRecord> fails { KernelError } {
         let cap = if limit == 0 { 100 } else { limit }
         std.sync.Mutex.with(m, { mut s =>
-            let ks = s.campaigns.keys_view()
+            let ks = s.release_groups.keys_view()
             let sorted: Vec<str> = []
             for i in 0..ks.len() { sorted.push(ks[i].clone()) }
             sorted.sort()
-            let out: Vec<CampaignRecord> = []
+            let out: Vec<ReleaseGroupRecord> = []
             for i in 0..sorted.len() {
                 if out.len() >= cap { break }
-                if s.campaigns.lookup(sorted[i]) is .Some(c) {
+                if s.release_groups.lookup(sorted[i]) is .Some(c) {
                     out.push(move c)
                 }
             }
@@ -1318,10 +1305,6 @@ pub layer Storage.Memory: Storage {
         })
     }
 
-    fn get_audit_payload(payload_id: str) -> Option<str> fails { KernelError } {
-        std.sync.Mutex.with(m, { mut s => s.audit_payloads.lookup(payload_id) })
-    }
-
     fn get_idempotency(key: str) -> Option<IdempotencyRecord> fails { KernelError } {
         std.sync.Mutex.with(m, { mut s => s.idempotency.lookup(key) })
     }
@@ -1421,16 +1404,16 @@ priv fn kv_read_draft_opt(
     }
 }
 
-priv fn kv_read_campaign_opt(mut db: kv.KvDb, campaign_id: str) -> Option<CampaignRecord> needs { std.sys.Fs } fails { KernelError } {
-    let kb = std.bytes.of_str("camp:${campaign_id}")
-    match (db.get(kb.view_of()) catch { e => fail kv_err("get campaign", e) }) {
+priv fn kv_read_release_group_opt(mut db: kv.KvDb, release_group_id: str) -> Option<ReleaseGroupRecord> needs { std.sys.Fs } fails { KernelError } {
+    let kb = std.bytes.of_str("group:${release_group_id}")
+    match (db.get(kb.view_of()) catch { e => fail kv_err("get release group", e) }) {
         .None => .None,
         .Some(bs) => {
             let s = std.text.from_utf8_slice(bs.view_of()) catch {
-                std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 campaign" },
+                std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 release group" },
             }
-            let rec = std.json.decode<CampaignRecord>(s) catch {
-                std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json campaign" },
+            let rec = std.json.decode<ReleaseGroupRecord>(s) catch {
+                std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json release group" },
             }
             .Some(move rec)
         },
@@ -2087,9 +2070,9 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                 }
             }
 
-            for i in 0..tx.campaign_puts.len() {
-                if tx.campaign_puts.get_view(i) is .Some(c) {
-                    check_campaign_put(c, kv_read_campaign_opt(mut db, c.campaign_id)?)?
+            for i in 0..tx.release_group_puts.len() {
+                if tx.release_group_puts.get_view(i) is .Some(c) {
+                    check_release_group_put(c, kv_read_release_group_opt(mut db, c.release_group_id)?)?
                 }
             }
             for i in 0..tx.draft_puts.len() {
@@ -2265,10 +2248,10 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                 let dk = std.bytes.of_str("draft:${head_key(d.entity_id, d.scope_key)}|${d.draft_name}")
                 batch.delete(dk.view_of())
             }
-            for i in 0..tx.campaign_puts.len() {
-                if tx.campaign_puts.get_view(i) is .Some(cv) {
+            for i in 0..tx.release_group_puts.len() {
+                if tx.release_group_puts.get_view(i) is .Some(cv) {
                     let c = cv.to_owned()
-                    let ck = std.bytes.of_str("camp:${c.campaign_id}")
+                    let ck = std.bytes.of_str("group:${c.release_group_id}")
                     let cvb = std.bytes.of_str(std.json.encode(c))
                     batch.put(ck.view_of(), cvb.view_of())
                 }
@@ -2299,13 +2282,6 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                     let idk = std.bytes.of_str("idem:${ik}")
                     let idv = std.bytes.of_str(std.json.encode(ids.fill_record(irec)))
                     batch.put(idk.view_of(), idv.view_of())
-                }
-            }
-            for i in 0..tx.audit_payloads.len() {
-                if tx.audit_payloads.get_view(i) is .Some(ap) {
-                    let apk = std.bytes.of_str("apay:${ap.payload_id}")
-                    let apv = std.bytes.of_str(ap.body)
-                    batch.put(apk.view_of(), apv.view_of())
                 }
             }
             if !tx.audit_events.is_empty() {
@@ -2412,14 +2388,14 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
         out
     }
 
-    fn get_campaign(campaign_id: str) -> Option<CampaignRecord> fails { KernelError } {
-        std.sync.Mutex.with(m, { mut db => kv_read_campaign_opt(mut db, campaign_id)? })
+    fn get_release_group(release_group_id: str) -> Option<ReleaseGroupRecord> fails { KernelError } {
+        std.sync.Mutex.with(m, { mut db => kv_read_release_group_opt(mut db, release_group_id)? })
     }
 
-    fn list_campaigns(limit: u64) -> Vec<CampaignRecord> fails { KernelError } {
+    fn list_release_groups(limit: u64) -> Vec<ReleaseGroupRecord> fails { KernelError } {
         let cap = if limit == 0 { 100 } else { limit }
-        let from_b = std.bytes.of_str("camp:")
-        let to_buf: Vec<u8> = match (prefix_upper_bound("camp:")) {
+        let from_b = std.bytes.of_str("group:")
+        let to_buf: Vec<u8> = match (prefix_upper_bound("group:")) {
             .Some(tb) => tb,
             .None => [],
         }
@@ -2431,16 +2407,16 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                 for j in 0..v_bs.len() { v.push(v_bs[j]) }
                 raw_list.push(move v)
                 raw_list.len() < cap
-            }) catch { e => fail kv_err("list_campaigns", e) }
+            }) catch { e => fail kv_err("list_release_groups", e) }
         })
-        let out: Vec<CampaignRecord> = Vec.with_capacity(raw_list.len())
+        let out: Vec<ReleaseGroupRecord> = Vec.with_capacity(raw_list.len())
         for i in 0..raw_list.len() {
             if raw_list.get_view(i) is .Some(bs) {
                 let s = std.text.from_utf8_slice(bs.view_of()) catch {
-                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 campaign" },
+                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 release group" },
                 }
-                let rec = std.json.decode<CampaignRecord>(s) catch {
-                    std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json campaign" },
+                let rec = std.json.decode<ReleaseGroupRecord>(s) catch {
+                    std.json.Bad { .. } => fail KernelError.StorageError { detail: "corrupt json release group" },
                 }
                 out.push(move rec)
             }
@@ -2653,22 +2629,6 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
             .None
         }
         AuditPage { events: move out, next_cursor_seq: next_c }
-    }
-
-    fn get_audit_payload(payload_id: str) -> Option<str> fails { KernelError } {
-        let kb = std.bytes.of_str("apay:${payload_id}")
-        let raw = std.sync.Mutex.with(m, { mut db =>
-            db.get(kb.view_of()) catch { e => fail kv_err("get_audit_payload", e) }
-        })
-        match (raw) {
-            .None => .None,
-            .Some(bs) => {
-                let s = std.text.from_utf8_slice(bs.view_of()) catch {
-                    std.Malformed { .. } => fail KernelError.StorageError { detail: "corrupt utf8 audit payload" },
-                }
-                .Some(move s)
-            },
-        }
     }
 
     fn get_idempotency(key: str) -> Option<IdempotencyRecord> fails { KernelError } {

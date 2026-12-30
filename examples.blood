@@ -439,202 +439,61 @@ pub fn example_06_storage_cas_and_batch() -> str needs { std.sys.Fs, std.sim.Dis
     }
 }
 
-/// Example 08: Unified `GET /v1/rendered/{id}` (`include=*` + decoupled `ReadCache`)
+/// Example 08: a whole graph in one read, `GET /v1/entities/{id}?include=*` (`include=*` + decoupled `ReadCache`)
 /// for Live and future `as_of=2500`.
 pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malformed } {
     provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
         let _ = seed_offer_table_scenario()?
 
-        let r_live = http.call(http.Method.Get, "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL")
-        let r_hit = http.call(http.Method.Get, "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL")
+        let r_live = http.call(http.Method.Get, "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=*")
+        let r_hit = http.call(http.Method.Get, "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=*")
         let r_may = http.call(
             http.Method.Get,
-            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&as_of=2500",
+            "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&as_of=2500&include=*",
             "X-Role: Editor\r\n",
             "",
         )
 
-        let out = "=== Example 08: Unified GET /v1/rendered/{id} & ReadCache ===\n"
-        out.push("GET /v1/rendered/offer:table (LIVE, status=${r_live.status}, cache=${r_live.header("X-Materialized-Cache") ?? ""}, 2nd=${r_hit.header("X-Materialized-Cache") ?? ""})\n")
+        let out = "=== Example 08: The whole graph in one read, GET /v1/entities/{id}?include=* & ReadCache ===\n"
+        out.push("GET /v1/entities/offer:table?include=* (LIVE, status=${r_live.status}, cache=${r_live.header("X-Materialized-Cache") ?? ""}, 2nd=${r_hit.header("X-Materialized-Cache") ?? ""})\n")
         out.push("  ${ex_body_str(r_live)?}\n")
-        out.push("GET /v1/rendered/offer:table (as_of=2500, status=${r_may.status}, Cache-Control=${r_may.header("Cache-Control") ?? ""})\n")
+        out.push("GET /v1/entities/offer:table?include=* (as_of=2500, status=${r_may.status}, Cache-Control=${r_may.header("Cache-Control") ?? ""})\n")
         out.push("  ${ex_body_str(r_may)?}\n")
         out
     }
 }
 
-/// Demo Telecom/Offer BatchDictionary (example domain configuration — NOT hardcoded in core).
-pub fn demo_offer_batch_dictionary() -> BatchDictionary {
-    let d = BatchDictionary.new("offer:")
-    d.id_column_label = "Kod oferty"
-    d.list_label = "Oferty"
-    d.add_column("Nazwa", "name", BatchColumnKind.Text)
-    d.add_column("Wyróżnienie", "hero", BatchColumnKind.Text)
-    d.add_column("Cena", "price", BatchColumnKind.Money)
-    d.add_column("Cena bazowa", "base_price", BatchColumnKind.Money)
-    d.add_column("Ceny", "prices", BatchColumnKind.RangeSeries)
-    d.add_column("Umowa (mies.)", "contract_months", BatchColumnKind.Int)
-    d.add_column("Telewizja", "tv", BatchColumnKind.Bool)
-    d.add_column("Produkt", "product", BatchColumnKind.Ref)
-    d.add_column("Pozycja", "order", BatchColumnKind.OrderPos)
-    d.add_column("Dopisek", "notice", BatchColumnKind.Text)
-    d.add_column("Etykieta", "badge", BatchColumnKind.Text)
-    d.add_alias("haslo", "hero")
-    d.add_alias("hasło", "hero")
-    d.add_alias("umowa", "contract_months")
-    d.add_alias("cena_2", "price_2")
-    d.add_alias("badge", "badge")
-    d.add_range_series(RangeSeriesSpec {
-        field: "prices",
-        subtable_label: "Oferty › Ceny",
-        subtable_short_label: "Ceny",
-        key_prefix: "price:",
-        value_sub_field: "amount",
-        meta_sub_field: "unit",
-        value_kind: BatchColumnKind.Money,
-        from_col_label: "Od miesiąca",
-        to_col_label: "Do miesiąca",
-        value_col_label: "Kwota",
-        meta_col_label: "Jednostka",
-        default_meta: "",
-    })
-    d
-}
-
-/// Complete demo Telecom/Offer `BatchProfile` (schema + validators + approval rules + dictionary).
-pub fn demo_offer_batch_profile() -> BatchProfile {
+/// Example 09: `POST /v1/batch`: many entities change together or not at all.
+pub fn example_09_atomic_batch() -> str fails { std.Malformed } {
     let reg = SchemaRegistry.new()
-    reg.register(CollectionSchema {
-        name: "offer",
-        id_prefix: "offer:",
-        mode: CollectionMode.Versioned,
-        groups: [],
-        keyed_maps: [],
-        block_groups: [],
-        strict_fields: false,
-        audit: AuditPolicy.Default,
-        fields: [
-            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec { pattern: "hero", field_type: FieldType.Text { min_len: 1, max_len: 200 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec { pattern: "notice", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec { pattern: "base_price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec { pattern: "price:*.amount", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec { pattern: "contract_months", field_type: FieldType.Int { min: 0, max: 120 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec { pattern: "tv", field_type: FieldType.Bool, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec { pattern: "order", field_type: FieldType.Int { min: 0, max: 10_000_000 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-        ],
-    })
-    reg.set_collection_ui("offer", UiFieldMeta {
-        label: "Offer",
-        description: "Commercial subscription offer managed via API or Batch ImpEx",
-    })
-    reg.set_field_ui("offer", "price", UiFieldMeta {
-        label: "Monthly Price",
-        description: "Decimal promo price (guarded by approval rules)",
-    })
-    BatchProfile {
-        name: "offers",
-        entity_type: "offer",
-        dict: demo_offer_batch_dictionary(),
-        schema: .Some(move reg),
-        validators: [
-            ContentValidator.NonNegativeMoney { field: "price" },
-            ContentValidator.NonNegativeMoney { field: "base_price" },
-            ContentValidator.Rule(ContentRule {
-                id: "price_at_most_base_price",
-                field: "price",
-                must: Condition.Compare { left: "price", op: CompareOp.AtMost, right: Operand.Field("base_price") },
-                message: "price {price} is above base_price {base_price}",
-            }),
-            ContentValidator.IntRange { field: "contract_months", min: 0, max: 120 },
-        ],
-        rules: [
-            ApprovalRule {
-                id: "http_pricing_drop_30",
-                version: 1,
-                actions: ["publish", "delete"],
-                selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["price"] },
-                condition: .Some(RuleCondition.PctChange { path: "price", min_pct: 30, direction: PctDirection.Down }),
-                role: "pricing",
-            },
-        ],
-    }
-}
-
-/// Demo `BatchRegistry` containing the example `"offers"` profile (injected via `BdApi(cfg)`).
-pub fn demo_offer_batch_registry() -> BatchRegistry {
-    let r = BatchRegistry.new()
-    r.register(demo_offer_batch_profile())
-    r
-}
-
-/// Example 09: Headless Batch / ImpEx engine (`batch_table.blood`, `batch_script.blood`, `batch_engine.blood`).
-pub fn example_09_batch_tsv_and_script() -> str fails { KernelError, std.Malformed } {
+    let node = CollectionSchema.new("node", "node:", CollectionMode.Versioned)
+    node.fields = [
+        FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false, indexed: false, unique: true, unique_per_scope: false },
+        FieldSpec { pattern: "next", field_type: FieldType.Ref { target_collection: "node" }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+    ]
+    reg.register(move node)
     let cfg = ApiConfig.dev()
-    cfg.batch_registry = demo_offer_batch_registry()
-    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(cfg) } {
-        let p1: Map<str, Val> = Map.new()
-        p1.insert("name", Val.Text("Love 24m"))
-        p1.insert("price", ex_money("100.00")?)
-        p1.insert("contract_months", Val.Int(24))
-        p1.insert("order", Val.Int(10))
-        let _ = publish_live_fields("offer:love-24", "PL", move p1, "seed", 100, "init")?
+    cfg.server_now = 1000
+    cfg.schema = .Some(move reg)
+    let hdr = "X-Roles: admin\r\nX-Actor-Sub: importer\r\nX-Idempotency-Key: "
+    provide { Storage.Memory, ReadCache.Memory(64), BdApi(cfg) } {
+        let _ = http.call(http.Method.Put, "/v1/entities/node:b", "${hdr}s1\r\n", "{\"name\":\"B\"}")
+        let _ = http.call(http.Method.Put, "/v1/entities/node:a", "${hdr}s2\r\n", "{\"name\":\"A\",\"next\":{\"kind\":\"ref\",\"ref_id\":\"node:b\"}}")
 
-        let p2: Map<str, Val> = Map.new()
-        p2.insert("name", Val.Text("Love 12m"))
-        p2.insert("price", ex_money("120.00")?)
-        p2.insert("contract_months", Val.Int(12))
-        p2.insert("order", Val.Int(20))
-        let _ = publish_live_fields("offer:love-12", "PL", move p2, "seed", 100, "init")?
+        // `node:a` still points at `node:b`, and the new entity has no name.
+        let bad = "{\"writes\":[{\"op\":\"delete\",\"entity_id\":\"node:b\"},{\"op\":\"put\",\"entity_id\":\"node:c\",\"data\":{}}]}"
+        let r_bad = http.call(http.Method.Post, "/v1/batch", "${hdr}b1\r\n", bad)
+        // The same goal with both mistakes put right: `node:a` moves on to `node:c` in the same batch.
+        let good = "{\"writes\":[{\"op\":\"delete\",\"entity_id\":\"node:b\"},{\"op\":\"put\",\"entity_id\":\"node:c\",\"data\":{\"name\":\"B\"}},{\"op\":\"patch\",\"entity_id\":\"node:a\",\"if_match\":\"v:1\",\"data\":{\"next\":{\"kind\":\"ref\",\"ref_id\":\"node:c\"}}}]}"
+        let r_dry = http.call(http.Method.Post, "/v1/batch?dry_run=true", "${hdr}b2\r\n", good)
+        let r_after_dry = http.call(http.Method.Get, "/v1/entities/node:b", hdr, "")
+        let r_ok = http.call(http.Method.Post, "/v1/batch", "${hdr}b3\r\n", good)
+        let r_gone = http.call(http.Method.Get, "/v1/entities/node:b", hdr, "")
 
-        let tsv = "Zmiana\tZGL-1024 Ceny zimowe\n"
-        tsv.push("Oferty\tdodaj lub zmień\n")
-        tsv.push("Kod oferty\tNazwa\tCena\tWyróżnienie\tCeny\tPozycja\n")
-        tsv.push("*\t\t\tHit Zima\t\t\n")
-        tsv.push("love-24\t\t= -15%\t\t1-6: 30; 7-24: 85\t\n")
-        tsv.push("love-12\t\t= @love-24 + 20\t\t\tpoczątek\n")
-
-        let r_plan = http.call(http.Method.Post, "/v1/batch/plan?format=tsv&scope=PL&collection=offers", "X-Role: Editor\r\n", tsv)
-        let plan_json = ex_body_str(r_plan)?
-        let r_apply = http.call(
-            http.Method.Post,
-            "/v1/batch/apply?format=tsv&scope=PL&collection=offers",
-            "X-Role: Editor\r\nX-Idempotency-Key: ZGL-1024\r\n",
-            tsv,
-        )
-        let apply_json = ex_body_str(r_apply)?
-
-        let script = "Zmiana: ZGL-1025 Skrypt 36m\n"
-        script.push("$$vip\n  dopisek: Cena {cena} zl/mies.\n")
-        script.push("+love-36 like love-24\n  $$vip\n  umowa: 36\n  cena = @love-24.cena - 10%\n")
-        let r_sc = http.call(
-            http.Method.Post,
-            "/v1/batch/apply?format=script&scope=PL&collection=offers",
-            "X-Role: Editor\r\nX-Idempotency-Key: ZGL-1025\r\n",
-            script,
-        )
-        let sc_json = ex_body_str(r_sc)?
-
-        let dict = demo_offer_batch_dictionary()
-        let direct_src = "Zmiana: ZGL-1026 Embedded CLI\nlove-36\n  wyróżnienie: Bestseller\n"
-        let direct_prog = parse_script_batch(direct_src, dict)
-        let direct_ctx = BatchContext.simple("PL", "offer", 1500, "cli_worker")
-        let direct_plan = plan_batch_program(direct_prog, direct_ctx)?
-        let direct_req = BatchApplyRequest {
-            idempotency_key: "ZGL-1026",
-            expected_plan_hash: .None,
-            caller: CallerIdentity.editor("cli_worker"),
-            now: 1500,
-            target_campaign_id: .None,
-        }
-        let direct_res = apply_batch_plan(direct_plan, direct_req)?
-
-        let out = "=== Example 09: Headless Batch / ImpEx (TSV + Power-User Script + HTTP) ===\n"
-        out.push("POST /v1/batch/plan  (TSV, status=${r_plan.status}):   ${plan_json.len()} B JSON diff\n")
-        out.push("POST /v1/batch/apply (TSV, status=${r_apply.status}):  ${apply_json}\n")
-        out.push("POST /v1/batch/apply (Script, status=${r_sc.status}): ${sc_json}\n")
-        out.push("Embedded apply_batch_plan (CLI): applied=${direct_res.applied_count}, revs=${direct_res.rev_ids.len()}\n")
+        let out = "=== Example 09: Atomic batch (`POST /v1/batch`) ===\n"
+        out.push("refused: status=${r_bad.status}\n  ${ex_body_str(r_bad)?}\n")
+        out.push("dry run: status=${r_dry.status}, node:b still there: ${r_after_dry.status == 200}\n  ${ex_body_str(r_dry)?}\n")
+        out.push("stored:  status=${r_ok.status}, node:b gone: ${r_gone.status == 404}\n")
         out
     }
 }
@@ -646,9 +505,6 @@ pub fn example_10_enterprise_audit_and_delegated_identity() -> str fails { Kerne
         let fast_col = CollectionSchema.new("live_prices", "price:", CollectionMode.MutableFast)
         fast_col.audit = AuditPolicy.AllWrites
         fast_col.fields = [FieldSpec { pattern: "amount", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }]
-        let fast_dict = BatchDictionary.new("price:")
-        fast_dict.register_schema_fields(fast_col)
-        let _ = fast_dict.is_known_field("amount")
         let fast_reg = SchemaRegistry.new()
         fast_reg.register(move fast_col)
         let fp: Map<str, Val> = Map.new()
@@ -767,80 +623,7 @@ pub fn example_11_rbac_abac_and_openapi() -> str fails { std.Malformed } {
     }
 }
 
-/// Example 12: Media (`FieldType.Media`, `BlobStore.LocalFs`, `BlobStore.PresignContract`, `/v1/media/*`, `409` in-use protection).
-pub fn example_12_media_and_blob_store() -> str needs { std.sys.Fs } fails { KernelError } {
-    let reg = SchemaRegistry.new()
-    reg.register(CollectionSchema {
-        name: "page",
-        id_prefix: "page:",
-        mode: CollectionMode.Versioned,
-        strict_fields: true,
-        audit: AuditPolicy.Default,
-        fields: [
-            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
-            FieldSpec {
-                pattern: "hero_image",
-                field_type: FieldType.Media {
-                    allowed_mimes: ["image/*"],
-                    max_bytes: 1_048_576,
-                },
-                required: false,
-                allow_tombstone: true,
-                indexed: false,
-                unique: false,
-                unique_per_scope: false,
-            },
-        ],
-        groups: [],
-        keyed_maps: [],
-        block_groups: [],
-    })
-
-    let cfg = ApiConfig.dev()
-    cfg.schema = .Some(reg)
-    let hdr = "X-Actor-Sub: editor1\r\nX-Roles: editor\r\n"
-    let json_hdr = "X-Actor-Sub: editor1\r\nX-Roles: editor\r\nContent-Type: application/json\r\n"
-
-    let local_cfg = BlobLocalFsConfig {
-        root_dir: "/sim/ex12_blobs",
-        public_base_url: "https://cdn.example.test",
-    }
-    let s3_cfg = S3PresignConfig {
-        endpoint: "https://s3.eu-central-1.amazonaws.com",
-        bucket: "bd-assets",
-        bucket_region: "eu-central-1",
-        access_key_id: "AKIAEXAMPLE",
-        secret_key: "demo-secret",
-    }
-
-    let presign_url = provide { BlobStore.PresignContract(s3_cfg) } {
-        let p = BlobStore.presign_upload(PresignUploadRequest {
-            storage_key: "2026/hero.webp",
-            content_type: "image/webp",
-            max_bytes: 524_288,
-            ttl_secs: 600,
-        })?
-        p.url
-    }
-
-    provide { Storage.Memory, ReadCache.Memory(64), BlobStore.LocalFs(local_cfg), BdApiWithBlobs(cfg) } {
-        let up_body = "{\"media_id\":\"hero_banner\",\"mime\":\"image/png\",\"data_base64\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\",\"filename\":\"hero.png\",\"width\":1,\"height\":1,\"alt\":\"Hero Banner\"}"
-        let r_up = http.call(http.Method.Post, "/v1/media/uploads", json_hdr, up_body)
-        let r_page = http.call(http.Method.Put, "/v1/entities/page:home", hdr, "{\"title\":\"Home\",\"hero_image\":{\"kind\":\"media\",\"media_id\":\"media:hero_banner\"}}")
-        let r_del_busy = http.call(http.Method.Delete, "/v1/media/hero_banner", hdr, "")
-        let r_del_force = http.call(http.Method.Delete, "/v1/media/hero_banner?force=true", hdr, "")
-
-        let out = "=== Example 12: Media (`FieldType.Media` + `BlobStore` + `/v1/media/*`) ===\n"
-        out.push("POST /v1/media/uploads (LocalFs): status=${r_up.status}\n")
-        out.push("PUT /v1/entities/page:home (validated MediaRef): status=${r_page.status}\n")
-        out.push("DELETE /v1/media/hero_banner while referenced: status=${r_del_busy.status} (409 media_in_use)\n")
-        out.push("DELETE /v1/media/hero_banner?force=true: status=${r_del_force.status}\n")
-        out.push("S3/GCS PresignContract URL starts with https://s3.: ${presign_url.starts_with("https://s3.")}\n")
-        out
-    }
-}
-
-/// Runs a single example by number (`"01"`..`"13"`) or `"all"` for the complete guided tour.
+/// Runs a single example by number (`"01"`..`"12"`) or `"all"` for the complete guided tour.
 pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } fails { KernelError, std.Malformed } {
     if name == "01" || name == "layers" {
         example_01_layered_offer_table()?
@@ -858,16 +641,14 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         example_07_releases_and_rules()?
     } else if name == "08" || name == "skeleton" {
         example_08_json_skeleton_rendering()?
-    } else if name == "09" || name == "batch" || name == "impex" {
-        example_09_batch_tsv_and_script()?
+    } else if name == "09" || name == "batch" {
+        example_09_atomic_batch()?
     } else if name == "10" || name == "audit" {
         example_10_enterprise_audit_and_delegated_identity()?
     } else if name == "11" || name == "access" || name == "openapi" {
         example_11_rbac_abac_and_openapi()?
-    } else if name == "12" || name == "media" || name == "blobs" {
-        example_12_media_and_blob_store()?
-    } else if name == "13" || name == "campaign" {
-        example_13_campaign_lifecycle()?
+    } else if name == "12" || name == "groups" {
+        example_12_release_group_lifecycle()?
     } else {
         let out = ""
         out.push(example_01_layered_offer_table()?)
@@ -886,15 +667,128 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         out.push("\n")
         out.push(example_08_json_skeleton_rendering()?)
         out.push("\n")
-        out.push(example_09_batch_tsv_and_script()?)
+        out.push(example_09_atomic_batch()?)
         out.push("\n")
         out.push(example_10_enterprise_audit_and_delegated_identity()?)
         out.push("\n")
         out.push(example_11_rbac_abac_and_openapi()?)
         out.push("\n")
-        out.push(example_12_media_and_blob_store()?)
-        out.push("\n")
-        out.push(example_13_campaign_lifecycle()?)
+        out.push(example_12_release_group_lifecycle()?)
         out
+    }
+}
+
+priv fn dec(s: str) -> Val {
+    let d = decimal.Decimal.parse(s) catch {
+        std.Malformed { .. } => decimal.Decimal.ZERO,
+        std.Overflow { .. } => decimal.Decimal.ZERO,
+    }
+    Val.Money(d)
+}
+
+@derive(Copy)
+pub struct SeededScenario {
+    pub live_pl: u64,
+    pub scheduled_r2: u64,
+    pub draft_r3: u64,
+    pub hotfix_rev: u64,
+}
+
+/// Seeds a scheduled `TimeOverlayRecord` or `ReleaseRecord` on an existing `EntityHead`.
+priv fn seed_armed_release(
+    entity_id: str,
+    scope_key: str,
+    release_id: str,
+    effective_at: u64,
+    move patch: Map<str, Val>,
+    now: u64,
+) needs { Storage } fails { KernelError } {
+    let .Some(head) = Storage.get_head(entity_id, scope_key)? else {
+        fail KernelError.NotFound { what: "head '${entity_id}@${scope_key}'" }
+    }
+    let rec = ReleaseRecord {
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        release_id: release_id.clone(),
+        effective_at,
+        based_on_rev_id: head.live_rev_id,
+        candidate_patch: patch.clone(),
+        armed_patch: .Some(move patch),
+        armed_at: now,
+        conflicts: [],
+        approvals: [],
+        epoch: 1,
+        status: ReleaseStatus.Armed,
+        author_sub: "seed",
+        entered_base_rev_id: .None,
+        entered_rev_id: .None,
+        release_group_id: .None,
+    }
+    let tx = StorageCommit.empty()
+    tx.release_puts.push(move rec)
+    let _ = stage_schedule_change(mut tx, head, .None, now)?
+    let _ = Storage.commit(move tx)?
+}
+
+/// Seeds the Offer Table + Fiber Product scenario using the unified R1 normalized model
+/// (`EntityHead`, `ReleaseRecord`, `DraftRecord`, checkpointed `Revision`s).
+pub fn seed_offer_table_scenario() -> SeededScenario needs { Storage } fails { KernelError } {
+    // 1. Referenced Product (live + armed May promo release at t=2000).
+    let p_prod1: Map<str, Val> = Map.new()
+    p_prod1.insert("name", Val.Text("Swiatlowod 1 Gb/s"))
+    p_prod1.insert("price", dec("99.99"))
+    let _ = publish_live_fields("prod:fiber", "PL", move p_prod1, "pim-sync", 1000, "live product")?
+
+    let p_prod2: Map<str, Val> = Map.new()
+    p_prod2.insert("price", dec("79.99"))
+    seed_armed_release("prod:fiber", "PL", "majowka-2027", 2000, move p_prod2, 1050)?
+
+    // 2. Offer Table: Global base -> PL/pl-PL localized scope.
+    let g_base: Map<str, Val> = Map.new()
+    g_base.insert("headline", Val.Text("Fiber Plans"))
+    g_base.insert("row:pro.product", Val.Ref("prod:fiber"))
+    g_base.insert("row:pro.cta", Val.Text("Order now"))
+    let _ = publish_live_fields("offer:table", "global", move g_base, "alice", 1000, "global base")?
+
+    let pl_base: Map<str, Val> = Map.new()
+    pl_base.insert("headline", Val.Text("Oferta Swiatlowodowa"))
+    pl_base.insert("row:pro.cta", Val.Text("Zamow teraz"))
+    let r_pl = publish_live_fields("offer:table", "PL/pl-PL", move pl_base, "bob", 1010, "pl copy")?
+
+    // 3. Scheduled May release group (R2) + Draft branched off R2 (`draft/carol`).
+    let r2_patch: Map<str, Val> = Map.new()
+    r2_patch.insert("row:pro.cta", Val.Text("Zgarnij Majowke!"))
+    let r2 = commit_rev_audited(
+        "offer:table",
+        "PL/pl-PL",
+        .Some(r_pl),
+        false,
+        r2_patch.clone(),
+        AuditContext.internal("bob", "editor", 1100, "may release"),
+    )?
+    seed_armed_release("offer:table", "PL/pl-PL", "majowka-2027", 2000, move r2_patch, 1100)?
+
+    let r3_patch: Map<str, Val> = Map.new()
+    r3_patch.insert("row:pro.badge", Val.Text("HIT LATA (Draft)"))
+    let r3 = save_draft_audited(
+        "offer:table",
+        "PL/pl-PL",
+        "draft/carol",
+        .Some(r2),
+        false,
+        move r3_patch,
+        AuditContext.internal("carol", "editor", 1120, "summer draft on R2"),
+    )?
+
+    // 4. Hotfix lands directly on Live (`headline`) and cleanly propagates (`K2-2`) onto scheduled R2 (`row:pro.cta`).
+    let hf_patch: Map<str, Val> = Map.new()
+    hf_patch.insert("headline", Val.Text("Oferta Swiatlowodowa 2027"))
+    let r_hf = publish_live_fields("offer:table", "PL/pl-PL", move hf_patch, "ops", 1200, "hotfix typo")?
+
+    SeededScenario {
+        live_pl: r_pl,
+        scheduled_r2: r2,
+        draft_r3: r3,
+        hotfix_rev: r_hf,
     }
 }

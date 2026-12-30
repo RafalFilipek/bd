@@ -65,11 +65,8 @@ test "Rules P1 hardening: exact Decimal PctChange, Money.normalize(), multi-* pa
 }
 
 priv fn rl_broken_field(validators: [ContentValidator], content: Map<str, Val>) -> str {
-    match (try run_validators("offer", validators, content)) {
-        .Err(KernelError.SchemaViolation { field, .. }) => field,
-        .Err(_) => "?",
-        .Ok(_) => "",
-    }
+    let errors = validator_errors(validators, content)
+    if errors.is_empty() { "" } else { errors[0].path.clone() }
 }
 
 test "ContentValidator: each kind refuses a document that breaks it and names the field" {

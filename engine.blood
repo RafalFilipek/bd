@@ -156,7 +156,6 @@ priv fn stage_revision(
             .None => .Some("revs:__REV_IDS__"),
         },
         content_rev_ref: .None,
-        payload_ref: .None,
         detail: "fields=${s.patch.len()}",
     }
 }
@@ -251,7 +250,6 @@ pub fn publish_entity_live_audited(move inp: LivePublishInput) -> (u64, u64, Vec
             before_ref: .None,
             after_ref: .None,
             content_rev_ref: .None,
-            payload_ref: .None,
             detail: "caller lacks write role",
         }))
         let _ = Storage.commit(move tx_den)?
@@ -307,7 +305,6 @@ priv fn live_write_audit(action: str, head: EntityHead, done: LiveWritten, chang
         before_ref: head_version_ref(head),
         after_ref: .Some("v:${done.version},revs:__REV_IDS__"),
         content_rev_ref: .None,
-        payload_ref: .None,
         detail: "fields=${changed},conflicts=${done.conflicted.len()}",
     }
 }
@@ -435,7 +432,6 @@ pub fn ingest_live_batch(move revs: Vec<Revision>) -> Vec<u64> needs { Storage }
             before_ref: .None,
             after_ref: .Some("count:${batch_count}"),
             content_rev_ref: .None,
-            payload_ref: .None,
             detail: "ingested=${batch_count} entities=${inv_seen.len()}",
         }))
     }
@@ -468,7 +464,7 @@ pub fn resolve_entity(entity_id: str, ctx: ReadContext) -> ResolvedEntity needs 
 
     for si in 0..ctx.scope_chain.len() {
         let scope_key = ctx.scope_chain[si]
-        if compute_effective_scope_in(entity_id, scope_key, ctx.as_of, ctx.now, ctx.campaign)? is .Some(eff) {
+        if compute_effective_scope_in(entity_id, scope_key, ctx.as_of, ctx.now, ctx.release_group)? is .Some(eff) {
             if eff.version > max_version {
                 max_version = eff.version
             }
@@ -704,7 +700,7 @@ pub struct CachedGraphResult {
 }
 
 /// Resolves an entity graph and caches live responses in the decoupled `service ReadCache`
-/// (supports nested 1:1 TS/Zod JSON when `schema_opt` resolves `col`, or flat `GraphResponseDto` fallback).
+/// (supports nested JSON when `schema_opt` resolves `col`, or flat `GraphResponseDto` fallback).
 priv fn resolve_graph_cached(
     entity_id: str,
     includes: [str],

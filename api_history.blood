@@ -1,22 +1,14 @@
 namespace cms_poc
 
 // ---------------------------------------------------------------------------
-// R3 UI Workflow & Multi-Entity Campaign HTTP Handlers (`api_r3.blood`)
+// Drafts, history and waiting approvals of an entity (`api_history.blood`)
 // ---------------------------------------------------------------------------
-// Domain-agnostic endpoints built 100% on `CommandGateway`, normalized `Storage`,
-// `ReadCache`, and live `ApprovalRule`s:
-//   GET    /v1/entities/{id}/drafts
-//   DELETE /v1/entities/{id}/drafts/{name}
-//   DELETE /v1/entities/{id}/drafts?name=...
-//   GET    /v1/entities/{id}/history
-//   GET    /v1/entities/{id}/diff?from=<r1>&to=<r2>
-//   POST   /v1/entities/{id}/restore
-//   GET    /v1/entities/{id}/used-by
-//   GET    /v1/approvals/inbox
-//   POST   /v1/campaigns
-//   GET    /v1/campaigns
-//   GET    /v1/campaigns/{cid}
-//   POST   /v1/campaigns/{cid}/revoke
+//   GET, DELETE /v1/entities/{id}/drafts
+//   GET         /v1/entities/{id}/history
+//   GET         /v1/entities/{id}/diff?from=<r1>&to=<r2>
+//   POST        /v1/entities/{id}/restore
+//   GET         /v1/entities/{id}/used-by
+//   GET         /v1/approvals/inbox
 // ---------------------------------------------------------------------------
 
 @derive(std.Json)
@@ -96,7 +88,7 @@ pub struct InboxItemDto {
     pub scope_key: str,
     pub item_id: str,
     @std.Json(omit_empty: true)
-    pub campaign_id: Option<str>,
+    pub release_group_id: Option<str>,
     pub author: str,
     pub effective_at: u64,
     @std.Json(omit_empty: true)
@@ -119,60 +111,7 @@ pub struct ApprovalsInboxResponseDto {
     pub items: Vec<InboxItemDto>,
 }
 
-@derive(std.Json)
-pub struct CampaignMemberStatusDto {
-    pub entity_id: str,
-    pub scope_key: str,
-    pub release_id: str,
-    pub status: str,
-    pub effective_at: u64,
-    pub armed: bool,
-    pub has_conflict: bool,
-    pub missing_roles: Vec<str>,
-}
-
-@derive(std.Json)
-pub struct CampaignDetailDto {
-    pub campaign_id: str,
-    pub name: str,
-    pub effective_at: u64,
-    @std.Json(omit_empty: true)
-    pub effective_until: Option<u64>,
-    pub policy: str,
-    pub status: str,
-    pub author: str,
-    pub created_at: u64,
-    pub updated_at: u64,
-    pub ready_to_promote: bool,
-    pub members: Vec<CampaignMemberStatusDto>,
-}
-
-@derive(std.Json)
-pub struct CampaignListResponseDto {
-    pub count: u64,
-    pub campaigns: Vec<CampaignRecord>,
-}
-
-@derive(std.Json)
-pub struct CampaignRevokeResponseDto {
-    pub campaign_id: str,
-    pub status: str,
-    /// Members that had not gone live yet.
-    pub revoked_releases: u64,
-    /// Members that were live and got their previous content back.
-    pub rolled_back_releases: u64,
-    /// Fields left as they are because someone changed them after the campaign went live.
-    pub collisions: Vec<CampaignCollisionDto>,
-}
-
-@derive(std.Json)
-pub struct CampaignCollisionDto {
-    pub entity_id: str,
-    pub scope_key: str,
-    pub fields: Vec<str>,
-}
-
-priv fn r3_field_diffs_to_changes(diffs: [FieldDiff]) -> Vec<FieldChangeDto> {
+priv fn field_changes_of(diffs: [FieldDiff]) -> Vec<FieldChangeDto> {
     let out: Vec<FieldChangeDto> = Vec.with_capacity(diffs.len())
     for i in 0..diffs.len() {
         let d = diffs[i]
@@ -356,7 +295,7 @@ priv fn handle_get_history(req: http.Request, cfg: ApiConfig, server_now: u64) -
     .with_added_header("Cache-Control", "private, no-store")
 }
 
-priv fn r3_load_revision_fields_checked(
+priv fn load_revision_fields(
     entity_id: str,
     scope_key: str,
     head: EntityHead,
@@ -426,16 +365,16 @@ priv fn handle_get_diff(req: http.Request, cfg: ApiConfig, server_now: u64) -> h
     let .Some(head) = head_opt else {
         return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in scope '${scope_key}'" })
     }
-    let from_fields = match (r3_load_revision_fields_checked(entity_id, scope_key, head, from_ref)) {
+    let from_fields = match (load_revision_fields(entity_id, scope_key, head, from_ref)) {
         .Ok(m) => m,
         .Err(r) => return r,
     }
-    let to_fields = match (r3_load_revision_fields_checked(entity_id, scope_key, head, to_ref)) {
+    let to_fields = match (load_revision_fields(entity_id, scope_key, head, to_ref)) {
         .Ok(m) => m,
         .Err(r) => return r,
     }
     let diffs = compute_delta(from_fields, to_fields)
-    let changes = r3_field_diffs_to_changes(diffs.view_of())
+    let changes = field_changes_of(diffs.view_of())
     let changed_count = changes.len()
     http.Response.json(200, EntityDiffResponseDto {
         entity_id,
@@ -471,7 +410,7 @@ priv fn handle_post_restore(req: http.Request, cfg: ApiConfig, server_now: u64) 
 
     let head = match (load_schedule_head(w)) { .Ok(h) => h, .Err(resp) => return resp }
     if refuse_mode(head.collection, head.mode, CollectionMode.Versioned) is .Some(resp) { return resp }
-    let target_fields = match (r3_load_revision_fields_checked(w.target, w.scope_key, head, "${target_rev_id}")) {
+    let target_fields = match (load_revision_fields(w.target, w.scope_key, head, "${target_rev_id}")) {
         .Ok(m) => m,
         .Err(r) => return r,
     }
@@ -535,7 +474,7 @@ priv fn handle_post_restore(req: http.Request, cfg: ApiConfig, server_now: u64) 
     })
 }
 
-/// `GET /v1/entities/{id}/used-by?limit=...` — O(log N + K) reverse-reference lookup (`Ref`, `RefList`, `RichText` `ref_link`).
+/// `GET /v1/entities/{id}/used-by?limit=...` — O(log N + K) reverse-reference lookup (`Ref`, `RefList`, `Json`).
 priv fn handle_get_used_by(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
@@ -652,7 +591,7 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
                     entity_id: pref.entity_id.clone(),
                     scope_key: pref.scope_key.clone(),
                     item_id: r.release_id.clone(),
-                    campaign_id: r.campaign_id.clone(),
+                    release_group_id: r.release_group_id.clone(),
                     author: r.author_sub.clone(),
                     effective_at: r.effective_at,
                     to_ts: .None,
@@ -690,7 +629,7 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
                     entity_id: pref.entity_id.clone(),
                     scope_key: pref.scope_key.clone(),
                     item_id: ov.overlay_id.clone(),
-                    campaign_id: .None,
+                    release_group_id: .None,
                     author: ov.author_sub.clone(),
                     effective_at: ov.from_ts,
                     to_ts: .Some(ov.to_ts),
@@ -698,7 +637,7 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
                     missing_roles: move mroles,
                     can_approve,
                     has_conflict: false,
-                    changes: r3_field_diffs_to_changes(diffs.view_of()),
+                    changes: field_changes_of(diffs.view_of()),
                     brings_live: false,
                     withdraw: .None,
                 })
@@ -713,211 +652,5 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
         count,
         items: move items,
     })
-    .with_added_header("Cache-Control", "private, no-store")
-}
-
-/// `POST /v1/campaigns` — creates a multi-entity Campaign (`Atomic` or `Partial`).
-priv fn handle_post_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    let w = match (open_campaign_write(req, cfg, server_now, "campaign.create", AccessAction.Publish, "POST", "")) {
-        .Ok(x) => x,
-        .Err(resp) => return resp,
-    }
-    let jv = match (w.json()) { .Ok(v) => v, .Err(resp) => return resp }
-    let campaign_id = match (rel_parse_str_field(jv, "campaign_id")) {
-        .Ok(s) => s,
-        .Err(r) => return r,
-    }
-    validate_ident("campaign_id", campaign_id) catch { err => return kernel_error_response(err) }
-    let name: str = match (rel_jget(jv, "name")) {
-        .Some(nv) => nv.as_str() ?? campaign_id.clone(),
-        .None => campaign_id.clone(),
-    }
-    let effective_at = match (rel_parse_u64_field(jv, "effective_at")) {
-        .Ok(n) => n,
-        .Err(r) => return r,
-    }
-    if effective_at <= server_now {
-        return kernel_error_response(KernelError.InvalidSchedule {
-            reason: "campaign '${campaign_id}' effective_at (${effective_at}) must be strictly in the future (> ${server_now})",
-        })
-    }
-    let effective_until: Option<u64> = match (rel_jget(jv, "effective_until")) {
-        .Some(_) => match (rel_parse_u64_field(jv, "effective_until")) {
-            .Ok(n) => .Some(n),
-            .Err(r) => return r,
-        },
-        .None => .None,
-    }
-    check_release_window(campaign_id, effective_at, effective_until) catch { err => return kernel_error_response(err) }
-    let policy_str: str = match (rel_jget(jv, "policy")) {
-        .Some(pv) => pv.as_str() ?? "atomic",
-        .None => "atomic",
-    }
-    let policy = campaign_policy_from_str(policy_str) catch { err => return kernel_error_response(err) }
-
-    let existing = Storage.get_campaign(campaign_id) catch { err => return kernel_error_response(err) }
-    if existing.is_some() {
-        return kernel_error_response(KernelError.ChainRejected {
-            reason: "campaign '${campaign_id}' already exists",
-        })
-    }
-
-    let rec = CampaignRecord {
-        campaign_id: campaign_id.clone(),
-        name,
-        effective_at,
-        policy,
-        status: CampaignStatus.Open,
-        members: [],
-        author_sub: w.audit.actor.subject.clone(),
-        created_at: server_now,
-        updated_at: server_now,
-        effective_until,
-        version: .Some(1),
-    }
-    let detail = CampaignDetailDto {
-        campaign_id: rec.campaign_id.clone(),
-        name: rec.name.clone(),
-        effective_at: rec.effective_at,
-        effective_until: rec.effective_until,
-        policy: campaign_policy_to_str(rec.policy),
-        status: campaign_status_to_str(rec.status),
-        author: rec.author_sub.clone(),
-        created_at: rec.created_at,
-        updated_at: rec.updated_at,
-        ready_to_promote: false,
-        members: [],
-    }
-    w.target = "campaign:${campaign_id}"
-    let audit = w.audit_of(.None, .Some("open"), .None, "policy=${campaign_policy_to_str(policy)} effective_at=${effective_at}")
-    let tx = StorageCommit.empty()
-    tx.campaign_puts.push(move rec)
-    w.commit(cfg, move tx, WriteDone {
-        status: 201,
-        body: std.json.encode(detail),
-        audit: .Some(move audit),
-        event: .Some(WriteEvent { kind: "campaign.created" }),
-    })
-}
-
-/// `GET /v1/campaigns?limit=...`
-priv fn handle_list_campaigns(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
-    if require_strict_identity(req, cfg) is .Err(resp) {
-        return resp
-    }
-    let caller = extract_http_caller(req)
-    if cfg.access_policy.is_some() {
-        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-            action: AccessAction.Preview,
-            collection: "*",
-            entity_id: "campaigns",
-            scope_key: "*",
-            fields: [],
-        }) is .Some(resp) {
-            return resp
-        }
-    } else if !caller.can_preview() {
-        if record_http_security_denial(req, caller, server_now, "campaigns.list", "campaigns", "Viewer denied campaigns list") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "listing campaigns requires Editor or higher role" })
-    }
-    let q = parse_query_map(req.query())
-    let limit: u64 = match (q.lookup("limit")) {
-        .Some(ls) => {
-            let n = std.num.parse_u64(ls) catch {
-                std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid limit '${ls}'" }),
-            }
-            if n == 0 || n > MAX_LIST_LIMIT { MAX_LIST_LIMIT } else { n }
-        },
-        .None => 100,
-    }
-    let camps = Storage.list_campaigns(limit) catch { err => return kernel_error_response(err) }
-    let count = camps.len()
-    http.Response.json(200, CampaignListResponseDto {
-        count,
-        campaigns: move camps,
-    })
-    .with_added_header("Cache-Control", "private, no-store")
-}
-
-/// `GET /v1/campaigns/{cid}` — returns campaign details + live per-member approval/conflict status.
-priv fn handle_get_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
-    let cid = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing campaign id" }),
-    }
-    if require_strict_identity(req, cfg) is .Err(resp) {
-        return resp
-    }
-    let caller = extract_http_caller(req)
-    if cfg.access_policy.is_some() {
-        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-            action: AccessAction.Preview,
-            collection: "*",
-            entity_id: "campaign:${cid}",
-            scope_key: "*",
-            fields: [],
-        }) is .Some(resp) {
-            return resp
-        }
-    } else if !caller.can_preview() {
-        if record_http_security_denial(req, caller, server_now, "campaign.get", "campaign:${cid}", "Viewer denied campaign get") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "viewing campaigns requires Editor or higher role" })
-    }
-    let camp_opt = Storage.get_campaign(cid) catch { err => return kernel_error_response(err) }
-    let .Some(camp) = camp_opt else {
-        return kernel_error_response(KernelError.NotFound { what: "campaign '${cid}'" })
-    }
-
-    let member_dtos: Vec<CampaignMemberStatusDto> = []
-    for i in 0..camp.members.len() {
-        let m = camp.members[i]
-        let head_opt = Storage.get_head(m.entity_id, m.scope_key) catch { err => return kernel_error_response(err) }
-        let rels = Storage.list_releases(m.entity_id, m.scope_key) catch { err => return kernel_error_response(err) }
-        let st_str = "missing"
-        let eff_at: u64 = camp.effective_at
-        let armed = false
-        let has_conf = false
-        let mroles: Vec<str> = []
-        if find_release_by_id(rels.view_of(), m.release_id) is .Some(r) {
-            st_str = rel_status_label(r.status)
-            eff_at = r.effective_at
-            armed = r.status == ReleaseStatus.Armed
-            has_conf = !r.conflicts.is_empty()
-            if head_opt is .Some(h) {
-                let (rules, validators) = resolve_col_rules_and_validators(cfg, h.collection)
-                mroles = missing_release_roles(h, r, rules.view_of(), validators.view_of())
-            }
-        }
-        member_dtos.push(CampaignMemberStatusDto {
-            entity_id: m.entity_id.clone(),
-            scope_key: m.scope_key.clone(),
-            release_id: m.release_id.clone(),
-            status: st_str,
-            effective_at: eff_at,
-            armed,
-            has_conflict: has_conf,
-            missing_roles: move mroles,
-        })
-    }
-
-    let ready = is_campaign_ready_for_entry(cid, server_now) catch { err => return kernel_error_response(err) }
-    http.Response.json(200, CampaignDetailDto {
-        campaign_id: camp.campaign_id,
-        name: camp.name,
-        effective_at: camp.effective_at,
-        effective_until: camp.effective_until,
-        policy: campaign_policy_to_str(camp.policy),
-        status: campaign_status_to_str(camp.status),
-        author: camp.author_sub,
-        created_at: camp.created_at,
-        updated_at: camp.updated_at,
-        ready_to_promote: ready,
-        members: move member_dtos,
-    })
-    .with_added_header("ETag", gw_etag_for_version(camp.version ?? 0))
     .with_added_header("Cache-Control", "private, no-store")
 }

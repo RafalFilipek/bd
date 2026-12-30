@@ -1,0 +1,278 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// The schema as data (`schema_export.blood`)
+// ---------------------------------------------------------------------------
+// `GET /v1/schema` lists collections, fields and their limits, so a client can build forms, types or validators
+// from it. The engine makes none of them itself.
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct FieldTypeDto {
+    pub kind: str,
+    pub min_len: Option<u64>,
+    pub max_len: Option<u64>,
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub allow_negative: Option<bool>,
+    pub target_collection: Option<str>,
+    pub values: Option<Vec<str>>,
+    pub delimiter: Option<str>,
+    pub min_items: Option<u64>,
+    pub max_items: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub max_objects: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub allowed_ref_collections: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+pub struct FieldSpecDto {
+    pub pattern: str,
+    pub field_type: FieldTypeDto,
+    pub required: bool,
+    pub allow_tombstone: bool,
+    pub indexed: bool,
+    pub unique: bool,
+    pub unique_per_scope: bool,
+}
+
+@derive(std.Json)
+pub struct GroupSchemaDto {
+    pub name: str,
+    pub required: bool,
+    pub strict_fields: bool,
+    pub fields: Vec<FieldSpecDto>,
+}
+
+@derive(std.Json)
+pub struct KeyedMapSchemaDto {
+    pub name: str,
+    pub key_prefix: str,
+    pub strict_fields: bool,
+    pub fields: Vec<FieldSpecDto>,
+}
+
+@derive(std.Json)
+pub struct BlockSchemaDto {
+    pub block_type: str,
+    pub strict_fields: bool,
+    pub fields: Vec<FieldSpecDto>,
+    pub sublists: Vec<KeyedMapSchemaDto>,
+}
+
+@derive(std.Json)
+pub struct BlockGroupSchemaDto {
+    pub name: str,
+    pub key_prefix: str,
+    pub order_field: str,
+    pub allowed_blocks: Vec<BlockSchemaDto>,
+}
+
+@derive(std.Json)
+pub struct CollectionSchemaDto {
+    pub name: str,
+    pub id_prefix: str,
+    pub mode: str,
+    pub strict_fields: bool,
+    pub audit_policy: str,
+    pub fields: Vec<FieldSpecDto>,
+    pub groups: Vec<GroupSchemaDto>,
+    pub keyed_maps: Vec<KeyedMapSchemaDto>,
+    pub block_groups: Vec<BlockGroupSchemaDto>,
+}
+
+@derive(std.Json)
+pub struct SchemaIntrospectionDto {
+    pub schema_version: str,
+    pub collections: Vec<CollectionSchemaDto>,
+}
+
+priv fn field_type_dto_empty(kind: str) -> FieldTypeDto {
+    FieldTypeDto {
+        kind: kind.clone(),
+        min_len: .None,
+        max_len: .None,
+        min: .None,
+        max: .None,
+        allow_negative: .None,
+        target_collection: .None,
+        values: .None,
+        delimiter: .None,
+        min_items: .None,
+        max_items: .None,
+        max_objects: .None,
+        allowed_ref_collections: .None,
+    }
+}
+
+priv fn field_type_to_dto(ft: FieldType) -> FieldTypeDto {
+    match (ft) {
+        FieldType.Text { min_len, max_len } => {
+            let d = field_type_dto_empty("text")
+            d.min_len = .Some(min_len)
+            d.max_len = .Some(max_len)
+            d
+        },
+        FieldType.Int { min, max } => {
+            let d = field_type_dto_empty("int")
+            d.min = .Some(min)
+            d.max = .Some(max)
+            d
+        },
+        FieldType.Money { allow_negative } => {
+            let d = field_type_dto_empty("money")
+            d.allow_negative = .Some(allow_negative)
+            d
+        },
+        FieldType.Bool => field_type_dto_empty("bool"),
+        FieldType.DateTime => field_type_dto_empty("datetime"),
+        FieldType.TimeRule => field_type_dto_empty("time_rule"),
+        FieldType.Ref { target_collection } => {
+            let d = field_type_dto_empty("ref")
+            d.target_collection = .Some(target_collection.clone())
+            d
+        },
+        FieldType.RefList { target_collection, min_items, max_items } => {
+            let d = field_type_dto_empty("ref_list")
+            d.target_collection = .Some(target_collection.clone())
+            d.min_items = .Some(min_items)
+            d.max_items = .Some(max_items)
+            d
+        },
+        FieldType.Json { max_objects, allowed_ref_collections } => {
+            let cols: Vec<str> = []
+            for i in 0..allowed_ref_collections.len() {
+                cols.push(allowed_ref_collections[i].clone())
+            }
+            let d = field_type_dto_empty("json")
+            d.max_objects = .Some(max_objects)
+            d.allowed_ref_collections = .Some(move cols)
+            d
+        },
+        FieldType.Enum { values } => {
+            let vals: Vec<str> = []
+            for i in 0..values.len() { vals.push(values[i].clone()) }
+            let d = field_type_dto_empty("enum")
+            d.values = .Some(move vals)
+            d
+        },
+        FieldType.StringList { delimiter, min_items, max_items } => {
+            let d = field_type_dto_empty("string_list")
+            d.delimiter = .Some(delimiter.clone())
+            d.min_items = .Some(min_items)
+            d.max_items = .Some(max_items)
+            d
+        },
+    }
+}
+
+priv fn field_specs_to_dto(fields: [FieldSpec]) -> Vec<FieldSpecDto> {
+    let out: Vec<FieldSpecDto> = []
+    for i in 0..fields.len() {
+        out.push(FieldSpecDto {
+            pattern: fields[i].pattern.clone(),
+            field_type: field_type_to_dto(fields[i].field_type),
+            required: fields[i].required,
+            allow_tombstone: fields[i].allow_tombstone,
+            indexed: fields[i].indexed,
+            unique: fields[i].unique,
+            unique_per_scope: fields[i].unique_per_scope,
+        })
+    }
+    out
+}
+
+priv fn audit_policy_label(ap: AuditPolicy) -> str {
+    match (ap) {
+        AuditPolicy.Default => "default",
+        AuditPolicy.AllWrites => "all_writes",
+        AuditPolicy.OnlyFields(ps) => {
+            let joined = std.text.join(ps, ",")
+            "only_fields:${joined}"
+        },
+    }
+}
+
+/// Converts a `SchemaRegistry` into a lossless JSON-serializable introspection DTO
+/// (what `GET /v1/schema` answers).
+pub fn schema_to_dto(reg: SchemaRegistry) -> SchemaIntrospectionDto {
+    let cols: Vec<CollectionSchemaDto> = []
+    for i in 0..reg.collections.len() {
+        let .Some(c) = reg.collections.get_view(i) else { continue }
+        let gdtos: Vec<GroupSchemaDto> = []
+        for gi in 0..c.groups.len() {
+            if c.groups.get_view(gi) is .Some(g) {
+                gdtos.push(GroupSchemaDto {
+                    name: g.name.clone(),
+                    required: g.required,
+                    strict_fields: g.strict_fields,
+                    fields: field_specs_to_dto(g.fields.view_of()),
+                })
+            }
+        }
+        let kdtos: Vec<KeyedMapSchemaDto> = []
+        for ki in 0..c.keyed_maps.len() {
+            if c.keyed_maps.get_view(ki) is .Some(km) {
+                kdtos.push(KeyedMapSchemaDto {
+                    name: km.name.clone(),
+                    key_prefix: km.key_prefix.clone(),
+                    strict_fields: km.strict_fields,
+                    fields: field_specs_to_dto(km.fields.view_of()),
+                })
+            }
+        }
+        let bgdtos: Vec<BlockGroupSchemaDto> = []
+        for bi in 0..c.block_groups.len() {
+            if c.block_groups.get_view(bi) is .Some(bg) {
+                let bdtos: Vec<BlockSchemaDto> = []
+                for ai in 0..bg.allowed_blocks.len() {
+                    if bg.allowed_blocks.get_view(ai) is .Some(bs) {
+                        let sldtos: Vec<KeyedMapSchemaDto> = []
+                        for si in 0..bs.sublists.len() {
+                            if bs.sublists.get_view(si) is .Some(sl) {
+                                sldtos.push(KeyedMapSchemaDto {
+                                    name: sl.name.clone(),
+                                    key_prefix: sl.key_prefix.clone(),
+                                    strict_fields: sl.strict_fields,
+                                    fields: field_specs_to_dto(sl.fields.view_of()),
+                                })
+                            }
+                        }
+                        bdtos.push(BlockSchemaDto {
+                            block_type: bs.block_type.clone(),
+                            strict_fields: bs.strict_fields,
+                            fields: field_specs_to_dto(bs.fields.view_of()),
+                            sublists: move sldtos,
+                        })
+                    }
+                }
+                bgdtos.push(BlockGroupSchemaDto {
+                    name: bg.name.clone(),
+                    key_prefix: bg.key_prefix.clone(),
+                    order_field: bg.order_field.clone(),
+                    allowed_blocks: move bdtos,
+                })
+            }
+        }
+        cols.push(CollectionSchemaDto {
+            name: c.name.clone(),
+            id_prefix: c.id_prefix.clone(),
+            mode: CollectionMode.label(c.mode),
+            strict_fields: c.strict_fields,
+            audit_policy: audit_policy_label(c.audit),
+            fields: field_specs_to_dto(c.fields.view_of()),
+            groups: move gdtos,
+            keyed_maps: move kdtos,
+            block_groups: move bgdtos,
+        })
+    }
+    SchemaIntrospectionDto {
+        schema_version: "1.0",
+        collections: move cols,
+    }
+}
+
+pub fn schema_to_json(reg: SchemaRegistry) -> str {
+    std.json.encode(schema_to_dto(reg))
+}

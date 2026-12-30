@@ -29,7 +29,7 @@ pub struct EntityIndexUpdate {
     /// When true, removes the entity from collection listing, secondary indexes, unique claims, and reverse-refs.
     pub deleted: bool,
     pub entries: Vec<IndexFieldEntry>,
-    /// Deduplicated outbound entity IDs referenced via `Ref`, `RefList`, and `RichText` `ref_link` nodes (`used-by`).
+    /// Deduplicated outbound entity IDs referenced via `Ref`, `RefList`, and `Json` references (`used-by`).
     pub outbound_refs: Vec<str>,
 }
 
@@ -192,7 +192,7 @@ priv fn idx_push_unique_ref(mut refs: Vec<str>, target: str) {
 
 priv fn idx_collect_refs_by_spec(spec: FieldSpec, v: Val, mut refs: Vec<str>) {
     match (spec.field_type) {
-        FieldType.Ref { .. } | FieldType.Media { .. } => {
+        FieldType.Ref { .. } => {
             if v is Val.Ref(rid) {
                 idx_push_unique_ref(mut refs, rid)
             }
@@ -207,9 +207,9 @@ priv fn idx_collect_refs_by_spec(spec: FieldSpec, v: Val, mut refs: Vec<str>) {
                 }
             }
         },
-        FieldType.RichText { .. } => {
+        FieldType.Json { .. } => {
             if v is Val.Text(raw) {
-                let rts = extract_richtext_ref_ids(raw)
+                let rts = json_field_refs(raw)
                 for i in 0..rts.len() {
                     idx_push_unique_ref(mut refs, rts[i])
                 }
@@ -257,8 +257,8 @@ pub fn field_spec_of(col: CollectionSchema, fields: Map<str, Val>, key: str) -> 
     .None
 }
 
-/// Extracts all unique outbound referenced entity IDs from `fields` (`Val.Ref`, `FieldType.RefList`, `FieldType.RichText`
-/// `ref_link` and `ref_value`), used for O(log N + K) `used-by` & graph resolution.
+/// Extracts all unique outbound referenced entity IDs from `fields` (`Val.Ref`, `FieldType.RefList`, `FieldType.Json`
+/// objects with `ref_id`), used for O(log N + K) `used-by` & graph resolution.
 pub fn extract_outbound_refs(col: CollectionSchema, fields: Map<str, Val>) -> Vec<str> {
     let refs: Vec<str> = []
     let ks = fields.keys_view()
@@ -367,7 +367,7 @@ pub fn find_indexed_field_type(col: CollectionSchema, field_path: str) -> Option
 /// into the exact canonical `sort_val` stored in the secondary index.
 pub fn parse_filter_sort_val(ft: FieldType, raw: str) -> str fails { KernelError } {
     match (ft) {
-        FieldType.Text { .. } | FieldType.Enum { .. } | FieldType.StringList { .. } | FieldType.RefList { .. } | FieldType.RichText { .. } | FieldType.TimeRule => "s:${raw}",
+        FieldType.Text { .. } | FieldType.Enum { .. } | FieldType.StringList { .. } | FieldType.RefList { .. } | FieldType.Json { .. } | FieldType.TimeRule => "s:${raw}",
         FieldType.DateTime => {
             if !is_valid_iso_datetime(raw.trim()) {
                 fail KernelError.ChainRejected { reason: "invalid ISO-8601 UTC DateTime filter value '${raw}'" }
@@ -398,7 +398,7 @@ pub fn parse_filter_sort_val(ft: FieldType, raw: str) -> str fails { KernelError
                 fail KernelError.ChainRejected { reason: "invalid bool filter value '${raw}'" }
             }
         },
-        FieldType.Ref { .. } | FieldType.Media { .. } => "r:${raw}",
+        FieldType.Ref { .. } => "r:${raw}",
     }
 }
 

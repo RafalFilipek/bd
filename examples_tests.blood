@@ -1,6 +1,6 @@
 namespace cms_poc
 
-test "all 10 runnable examples execute cleanly and prove documented behavior" {
+test "all runnable examples execute cleanly and prove documented behavior" {
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         let out1 = run_example_by_name("01")?
         assert out1.contains("Oferta Swiatlowodowa")
@@ -44,47 +44,33 @@ test "all 10 runnable examples execute cleanly and prove documented behavior" {
         assert out7.contains("t=2000 headline=\"Emergency Summer Fiber\" price=\"100.00\" promo_note=\"No hidden costs\"")
 
         let out8 = run_example_by_name("08")?
-        assert out8.contains("GET /v1/rendered/offer:table (LIVE, status=200, cache=MISS, 2nd=HIT)")
+        assert out8.contains("GET /v1/entities/offer:table?include=* (LIVE, status=200, cache=MISS, 2nd=HIT)")
         assert out8.contains("\"money\":\"99.99\"")
         assert out8.contains("\"money\":\"79.99\"")
 
         let out9 = run_example_by_name("09")?
-        assert out9.contains("POST /v1/batch/plan  (TSV, status=200)")
-        assert out9.contains("POST /v1/batch/apply (TSV, status=200)")
-        assert out9.contains("POST /v1/batch/apply (Script, status=200)")
-        assert out9.contains("ZGL-1024")
-        assert out9.contains("ZGL-1025")
+        assert out9.contains("refused: status=422")
+        assert out9.contains("\"referenced_by\":[{\"entity_id\":\"node:a\"")
+        assert out9.contains("dry run: status=200, node:b still there: true")
+        assert out9.contains("stored:  status=200, node:b gone: true")
 
         let out10 = run_example_by_name("10")?
         assert out10.contains("Day 1 self-service grant")
         assert out10.contains("on_behalf_of=ciam:cust-7781")
         assert out10.contains("chain_valid=true")
 
-        let out13 = run_example_by_name("13")?
-        assert out13.contains("t=1000 live:             headline=\"Welcome\" price=60.00")
-        assert out13.contains("t=1000 ?campaign=summer: headline=\"Summer sale\" price=45.00")
-        assert out13.contains("t=2000 promoted=0:       headline=\"Welcome\" price=60.00")
-        assert out13.contains("t=2500 promoted=2:       headline=\"Summer sale\" price=45.00")
-        assert out13.contains("t=3500 promoted=2:       headline=\"Welcome\" price=60.00")
-        assert out13.contains("t=4100 after revoke:     headline=\"Welcome\" price=60.00")
+        let out12 = run_example_by_name("12")?
+        assert out12.contains("t=1000 live:             headline=\"Welcome\" price=60.00")
+        assert out12.contains("t=1000 ?release_group=summer: headline=\"Summer sale\" price=45.00")
+        assert out12.contains("t=2000 promoted=0:       headline=\"Welcome\" price=60.00")
+        assert out12.contains("t=2500 promoted=2:       headline=\"Summer sale\" price=45.00")
+        assert out12.contains("t=3500 promoted=2:       headline=\"Welcome\" price=60.00")
+        assert out12.contains("t=4100 after revoke:     headline=\"Welcome\" price=60.00")
     }
 
     provide { std.sim.SimDisk(), std.sys.SimFs } {
         let all_out = run_example_by_name("all")?
         assert all_out.contains("Example 01")
-        assert all_out.contains("Example 13")
-    }
-}
-
-test "the campaign demo serves its page next to the API and starts from its own content" {
-    let cfg = ex13_config(1000)
-    provide { Storage.Memory, ReadCache.Memory(16), BlobStore.Memory, std.sys.Clock.Live, CampaignDemo(cfg, "<h1>demo</h1>") } {
-        seed_campaign_demo(1000)?
-        let page = http.call(http.Method.Get, "/", "", "")
-        assert page.status == 200
-        assert ex_body_str(page)?.contains("demo")
-        let home = http.call(http.Method.Get, "/v1/rendered/page:home", "", "")
-        assert home.status == 200
-        assert ex_body_str(home)?.contains("60.00")
+        assert all_out.contains("Example 12")
     }
 }

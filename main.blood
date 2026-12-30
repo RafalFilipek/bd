@@ -1,322 +1,6 @@
 namespace cms_poc
 
-priv fn dec(s: str) -> Val {
-    let d = decimal.Decimal.parse(s) catch {
-        std.Malformed { .. } => decimal.Decimal.ZERO,
-        std.Overflow { .. } => decimal.Decimal.ZERO,
-    }
-    Val.Money(d)
-}
-
-@derive(Copy)
-pub struct SeededScenario {
-    pub live_pl: u64,
-    pub scheduled_r2: u64,
-    pub draft_r3: u64,
-    pub hotfix_rev: u64,
-}
-
-/// Seeds a scheduled `TimeOverlayRecord` or `ReleaseRecord` on an existing `EntityHead`.
-priv fn seed_armed_release(
-    entity_id: str,
-    scope_key: str,
-    release_id: str,
-    effective_at: u64,
-    move patch: Map<str, Val>,
-    now: u64,
-) needs { Storage } fails { KernelError } {
-    let .Some(head) = Storage.get_head(entity_id, scope_key)? else {
-        fail KernelError.NotFound { what: "head '${entity_id}@${scope_key}'" }
-    }
-    let rec = ReleaseRecord {
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        release_id: release_id.clone(),
-        effective_at,
-        based_on_rev_id: head.live_rev_id,
-        candidate_patch: patch.clone(),
-        armed_patch: .Some(move patch),
-        armed_at: now,
-        conflicts: [],
-        approvals: [],
-        epoch: 1,
-        status: ReleaseStatus.Armed,
-        author_sub: "seed",
-        entered_base_rev_id: .None,
-        entered_rev_id: .None,
-        campaign_id: .None,
-    }
-    let tx = StorageCommit.empty()
-    tx.release_puts.push(move rec)
-    let _ = stage_schedule_change(mut tx, head, .None, now)?
-    let _ = Storage.commit(move tx)?
-}
-
-/// Seeds the Offer Table + Fiber Product scenario using the unified R1 normalized model
-/// (`EntityHead`, `ReleaseRecord`, `DraftRecord`, checkpointed `Revision`s).
-pub fn seed_offer_table_scenario() -> SeededScenario needs { Storage } fails { KernelError } {
-    // 1. Referenced Product (live + armed May promo release at t=2000).
-    let p_prod1: Map<str, Val> = Map.new()
-    p_prod1.insert("name", Val.Text("Swiatlowod 1 Gb/s"))
-    p_prod1.insert("price", dec("99.99"))
-    let _ = publish_live_fields("prod:fiber", "PL", move p_prod1, "pim-sync", 1000, "live product")?
-
-    let p_prod2: Map<str, Val> = Map.new()
-    p_prod2.insert("price", dec("79.99"))
-    seed_armed_release("prod:fiber", "PL", "majowka-2027", 2000, move p_prod2, 1050)?
-
-    // 2. Offer Table: Global base -> PL/pl-PL localized scope.
-    let g_base: Map<str, Val> = Map.new()
-    g_base.insert("headline", Val.Text("Fiber Plans"))
-    g_base.insert("row:pro.product", Val.Ref("prod:fiber"))
-    g_base.insert("row:pro.cta", Val.Text("Order now"))
-    let _ = publish_live_fields("offer:table", "global", move g_base, "alice", 1000, "global base")?
-
-    let pl_base: Map<str, Val> = Map.new()
-    pl_base.insert("headline", Val.Text("Oferta Swiatlowodowa"))
-    pl_base.insert("row:pro.cta", Val.Text("Zamow teraz"))
-    let r_pl = publish_live_fields("offer:table", "PL/pl-PL", move pl_base, "bob", 1010, "pl copy")?
-
-    // 3. Scheduled May campaign (R2) + Draft branched off R2 (`draft/carol`).
-    let r2_patch: Map<str, Val> = Map.new()
-    r2_patch.insert("row:pro.cta", Val.Text("Zgarnij Majowke!"))
-    let r2 = commit_rev_audited(
-        "offer:table",
-        "PL/pl-PL",
-        .Some(r_pl),
-        false,
-        r2_patch.clone(),
-        AuditContext.internal("bob", "editor", 1100, "may campaign"),
-    )?
-    seed_armed_release("offer:table", "PL/pl-PL", "majowka-2027", 2000, move r2_patch, 1100)?
-
-    let r3_patch: Map<str, Val> = Map.new()
-    r3_patch.insert("row:pro.badge", Val.Text("HIT LATA (Draft)"))
-    let r3 = save_draft_audited(
-        "offer:table",
-        "PL/pl-PL",
-        "draft/carol",
-        .Some(r2),
-        false,
-        move r3_patch,
-        AuditContext.internal("carol", "editor", 1120, "summer draft on R2"),
-    )?
-
-    // 4. Hotfix lands directly on Live (`headline`) and cleanly propagates (`K2-2`) onto scheduled R2 (`row:pro.cta`).
-    let hf_patch: Map<str, Val> = Map.new()
-    hf_patch.insert("headline", Val.Text("Oferta Swiatlowodowa 2027"))
-    let r_hf = publish_live_fields("offer:table", "PL/pl-PL", move hf_patch, "ops", 1200, "hotfix typo")?
-
-    SeededScenario {
-        live_pl: r_pl,
-        scheduled_r2: r2,
-        draft_r3: r3,
-        hotfix_rev: r_hf,
-    }
-}
-
-priv fn resp_body_str(resp: http.Response) -> str fails { std.Malformed } {
-    match (resp.body) {
-        http.Body.Text(s) => s.clone(),
-        http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of())?,
-        http.Body.Empty => "",
-        http.Body.SizedEmpty(_) => "",
-    }
-}
-
-pub fn run_demo() -> str needs { Storage, http.App } fails { KernelError, std.Malformed } {
-    let seeded = seed_offer_table_scenario()?
-
-    let merge_status = match (merge3(seeded.live_pl, seeded.hotfix_rev, seeded.scheduled_r2)?) {
-        MergeOutcome.Clean(_) => "CLEAN (hotfix 'headline' + campaign 'row:pro.cta' merged automatically)",
-        MergeOutcome.Conflict(cs) => "CONFLICT (${cs.len()} fields)",
-    }
-
-    let out = "=== Blood Data Core (Unified R1 Storage + ReadCache + HTTP API) ===\n\n"
-    out.push("Hotfix vs Scheduled R2 3-way merge: ${merge_status}\n\n")
-
-    // 1. Live HTTP GET with normalized `refs` & CDN `Cache-Tag`.
-    let r_live = http.call(
-        http.Method.Get,
-        "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product",
-    )
-    out.push("--- 1) GET /v1/entities/offer:table (LIVE, status=${r_live.status}) ---\n")
-    out.push("Cache-Control: ${r_live.header("Cache-Control") ?? ""}\n")
-    out.push("Cache-Tag:     ${r_live.header("Cache-Tag") ?? ""}\n")
-    out.push("${resp_body_str(r_live)?}\n\n")
-
-    // 2. Viewer future preview denied by RBAC.
-    let r_denied = http.call(
-        http.Method.Get,
-        "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&as_of=2500",
-    )
-    out.push("--- 2) GET future preview as Viewer (status=${r_denied.status}) ---\n")
-    out.push("${resp_body_str(r_denied)?}\n\n")
-
-    // 3. Editor future preview + overlay `draft/carol` (propagating as_of=2500 into `refs`).
-    let r_future = http.call(
-        http.Method.Get,
-        "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=row:pro.product&as_of=2500&overlay=draft/carol",
-        "X-Role: Editor\r\n",
-        "",
-    )
-    out.push("--- 3) GET future preview (as_of=2500 + overlay=draft/carol, status=${r_future.status}) ---\n")
-    out.push("Cache-Control: ${r_future.header("Cache-Control") ?? ""}\n")
-    out.push("Cache-Tag:     ${r_future.header("Cache-Tag") ?? ""}\n")
-    out.push("${resp_body_str(r_future)?}\n\n")
-
-    // 4. POST /v1/mget DataLoader batch fetch.
-    let mget_body = std.json.encode(MgetRequestDto {
-        ids: ["prod:fiber", "offer:table"],
-        scope: ["global", "PL", "PL/pl-PL"],
-        now: .Some(1500),
-        as_of: .Some(2500),
-        overlays: .None,
-        pins: .None,
-    })
-    let r_mget = http.call(
-        http.Method.Post,
-        "/v1/mget",
-        "Content-Type: application/json\r\nX-Role: Editor\r\n",
-        mget_body,
-    )
-    out.push("--- 4) POST /v1/mget DataLoader batch (as_of=2500, status=${r_mget.status}) ---\n")
-    out.push("Cache-Tag: ${r_mget.header("Cache-Tag") ?? ""}\n")
-    out.push("${resp_body_str(r_mget)?}\n\n")
-
-    // 5. Schema-as-Code + 3 generic collection modes (Versioned, MutableFast, AppendOnly).
-    let reg = SchemaRegistry.new()
-    reg.register(CollectionSchema {
-        name: "stock",
-        id_prefix: "stock:",
-        mode: CollectionMode.MutableFast,
-        strict_fields: true,
-        groups: [],
-        keyed_maps: [],
-        block_groups: [],
-        audit: AuditPolicy.Default,
-        fields: [FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }],
-    })
-    reg.register(CollectionSchema {
-        name: "audit_log",
-        id_prefix: "log:",
-        mode: CollectionMode.AppendOnly,
-        strict_fields: true,
-        groups: [],
-        keyed_maps: [],
-        block_groups: [],
-        audit: AuditPolicy.Default,
-        fields: [FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }],
-    })
-    reg.register(CollectionSchema {
-        name: "legal",
-        id_prefix: "legal:",
-        mode: CollectionMode.Versioned,
-        strict_fields: true,
-        groups: [],
-        keyed_maps: [],
-        block_groups: [],
-        audit: AuditPolicy.Default,
-        fields: [FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 1, max_len: 500 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }],
-    })
-
-    let leg_p: Map<str, Val> = Map.new()
-    leg_p.insert("body", Val.Text("Terms v1"))
-    let leg_rev = publish_live_fields("legal:terms", "PL", move leg_p, "legal", 1500, "v1")?
-
-    let st_p: Map<str, Val> = Map.new()
-    st_p.insert("available", Val.Int(42))
-    schema_put_fast(reg, "stock:fiber", "PL", move st_p)?
-    let st_val = match (get_fast("stock:fiber", "PL")?) {
-        .Some(m) => match (m.lookup("available")) { .Some(v) => Val.format(v), .None => "none" },
-        .None => "none",
-    }
-
-    let ev_p: Map<str, Val> = Map.new()
-    ev_p.insert("granted", Val.Bool(true))
-    let _ = schema_append_ledger(reg, "log:u1", "u1", 1501, .Some(leg_rev), move ev_p)?
-    let log_count = list_ledger("log:u1")?.len()
-    let last_seq = match (latest_ledger_entry("log:u1")?) { .Some(e) => e.seq, .None => 0 }
-
-    out.push("--- 5) Schema-as-Code & 3 Collection Modes ---\n")
-    out.push("Versioned (EntityHead): legal:terms -> rev=#${leg_rev}\n")
-    out.push("MutableFast (O(1)):     stock:fiber available=${st_val}\n")
-    out.push("AppendOnly (ledger):    log:u1 entries=${log_count}, latest_seq=${last_seq} (cited rev=#${leg_rev})\n")
-
-    out
-}
-
-priv fn run_kv_bench(db_dir: str) -> str needs { std.sys.Fs } fails { KernelError } {
-    provide { Storage.Kv(db_dir), ReadCache.Memory(1024) } {
-        let total: u64 = 10_000
-        let chunk: u64 = 1_000
-        let t0 = std.perf.now_ns()
-        let allocs0 = std.perf.heap_allocs()
-
-        let ingested: u64 = 0
-        for c in 0..(total / chunk) {
-            let batch: Vec<Revision> = Vec.with_capacity(chunk)
-            for j in 0..chunk {
-                let idx = c * chunk + j
-                let p: Map<str, Val> = Map.new()
-                p.insert("sku", Val.Text("SKU-${idx}"))
-                p.insert("price", Val.Int(100 + idx.to_i64()))
-                p.insert("active", Val.Bool(true))
-                batch.push(Revision {
-                    id: 0,
-                    entity_id: "prod:${idx}",
-                    scope_key: "PL",
-                    parent: .None,
-                    is_checkpoint: true,
-                    patch: move p,
-                    author: "impex",
-                    created_at: 1000,
-                    note: "batch",
-                })
-            }
-            let ids = ingest_live_batch(move batch)?
-            ingested += ids.len()
-        }
-        let t1 = std.perf.now_ns()
-        let allocs1 = std.perf.heap_allocs()
-
-        let ctx = ReadContext.live(1500, ["PL"])
-        let t2 = std.perf.now_ns()
-        let read_ok: u64 = 0
-        for i in 0..1000 {
-            let res = resolve_entity("prod:${i * 10}", ctx)?
-            if !res.fields.is_empty() {
-                read_ok += 1
-            }
-        }
-        let t3 = std.perf.now_ns()
-
-        // Compare 200-row Offer Table on-the-fly vs decoupled ReadCache allocs.
-        seed_big_offer_table(200)?
-        let ctx_big = ReadContext.live(1500, ["global", "PL", "PL/pl-PL"])
-        let a_otf_0 = std.perf.heap_allocs()
-        let g_otf = resolve_graph("offer:big", [], ctx_big)?
-        let j_otf = std.json.encode(GraphResponse.to_dto(g_otf))
-        let a_otf_1 = std.perf.heap_allocs()
-
-        let _ = resolve_graph_cached("offer:big", [], ctx_big, .None, false, true)?
-        let a_mat_0 = std.perf.heap_allocs()
-        let r_mat = resolve_graph_cached("offer:big", [], ctx_big, .None, false, true)?
-        let a_mat_1 = std.perf.heap_allocs()
-
-        let ingest_ms = (t1 - t0) / 1_000_000
-        let ingest_us = (t1 - t0) / 1_000
-        let reads_us = (t3 - t2) / 1_000
-        let ops_per_s = if ingest_us > 0 { (ingested * 1_000_000) / ingest_us } else { 0 }
-
-        let out = "=== Storage.Kv (LSM+WAL on disk) + ReadCache Benchmark ===\n"
-        out.push("Batch ingest: ${ingested} revs (10x1000 WriteBatch) in ${ingest_ms} ms (~${ops_per_s} rev/s, allocs=${allocs1 - allocs0})\n")
-        out.push("Cold point reads: ${read_ok} entities in ${reads_us} us (${reads_us / 1000} us/read)\n")
-        out.push("200-row Offer Table on-the-fly: json=${j_otf.len()} B, heap_allocs=${a_otf_1 - a_otf_0}\n")
-        out.push("200-row Offer Table ReadCache:  json=${r_mat.json_body.len()} B, heap_allocs=${a_mat_1 - a_mat_0} (hit=${r_mat.hit_cache})\n")
-        out
-    }
-}
+priv const USAGE: str = "bd: a generic data engine with an HTTP API\n\n  serve [port] [dir] [--strict]   the API on http://127.0.0.1:port, data in dir\n  promote-due [dir]               writes down releases and overlays whose time has come\n  example [01..12|all]            runnable examples, in memory\n"
 
 /// What the operator reads in the log when a scheduler pass fails.
 priv fn tick_error_text(err: KernelError) -> str {
@@ -340,55 +24,18 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
                 8080
             }
             let db_dir = if args.len() > 2 && !args[2].starts_with("--") { args[2].clone() } else { "./cms_data" }
-            let seed_demo = for i in 1..args.len() {
-                if args[i] == "--seed-demo" { break true }
-            } else { false }
             let strict_mode = for i in 1..args.len() {
                 if args[i] == "--strict" { break true }
             } else { false }
             let api_cfg = if strict_mode { ApiConfig.production() } else { ApiConfig.dev() }
             api_cfg.use_system_clock = true
-            if seed_demo {
-                api_cfg.batch_registry = demo_offer_batch_registry()
-                api_cfg.add_validators("offer", [ContentValidator.NonNegativeMoney { field: "price" }])
-                api_cfg.add_rules("offer", [])
-            }
             let schema_for_promote = api_cfg.schema.clone()
-            let blob_cfg = BlobLocalFsConfig {
-                root_dir: "${db_dir}/blobs",
-                public_base_url: "",
-            }
-            provide { Storage.Kv(db_dir), ReadCache.Memory(4096), BlobStore.LocalFs(blob_cfg), BdApiLive(api_cfg) } {
-                if seed_demo && Storage.get_head("offer:table", "global")?.is_none() {
-                    let _ = seed_offer_table_scenario()?
-                }
+            provide { Storage.Kv(db_dir), ReadCache.Memory(4096), BdApiLive(api_cfg) } {
                 let boot_promoted = scheduler_tick(wall_unix_secs(), schema_for_promote)?
-                std.sys.Stdio.eprintln("Serving bd on http://127.0.0.1:${port} (kv=${db_dir}, blobs=${db_dir}/blobs, seed_demo=${seed_demo}, strict=${strict_mode}, boot_promoted=${boot_promoted})")
+                std.sys.Stdio.eprintln("Serving bd on http://127.0.0.1:${port} (kv=${db_dir}, strict=${strict_mode}, boot_promoted=${boot_promoted})")
                 http.serve_with(port, http.ServeOptions { tick_ms: .Some(SCHEDULER_TICK_MS) }, |_ms: u64| -> http.TickAction {
                     // A failed pass is retried on the next tick; reads show due content meanwhile.
                     if (try scheduler_tick(wall_unix_secs(), schema_for_promote)) is .Err(err) {
-                        std.sys.Stdio.eprintln("scheduler tick failed: ${tick_error_text(err)}")
-                    }
-                    http.TickAction.Continue
-                })?
-            }
-        } else if args.len() > 0 && args[0] == "campaign-demo" {
-            // Everything lives in memory, so a restart brings the demo back to its beginning.
-            let port: u16 = if args.len() > 1 {
-                (std.num.parse_u64(args[1]) catch {
-                    std.Malformed { .. } | std.Overflow { .. } => 8080,
-                }).to_u16()
-            } else {
-                8080
-            }
-            let page = std.sys.Fs.read_text(CAMPAIGN_DEMO_PAGE)?
-            let demo_cfg = campaign_demo_config()
-            let demo_schema = demo_cfg.schema.clone()
-            provide { Storage.Memory, ReadCache.Memory(256), BlobStore.Memory, CampaignDemo(demo_cfg, page) } {
-                seed_campaign_demo(wall_unix_secs())?
-                std.sys.Stdio.eprintln("Campaign demo on http://127.0.0.1:${port}")
-                http.serve_with(port, http.ServeOptions { tick_ms: .Some(SCHEDULER_TICK_MS) }, |_ms: u64| -> http.TickAction {
-                    if (try scheduler_tick(wall_unix_secs(), demo_schema)) is .Err(err) {
                         std.sys.Stdio.eprintln("scheduler tick failed: ${tick_error_text(err)}")
                     }
                     http.TickAction.Continue
@@ -401,10 +48,6 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
                 let n = promote_due_transitions(wall_unix_secs(), 1000, ApiConfig.production().schema)?
                 std.sys.Stdio.write_out("promoted=${n}\n")?
             }
-        } else if args.len() > 0 && args[0] == "bench-kv" {
-            let db_dir = if args.len() > 1 { args[1].clone() } else { "/tmp/cms_bench_kv" }
-            let report = run_kv_bench(db_dir)?
-            std.sys.Stdio.write_out(report)?
         } else if args.len() > 0 && (args[0] == "example" || args[0] == "examples") {
             let which = if args.len() > 1 { args[1].clone() } else { "all" }
             let report = provide { std.sim.SimDisk(), std.sys.SimFs } {
@@ -412,10 +55,7 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
             }
             std.sys.Stdio.write_out(report)?
         } else {
-            provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
-                let report = run_demo()?
-                std.sys.Stdio.write_out(report)?
-            }
+            std.sys.Stdio.write_out(USAGE)?
         }
     }
 }

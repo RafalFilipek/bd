@@ -1,7 +1,7 @@
 namespace cms_poc
 
 // Milestone M1 End-to-End Tests:
-// 1. Nested JSON 1:1 with TypeScript/Zod (`GET`, `PUT`, `PATCH`, `?meta=origins`, `?format=flat`, CAS, ApprovalRules)
+// 1. Nested JSON (`GET`, `PUT`, `PATCH`, `?meta=origins`, `?format=flat`, CAS, ApprovalRules)
 // 2. Editorial `mode=draft` with `publish_blockers` (schema `required` + cross-field `ContentValidator.RequiredIf`)
 // 3. Large-document (600 KB+, 120 blocks) surgical `PATCH` (64 B wire, 1-key storage delta, <350 B ack!)
 // 4. `MutableFast` (`/v1/fast/{id}` GET/PUT/PATCH + `OnlyFields` delta audit), `AppendOnly` (`/v1/ledger/{id}` nested POST + GET), and live `BdApiLive` (`std.sys.Clock`)
@@ -142,7 +142,7 @@ priv fn jget(v: std.json.Value, k: str) -> std.json.Value {
     v.get(k) catch { NotFound { .. } => std.json.Value.Null }
 }
 
-test "M1 Nested JSON 1:1 with TS/Zod: PUT, GET (+ ?meta=origins), sparse PATCH, Tombstone, ApprovalRules & CAS" {
+test "M1 Nested JSON: PUT, GET (+ ?meta=origins), sparse PATCH, Tombstone, ApprovalRules & CAS" {
     let cfg = ApiConfig.strict(2000)
     cfg.schema = .Some(build_m1_schema())
     cfg.add_rules("page", m1_price_rules())
@@ -165,7 +165,7 @@ test "M1 Nested JSON 1:1 with TS/Zod: PUT, GET (+ ?meta=origins), sparse PATCH, 
         }
         assert ack1.published && ack1.publish_blockers.is_empty() && ack1.changed_fields_count > 5
 
-        // GET returns clean nested JSON 1:1 with TS/Zod (NO `components_order` leak, NO `origins` unless requested)
+        // GET returns clean nested JSON (NO `components_order` leak, NO `origins` unless requested)
         let r_get = http.call(http.Method.Get, "/v1/entities/page:fiber?scope=global")
         assert r_get.status == 200
         let get_str = m1_body(r_get)?
@@ -416,7 +416,7 @@ test "M1 MutableFast (/v1/fast GET/PUT/PATCH + OnlyFields audit), AppendOnly (/v
     // 3. Live wall-clock `BdApiLive(ApiConfig.production())` reads real Unix timestamp from `std.sys.Clock.Live`!
     let prod_cfg = ApiConfig.production()
     prod_cfg.schema = .Some(build_m1_schema())
-    provide { std.sys.Clock.Live, Storage.Memory, ReadCache.Memory(1024), BlobStore.Memory, BdApiLive(prod_cfg) } {
+    provide { std.sys.Clock.Live, Storage.Memory, ReadCache.Memory(1024), BdApiLive(prod_cfg) } {
         let r_live = http.call(http.Method.Post, "/v1/ledger/consent:live1", ed_hdrs, "{\"data\":{\"channel\":\"mobile\",\"granted\":true}}")
         assert r_live.status == 201
         let live_s = m1_body(r_live)?

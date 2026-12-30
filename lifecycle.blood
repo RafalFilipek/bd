@@ -17,7 +17,7 @@ namespace cms_poc
 //   so history shows every release, also two that became due together.
 // - Every write to an entity runs `settle_entity` first, so it lands on top of what was already due.
 // - A release enters at the later of its `effective_at` and its last approval. Members of an atomic
-//   campaign all enter at the latest such moment among them.
+//   release group all enter at the latest such moment among them.
 // - The end of a release gives back only fields that still hold the value the release put there.
 // - Only two kinds of release change whether the entity is live: `brings_live` and `withdraw`. Their end
 //   restores the state from before. When that is "no entity", the whole entity leaves, later edits included.
@@ -80,29 +80,29 @@ priv fn same_live_value(a: Option<Val>, b: Option<Val>) -> bool {
     (a ?? Val.Tombstone) == (b ?? Val.Tombstone)
 }
 
-/// When a release can go live, or `.None` while an approval or its campaign holds it back.
-/// `memo` keeps the entry time of atomic campaigns, which costs one read per member.
+/// When a release can go live, or `.None` while an approval or its release group holds it back.
+/// `memo` keeps the entry time of atomic release groups, which costs one read per member.
 pub fn release_entry_time(
     r: ReleaseRecord,
-    preview_campaign: Option<str>,
+    preview_release_group: Option<str>,
     mut memo: Map<str, Option<u64>>,
 ) -> Option<u64> needs { Storage } fails { KernelError } {
     let waiting = r.status == ReleaseStatus.Pending || r.status == ReleaseStatus.Armed
-    if waiting && preview_campaign.is_some() && preview_campaign == r.campaign_id {
+    if waiting && preview_release_group.is_some() && preview_release_group == r.release_group_id {
         return .Some(r.effective_at)
     }
     if r.status != ReleaseStatus.Armed || r.armed_patch.is_none() || !r.conflicts.is_empty() {
         return .None
     }
     let own = later_of(r.effective_at, r.armed_at)
-    let .Some(cid) = r.campaign_id else { return .Some(own) }
+    let .Some(cid) = r.release_group_id else { return .Some(own) }
     if memo.lookup(cid) is .Some(known) {
         return match (known) {
             .Some(t) => .Some(later_of(own, t)),
             .None => .None,
         }
     }
-    let camp_time = campaign_entry_time(cid)?
+    let camp_time = release_group_entry_time(cid)?
     memo.insert(cid.clone(), camp_time)
     match (camp_time) {
         .Some(t) => .Some(later_of(own, t)),
@@ -119,25 +119,25 @@ priv fn str_in(xs: [str], x: str) -> bool {
 
 priv fn later_of(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
 
-/// The earliest moment campaign `campaign_id` lets its members in (`0`: it adds no limit of its own),
+/// The earliest moment release group `release_group_id` lets its members in (`0`: it adds no limit of its own),
 /// or `.None` while it holds them back:
 /// - unknown or `Partial`: no limit, every armed member enters by itself,
 /// - `Revoked`: never,
 /// - `Atomic`: once EVERY member is approved and due, at the latest such moment.
-pub fn campaign_entry_time(campaign_id: str) -> Option<u64> needs { Storage } fails { KernelError } {
-    let .Some(camp) = Storage.get_campaign(campaign_id)? else { return .Some(0) }
-    if camp.status == CampaignStatus.Revoked {
+pub fn release_group_entry_time(release_group_id: str) -> Option<u64> needs { Storage } fails { KernelError } {
+    let .Some(group) = Storage.get_release_group(release_group_id)? else { return .Some(0) }
+    if group.status == ReleaseGroupStatus.Revoked {
         return .None
     }
-    if camp.policy == CampaignPolicy.Partial {
+    if group.policy == ReleaseGroupPolicy.Partial {
         return .Some(0)
     }
-    if camp.members.is_empty() {
+    if group.members.is_empty() {
         return .None
     }
     let latest: u64 = 0
-    for i in 0..camp.members.len() {
-        let m = camp.members[i]
+    for i in 0..group.members.len() {
+        let m = group.members[i]
         let rels = Storage.list_releases(m.entity_id, m.scope_key)?
         let .Some(r) = find_release_by_id(rels.view_of(), m.release_id) else { return .None }
         let ready = match (r.status) {
@@ -153,22 +153,22 @@ pub fn campaign_entry_time(campaign_id: str) -> Option<u64> needs { Storage } fa
     .Some(latest)
 }
 
-/// Whether campaign members may enter live at `as_of`.
-pub fn is_campaign_ready_for_entry(campaign_id: str, as_of: u64) -> bool needs { Storage } fails { KernelError } {
-    match (campaign_entry_time(campaign_id)?) {
+/// Whether release group members may enter live at `as_of`.
+pub fn is_release_group_ready_for_entry(release_group_id: str, as_of: u64) -> bool needs { Storage } fails { KernelError } {
+    match (release_group_entry_time(release_group_id)?) {
         .Some(t) => t <= as_of,
         .None => false,
     }
 }
 
 /// The earliest step due by `as_of`. At the same moment an end goes before an entry, so back-to-back
-/// campaigns hand over cleanly; entries keep the order of `Storage.list_releases`.
+/// release groups hand over cleanly; entries keep the order of `Storage.list_releases`.
 /// While the entity does not exist (`state`), a release that only changes fields waits for it.
 pub fn next_release_step(
     state: HeadState,
     releases: [ReleaseRecord],
     as_of: u64,
-    preview_campaign: Option<str>,
+    preview_release_group: Option<str>,
     mut memo: Map<str, Option<u64>>,
 ) -> Option<ReleaseStep> needs { Storage } fails { KernelError } {
     let best: Option<ReleaseStep> = .None
@@ -180,7 +180,7 @@ pub fn next_release_step(
                 .None => .None,
             },
             ReleaseStatus.Pending | ReleaseStatus.Armed => {
-                // Nothing of this release can be due yet: skip the campaign lookup.
+                // Nothing of this release can be due yet: skip the release group lookup.
                 let until_due = match (r.effective_until) { .Some(u) => u <= as_of, .None => false }
                 if r.effective_at > as_of && !until_due {
                     .None
@@ -188,7 +188,7 @@ pub fn next_release_step(
                     let entry: Option<u64> = if state == HeadState.Planned && !r.brings_live && r.withdraw.is_none() {
                         .None
                     } else {
-                        release_entry_time(r, preview_campaign, mut memo)?
+                        release_entry_time(r, preview_release_group, mut memo)?
                     }
                     match (r.effective_until) {
                         .Some(until) => {
@@ -662,7 +662,7 @@ priv fn stage_schedule_change(
 /// Result of promoting one `(entity_id, scope_key)`.
 priv struct PromoteOutcome {
     pub changed: bool,
-    pub campaigns: Vec<str>,
+    pub release_groups: Vec<str>,
 }
 
 priv fn resolve_col_opt(schema_opt: Option<SchemaRegistry>, entity_id: str) -> Option<CollectionSchema> {
@@ -685,7 +685,7 @@ priv fn promote_entity_steps(
     col_opt: Option<CollectionSchema>,
     mut memo: Map<str, Option<u64>>,
 ) -> PromoteOutcome needs { Storage } fails { KernelError } {
-    let out = PromoteOutcome { changed: false, campaigns: [] }
+    let out = PromoteOutcome { changed: false, release_groups: [] }
     let keep: Vec<str> = []
     while true {
         let .Some(head) = Storage.get_head(entity_id, scope_key)? else { return out }
@@ -728,7 +728,6 @@ priv fn promote_entity_steps(
             before_ref: .Some("v:${head.version}"),
             after_ref: .Some("v:${head.version + 1}"),
             content_rev_ref: .None,
-            payload_ref: .None,
             detail,
         }))
         tx.outbox_events.push(OutboxEvent {
@@ -744,8 +743,8 @@ priv fn promote_entity_steps(
             .Ok(_) => {
                 out.changed = true
                 keep = []
-                if r.campaign_id is .Some(cid) && !out.campaigns.contains(cid) {
-                    out.campaigns.push(cid.clone())
+                if r.release_group_id is .Some(cid) && !out.release_groups.contains(cid) {
+                    out.release_groups.push(cid.clone())
                 }
             },
             .Err(KernelError.CasConflict { .. }) => return out,
@@ -754,7 +753,7 @@ priv fn promote_entity_steps(
                 // field; an entering one goes back to the editor, so it cannot block writes for ever.
                 if entering {
                     if !block_release(head, releases, step.index, field, now)? { return out }
-                    if r.campaign_id is .Some(cid) { let _ = memo.remove(cid) }
+                    if r.release_group_id is .Some(cid) { let _ = memo.remove(cid) }
                     out.changed = true
                 } else if keep.contains(field) {
                     return out
@@ -799,7 +798,6 @@ priv fn block_release(
         before_ref: .Some("v:${head.version}"),
         after_ref: .Some("release:${rid}:pending"),
         content_rev_ref: head.live_rev_id,
-        payload_ref: .None,
         detail: "unique_conflict=${field}",
     }))
     match (try Storage.commit(move tx)) {
@@ -852,7 +850,6 @@ priv fn promote_overlay_boundary(
         before_ref: .Some("v:${head.version}"),
         after_ref: .Some("v:${head.version + 1}"),
         content_rev_ref: .None,
-        payload_ref: .None,
         detail: "overlay_boundary",
     }))
     tx.outbox_events.push(OutboxEvent {
@@ -872,7 +869,7 @@ priv fn promote_overlay_boundary(
 }
 
 /// Promotes everything due by `now` on one `(entity_id, scope_key)`: releases that enter or end, overlay
-/// boundaries, indexes, outbox. Returns `false` when nothing was due, a campaign holds it, or another
+/// boundaries, indexes, outbox. Returns `false` when nothing was due, a release group holds it, or another
 /// worker won the CAS.
 pub fn promote_due_entity(
     entity_id: str,
@@ -882,8 +879,8 @@ pub fn promote_due_entity(
 ) -> bool needs { Storage } fails { KernelError } {
     let memo: Map<str, Option<u64>> = Map.new()
     let res = promote_entity_steps(entity_id, scope_key, now, col_opt, mut memo)?
-    for i in 0..res.campaigns.len() {
-        let _ = refresh_campaign_status(res.campaigns[i], now)?
+    for i in 0..res.release_groups.len() {
+        let _ = refresh_release_group_status(res.release_groups[i], now)?
     }
     res.changed
 }
@@ -900,18 +897,18 @@ priv fn settle_entity(
     }
 }
 
-/// Derives the campaign status from its members and stores it when it changed.
-pub fn refresh_campaign_status(campaign_id: str, now: u64) -> Option<CampaignStatus> needs { Storage } fails { KernelError } {
+/// Derives the release group status from its members and stores it when it changed.
+pub fn refresh_release_group_status(release_group_id: str, now: u64) -> Option<ReleaseGroupStatus> needs { Storage } fails { KernelError } {
     for _attempt in 0..3 {
-        let .Some(camp) = Storage.get_campaign(campaign_id)? else { return .None }
-        if camp.status == CampaignStatus.Revoked {
-            return .Some(camp.status)
+        let .Some(group) = Storage.get_release_group(release_group_id)? else { return .None }
+        if group.status == ReleaseGroupStatus.Revoked {
+            return .Some(group.status)
         }
         let live: u64 = 0
         let over: u64 = 0
         let waiting: u64 = 0
-        for i in 0..camp.members.len() {
-            let m = camp.members[i]
+        for i in 0..group.members.len() {
+            let m = group.members[i]
             let rels = Storage.list_releases(m.entity_id, m.scope_key)?
             if find_release_by_id(rels.view_of(), m.release_id) is .Some(r) {
                 match (r.status) {
@@ -923,30 +920,29 @@ pub fn refresh_campaign_status(campaign_id: str, now: u64) -> Option<CampaignSta
             }
         }
         let status = if live + over == 0 {
-            camp.status
+            group.status
         } else if waiting > 0 {
-            CampaignStatus.PartiallyPromoted
+            ReleaseGroupStatus.PartiallyPromoted
         } else if live == 0 {
-            CampaignStatus.Ended
+            ReleaseGroupStatus.Ended
         } else {
-            CampaignStatus.Promoted
+            ReleaseGroupStatus.Promoted
         }
-        if status == camp.status {
+        if status == group.status {
             return .Some(status)
         }
-        let next = CampaignRecord.next(camp, now)
+        let next = ReleaseGroupRecord.next(group, now)
         next.status = status
         let tx = StorageCommit.empty()
-        tx.campaign_puts.push(move next)
-        tx.audit_events.push(build_audit_event(AuditContext.internal("scheduler", "system", now, "campaign.promote"), AuditEventMeta {
-            action: "campaign.promote",
+        tx.release_group_puts.push(move next)
+        tx.audit_events.push(build_audit_event(AuditContext.internal("scheduler", "system", now, "release_group.promote"), AuditEventMeta {
+            action: "release_group.promote",
             outcome: "ok",
-            target_id: "campaign:${campaign_id}",
+            target_id: "release_group:${release_group_id}",
             scope_key: "global",
-            before_ref: .Some(campaign_status_to_str(camp.status)),
-            after_ref: .Some(campaign_status_to_str(status)),
+            before_ref: .Some(release_group_status_to_str(group.status)),
+            after_ref: .Some(release_group_status_to_str(status)),
             content_rev_ref: .None,
-            payload_ref: .None,
             detail: "live=${live} over=${over} waiting=${waiting}",
         }))
         match (try Storage.commit(move tx)) {
@@ -965,7 +961,7 @@ pub struct PromoteBatch {
 }
 
 /// One scheduler pass over `Storage.list_due_transitions`, up to about `limit` promoted scopes.
-/// Scopes held back by a campaign stay in that list, so the window grows until it reaches past them.
+/// Scopes held back by a release group stay in that list, so the window grows until it reaches past them.
 pub fn promote_due_batch(
     now: u64,
     limit: u64,
@@ -973,7 +969,7 @@ pub fn promote_due_batch(
 ) -> PromoteBatch needs { Storage } fails { KernelError } {
     let out = PromoteBatch { promoted: 0, entities: [] }
     let seen: Set<str> = Set.new()
-    let campaigns: Vec<str> = []
+    let release_groups: Vec<str> = []
     let memo: Map<str, Option<u64>> = Map.new()
     let window = later_of(limit, 1)
     while true {
@@ -986,15 +982,15 @@ pub fn promote_due_batch(
                 out.promoted += 1
                 out.entities.push(sk.entity_id.clone())
             }
-            for j in 0..res.campaigns.len() {
-                if !campaigns.contains(res.campaigns[j]) { campaigns.push(res.campaigns[j].clone()) }
+            for j in 0..res.release_groups.len() {
+                if !release_groups.contains(res.release_groups[j]) { release_groups.push(res.release_groups[j].clone()) }
             }
         }
         if due.len() < window || out.promoted >= limit { break }
         window = window * 2
     }
-    for i in 0..campaigns.len() {
-        let _ = refresh_campaign_status(campaigns[i], now)?
+    for i in 0..release_groups.len() {
+        let _ = refresh_release_group_status(release_groups[i], now)?
     }
     out
 }

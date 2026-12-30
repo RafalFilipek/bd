@@ -2,7 +2,7 @@ namespace cms_poc
 
 // ---------------------------------------------------------------------------
 // Bidirectional Nested JSON Projection Layer (`projection.blood`)
-// Maps 1:1 between TypeScript/Zod nested JSON (`typegen.blood`) and flat
+// Maps 1:1 between nested JSON and flat
 // sparse `Map<str, Val>` storage (preserving scope overlays, `Val.Tombstone`,
 // cell-level `merge3`, and wildcard `ApprovalRule`s like `comp:*.price`).
 //
@@ -118,34 +118,8 @@ priv fn proj_push_val_typed(mut out: std.bytes.Bytes, ft: Option<FieldType>, val
             },
             _ => proj_push_val_untyped(mut out, val),
         },
-        .Some(FieldType.RichText { .. }) => match (val) {
-            Val.Text(raw) => {
-                let trimmed = raw.trim()
-                if trimmed.starts_with("[") {
-                    out.push_str(trimmed)
-                } else {
-                    out.push_str("[]")
-                }
-            },
-            _ => proj_push_val_untyped(mut out, val),
-        },
-        .Some(FieldType.TimeRule) => match (val) {
+        .Some(FieldType.TimeRule) | .Some(FieldType.Json { .. }) => match (val) {
             Val.Text(raw) => out.push_str(raw),
-            _ => proj_push_val_untyped(mut out, val),
-        },
-        .Some(FieldType.Media { .. }) => match (val) {
-            Val.Ref(rid) => {
-                let slug = if rid.starts_with("media:") && rid.len() > 6 {
-                    rid[6..rid.len()].clone()
-                } else {
-                    rid.clone()
-                }
-                out.push_str("{\"kind\":\"media\",\"media_id\":")
-                proj_push_json_str(mut out, rid)
-                out.push_str(",\"url\":")
-                proj_push_json_str(mut out, "/v1/media/${slug}?download=1")
-                out.push_byte(125u8)
-            },
             _ => proj_push_val_untyped(mut out, val),
         },
         _ => proj_push_val_untyped(mut out, val),
@@ -190,7 +164,7 @@ priv fn proj_sorted_vec(move items: Vec<str>) -> Vec<str> {
     items
 }
 
-/// Streams a nested JSON object 1:1 with `typegen.blood` TypeScript/Zod directly into `out`.
+/// Streams a nested JSON object directly into `out`.
 pub fn push_projected_fields_json(mut out: std.bytes.Bytes, col: CollectionSchema, fields: Map<str, Val>) {
     out.push_byte(123u8) // '{'
     let first = true
@@ -510,7 +484,7 @@ pub fn push_projected_fields_json(mut out: std.bytes.Bytes, col: CollectionSchem
     out.push_byte(125u8) // '}'
 }
 
-/// Projects flat `Map<str, Val>` into a clean nested JSON string matching `typegen.blood` TS/Zod 1:1.
+/// Projects flat `Map<str, Val>` into a clean nested JSON string.
 pub fn project_fields_to_json_str(col: CollectionSchema, fields: Map<str, Val>) -> str fails { KernelError } {
     let out = std.bytes.Bytes.new()
     push_projected_fields_json(mut out, col, fields)
@@ -720,46 +694,12 @@ priv fn proj_json_to_val(col_name: str, field_path: str, ft: FieldType, jv: std.
                 reason: "expected a time rule object",
             },
         },
-        FieldType.RichText { .. } => match (jv) {
-            std.json.Value.List { .. } => Val.Text(std.json.encode(jv)),
+        FieldType.Json { .. } => match (jv) {
+            std.json.Value.List { .. } | std.json.Value.Object { .. } => Val.Text(std.json.encode(jv)),
             _ => fail KernelError.SchemaViolation {
                 collection: col_name.clone(),
                 field: field_path.clone(),
-                reason: "expected JSON array of RichText AST nodes",
-            },
-        },
-        FieldType.Media { .. } => match (jv) {
-            std.json.Value.Str { value } => {
-                if value.is_empty() {
-                    fail KernelError.SchemaViolation {
-                        collection: col_name.clone(),
-                        field: field_path.clone(),
-                        reason: "media_id cannot be empty",
-                    }
-                }
-                Val.Ref(value.clone())
-            },
-            std.json.Value.Object { .. } => {
-                let mid = match (try jv.get("media_id")) {
-                    .Ok(v) => v.as_str() ?? "",
-                    .Err(_) => match (try jv.get("ref_id")) {
-                        .Ok(v) => v.as_str() ?? "",
-                        .Err(_) => "",
-                    },
-                }
-                if mid.is_empty() {
-                    fail KernelError.SchemaViolation {
-                        collection: col_name.clone(),
-                        field: field_path.clone(),
-                        reason: "Media object must contain non-empty 'media_id'",
-                    }
-                }
-                Val.Ref(move mid)
-            },
-            _ => fail KernelError.SchemaViolation {
-                collection: col_name.clone(),
-                field: field_path.clone(),
-                reason: "expected Media object {\"kind\":\"media\",\"media_id\":\"media:...\"} or string",
+                reason: "expected a JSON object or array",
             },
         },
     }
@@ -1268,7 +1208,7 @@ priv fn proj_dehydrate_block_array(
     }
 }
 
-/// Dehydrates a full nested JSON object (1:1 with `typegen.blood` TS/Zod) into flat `Map<str, Val>`.
+/// Dehydrates a full nested JSON object into flat `Map<str, Val>`.
 pub fn dehydrate_put_json(col: CollectionSchema, root: std.json.Value) -> Map<str, Val> fails { KernelError } {
     let std.json.Value.Object { keys, values } = root else {
         fail KernelError.SchemaViolation {

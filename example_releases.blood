@@ -4,7 +4,7 @@ namespace cms_poc
 // Example 07: several releases of one offer (`example_releases.blood`)
 // ---------------------------------------------------------------------------
 // Two releases, an overlay and two urgent edits meet on one entity. Everything goes through the HTTP API,
-// on a clock the example moves itself. Docs: `docs/examples/07-releases-and-rules.md`
+// on a clock the example moves itself.
 // ---------------------------------------------------------------------------
 
 /// The configuration of Example 07: who has to approve what, and one rule about the whole document.

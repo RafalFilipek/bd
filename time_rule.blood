@@ -277,7 +277,7 @@ priv fn refuse_other_keys(jv: std.json.Value, allowed: [str]) -> Option<str> {
 }
 
 priv fn moment_field(jv: std.json.Value, key: str) -> Result<Option<u64>, str> {
-    let .Some(v) = rt_jget(jv, key) else { return .Ok(.None) }
+    let .Some(v) = json_member(jv, key) else { return .Ok(.None) }
     match (iso_to_unix(v.as_str() ?? "")) {
         .Some(t) => .Ok(.Some(t)),
         .None => .Err("'${key}' must be a UTC moment like 2026-12-01T08:00:00Z"),
@@ -285,13 +285,13 @@ priv fn moment_field(jv: std.json.Value, key: str) -> Result<Option<u64>, str> {
 }
 
 priv fn hour_field(jv: std.json.Value, key: str) -> Option<i64> {
-    match (rt_jget(jv, key)) { .Some(v) => hours_to_secs(v.as_str() ?? ""), .None => .None }
+    match (json_member(jv, key)) { .Some(v) => hours_to_secs(v.as_str() ?? ""), .None => .None }
 }
 
 priv fn parse_window(jv: std.json.Value) -> Result<WeeklyWindow, str> {
     if refuse_other_keys(jv, ["days", "from", "to"]) is .Some(why) { return .Err(move why) }
     let days: Vec<i64> = []
-    if rt_jget(jv, "days") is .Some(std.json.Value.List { items }) {
+    if json_member(jv, "days") is .Some(std.json.Value.List { items }) {
         for i in 0..items.len() {
             let raw = items.get(i).as_str() ?? ""
             let .Some(d) = weekday_number(raw) else { return .Err("unknown day '${raw}' (expected mon, tue, wed, thu, fri, sat, sun)") }
@@ -317,7 +317,7 @@ pub fn TimeRule.parse(raw: str) -> Result<TimeRule, str> {
         if u <= f { return .Err("'until' must be after 'from'") }
     }
     let weekly: Vec<WeeklyWindow> = []
-    if rt_jget(jv, "weekly") is .Some(wv) {
+    if json_member(jv, "weekly") is .Some(wv) {
         let std.json.Value.List { items } = wv else { return .Err("'weekly' must be a list") }
         if items.len() > MAX_WEEKLY_WINDOWS { return .Err("'weekly' holds more than ${MAX_WEEKLY_WINDOWS} windows") }
         for i in 0..items.len() {
@@ -330,7 +330,7 @@ pub fn TimeRule.parse(raw: str) -> Result<TimeRule, str> {
     if from.is_none() && until.is_none() && weekly.is_empty() {
         return .Err("needs 'from', 'until' or 'weekly'")
     }
-    let zone_name: Option<str> = match (rt_jget(jv, "time_zone")) { .Some(z) => .Some(z.as_str() ?? ""), .None => .None }
+    let zone_name: Option<str> = match (json_member(jv, "time_zone")) { .Some(z) => .Some(z.as_str() ?? ""), .None => .None }
     if !weekly.is_empty() && zone_name.is_none() {
         return .Err("'weekly' needs a 'time_zone' such as Europe/Warsaw")
     }

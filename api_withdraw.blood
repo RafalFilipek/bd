@@ -4,7 +4,7 @@ namespace cms_poc
 // Withdraw API (`api_withdraw.blood`)
 // ---------------------------------------------------------------------------
 // `DELETE /v1/entities/{id}` takes an entity off live at once. To do it at a chosen time, or as part of a
-// campaign, schedule a release with `"withdraw"` (`api_releases.blood`). Nothing is erased: history keeps
+// release group, schedule a release with `"withdraw"` (`api_releases.blood`). Nothing is erased: history keeps
 // every revision, and a `PUT` or a restore brings the entity back.
 // ---------------------------------------------------------------------------
 
@@ -35,9 +35,6 @@ priv fn handle_delete_entity(req: http.Request, cfg: ApiConfig, server_now: u64)
         .Ok(d) => d,
         .Err(resp) => return resp,
     }
-    if door.target.starts_with("media:") {
-        return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "delete a media asset with DELETE /v1/media/{id}, which also removes its file" })
-    }
     let w = match (open_write(req, cfg, server_now, move door)) {
         .Ok(x) => x,
         .Err(resp) => return resp,
@@ -47,60 +44,112 @@ priv fn handle_delete_entity(req: http.Request, cfg: ApiConfig, server_now: u64)
         .Err(resp) => return resp,
     }
 
-    let head_opt = Storage.get_head(w.target, w.scope_key) catch { err => return kernel_error_response(err) }
+    let tx = StorageCommit.empty()
+    let staged = match (stage_entity_withdrawal(mut tx, w, req, cfg, info, [])) {
+        .Ok(x) => x,
+        .Err(resp) => return resp,
+    }
+    w.commit(cfg, move tx, WriteDone {
+        status: 200,
+        etag: .Some(gw_etag_for_version(staged.version)),
+        body: std.json.encode(EntityWithdrawResponseDto {
+            entity_id: w.target.clone(),
+            scope_key: w.scope_key.clone(),
+            version: staged.version,
+            withdrawal: withdrawal_to_dto(info),
+            referenced_by: staged.referenced_by.clone(),
+        }),
+        audit: .Some(staged.audit.clone()),
+        event: .None,
+    })
+}
+
+/// A withdrawal that passed every check and waits in a `StorageCommit`.
+priv struct StagedWithdrawal {
+    pub version: u64,
+    pub referenced_by: Vec<ScopeEntityKey>,
+    pub audit: AuditEventMeta,
+}
+
+/// Other writes of the same commit, for the question who still points at a withdrawn entity.
+priv struct SiblingWrite {
+    pub entity_id: str,
+    /// What it points at afterwards; nothing when it is withdrawn too.
+    pub refs: Vec<str>,
+}
+
+/// Checks and stages the withdrawal of `w.target`. `siblings` are the other writes of the same commit.
+priv fn stage_entity_withdrawal(
+    mut tx: StorageCommit,
+    w: OpenWrite,
+    req: http.Request,
+    cfg: ApiConfig,
+    info: WithdrawalInfo,
+    siblings: [SiblingWrite],
+) -> Result<StagedWithdrawal, http.Response> needs { Storage } {
+    let head_opt = Storage.get_head(w.target, w.scope_key) catch { err => return .Err(kernel_error_response(err)) }
     let head = head_opt ?? EntityHead.planned(w.target, w.scope_key, w.collection)
     let live: Map<str, Val> = match (head.state) {
         HeadState.Visible => head.fields.clone(),
         // A child scope may hide what it only inherits (`?scope_chain=`).
-        HeadState.Planned => planned_base(w.q, w.target, w.scope_key, server_now, server_now, w.caller) catch {
-            err => return kernel_error_response(err),
+        HeadState.Planned => planned_base(w.q, w.target, w.scope_key, w.now, w.now, w.caller) catch {
+            err => return .Err(kernel_error_response(err)),
         },
         HeadState.Withdrawn => Map.new(),
     }
     if head.state != HeadState.Visible && live.is_empty() {
-        return kernel_error_response(KernelError.NotFound { what: "live entity '${w.target}' in scope '${w.scope_key}'" })
+        return .Err(kernel_error_response(KernelError.NotFound { what: "live entity '${w.target}' in scope '${w.scope_key}'" }))
     }
-    if w.refuse_stale(EntityHead.stored_version(head)) is .Some(resp) { return resp }
+    if w.refuse_stale(EntityHead.stored_version(head)) is .Some(resp) { return .Err(resp) }
     let (rules, _) = resolve_col_rules_and_validators(cfg, w.collection)
-    if gw_enforce_withdrawal_rules(req, w.caller, server_now, w.target, w.collection, rules.view_of(), live) is .Some(resp) {
-        return resp
+    if gw_enforce_withdrawal_rules(req, w.caller, w.now, w.target, w.collection, rules.view_of(), live) is .Some(resp) {
+        return .Err(resp)
     }
 
-    let found = Storage.list_reverse_refs(w.target, IN_USE_LIMIT) catch { err => return kernel_error_response(err) }
-    let users: Vec<ScopeEntityKey> = []
-    for i in 0..found.len() {
-        if found[i].entity_id != w.target { users.push(found[i].clone()) }
-    }
+    let users = still_pointing_at(w, siblings) catch { err => return .Err(kernel_error_response(err)) }
     if !users.is_empty() && !query_truthy(w.q, "force") {
-        return http.Response.json(409, EntityInUseDto {
+        return .Err(http.Response.json(409, EntityInUseDto {
             error: "entity_in_use",
             message: "'${w.target}' is referenced by ${users.len()} live entity(ies); remove the references or pass ?force=true",
             referenced_by: move users,
-        })
+        }))
     }
 
-    let tx = StorageCommit.empty()
-    let version = stage_withdrawal(mut tx, head, info, cfg.schema, w.author, server_now) catch {
-        err => return kernel_error_response(err),
+    let version = stage_withdrawal(mut tx, head, info, cfg.schema, w.author, w.now) catch {
+        err => return .Err(kernel_error_response(err)),
     }
-    let shown = withdrawal_to_dto(info)
     let audit = w.audit_of(
         head_version_ref(head),
         .Some("v:${version}"),
         head.live_rev_id,
-        "kind=${shown.kind},referenced_by=${users.len()}",
+        "kind=${withdrawal_to_dto(info).kind},referenced_by=${users.len()}",
     )
-    w.commit(cfg, move tx, WriteDone {
-        status: 200,
-        etag: .Some(gw_etag_for_version(version)),
-        body: std.json.encode(EntityWithdrawResponseDto {
-            entity_id: w.target.clone(),
-            scope_key: w.scope_key.clone(),
-            version,
-            withdrawal: shown,
-            referenced_by: move users,
-        }),
-        audit: .Some(move audit),
-        event: .None,
-    })
+    .Ok(StagedWithdrawal { version, referenced_by: move users, audit: move audit })
+}
+
+/// Live entities that point at `w.target` once this commit is in.
+priv fn still_pointing_at(w: OpenWrite, siblings: [SiblingWrite]) -> Vec<ScopeEntityKey> needs { Storage } fails { KernelError } {
+    let found = Storage.list_reverse_refs(w.target, IN_USE_LIMIT + siblings.len())?
+    let users: Vec<ScopeEntityKey> = []
+    for i in 0..found.len() {
+        let rewritten = for j in 0..siblings.len() {
+            if siblings[j].entity_id == found[i].entity_id && found[i].scope_key == w.scope_key { break true }
+        } else {
+            false
+        }
+        if found[i].entity_id != w.target && !rewritten { users.push(found[i].clone()) }
+    }
+    for j in 0..siblings.len() {
+        if siblings[j].refs.contains(w.target) {
+            users.push(ScopeEntityKey { entity_id: siblings[j].entity_id.clone(), scope_key: w.scope_key.clone() })
+        }
+    }
+    users
+}
+
+/// A query flag: `1`, `true` or `yes`.
+priv fn query_truthy(q: Map<str, str>, key: str) -> bool {
+    let .Some(v) = q.lookup(key) else { return false }
+    let low = std.text.lower(v.trim())
+    low == "1" || low == "true" || low == "yes"
 }

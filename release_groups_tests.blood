@@ -1,19 +1,19 @@
 namespace cms_poc
 
 // ---------------------------------------------------------------------------
-// Campaign & Release Lifecycle Tests (`campaign_lifecycle_tests.blood`)
+// Release group & Release Lifecycle Tests (`release_groups_tests.blood`)
 // ---------------------------------------------------------------------------
 // Every scenario drives the public HTTP API at several points in time over one `Storage`:
-//   CL-1: a write never consumes a release held by an atomic campaign
+//   CL-1: a write never consumes a release held by an atomic release group
 //   CL-2: a write after a due release keeps the release in the history
-//   CL-3: campaign revoke rolls back members that already went live
-//   CL-4: stale campaign and entity writes are refused instead of overwriting
+//   CL-3: release group revoke rolls back members that already went live
+//   CL-4: stale release group and entity writes are refused instead of overwriting
 //   CL-5: a write while an overlay is active does not make the overlay permanent
-//   CL-6: a campaign with an end gives the previous content back, on `Storage.Memory` and `Storage.Kv`
-//   CL-7: overlapping campaigns, manual edits, missed and revoked campaigns around the end
-//   CL-8: rescheduling a campaign moves the campaign and every member at once
-//   CL-9: `?campaign=` previews the whole campaign before anyone approves it
-//   CL-10: the scheduler tick keeps indexes, cache and campaign status up to date, past held campaigns
+//   CL-6: a release group with an end gives the previous content back, on `Storage.Memory` and `Storage.Kv`
+//   CL-7: overlapping release groups, manual edits, missed and revoked release groups around the end
+//   CL-8: rescheduling a release group moves the release group and every member at once
+//   CL-9: `?release_group=` previews the whole release group before anyone approves it
+//   CL-10: the scheduler tick keeps indexes, cache and release group status up to date, past held release groups
 //   CL-11: a release that would break a unique value goes back to the editor instead of blocking writes
 //   CL-12: a page cached between a due release and its promotion still changes on time
 //   CL-17: a write after an earlier release went live leaves a later approval alone
@@ -52,11 +52,11 @@ priv fn cl_seed_offers() needs { Storage, ReadCache } fails { KernelError } {
     cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/offer:b", CL_ADMIN, "{\"name\":\"Offer B\",\"price\":\"60.00\",\"hero\":\"Old B\"}")?, 201)?
 }
 
-/// Campaign `bf`: `offer:a` changes `hero` (armed at once), `offer:b` changes `price` (waits for the CFO).
-priv fn cl_seed_campaign(policy: str, extra: str) needs { Storage, ReadCache } fails { KernelError } {
-    cl_ok(cl_at(1000, http.Method.Post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"bf\",\"name\":\"BF\",\"effective_at\":2000,\"policy\":\"${policy}\"${extra}}")?, 201)?
-    cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"campaign_id\":\"bf\",\"release_id\":\"bf_a\",\"patch\":{\"hero\":\"BF A\"}}")?, 201)?
-    cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:b/releases", CL_ED, "{\"campaign_id\":\"bf\",\"release_id\":\"bf_b\",\"patch\":{\"price\":\"45.00\"}}")?, 201)?
+/// Release group `bf`: `offer:a` changes `hero` (armed at once), `offer:b` changes `price` (waits for the CFO).
+priv fn cl_seed_release_group(policy: str, extra: str) needs { Storage, ReadCache } fails { KernelError } {
+    cl_ok(cl_at(1000, http.Method.Post, "/v1/release-groups", CL_ED, "{\"release_group_id\":\"bf\",\"name\":\"BF\",\"effective_at\":2000,\"policy\":\"${policy}\"${extra}}")?, 201)?
+    cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_group_id\":\"bf\",\"release_id\":\"bf_a\",\"patch\":{\"hero\":\"BF A\"}}")?, 201)?
+    cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:b/releases", CL_ED, "{\"release_group_id\":\"bf\",\"release_id\":\"bf_b\",\"patch\":{\"price\":\"45.00\"}}")?, 201)?
 }
 
 priv fn cl_approve(now: u64, entity_id: str, release_id: str) needs { Storage, ReadCache } fails { KernelError } {
@@ -67,12 +67,12 @@ priv fn cl_approve(now: u64, entity_id: str, release_id: str) needs { Storage, R
     cl_ok(cl_at(now, http.Method.Post, "/v1/entities/${entity_id}/releases/${release_id}/approve", CL_CFO, "{\"role\":\"cfo\",\"token\":\"${dto.token}\"}")?, 200)?
 }
 
-test "CL-1: a write to an entity held by an atomic campaign keeps its release waiting" {
+test "CL-1: a write to an entity held by an atomic release group keeps its release waiting" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
-        cl_seed_campaign("atomic", "")?
+        cl_seed_release_group("atomic", "")?
 
-        // t=2100: the campaign is due but `offer:b` still waits for the CFO. An editor fixes a typo in `offer:a`.
+        // t=2100: the release group is due but `offer:b` still waits for the CFO. An editor fixes a typo in `offer:a`.
         cl_ok(cl_at(2100, http.Method.Patch, "/v1/entities/offer:a", CL_ED, "{\"name\":\"Offer A+\"}")?, 200)?
         assert cl_get(2100, "/v1/entities/offer:a")?.contains("Old A")
         assert cl_get(2100, "/v1/entities/offer:a/releases")?.contains("\"status\":\"armed\"")
@@ -82,7 +82,7 @@ test "CL-1: a write to an entity held by an atomic campaign keeps its release wa
         let a = cl_get(2300, "/v1/entities/offer:a")?
         assert a.contains("BF A") && a.contains("Offer A+")
         assert cl_get(2300, "/v1/entities/offer:b")?.contains("45.00")
-        // The campaign went live at the last approval, so the past before it stays as it was.
+        // The release group went live at the last approval, so the past before it stays as it was.
         assert cl_get(2300, "/v1/entities/offer:a?as_of=2150")?.contains("Old A")
         assert cl_get(2300, "/v1/entities/offer:a?as_of=2250")?.contains("BF A")
     }
@@ -115,16 +115,16 @@ test "CL-2b: time travel to a moment after an unpromoted release shows the relea
     }
 }
 
-test "CL-3: campaign revoke rolls back members that are already live" {
+test "CL-3: release group revoke rolls back members that are already live" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
-        cl_seed_campaign("partial", "")?
+        cl_seed_release_group("partial", "")?
         assert cl_get(2100, "/v1/entities/offer:a")?.contains("BF A")
         cl_ok(cl_at(2200, http.Method.Patch, "/v1/entities/offer:a", CL_ED, "{\"name\":\"Kept\"}")?, 200)?
 
         // Taking live content down needs the same role as revoking a single live release.
-        cl_ok(cl_at(2300, http.Method.Post, "/v1/campaigns/bf/revoke", CL_ED, "")?, 403)?
-        let (st, body) = cl_at(2300, http.Method.Post, "/v1/campaigns/bf/revoke", CL_ADMIN, "")?
+        cl_ok(cl_at(2300, http.Method.Post, "/v1/release-groups/bf/revoke", CL_ED, "")?, 403)?
+        let (st, body) = cl_at(2300, http.Method.Post, "/v1/release-groups/bf/revoke", CL_ADMIN, "")?
         assert st == 200
         assert body.contains("\"revoked_releases\":1")
         let a = cl_get(2400, "/v1/entities/offer:a")?
@@ -133,18 +133,18 @@ test "CL-3: campaign revoke rolls back members that are already live" {
     }
 }
 
-test "CL-4: stale campaign and entity writes are refused" {
+test "CL-4: stale release group and entity writes are refused" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
-        cl_seed_campaign("atomic", "")?
-        // Two writers read the same campaign; the second one must not drop what the first one added.
-        let .Some(first) = Storage.get_campaign("bf")? else { fail KernelError.NotFound { what: "bf" } }
-        let .Some(second) = Storage.get_campaign("bf")? else { fail KernelError.NotFound { what: "bf" } }
+        cl_seed_release_group("atomic", "")?
+        // Two writers read the same release group; the second one must not drop what the first one added.
+        let .Some(first) = Storage.get_release_group("bf")? else { fail KernelError.NotFound { what: "bf" } }
+        let .Some(second) = Storage.get_release_group("bf")? else { fail KernelError.NotFound { what: "bf" } }
         let tx1 = StorageCommit.empty()
-        tx1.campaign_puts.push(CampaignRecord.next(first, 1100))
+        tx1.release_group_puts.push(ReleaseGroupRecord.next(first, 1100))
         let _ = Storage.commit(move tx1)?
         let tx2 = StorageCommit.empty()
-        tx2.campaign_puts.push(CampaignRecord.next(second, 1100))
+        tx2.release_group_puts.push(ReleaseGroupRecord.next(second, 1100))
         assert (try Storage.commit(move tx2)) is .Err(KernelError.CasConflict { .. })
 
         // A writer that saw no `offer:new` must not replace the one created meanwhile.
@@ -168,12 +168,12 @@ test "CL-4: stale campaign and entity writes are refused" {
     }
 }
 
-test "CL-4b: campaigns and releases stored before these fields existed still load" {
-    let camp = std.json.decode<CampaignRecord>("{\"campaign_id\":\"old\",\"name\":\"Old\",\"effective_at\":5,\"policy\":\"Atomic\",\"status\":\"Open\",\"members\":[],\"author_sub\":\"a\",\"created_at\":1,\"updated_at\":1}") catch {
-        std.json.Bad { .. } => fail KernelError.StorageError { detail: "old campaign refused" },
+test "CL-4b: release groups and releases stored before these fields existed still load" {
+    let group = std.json.decode<ReleaseGroupRecord>("{\"release_group_id\":\"old\",\"name\":\"Old\",\"effective_at\":5,\"policy\":\"Atomic\",\"status\":\"Open\",\"members\":[],\"author_sub\":\"a\",\"created_at\":1,\"updated_at\":1}") catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "old release group refused" },
     }
-    assert camp.version == .None && camp.effective_until == .None
-    assert CampaignRecord.next(camp, 9).follows(.Some(camp.clone()))
+    assert group.version == .None && group.effective_until == .None
+    assert ReleaseGroupRecord.next(group, 9).follows(.Some(group.clone()))
     let dto = std.json.decode<ReleaseRecordDto>("{\"entity_id\":\"offer:a\",\"scope_key\":\"global\",\"release_id\":\"r\",\"effective_at\":5,\"candidate_patch\":[],\"armed_at\":0,\"conflicts\":[],\"approvals\":[],\"epoch\":1,\"status\":\"pending\",\"author_sub\":\"a\"}") catch {
         std.json.Bad { .. } => fail KernelError.StorageError { detail: "old release refused" },
     }
@@ -192,9 +192,9 @@ test "CL-5: a write while an overlay is active does not make the overlay permane
     }
 }
 
-priv fn cl_campaign_end_scenario() needs { Storage, ReadCache } fails { KernelError } {
+priv fn cl_release_group_end_scenario() needs { Storage, ReadCache } fails { KernelError } {
     cl_seed_offers()?
-    cl_seed_campaign("atomic", ",\"effective_until\":3000")?
+    cl_seed_release_group("atomic", ",\"effective_until\":3000")?
     cl_approve(1500, "offer:b", "bf_b")?
 
     // Reads show the start and the end to the second, also when nothing promoted them.
@@ -210,32 +210,32 @@ priv fn cl_campaign_end_scenario() needs { Storage, ReadCache } fails { KernelEr
     assert cl_get(3600, "/v1/entities/offer:a?as_of=2500")?.contains("BF A")
     assert cl_get(3600, "/v1/entities/offer:a?as_of=1500")?.contains("Old A")
     assert cl_get(3600, "/v1/entities/offer:a/history")?.contains("release_end")
-    assert cl_get(3600, "/v1/campaigns/bf")?.contains("\"status\":\"ended\"")
+    assert cl_get(3600, "/v1/release-groups/bf")?.contains("\"status\":\"ended\"")
     assert scheduler_tick(3700, .Some(r3_build_schema()))? == 0
 
-    // An ended campaign takes no new members and cannot be called off.
-    cl_ok(cl_at(3700, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"campaign_id\":\"bf\",\"release_id\":\"late\",\"effective_at\":4000,\"patch\":{\"hero\":\"Late\"}}")?, 400)?
-    cl_ok(cl_at(3700, http.Method.Post, "/v1/campaigns/bf/revoke", CL_ADMIN, "")?, 400)?
+    // An ended release group takes no new members and cannot be called off.
+    cl_ok(cl_at(3700, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_group_id\":\"bf\",\"release_id\":\"late\",\"effective_at\":4000,\"patch\":{\"hero\":\"Late\"}}")?, 400)?
+    cl_ok(cl_at(3700, http.Method.Post, "/v1/release-groups/bf/revoke", CL_ADMIN, "")?, 400)?
 }
 
-test "CL-6: a campaign with an end gives the previous content back" {
-    provide { Storage.Memory, ReadCache.Memory(64) } { cl_campaign_end_scenario()? }
+test "CL-6: a release group with an end gives the previous content back" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { cl_release_group_end_scenario()? }
     provide { std.sim.SimDisk(), std.sys.SimFs } {
-        provide { Storage.Kv("/cl6"), ReadCache.Memory(64) } { cl_campaign_end_scenario()? }
+        provide { Storage.Kv("/cl6"), ReadCache.Memory(64) } { cl_release_group_end_scenario()? }
     }
 }
 
-priv fn cl_hero_campaign(id: str, from: u64, until: u64, hero: str) needs { Storage, ReadCache } fails { KernelError } {
-    cl_ok(cl_at(1000, http.Method.Post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"${id}\",\"effective_at\":${from},\"effective_until\":${until}}")?, 201)?
-    cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"campaign_id\":\"${id}\",\"release_id\":\"${id}_r\",\"patch\":{\"hero\":\"${hero}\"}}")?, 201)?
+priv fn cl_hero_release_group(id: str, from: u64, until: u64, hero: str) needs { Storage, ReadCache } fails { KernelError } {
+    cl_ok(cl_at(1000, http.Method.Post, "/v1/release-groups", CL_ED, "{\"release_group_id\":\"${id}\",\"effective_at\":${from},\"effective_until\":${until}}")?, 201)?
+    cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_group_id\":\"${id}\",\"release_id\":\"${id}_r\",\"patch\":{\"hero\":\"${hero}\"}}")?, 201)?
 }
 
-test "CL-7: overlapping campaigns end in any order without bringing back old content" {
+test "CL-7: overlapping release groups end in any order without bringing back old content" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
         // Outer 2000-5000, inner 3000-4000: the inner one returns to the outer one.
-        cl_hero_campaign("outer", 2000, 5000, "Outer")?
-        cl_hero_campaign("inner", 3000, 4000, "Inner")?
+        cl_hero_release_group("outer", 2000, 5000, "Outer")?
+        cl_hero_release_group("inner", 3000, 4000, "Inner")?
         assert cl_get(3500, "/v1/entities/offer:a")?.contains("Inner")
         assert cl_get(4500, "/v1/entities/offer:a")?.contains("Outer")
         assert cl_get(5500, "/v1/entities/offer:a")?.contains("Old A")
@@ -243,37 +243,37 @@ test "CL-7: overlapping campaigns end in any order without bringing back old con
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
         // First 2000-4000, second 3000-5000: the first ends under the second and must not come back.
-        cl_hero_campaign("first", 2000, 4000, "First")?
-        cl_hero_campaign("second", 3000, 5000, "Second")?
+        cl_hero_release_group("first", 2000, 4000, "First")?
+        cl_hero_release_group("second", 3000, 5000, "Second")?
         assert scheduler_tick(3100, .None)? == 1
         assert cl_get(4500, "/v1/entities/offer:a")?.contains("Second")
         assert scheduler_tick(4500, .None)? == 1
         assert cl_get(4600, "/v1/entities/offer:a")?.contains("Second")
         assert cl_get(5500, "/v1/entities/offer:a")?.contains("Old A")
-        // Back to back: at 5000 a new campaign takes over in the same second.
+        // Back to back: at 5000 a new release group takes over in the same second.
         cl_ok(cl_at(4600, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_id\":\"next\",\"effective_at\":5000,\"patch\":{\"hero\":\"Next\"}}")?, 201)?
         assert cl_get(5000, "/v1/entities/offer:a")?.contains("Next")
     }
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
-        // An outer campaign called off under the inner one: the end of the inner one skips it.
-        cl_hero_campaign("outer", 2000, 5000, "Outer")?
-        cl_hero_campaign("inner", 3000, 4000, "Inner")?
-        cl_ok(cl_at(3500, http.Method.Post, "/v1/campaigns/outer/revoke", CL_ADMIN, "")?, 200)?
+        // An outer release group called off under the inner one: the end of the inner one skips it.
+        cl_hero_release_group("outer", 2000, 5000, "Outer")?
+        cl_hero_release_group("inner", 3000, 4000, "Inner")?
+        cl_ok(cl_at(3500, http.Method.Post, "/v1/release-groups/outer/revoke", CL_ADMIN, "")?, 200)?
         assert cl_get(3600, "/v1/entities/offer:a")?.contains("Inner")
         assert cl_get(4500, "/v1/entities/offer:a")?.contains("Old A")
     }
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
-        // A field edited by hand during the campaign stays as the editor left it.
-        cl_hero_campaign("solo", 2000, 3000, "Solo")?
+        // A field edited by hand during the release group stays as the editor left it.
+        cl_hero_release_group("solo", 2000, 3000, "Solo")?
         cl_ok(cl_at(2500, http.Method.Patch, "/v1/entities/offer:a", CL_ED, "{\"hero\":\"By hand\"}")?, 200)?
         assert cl_get(3500, "/v1/entities/offer:a")?.contains("By hand")
     }
     provide { Storage.Memory, ReadCache.Memory(64) } {
-        // Nobody approved in time: the campaign never shows, and its releases leave the inbox.
+        // Nobody approved in time: the release group never shows, and its releases leave the inbox.
         cl_seed_offers()?
-        cl_seed_campaign("atomic", ",\"effective_until\":3000")?
+        cl_seed_release_group("atomic", ",\"effective_until\":3000")?
         let _ = scheduler_tick(3500, .None)?
         assert cl_get(3500, "/v1/entities/offer:a")?.contains("Old A")
         assert cl_get(3500, "/v1/entities/offer:b/releases")?.contains("\"status\":\"expired\"")
@@ -281,12 +281,12 @@ test "CL-7: overlapping campaigns end in any order without bringing back old con
     }
 }
 
-test "CL-7b: a field the campaign added disappears at its end instead of hiding the parent scope" {
+test "CL-7b: a field the release group added disappears at its end instead of hiding the parent scope" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
         cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/offer:a?scope=PL", CL_ADMIN, "{\"name\":\"Oferta A\"}")?, 201)?
-        cl_ok(cl_at(1000, http.Method.Post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"pl\",\"effective_at\":2000,\"effective_until\":3000}")?, 201)?
-        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases?scope=PL", CL_ED, "{\"campaign_id\":\"pl\",\"release_id\":\"pl_a\",\"patch\":{\"hero\":\"PL hero\"}}")?, 201)?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/release-groups", CL_ED, "{\"release_group_id\":\"pl\",\"effective_at\":2000,\"effective_until\":3000}")?, 201)?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases?scope=PL", CL_ED, "{\"release_group_id\":\"pl\",\"release_id\":\"pl_a\",\"patch\":{\"hero\":\"PL hero\"}}")?, 201)?
         assert cl_get(2500, "/v1/entities/offer:a?scope=global,PL")?.contains("PL hero")
         assert cl_get(3500, "/v1/entities/offer:a?scope=global,PL")?.contains("Old A")
         let _ = scheduler_tick(3500, .None)?
@@ -295,15 +295,15 @@ test "CL-7b: a field the campaign added disappears at its end instead of hiding 
     }
 }
 
-test "CL-8: rescheduling a campaign moves the campaign and every member at once" {
+test "CL-8: rescheduling a release group moves the release group and every member at once" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
-        cl_seed_campaign("atomic", "")?
+        cl_seed_release_group("atomic", "")?
         cl_approve(1100, "offer:b", "bf_b")?
-        let etag_version = Storage.get_campaign("bf")?
+        let etag_version = Storage.get_release_group("bf")?
         assert etag_version is .Some(_)
 
-        cl_ok(cl_at(1200, http.Method.Patch, "/v1/campaigns/bf", CL_ED, "{\"effective_at\":2500,\"effective_until\":3000}")?, 200)?
+        cl_ok(cl_at(1200, http.Method.Patch, "/v1/release-groups/bf", CL_ED, "{\"effective_at\":2500,\"effective_until\":3000}")?, 200)?
         assert cl_get(2100, "/v1/entities/offer:a")?.contains("Old A")
         assert cl_get(2600, "/v1/entities/offer:a")?.contains("BF A")
         // The approval given before the move still counts.
@@ -311,64 +311,64 @@ test "CL-8: rescheduling a campaign moves the campaign and every member at once"
         assert cl_get(3100, "/v1/entities/offer:b")?.contains("60.00")
 
         // Live: the start stays, the end can still move or go away.
-        let (st, body) = cl_at(2700, http.Method.Patch, "/v1/campaigns/bf", CL_ED, "{\"effective_at\":2900}")?
-        assert st == 409 && body.contains("campaign_started")
-        cl_ok(cl_at(2700, http.Method.Patch, "/v1/campaigns/bf", CL_ED, "{\"effective_until\":4000}")?, 200)?
+        let (st, body) = cl_at(2700, http.Method.Patch, "/v1/release-groups/bf", CL_ED, "{\"effective_at\":2900}")?
+        assert st == 409 && body.contains("release_group_started")
+        cl_ok(cl_at(2700, http.Method.Patch, "/v1/release-groups/bf", CL_ED, "{\"effective_until\":4000}")?, 200)?
         assert cl_get(3100, "/v1/entities/offer:b")?.contains("45.00")
-        cl_ok(cl_at(3200, http.Method.Patch, "/v1/campaigns/bf", CL_ED, "{\"effective_until\":null}")?, 200)?
+        cl_ok(cl_at(3200, http.Method.Patch, "/v1/release-groups/bf", CL_ED, "{\"effective_until\":null}")?, 200)?
         assert cl_get(9000, "/v1/entities/offer:b")?.contains("45.00")
 
         // Wrong or stale requests change nothing.
-        cl_ok(cl_at(3300, http.Method.Patch, "/v1/campaigns/bf", CL_ED, "{}")?, 400)?
-        cl_ok(cl_at(3300, http.Method.Patch, "/v1/campaigns/bf", CL_ED, "{\"effective_until\":3300}")?, 400)?
-        cl_ok(cl_at(3300, http.Method.Patch, "/v1/campaigns/bf", "${CL_ED}If-Match: \"v:1\"\r\n", "{\"name\":\"X\"}")?, 409)?
-        cl_ok(cl_at(3300, http.Method.Patch, "/v1/campaigns/none", CL_ED, "{\"name\":\"X\"}")?, 404)?
-        cl_ok(cl_at(3300, http.Method.Patch, "/v1/campaigns/bf", CL_VIEWER, "{\"name\":\"X\"}")?, 403)?
-        cl_ok(cl_at(3300, http.Method.Post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"bad\",\"effective_at\":5000,\"effective_until\":5000}")?, 400)?
+        cl_ok(cl_at(3300, http.Method.Patch, "/v1/release-groups/bf", CL_ED, "{}")?, 400)?
+        cl_ok(cl_at(3300, http.Method.Patch, "/v1/release-groups/bf", CL_ED, "{\"effective_until\":3300}")?, 400)?
+        cl_ok(cl_at(3300, http.Method.Patch, "/v1/release-groups/bf", "${CL_ED}If-Match: \"v:1\"\r\n", "{\"name\":\"X\"}")?, 409)?
+        cl_ok(cl_at(3300, http.Method.Patch, "/v1/release-groups/none", CL_ED, "{\"name\":\"X\"}")?, 404)?
+        cl_ok(cl_at(3300, http.Method.Patch, "/v1/release-groups/bf", CL_VIEWER, "{\"name\":\"X\"}")?, 403)?
+        cl_ok(cl_at(3300, http.Method.Post, "/v1/release-groups", CL_ED, "{\"release_group_id\":\"bad\",\"effective_at\":5000,\"effective_until\":5000}")?, 400)?
     }
 }
 
-test "CL-9: ?campaign= previews the whole campaign before anyone approves it" {
+test "CL-9: ?release_group= previews the whole release group before anyone approves it" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
-        cl_seed_campaign("atomic", ",\"effective_until\":3000")?
+        cl_seed_release_group("atomic", ",\"effective_until\":3000")?
 
-        // The plain future view shows only what is approved; the campaign view shows all of it.
+        // The plain future view shows only what is approved; the release group view shows all of it.
         assert cl_get(1500, "/v1/entities/offer:a?as_of=2100")?.contains("Old A")
-        assert cl_get(1500, "/v1/entities/offer:a?campaign=bf")?.contains("BF A")
-        assert cl_get(1500, "/v1/entities/offer:b?campaign=bf")?.contains("45.00")
-        assert cl_get(1500, "/v1/rendered/offer:b?campaign=bf")?.contains("45.00")
-        assert cl_get(1500, "/v1/entities/offer:b?campaign=bf&as_of=3100")?.contains("60.00")
-        assert cl_get(1500, "/v1/collections/offer/entities?campaign=bf")?.contains("45.00")
-        let (st, body) = cl_at(1500, http.Method.Post, "/v1/mget", CL_ED, "{\"ids\":[\"offer:a\",\"offer:b\"],\"scope\":[\"global\"],\"campaign\":\"bf\"}")?
+        assert cl_get(1500, "/v1/entities/offer:a?release_group=bf")?.contains("BF A")
+        assert cl_get(1500, "/v1/entities/offer:b?release_group=bf")?.contains("45.00")
+        assert cl_get(1500, "/v1/entities/offer:b?release_group=bf&include=*")?.contains("45.00")
+        assert cl_get(1500, "/v1/entities/offer:b?release_group=bf&as_of=3100")?.contains("60.00")
+        assert cl_get(1500, "/v1/collections/offer/entities?release_group=bf")?.contains("45.00")
+        let (st, body) = cl_at(1500, http.Method.Post, "/v1/mget", CL_ED, "{\"ids\":[\"offer:a\",\"offer:b\"],\"scope\":[\"global\"],\"release_group\":\"bf\"}")?
         assert st == 200 && body.contains("BF A") && body.contains("45.00")
 
         // It is a preview: not for visitors, never cached, and it changes nothing.
-        cl_ok(cl_at(1500, http.Method.Get, "/v1/entities/offer:a?campaign=bf", CL_VIEWER, "")?, 403)?
-        cl_ok(cl_at(1500, http.Method.Get, "/v1/collections/offer/entities?campaign=bf", CL_VIEWER, "")?, 403)?
+        cl_ok(cl_at(1500, http.Method.Get, "/v1/entities/offer:a?release_group=bf", CL_VIEWER, "")?, 403)?
+        cl_ok(cl_at(1500, http.Method.Get, "/v1/collections/offer/entities?release_group=bf", CL_VIEWER, "")?, 403)?
         assert cl_get(1500, "/v1/entities/offer:a")?.contains("Old A")
-        cl_ok(cl_at(1500, http.Method.Get, "/v1/entities/offer:a?campaign=none", CL_ED, "")?, 404)?
-        cl_ok(cl_at(1500, http.Method.Get, "/v1/entities/offer:a?campaign=bf&as_of=1200", CL_ED, "")?, 400)?
+        cl_ok(cl_at(1500, http.Method.Get, "/v1/entities/offer:a?release_group=none", CL_ED, "")?, 404)?
+        cl_ok(cl_at(1500, http.Method.Get, "/v1/entities/offer:a?release_group=bf&as_of=1200", CL_ED, "")?, 400)?
     }
 }
 
-test "CL-10: the scheduler tick refreshes indexes, cache and campaign status, also past held campaigns" {
+test "CL-10: the scheduler tick refreshes indexes, cache and release group status, also past held release groups" {
     let reg = r3_build_schema()
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
-        cl_seed_campaign("atomic", "")?
+        cl_seed_release_group("atomic", "")?
         cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/offer:c", CL_ADMIN, "{\"name\":\"Offer C\",\"price\":\"70.00\"}")?, 201)?
         cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:c/releases", CL_ADMIN, "{\"release_id\":\"c1\",\"effective_at\":2100,\"patch\":{\"price\":\"71.00\"}}")?, 201)?
         cl_approve(1000, "offer:c", "c1")?
 
-        // The held campaign is first in the queue; a pass of one must still reach `offer:c`.
+        // The held release group is first in the queue; a pass of one must still reach `offer:c`.
         assert promote_due_batch(2200, 1, .Some(reg.clone()))?.entities == ["offer:c"]
         assert cl_get(2200, "/v1/collections/offer/entities?filter[price]=71.00")?.contains("offer:c")
 
         cl_approve(2300, "offer:b", "bf_b")?
         assert scheduler_tick(2400, .Some(reg.clone()))? == 2
         assert cl_get(2400, "/v1/collections/offer/entities?filter[price]=45.00")?.contains("offer:b")
-        assert cl_get(2400, "/v1/campaigns/bf")?.contains("\"status\":\"promoted\"")
+        assert cl_get(2400, "/v1/release-groups/bf")?.contains("\"status\":\"promoted\"")
         assert scheduler_tick(2500, .Some(reg))? == 0
     }
 }
@@ -470,7 +470,7 @@ test "CL-17: a write after an earlier release went live keeps the approval of th
 test "CL-18: a conflict of an expired release cannot be resolved, so the release does not come back" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
-        cl_hero_campaign("bf", 2000, 3000, "BF")?
+        cl_hero_release_group("bf", 2000, 3000, "BF")?
         cl_ok(cl_at(1500, http.Method.Patch, "/v1/entities/offer:a", CL_ED, "{\"hero\":\"By hand\"}")?, 200)?
         cl_ok(cl_at(3500, http.Method.Patch, "/v1/entities/offer:a", CL_ED, "{\"name\":\"Renamed\"}")?, 200)?
         let raw = cl_get(3500, "/v1/entities/offer:a/releases/bf_r/preview")?

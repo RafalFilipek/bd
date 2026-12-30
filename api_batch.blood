@@ -1,0 +1,282 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Batch API (`api_batch.blood`), ADR-012
+// ---------------------------------------------------------------------------
+// `POST /v1/batch` changes many entities of one scope at once: all of them or none. Every write passes the
+// same checks as `PUT`, `PATCH` or `DELETE` of its entity, and a refusal lists what is wrong with each of them.
+// With `?dry_run=true` nothing is stored; the answer shows what would change. An importer, a script language or
+// a synchronisation is a program that sends this request. The engine does not read spreadsheets.
+// ---------------------------------------------------------------------------
+
+priv const MAX_BATCH_WRITES: u64 = 1000
+priv const MAX_BATCH_BYTES: u64 = 8_388_608
+
+@derive(Copy, Eq)
+priv enum BatchOp {
+    Put,
+    Patch,
+    Delete,
+}
+
+priv fn BatchOp.label(op: BatchOp) -> str {
+    match (op) {
+        BatchOp.Put => "put",
+        BatchOp.Patch => "patch",
+        BatchOp.Delete => "delete",
+    }
+}
+
+priv struct BatchWrite {
+    pub op: BatchOp,
+    pub entity_id: str,
+    /// Version the caller saw (`"v:3"`, `"v:0"` for nothing yet).
+    pub seen: Option<u64>,
+    pub data: std.json.Value,
+}
+
+@derive(std.Json)
+pub struct BatchWriteResultDto {
+    pub op: str,
+    pub entity_id: str,
+    /// Send it back as `if_match` to store exactly what a dry run showed.
+    pub version_before: str,
+    pub version: str,
+    pub changes: Vec<FieldChangeDto>,
+}
+
+@derive(std.Json)
+pub struct BatchResponseDto {
+    pub scope_key: str,
+    pub dry_run: bool,
+    pub writes: Vec<BatchWriteResultDto>,
+}
+
+/// `POST /v1/batch?scope=&scope_chain=&dry_run=&force=` with
+/// `{ "writes": [{ "op": "put"|"patch"|"delete", "entity_id", "if_match", "data" }] }`.
+priv fn handle_post_batch(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
+    let .Some(reg) = cfg.schema else { return no_schema_response("POST /v1/batch") }
+    let writes = match (parse_batch(req)) {
+        .Ok(x) => x,
+        .Err(resp) => return resp,
+    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    let parts: Vec<WritePart> = []
+    for i in 0..writes.len() {
+        parts.push(WritePart {
+            entity_id: writes[i].entity_id.clone(),
+            access: if writes[i].op == BatchOp.Delete { AccessAction.Revoke } else { AccessAction.Publish },
+        })
+    }
+    let w = match (open_write(req, cfg, server_now, WriteDoor {
+        action: "batch",
+        target: "batch",
+        scope_key: scope_key.clone(),
+        access: [],
+        parts: move parts,
+        method: "POST",
+        path: "/v1/batch",
+        max_bytes: MAX_BATCH_BYTES,
+    })) {
+        .Ok(x) => x,
+        .Err(resp) => return resp,
+    }
+    validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
+    let info = match (parse_withdrawal(.None, .None)) { .Ok(x) => x, .Err(resp) => return resp }
+
+    let tx = StorageCommit.empty()
+    let refused: Map<u64, str> = Map.new()
+    let siblings: Vec<SiblingWrite> = []
+    let results: Map<str, BatchWriteResultDto> = Map.new()
+    // Deletes come last, because only then it is known what the other writes point at.
+    for round in 0..2 {
+        for i in 0..writes.len() {
+            let one = writes[i].clone()
+            if (one.op == BatchOp.Delete) != (round == 1) { continue }
+            match (stage_batch_write(mut tx, w, req, cfg, reg, one, info, siblings.view_of())) {
+                .Err(resp) => { let _ = refused.insert(i, refused_write_json(i, one, resp)) },
+                .Ok(done) => {
+                    if one.op != BatchOp.Delete { siblings.push(done.sibling.clone()) }
+                    results.insert(one.entity_id, done.result.clone())
+                },
+            }
+        }
+        if round == 0 {
+            for i in 0..writes.len() {
+                if writes[i].op == BatchOp.Delete { siblings.push(SiblingWrite { entity_id: writes[i].entity_id.clone(), refs: [] }) }
+            }
+        }
+    }
+    if !refused.is_empty() {
+        let listed: Vec<str> = []
+        for i in 0..writes.len() {
+            if refused.lookup(i) is .Some(one) { listed.push(move one) }
+        }
+        return http.Response.text(422, "{\"error\":\"batch_refused\",\"message\":\"nothing was stored; ${refused.len()} of ${writes.len()} writes refused\",\"writes\":[${std.text.join(listed, ",")}]}")
+            .with_content_type("application/json; charset=utf-8")
+    }
+
+    let ordered: Vec<BatchWriteResultDto> = Vec.with_capacity(writes.len())
+    for i in 0..writes.len() {
+        if results.lookup(writes[i].entity_id) is .Some(r) { ordered.push(move r) }
+    }
+    let dry_run = query_truthy(w.q, "dry_run")
+    let body = std.json.encode(BatchResponseDto { scope_key, dry_run, writes: move ordered })
+    if dry_run {
+        let kept = w.keep_plan(cfg, mut tx) catch { err => return kernel_error_response(err) }
+        let resp = gw_json_resp_with_etag(200, .None, body)
+        if kept.held.is_empty() { return resp }
+        return resp.with_added_header("X-Held-Releases", std.text.join(kept.held, ","))
+    }
+    let audit = w.audit_of(.None, .None, .None, "writes=${writes.len()}")
+    w.commit(cfg, move tx, WriteDone { status: 200, body, audit: .Some(move audit), event: .None })
+}
+
+priv struct StagedBatchWrite {
+    pub result: BatchWriteResultDto,
+    pub sibling: SiblingWrite,
+}
+
+priv fn stage_batch_write(
+    mut tx: StorageCommit,
+    w: OpenWrite,
+    req: http.Request,
+    cfg: ApiConfig,
+    reg: SchemaRegistry,
+    one: BatchWrite,
+    info: WithdrawalInfo,
+    siblings: [SiblingWrite],
+) -> Result<StagedBatchWrite, http.Response> needs { Storage, ReadCache } {
+    validate_ident("entity_id", one.entity_id) catch { err => return .Err(kernel_error_response(err)) }
+    let col = reg.resolve_collection(one.entity_id) catch { err => return .Err(kernel_error_response(err)) }
+    if refuse_mode(col.name, col.mode, CollectionMode.Versioned) is .Some(resp) { return .Err(resp) }
+    // On top of what was already due, like every other write.
+    settle_entity(one.entity_id, w.scope_key, w.now, cfg.schema) catch { err => return .Err(kernel_error_response(err)) }
+    let before = Storage.get_head(one.entity_id, w.scope_key) catch { err => return .Err(kernel_error_response(err)) }
+    let seen_version = match (unless_planned(before)) { .Some(h) => h.version, .None => 0 }
+    let action = if one.op == BatchOp.Delete { "entity.withdraw" } else { "entity.${BatchOp.label(one.op)}" }
+    let part = w.part(action, one.entity_id, col.clone(), one.seen)
+
+    if one.op == BatchOp.Delete {
+        let staged = match (stage_entity_withdrawal(mut tx, part, req, cfg, info, siblings)) {
+            .Ok(x) => x,
+            .Err(resp) => return .Err(resp),
+        }
+        tx.audit_events.push(build_audit_event(w.audit, staged.audit))
+        let gone = match (before) { .Some(h) => h.fields.clone(), .None => Map.new() }
+        return .Ok(StagedBatchWrite {
+            result: batch_result(one, seen_version, staged.version, gone, Map.new()),
+            sibling: SiblingWrite { entity_id: one.entity_id.clone(), refs: [] },
+        })
+    }
+
+    let staged = match (stage_entity_write(mut tx, part, req, cfg, reg, col, EntityChange {
+        want: EntityWriteQuery { draft: .None, validation: ValidationMode.Strict, publish: true },
+        patching: one.op == BatchOp.Patch,
+        content: one.data.clone(),
+    })) {
+        .Ok(x) => x,
+        .Err(resp) => return .Err(resp),
+    }
+    tx.audit_events.push(build_audit_event(w.audit, staged.audit))
+    tx.outbox_events.push(OutboxEvent {
+        seq: 0,
+        event_type: "entity.published",
+        collection: col.name.clone(),
+        entity_id: one.entity_id.clone(),
+        scope_key: w.scope_key.clone(),
+        rev_id: .None,
+        occurred_at: w.now,
+    })
+    .Ok(StagedBatchWrite {
+        result: batch_result(one, seen_version, staged.version, staged.before, staged.shown),
+        sibling: SiblingWrite { entity_id: one.entity_id.clone(), refs: extract_outbound_refs(col, staged.shown) },
+    })
+}
+
+priv fn batch_result(one: BatchWrite, seen: u64, version: u64, before: Map<str, Val>, after: Map<str, Val>) -> BatchWriteResultDto {
+    BatchWriteResultDto {
+        op: BatchOp.label(one.op),
+        entity_id: one.entity_id.clone(),
+        version_before: "v:${seen}",
+        version: "v:${version}",
+        changes: field_changes_of(compute_delta(before, after)),
+    }
+}
+
+/// The answer `PUT`, `PATCH` or `DELETE` of this entity would give, with its place in the request.
+priv fn refused_write_json(index: u64, one: BatchWrite, resp: http.Response) -> str {
+    let why = refusal_body(resp)
+    "{\"index\":${index},\"op\":\"${BatchOp.label(one.op)}\",\"entity_id\":${std.json.encode(one.entity_id)},\"status\":${resp.status},\"refusal\":${why}}"
+}
+
+priv fn refusal_body(resp: http.Response) -> str {
+    match (resp.body) {
+        http.Body.Text(s) => s.clone(),
+        http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of()) catch { std.Malformed { .. } => "null" },
+        _ => "null",
+    }
+}
+
+priv fn bad_batch(message: str) -> http.Response {
+    http.Response.json(400, ApiErrorDto { error: "bad_batch", message: message.clone() })
+}
+
+priv fn parse_batch(req: http.Request) -> Result<Vec<BatchWrite>, http.Response> {
+    if req.body_bytes().len() > MAX_BATCH_BYTES {
+        return .Err(http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_BATCH_BYTES} bytes" }))
+    }
+    let raw = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return .Err(bad_batch("invalid utf8 body")),
+    }
+    let root = std.json.decode<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => return .Err(bad_batch("invalid JSON body")),
+    }
+    let .Some(std.json.Value.List { items }) = rel_jget(root, "writes") else {
+        return .Err(bad_batch("expected { \"writes\": [ ... ] }"))
+    }
+    if items.len() == 0 || items.len() > MAX_BATCH_WRITES {
+        return .Err(bad_batch("a batch has 1..${MAX_BATCH_WRITES} writes, got ${items.len()}"))
+    }
+    let out: Vec<BatchWrite> = Vec.with_capacity(items.len())
+    let named: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let one = match (parse_batch_write(i, items.get(i))) {
+            .Ok(x) => x,
+            .Err(resp) => return .Err(resp),
+        }
+        if !named.insert(one.entity_id.clone()) {
+            return .Err(bad_batch("writes[${i}]: '${one.entity_id}' is in this batch twice"))
+        }
+        out.push(move one)
+    }
+    .Ok(out)
+}
+
+priv fn parse_batch_write(i: u64, item: std.json.Value) -> Result<BatchWrite, http.Response> {
+    let raw_op = match (rel_jget(item, "op")) { .Some(v) => v.as_str() ?? "", .None => "" }
+    let op = if raw_op == "put" {
+        BatchOp.Put
+    } else if raw_op == "patch" {
+        BatchOp.Patch
+    } else if raw_op == "delete" {
+        BatchOp.Delete
+    } else {
+        return .Err(bad_batch("writes[${i}]: 'op' must be put, patch or delete"))
+    }
+    let entity_id = match (rel_jget(item, "entity_id")) { .Some(v) => v.as_str() ?? "", .None => "" }
+    if entity_id.is_empty() { return .Err(bad_batch("writes[${i}]: missing 'entity_id'")) }
+    let seen: Option<u64> = match (rel_jget(item, "if_match")) {
+        .Some(v) => {
+            let .Some(n) = gw_parse_version_token(v.as_str() ?? "") else {
+                return .Err(bad_batch("writes[${i}]: 'if_match' must look like 'v:3'"))
+            }
+            .Some(n)
+        },
+        .None => .None,
+    }
+    let data = rel_jget(item, "data") ?? std.json.Value.Null
+    if op != BatchOp.Delete && data is std.json.Value.Null { return .Err(bad_batch("writes[${i}]: missing 'data'")) }
+    .Ok(BatchWrite { op, entity_id, seen, data })
+}

@@ -16,7 +16,7 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 
 - **Decyzja:** Odczyt zwraca same ID odnośników. Na żądanie (`include=`) dokłada wskazane encje raz, w osobnej mapie `refs`, a `Cache-Tag` wymienia wszystkie. `POST /v1/mget` pobiera wiele encji naraz.
 - **Dlaczego:** Rozwijanie w głąb powiela te same obiekty, tworzy cykle i sprawia, że zmiana jednej ceny unieważnia całą stronę. Klient sam dzieli dane na wolnozmienne (`include`) i szybkozmienne (`mget`).
-- **Koszt:** Klient łączy `data` z `refs` sam. Kto chce gotowy dokument, bierze `GET /v1/rendered/{id}`.
+- **Koszt:** Klient łączy `data` z `refs` sam. `include=*` dołącza cały graf naraz.
 
 ## ADR-004: Baza za wąskim `service Storage` z jednym `commit`
 
@@ -26,9 +26,9 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 
 ## ADR-006: Rdzeń nie zna dziedziny
 
-- **Decyzja:** Rdzeń nie wie, czym jest strona, oferta ani zgoda. Dostarcza schemat w kodzie i trzy tryby kolekcji: `Versioned`, `MutableFast` i `AppendOnly`. Import też dostaje nazwy kolumn i przedziałów z konfiguracji (`BatchProfile`). Przykładowe dziedziny są tylko w `examples.blood`.
-- **Dlaczego:** Ten sam silnik ma obsłużyć CMS, PIM i zgody. Wyjątek dla jednej dziedziny szybko pociąga następne.
-- **Koszt:** Drzewo stron, adresy i przekierowania aplikacja buduje sama, z pól `unique`, odnośników i `GET /v1/outbox`.
+- **Decyzja:** Rdzeń nie wie, czym jest strona, oferta ani zgoda. Dostarcza schemat w kodzie i trzy tryby kolekcji: `Versioned`, `MutableFast` i `AppendOnly`. Do rdzenia trafia tylko to, czego nie da się zbudować na zewnątrz przez API bez utraty spójności, atomowości albo historii. Przykładowe dziedziny są tylko w przykładach.
+- **Dlaczego:** Na tym samym silniku mają stanąć różne systemy. Wyjątek dla jednej dziedziny szybko pociąga następne.
+- **Koszt:** Strony i adresy, pliki, import z arkusza, typy dla języka klienta i teksty panelu aplikacja buduje sama, z pól `unique`, odnośników, `POST /v1/batch`, `GET /v1/schema` i `GET /v1/outbox`.
 
 ## ADR-009: Zgody zależą od zmiany i podpisują to, co ktoś widział
 
@@ -42,11 +42,11 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 - **Dlaczego:** Cache w transakcji spowalniałby każdy zapis, a z bazą firmową i tak będzie osobnym systemem. Data ważności pozwala zmienić treść na czas bez czyszczenia o północy.
 - **Koszt:** Cache jest w pamięci jednego procesu. Przy kilku instancjach unieważnienie trzeba rozesłać, a tego jeszcze nie ma.
 
-## ADR-012: Import po kluczach biznesowych, z planem przed zapisem
+## ADR-012: Wiele encji naraz to jedno żądanie, a nie język importu
 
-- **Decyzja:** Tabela z arkusza i skrypt trafiają do tego samego silnika. Wiersze adresuje się kluczem (`price:1-6.amount`), a nie pozycją na liście. `plan` pokazuje różnicę i wszystkie błędy naraz, `apply` zapisuje całość w jednym `commit`.
-- **Dlaczego:** Indeks w tablicy (`/prices/1`) wskazuje co innego, gdy ktoś wstawi wiersz. Osoba, która wkleja 200 ofert, musi zobaczyć skutek przed zapisem.
-- **Koszt:** Własny język skryptu trzeba utrzymywać i opisać.
+- **Decyzja:** `POST /v1/batch` zapisuje wiele encji jednego zakresu: wszystkie albo żadną. Każdy zapis przechodzi te same sprawdzenia, co osobne żądanie, a odmowa wymienia wszystkie błędy. `dry_run=true` pokazuje skutek bez zapisu. Silnik nie czyta arkuszy ani skryptów.
+- **Dlaczego:** Atomowości nie da się dorobić z zewnątrz, a format importu tak. Własny język w silniku trzeba by utrzymywać i miałby inne zasady niż reszta API.
+- **Koszt:** Klient sam zamienia arkusz na zapisy. Paczka obejmuje jeden zakres i do 1000 encji.
 
 ## ADR-014: Tożsamość z zewnątrz, audyt w tym samym zapisie
 
@@ -56,7 +56,7 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 
 ## ADR-016: Zagnieżdżony schemat, płaskie klucze w bazie
 
-- **Decyzja:** Klient widzi zagnieżdżony JSON, a baza trzyma płaskie, stałe klucze (`seo.title`, `comp:hero.title`). Typy TypeScript, walidatory Zod i OpenAPI powstają z tego samego schematu.
+- **Decyzja:** Klient widzi zagnieżdżony JSON, a baza trzyma płaskie, stałe klucze (`seo.title`, `comp:hero.title`). Opis schematu w JSON i OpenAPI powstają z tego samego miejsca.
 - **Dlaczego:** Przy płaskich kluczach warstwy, konflikty i reguły zgód działają na poziomie pola także wewnątrz bloku. Zapis całego zagnieżdżonego obiektu by to zniszczył.
 - **Koszt:** Każdy odczyt i zapis przechodzi przez tłumaczenie ([`projection.blood`](../projection.blood)), a bloki muszą mieć ID.
 
@@ -66,20 +66,20 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 - **Dlaczego:** Wejście wydania nie może zależeć od tego, czy ktoś akurat zapisze encję, a historia, podgląd i odczyt na żywo muszą pokazywać to samo.
 - **Koszt:**
   - Wejście wydania podnosi wersję encji, więc `If-Match` sprzed startu dostanie `409`.
-  - Kampania `Atomic` zatwierdzona po terminie startuje w chwili ostatniej zgody, nie wstecz.
-  - Członkowie kampanii wchodzą osobnymi zapisami. Jeśli unikalna wartość jednego jest już zajęta, to wydanie wraca do redaktora, a pozostałe wchodzą.
+  - Grupa wydań `Atomic` zatwierdzona po terminie startuje w chwili ostatniej zgody, nie wstecz.
+  - Członkowie grupy wchodzą osobnymi zapisami. Jeśli unikalna wartość jednego jest już zajęta, to wydanie wraca do redaktora, a pozostałe wchodzą.
 
 ## ADR-018: Istnienie encji zmienia się jak każde pole
 
 - **Decyzja:** Wydanie może encję wprowadzić, zmienić albo wycofać. Zwykłe wydanie nie przywraca wycofanej encji. Godziny działania to typ pola (`TimeRule`), a nie osobny mechanizm: rdzeń mówi, czy coś jest aktywne, i niczego nie ukrywa.
-- **Dlaczego:** Kampanie, zgody, podgląd i cofnięcie działają wtedy tak samo dla nowej strony i dla zmiany ceny. Wycofanie jest decyzją, więc nie może go odwrócić przypadkowa zmiana pola.
+- **Dlaczego:** Grupy wydań, zgody, podgląd i cofnięcie działają wtedy tak samo dla nowej encji i dla zmiany pola. Wycofanie jest decyzją, więc nie może go odwrócić przypadkowa zmiana pola.
 - **Koszt:** Koniec wydania, które wprowadziło encję, zabiera też późniejsze poprawki. Tabela stref czasowych jest w repozytorium i trzeba ją odświeżać.
 
 ## ADR-019: Jeden moduł zapisu
 
-- **Decyzja:** Zapis przez HTTP to `open_write`, zmiana i `OpenWrite.commit` ([`writes.blood`](../writes.blood)). Handler nie woła `Storage.commit`. Zmiana, indeksy, audyt, zdarzenie i odpowiedź dla `X-Idempotency-Key` idą razem. Nowy stan encji składają tylko funkcje `stage_*`, wspólne dla HTTP, importu i zegara. Bieżący czas podaje serwer, nigdy klient.
+- **Decyzja:** Zapis przez HTTP to `open_write`, zmiana i `OpenWrite.commit` ([`writes.blood`](../writes.blood)). Handler nie woła `Storage.commit`. Zmiana, indeksy, audyt, zdarzenie i odpowiedź dla `X-Idempotency-Key` idą razem. Nowy stan encji składają tylko funkcje `stage_*`, wspólne dla pojedynczego zapisu, paczki i zegara. Bieżący czas podaje serwer, nigdy klient.
 - **Dlaczego:** Gdy każda ścieżka składała zapis sama, wystarczyło pominąć jeden krok: hotfix przywracał wycofaną encję, a klucz idempotencji zapisywał się osobno od zmiany.
-- **Koszt:** Równoległy zapis dostaje `409`, także dla szkiców i `MutableFast`. Import ma własne zatwierdzenie, bo obejmuje wiele encji.
+- **Koszt:** Równoległy zapis dostaje `409`, także dla szkiców i `MutableFast`.
 
 ## ADR-020: Model formalny sprawdza działające API
 
@@ -89,6 +89,6 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 
 ## ADR-021: Dane są spójne w całym planie, nie tylko w chwili zapisu
 
-- **Decyzja:** Zapis odtwarza plan encji i sprawdza reguły w każdej przyszłej chwili ([`consistency.blood`](../consistency.blood)). O problemie dowiaduje się osoba, która zapisuje, zatwierdza albo cofa. Zegar niczego nie blokuje. Reguły i to, czy wolno zapisać mimo problemu, ustawia kolekcja, a import nie może ich pominąć.
+- **Decyzja:** Zapis odtwarza plan encji i sprawdza reguły w każdej przyszłej chwili ([`consistency.blood`](../consistency.blood)). O problemie dowiaduje się osoba, która zapisuje, zatwierdza albo cofa. Zegar niczego nie blokuje. Reguły i to, czy wolno zapisać mimo problemu, ustawia kolekcja, a paczka nie może ich pominąć.
 - **Dlaczego:** Koniec wydania mógł pokazać dokument, którego nikt by nie zapisał. O północy nie ma kogo zapytać, a zatrzymanie końca zostawiłoby na żywo starą treść.
 - **Koszt:** Klient obsługuje `422 inconsistent_plan` także przy zgodzie i cofnięciu, a zapis encji z planem czyta jej wydania i nakładki. Zmiana w scopie nadrzędnym nie sprawdza podrzędnych.

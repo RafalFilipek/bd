@@ -3,11 +3,8 @@ namespace cms_poc
 priv const ROUTE_HEALTH: u32 = 1
 priv const ROUTE_GET_ENTITY: u32 = 2
 priv const ROUTE_POST_MGET: u32 = 3
-priv const ROUTE_GET_RENDERED: u32 = 4
-priv const ROUTE_POST_BATCH_PLAN: u32 = 5
-priv const ROUTE_POST_BATCH_APPLY: u32 = 6
+priv const ROUTE_POST_BATCH: u32 = 6
 priv const ROUTE_GET_AUDIT: u32 = 8
-priv const ROUTE_GET_AUDIT_PAYLOAD: u32 = 9
 priv const ROUTE_POST_LEDGER: u32 = 10
 priv const ROUTE_GET_SCHEMA: u32 = 11
 priv const ROUTE_PUT_ENTITY: u32 = 12
@@ -36,16 +33,12 @@ priv const ROUTE_GET_DIFF: u32 = 34
 priv const ROUTE_POST_RESTORE: u32 = 35
 priv const ROUTE_GET_USED_BY: u32 = 36
 priv const ROUTE_GET_APPROVALS_INBOX: u32 = 37
-priv const ROUTE_POST_CAMPAIGN: u32 = 38
-priv const ROUTE_LIST_CAMPAIGNS: u32 = 39
-priv const ROUTE_GET_CAMPAIGN: u32 = 40
-priv const ROUTE_POST_CAMPAIGN_REVOKE: u32 = 43
+priv const ROUTE_POST_RELEASE_GROUP: u32 = 38
+priv const ROUTE_LIST_RELEASE_GROUPS: u32 = 39
+priv const ROUTE_GET_RELEASE_GROUP: u32 = 40
+priv const ROUTE_POST_RELEASE_GROUP_REVOKE: u32 = 43
 priv const ROUTE_GET_OPENAPI: u32 = 44
-priv const ROUTE_POST_MEDIA_UPLOAD: u32 = 45
-priv const ROUTE_POST_MEDIA_PRESIGN: u32 = 46
-priv const ROUTE_GET_MEDIA: u32 = 47
-priv const ROUTE_DELETE_MEDIA: u32 = 48
-priv const ROUTE_PATCH_CAMPAIGN: u32 = 49
+priv const ROUTE_PATCH_RELEASE_GROUP: u32 = 49
 priv const ROUTE_DELETE_ENTITY: u32 = 50
 priv const ROUTE_GET_UPCOMING: u32 = 51
 priv const ROUTE_GET_OUTBOX: u32 = 52
@@ -53,12 +46,12 @@ priv const ROUTE_GET_PROBLEMS: u32 = 53
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
+priv const MAX_MGET_BYTES: u64 = 524_288
 priv const MAX_LIST_LIMIT: u64 = 200
 priv const MAX_SCOPES: u64 = 16
 priv const MAX_INCLUDES: u64 = 64
 priv const MAX_OVERLAYS: u64 = 16
 priv const MAX_PINS: u64 = 64
-priv const MAX_BATCH_BYTES: u64 = 524_288
 priv const MAX_WRITE_BYTES: u64 = 2_097_152
 
 /// Default authoritative server clock used by deterministic tests (`ApiConfig.dev()`).
@@ -344,7 +337,6 @@ pub struct ApiConfig {
     pub identity_mode: IdentityMode,
     pub governance: GovernanceOptions,
     pub access_policy: Option<AccessPolicy>,
-    pub batch_registry: BatchRegistry,
     pub schema: Option<SchemaRegistry>,
     pub collection_validators: Map<str, Vec<ContentValidator>>,
     pub collection_rules: Map<str, Vec<ApprovalRule>>,
@@ -360,7 +352,6 @@ pub fn ApiConfig.dev() -> ApiConfig {
         identity_mode: IdentityMode.Dev,
         governance: GovernanceOptions.standard(),
         access_policy: .None,
-        batch_registry: BatchRegistry.new(),
         schema: .None,
         collection_validators: Map.new(),
         collection_rules: Map.new(),
@@ -376,7 +367,6 @@ pub fn ApiConfig.strict(server_now: u64) -> ApiConfig {
         identity_mode: IdentityMode.Strict,
         governance: GovernanceOptions.standard(),
         access_policy: .None,
-        batch_registry: BatchRegistry.new(),
         schema: .None,
         collection_validators: Map.new(),
         collection_rules: Map.new(),
@@ -392,7 +382,6 @@ pub fn ApiConfig.production() -> ApiConfig {
         identity_mode: IdentityMode.Strict,
         governance: GovernanceOptions.standard(),
         access_policy: .None,
-        batch_registry: BatchRegistry.new(),
         schema: .None,
         collection_validators: Map.new(),
         collection_rules: Map.new(),
@@ -700,7 +689,6 @@ priv fn record_http_security_denial(
         before_ref: .None,
         after_ref: .None,
         content_rev_ref: .None,
-        payload_ref: .None,
         detail: detail.clone(),
     }))
     let _ = Storage.commit(move tx) catch {
@@ -765,7 +753,7 @@ priv fn handle_get_entity(req: http.Request, cfg: ApiConfig, server_now: u64) ->
     ctx.overlays = move overlays
     ctx.pins = move pins
     ctx.caller = caller.clone()
-    apply_campaign_preview(mut ctx, q.lookup("campaign"), q.lookup("as_of").is_some()) catch { err => return kernel_error_response(err) }
+    apply_release_group_preview(mut ctx, q.lookup("release_group"), q.lookup("as_of").is_some()) catch { err => return kernel_error_response(err) }
 
     if ctx.is_preview() {
         if require_strict_identity(req, cfg) is .Err(resp) {
@@ -799,8 +787,8 @@ priv fn handle_get_entity(req: http.Request, cfg: ApiConfig, server_now: u64) ->
 }
 
 priv fn handle_post_mget(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    if req.body_bytes().len() > MAX_BATCH_BYTES {
-        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_BATCH_BYTES} bytes" })
+    if req.body_bytes().len() > MAX_MGET_BYTES {
+        return http.Response.json(413, ApiErrorDto { error: "payload_too_large", message: "request body exceeds ${MAX_MGET_BYTES} bytes" })
     }
     let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_body", message: "request body is not valid UTF-8" }),
@@ -843,7 +831,7 @@ priv fn handle_post_mget(req: http.Request, cfg: ApiConfig, server_now: u64) -> 
         pins,
         caller: caller.clone(),
     }
-    apply_campaign_preview(mut ctx, payload.campaign, payload.as_of.is_some()) catch { err => return kernel_error_response(err) }
+    apply_release_group_preview(mut ctx, payload.release_group, payload.as_of.is_some()) catch { err => return kernel_error_response(err) }
     if ctx.is_preview() {
         if require_strict_identity(req, cfg) is .Err(resp) {
             return resp
@@ -884,341 +872,6 @@ priv fn handle_post_mget(req: http.Request, cfg: ApiConfig, server_now: u64) -> 
     let q = parse_query_map(req.query())
     let want_flat = q.lookup("format") == .Some("flat")
     qs_render_mget(payload.ids.view_of(), ctx, cfg, want_flat)
-}
-
-/// `GET /v1/rendered/{id}` — resolves root entity + ALL referenced entities (`include=*`) via unified `QueryService`.
-priv fn handle_get_rendered(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    let entity_id = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
-    }
-    let q = parse_query_map(req.query())
-    let scope_chain: Vec<str> = match (q.lookup("scope")) {
-        .Some(s) => parse_csv(s),
-        .None => ["global"],
-    }
-    let overlays: Vec<str> = match (q.lookup("overlay")) {
-        .Some(s) => parse_csv(s),
-        .None => [],
-    }
-    if scope_chain.is_empty() || scope_chain.len() > MAX_SCOPES {
-        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "scope count must be 1..${MAX_SCOPES}" })
-    }
-    if overlays.len() > MAX_OVERLAYS {
-        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "overlay count exceeds ${MAX_OVERLAYS}" })
-    }
-
-    let as_of_ts: u64 = match (q.lookup("as_of")) {
-        .Some(s) => std.num.parse_u64(s) catch {
-            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'as_of'" }),
-            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'as_of' overflow" }),
-        },
-        .None => server_now,
-    }
-    let pins: Map<str, u64> = match (q.lookup("pin")) {
-        .Some(s) => parse_pins_csv(s) catch {
-            std.Malformed { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "invalid 'pin' format (use entity:rev)" }),
-            std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "'pin' revision overflow" }),
-        },
-        .None => Map.new(),
-    }
-    if pins.len() > MAX_PINS {
-        return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "pin count exceeds ${MAX_PINS}" })
-    }
-
-    let caller = extract_http_caller(req)
-    let target_scope = scope_chain[scope_chain.len() - 1].clone()
-    let ctx = ReadContext.live(server_now, move scope_chain)
-    ctx.as_of = as_of_ts
-    ctx.overlays = move overlays
-    ctx.pins = move pins
-    ctx.caller = caller.clone()
-    apply_campaign_preview(mut ctx, q.lookup("campaign"), q.lookup("as_of").is_some()) catch { err => return kernel_error_response(err) }
-    if ctx.is_preview() {
-        if require_strict_identity(req, cfg) is .Err(resp) {
-            return resp
-        }
-    }
-    if cfg.access_policy.is_some() {
-        let act = if ctx.is_preview() { AccessAction.Preview } else { AccessAction.Read }
-        let col_name = gw_resolve_collection_name(cfg, entity_id)
-        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-            action: act,
-            collection: move col_name,
-            entity_id: entity_id.clone(),
-            scope_key: move target_scope,
-            fields: [],
-        }) is .Some(resp) {
-            return resp
-        }
-        if ctx.is_preview() {
-            ctx.caller = gw_grant_policy_preview(caller)
-        }
-    }
-
-    let want_flat = q.lookup("format") == .Some("flat")
-    let include_origins = match (q.lookup("meta")) {
-        .Some(m) => m.contains("origins"),
-        .None => false,
-    }
-    let all_inc: Vec<str> = ["*"]
-    qs_render_entity_graph(entity_id, all_inc.view_of(), ctx, cfg, server_now, include_origins, want_flat)
-}
-
-priv struct ParsedBatchHttp {
-    pub caller: CallerIdentity,
-    pub format: str,
-    pub body_raw: str,
-    pub prog: BatchProgram,
-    pub ctx: BatchContext,
-}
-
-priv fn parse_batch_http_inputs(
-    req: http.Request,
-    cfg: ApiConfig,
-    server_now: u64,
-) -> Result<ParsedBatchHttp, http.Response> needs { Storage } {
-    if require_strict_identity(req, cfg) is .Err(resp) {
-        return .Err(resp)
-    }
-    let caller = extract_http_caller(req)
-    if cfg.access_policy.is_none() && !caller.can_write() {
-        if record_http_security_denial(req, caller, server_now, "batch.access", "batch", "caller lacks write role") is .Some(er) {
-            return .Err(er)
-        }
-        return .Err(http.Response.json(403, ApiErrorDto {
-            error: "forbidden",
-            message: "batch endpoints require Editor or higher role",
-        }))
-    }
-    if req.body_bytes().len() > MAX_BATCH_BYTES {
-        return .Err(http.Response.json(413, ApiErrorDto {
-            error: "payload_too_large",
-            message: "batch body exceeds ${MAX_BATCH_BYTES} bytes",
-        }))
-    }
-    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return .Err(http.Response.json(400, ApiErrorDto {
-            error: "bad_utf8",
-            message: "request body must be valid UTF-8",
-        })),
-    }
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "PL"
-    let format = std.text.lower(q.lookup("format") ?? "tsv")
-    if format != "tsv" && format != "script" {
-        return .Err(http.Response.json(400, ApiErrorDto {
-            error: "bad_query",
-            message: "unsupported format '${format}'; use 'tsv' or 'script'",
-        }))
-    }
-
-    let profile = match (q.lookup("collection")) {
-        .Some(col_name) => match (cfg.batch_registry.find(col_name)) {
-            .Some(p) => p,
-            .None => return .Err(http.Response.json(404, ApiErrorDto {
-                error: "unknown_collection",
-                message: "no batch profile registered for collection '${col_name}'",
-            })),
-        },
-        .None => match (cfg.batch_registry.default_profile()) {
-            .Some(p) => p,
-            .None => return .Err(http.Response.json(404, ApiErrorDto {
-                error: "no_batch_profile",
-                message: "no batch profiles registered in ApiConfig.batch_registry",
-            })),
-        },
-    }
-
-    // The profile may add rules of its own, never leave out those of the collection.
-    let (rules, validators) = resolve_col_rules_and_validators(cfg, profile.entity_type)
-    for i in 0..rules.len() { if !profile.rules.contains(rules[i]) { profile.rules.push(rules[i].clone()) } }
-    for i in 0..validators.len() {
-        if !profile.validators.contains(validators[i]) { profile.validators.push(validators[i].clone()) }
-    }
-
-    let prog = if format == "script" {
-        parse_script_batch(body, profile.dict)
-    } else {
-        parse_tsv_batch(body, profile.dict)
-    }
-
-    let author_label = req.header("X-Actor-Sub") ?? (req.header("X-Actor") ?? "http-editor")
-    let ctx = BatchContext.for_profile(scope_key, server_now, author_label, profile)
-
-    .Ok(ParsedBatchHttp {
-        caller,
-        format,
-        body_raw: move body,
-        prog,
-        ctx,
-    })
-}
-
-/// The policy's word on the batch as a whole; its entities and fields are checked once they are known.
-priv fn refuse_batch(req: http.Request, cfg: ApiConfig, parsed: ParsedBatchHttp, now: u64) -> Option<http.Response> needs { Storage } {
-    gw_check_access(req, cfg, parsed.caller, now, GwAccessCheck {
-        action: AccessAction.Publish,
-        collection: if parsed.ctx.entity_type.is_empty() { "*" } else { parsed.ctx.entity_type.clone() },
-        entity_id: "batch",
-        scope_key: parsed.ctx.scope_key.clone(),
-        fields: [],
-    })
-}
-
-priv fn handle_post_batch_plan(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
-    let parsed = match (parse_batch_http_inputs(req, cfg, server_now)) {
-        .Ok(p) => p,
-        .Err(resp) => return resp,
-    }
-    if cfg.access_policy.is_some() {
-        let col_name = if parsed.ctx.entity_type.is_empty() { "*" } else { parsed.ctx.entity_type.clone() }
-        if gw_check_access(req, cfg, parsed.caller, server_now, GwAccessCheck {
-            action: AccessAction.Preview,
-            collection: move col_name,
-            entity_id: "batch",
-            scope_key: parsed.ctx.scope_key.clone(),
-            fields: [],
-        }) is .Some(resp) {
-            return resp
-        }
-    }
-    let plan = plan_batch_program(parsed.prog, parsed.ctx) catch {
-        err => return kernel_error_response(err),
-    }
-    let status: u16 = if plan.dto.ok { 200 } else { 422 }
-    http.Response.json(status, plan.dto)
-}
-
-priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
-    let parsed = match (parse_batch_http_inputs(req, cfg, server_now)) {
-        .Ok(p) => p,
-        .Err(resp) => return resp,
-    }
-
-    let audit_ctx = match (extract_http_audit_context(req, parsed.caller, cfg, server_now, HttpAuditDefaults {
-        channel: "batch-${parsed.format}",
-        reason: parsed.prog.change_name.clone(),
-    })) {
-        .Ok(c) => c,
-        .Err(resp) => {
-            if record_http_security_denial(req, parsed.caller, server_now, "batch.apply", "batch", "identity validation failed") is .Some(er) {
-                return er
-            }
-            return resp
-        },
-    }
-
-    let idem_key = match (req.header("X-Idempotency-Key")) {
-        .Some(k) => k.trim(),
-        .None => "",
-    }
-    if idem_key.is_empty() {
-        return http.Response.json(400, ApiErrorDto {
-            error: "missing_idempotency_key",
-            message: "X-Idempotency-Key header is required for POST /v1/batch/apply",
-        })
-    }
-
-    let q_batch = parse_query_map(req.query())
-    let target_campaign_id: Option<str> = match (q_batch.lookup("campaign_id")) {
-        .Some(c) => if c.trim().is_empty() { .None } else { .Some(c.trim()) },
-        .None => match (req.header("X-Target-Campaign-Id")) {
-            .Some(c) => if c.trim().is_empty() { .None } else { .Some(c.trim()) },
-            .None => .None,
-        },
-    }
-    let expected_hash = req.header("X-Expected-Plan-Hash")
-    let raw_req_hash = canonical_str_hash("${parsed.ctx.scope_key}|${parsed.format}|${expected_hash ?? ""}|${target_campaign_id ?? ""}|${parsed.body_raw}")
-
-    // 1. Check durable Storage idempotency record FIRST.
-    let stored_opt = Storage.get_idempotency(idem_key) catch {
-        err => return kernel_error_response(err),
-    }
-    if stored_opt is .Some(rec) {
-        // The stored answer is only for somebody who may write here now.
-        if refuse_batch(req, cfg, parsed, server_now) is .Some(resp) { return resp }
-        if rec.request_hash != raw_req_hash || rec.audit_label != "batch.apply" {
-            if record_http_security_denial(req, parsed.caller, server_now, "batch.apply", "batch:${idem_key}", "idempotency conflict") is .Some(er) {
-                return er
-            }
-            return kernel_error_response(KernelError.IdempotencyConflict { key: idem_key })
-        }
-        let decoded = std.json.decode<BatchApplyResultDto>(rec.result_json) catch {
-            std.json.Bad { .. } => return kernel_error_response(KernelError.StorageError { detail: "corrupt batch replay cache" }),
-        }
-        return http.Response.json(200, BatchApplyResultDto {
-            change_name: decoded.change_name,
-            idempotency_key: decoded.idempotency_key,
-            plan_hash: decoded.plan_hash,
-            applied_count: decoded.applied_count,
-            replayed: true,
-            rev_ids: decoded.rev_ids,
-        })
-    }
-
-    // 2. Plan with full Schema + ContentValidator + ApprovalRule governance from the registered profile.
-    let plan = plan_batch_program(parsed.prog, parsed.ctx) catch {
-        err => return kernel_error_response(err),
-    }
-    if !plan.dto.ok {
-        return http.Response.json(422, plan.dto)
-    }
-
-    let touched_ids: Vec<str> = []
-    for i in 0..plan.dto.entities.len() {
-        if plan.dto.entities.get_view(i) is .Some(ep) {
-            if cfg.access_policy.is_some() {
-                let flds: Vec<str> = []
-                for di in 0..ep.changes.len() {
-                    if ep.changes.get_view(di) is .Some(d) {
-                        flds.push(d.field.clone())
-                    }
-                }
-                let col_name = gw_resolve_collection_name(cfg, ep.entity_id)
-                if gw_check_access(req, cfg, parsed.caller, server_now, GwAccessCheck {
-                    action: AccessAction.Publish,
-                    collection: move col_name,
-                    entity_id: ep.entity_id.clone(),
-                    scope_key: parsed.ctx.scope_key.clone(),
-                    fields: move flds,
-                }) is .Some(resp) {
-                    return resp
-                }
-            }
-            touched_ids.push(ep.entity_id.clone())
-        }
-    }
-    if plan.dto.entities.is_empty() && refuse_batch(req, cfg, parsed, server_now) is .Some(resp) { return resp }
-
-    // 3. Apply atomically in ONE `Storage.commit` (either live or staged into `target_campaign_id`)!
-    let eff_caller = if cfg.access_policy.is_some() {
-        gw_grant_policy_write(parsed.caller)
-    } else {
-        parsed.caller
-    }
-    let apply_req = BatchApplyRequest {
-        idempotency_key: idem_key,
-        expected_plan_hash: move expected_hash,
-        caller: move eff_caller,
-        now: server_now,
-        target_campaign_id: move target_campaign_id,
-        problem_policy: cfg.problem_policies.lookup(plan.collection_name) ?? ProblemPolicy.Confirm,
-        accept: req.header("X-Accept-Problems"),
-    }
-    let res = apply_batch_plan_audited(
-        plan,
-        apply_req,
-        raw_req_hash,
-        audit_ctx,
-        .Some(parsed.body_raw),
-    ) catch {
-        err => return kernel_error_response(err),
-    }
-    for i in 0..touched_ids.len() {
-        ReadCache.invalidate_entity(touched_ids[i])
-    }
-    http.Response.json(200, res)
 }
 
 /// Generic `POST /v1/ledger/{id}` endpoint for `AppendOnly` collections (e.g. consents, CRM events).
@@ -1404,47 +1057,7 @@ priv fn handle_get_audit(req: http.Request, cfg: ApiConfig, server_now: u64) -> 
     .with_added_header("Cache-Control", "private, no-store")
 }
 
-/// Retrieves an archived immutable Batch TSV/script source payload (`GET /v1/audit/payload/{id}`, Reviewer/Admin or `AccessAction.ReadAudit`).
-priv fn handle_get_audit_payload(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
-    let pid = match (req.param(0)) {
-        .Some(id) => id,
-        .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing payload id" }),
-    }
-    if require_strict_identity(req, cfg) is .Err(resp) {
-        return resp
-    }
-    let caller = extract_http_caller(req)
-    if cfg.access_policy.is_some() {
-        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
-            action: AccessAction.ReadAudit,
-            collection: "*",
-            entity_id: pid.clone(),
-            scope_key: "*",
-            fields: [],
-        }) is .Some(resp) {
-            return resp
-        }
-    } else if !caller.can_audit() {
-        if record_http_security_denial(req, caller, server_now, "audit.payload", pid, "audit payload requires Reviewer or Admin role") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto {
-            error: "forbidden",
-            message: "audit payload requires Reviewer or Admin role",
-        })
-    }
-    let raw_opt = Storage.get_audit_payload(pid) catch {
-        err => return kernel_error_response(err),
-    }
-    match (raw_opt) {
-        .None => http.Response.json(404, ApiErrorDto { error: "not_found", message: "audit payload '${pid}' not found" }),
-        .Some(body) => http.Response.bytes(200, std.bytes.of_str(body))
-            .with_content_type("text/plain; charset=utf-8")
-            .with_added_header("Cache-Control", "private, no-store"),
-    }
-}
-
-/// Schema Introspection & Codegen endpoint (`GET /v1/schema?format=json|ts|zod|openapi`).
+/// Schema endpoint (`GET /v1/schema?format=json|openapi`).
 priv fn handle_get_schema(req: http.Request, cfg: ApiConfig) -> http.Response {
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto {
@@ -1457,19 +1070,13 @@ priv fn handle_get_schema(req: http.Request, cfg: ApiConfig) -> http.Response {
     if fmt == "json" {
         http.Response.text(200, schema_to_json(reg))
             .with_content_type("application/json; charset=utf-8")
-    } else if fmt == "ts" || fmt == "typescript" {
-        http.Response.text(200, generate_typescript(reg))
-            .with_content_type("text/typescript; charset=utf-8")
-    } else if fmt == "zod" {
-        http.Response.text(200, generate_zod(reg))
-            .with_content_type("text/typescript; charset=utf-8")
     } else if fmt == "openapi" || fmt == "openapi31" {
         http.Response.text(200, generate_openapi_31(cfg.schema, "bd Data Management API", "1.0.0"))
             .with_content_type("application/json; charset=utf-8")
     } else {
         http.Response.json(400, ApiErrorDto {
             error: "bad_query",
-            message: "unsupported schema format '${fmt}'; use 'json', 'ts', 'zod', or 'openapi'",
+            message: "unsupported schema format '${fmt}'; use 'json' or 'openapi'",
         })
     }
 }
@@ -1509,26 +1116,97 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
     let .Some(col) = w.col else { return no_schema_response("PUT/PATCH /v1/entities") }
     let jv = match (w.json()) { .Ok(v) => v, .Err(resp) => return resp }
 
-    let base = load_content_base(w, want.draft) catch { err => return kernel_error_response(err) }
-    let head_version: Option<u64> = match (unless_planned(base.head)) { .Some(h) => .Some(h.version), .None => .None }
     if req.header("X-Expected-Rev") is .Some(exp_s) {
-        let exp_rev = std.num.parse_u64(exp_s.trim()) catch {
+        want.base_rev = .Some(std.num.parse_u64(exp_s.trim()) catch {
             std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_header", message: "invalid X-Expected-Rev" }),
-        }
-        if base.rev_id != .Some(exp_rev) {
-            return kernel_error_response(KernelError.CasConflict {
-                key: "${w.target}@${w.scope_key}",
-                expected: .Some(exp_rev),
-                actual: base.rev_id,
-            })
-        }
+        })
     }
-    if w.refuse_stale(head_version) is .Some(resp) { return resp }
+
+    let tx = StorageCommit.empty()
+    let staged = match (stage_entity_write(mut tx, w, req, cfg, reg, col, EntityChange { want: want.clone(), patching, content: jv })) {
+        .Ok(x) => x,
+        .Err(resp) => return resp,
+    }
+    let version = staged.version
+
+    let ack_json = std.json.encode(EntityWriteAckDto {
+        entity_id: w.target.clone(),
+        collection: col.name.clone(),
+        scope_key: w.scope_key.clone(),
+        rev_id: 0,
+        version,
+        mode: if want.validation == ValidationMode.Draft { "draft" } else { "strict" },
+        published: want.publish,
+        overlay: want.draft.clone(),
+        changed_fields_count: staged.changed,
+        publish_blockers: staged.blockers.clone(),
+    })
+    let body = if w.q.lookup("return") == .Some("data") {
+        let data_json = project_fields_to_json_str(col, staged.shown) catch { err => return kernel_error_response(err) }
+        "${ack_json[0..(ack_json.len() - 1)]},\"data\":${data_json}}"
+    } else {
+        ack_json
+    }
+    w.commit(cfg, move tx, WriteDone {
+        status: if staged.created { 201 } else { 200 },
+        etag: if version > 0 { .Some(gw_etag_for_version(version)) } else { .None },
+        body,
+        new_id: NewId.Revision("rev_id"),
+        audit: .Some(staged.audit.clone()),
+        event: .Some(WriteEvent { kind: if want.publish { "entity.published" } else if want.draft.is_some() { "draft.saved" } else { "revision.committed" } }),
+    })
+}
+
+/// One change of one entity, before anybody decided whether it may happen.
+priv struct EntityChange {
+    pub want: EntityWriteQuery,
+    /// `content` is a patch, not the whole document.
+    pub patching: bool,
+    pub content: std.json.Value,
+}
+
+/// A change that passed every check of its own entity and waits in a `StorageCommit`.
+priv struct StagedEntity {
+    pub version: u64,
+    /// Nothing was live or drafted here before.
+    pub created: bool,
+    /// What readers of this scope saw, and what they will see.
+    pub before: Map<str, Val>,
+    pub shown: Map<str, Val>,
+    pub changed: u64,
+    pub blockers: Vec<ValidationBlocker>,
+    pub audit: AuditEventMeta,
+}
+
+/// Checks and stages one entity: version, access to the fields, schema, validators and approval rules. Used by
+/// `PUT`/`PATCH /v1/entities/{id}` and by every write of `POST /v1/batch`, so both refuse the same things.
+priv fn stage_entity_write(
+    mut tx: StorageCommit,
+    w: OpenWrite,
+    req: http.Request,
+    cfg: ApiConfig,
+    reg: SchemaRegistry,
+    col: CollectionSchema,
+    change: EntityChange,
+) -> Result<StagedEntity, http.Response> needs { Storage } {
+    let want = change.want.clone()
+    let patching = change.patching
+    let access = if want.publish { AccessAction.Publish } else { AccessAction.WriteDraft }
+    let base = load_content_base(w, want.draft) catch { err => return .Err(kernel_error_response(err)) }
+    let head_version: Option<u64> = match (unless_planned(base.head)) { .Some(h) => .Some(h.version), .None => .None }
+    if want.base_rev.is_some() && base.rev_id != want.base_rev {
+        return .Err(kernel_error_response(KernelError.CasConflict {
+            key: "${w.target}@${w.scope_key}",
+            expected: want.base_rev,
+            actual: base.rev_id,
+        }))
+    }
+    if w.refuse_stale(head_version) is .Some(resp) { return .Err(resp) }
 
     // `?scope_chain=`: what this scope shows together with the values it inherits.
     let shown: Map<str, Val> = match (w.q.lookup("scope_chain")) {
         .Some(sc_csv) => {
-            let read_ctx = ReadContext.live(server_now, parse_csv(sc_csv))
+            let read_ctx = ReadContext.live(w.now, parse_csv(sc_csv))
             if want.draft is .Some(name) {
                 read_ctx.overlays = [name.clone()]
                 read_ctx.caller = if cfg.access_policy.is_some() { gw_grant_policy_preview(w.caller) } else { w.caller.clone() }
@@ -1541,29 +1219,28 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
         .None => base.fields.clone(),
     }
     let delta: Map<str, Val> = if patching {
-        dehydrate_patch_json(col, jv, shown) catch { err => return kernel_error_response(err) }
+        dehydrate_patch_json(col, change.content, shown) catch { err => return .Err(kernel_error_response(err)) }
     } else {
-        let desired = dehydrate_put_json(col, jv) catch { err => return kernel_error_response(err) }
+        let desired = dehydrate_put_json(col, change.content) catch { err => return .Err(kernel_error_response(err)) }
         compute_put_delta(base.fields, desired)
     }
     let next_shown = apply_patch_map(shown, delta)
-    if w.allow(req, cfg, access, gw_map_keys(delta)) is .Some(resp) { return resp }
+    if w.allow(req, cfg, access, gw_map_keys(delta)) is .Some(resp) { return .Err(resp) }
 
     let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
     // A `PATCH` checks only what it touched, so it stays cheap on documents of hundreds of kilobytes.
     let only_touched: Option<Set<str>> = if patching && base.rev_id.is_some() { .Some(touched_paths(delta)) } else { .None }
     let blockers = match (gw_validate_document(reg, col, next_shown, only_touched, validators.view_of(), want.validation, w.scope_key)) {
         .Ok(b) => b,
-        .Err(resp) => return resp,
+        .Err(resp) => return .Err(resp),
     }
     if want.publish && !rules.is_empty() {
         let diff = compute_delta(shown, next_shown)
-        if gw_enforce_live_rules(req, w.caller, server_now, w.target, col.name, rules.view_of(), diff.view_of(), "entity.publish") is .Some(resp) {
-            return resp
+        if gw_enforce_live_rules(req, w.caller, w.now, w.target, col.name, rules.view_of(), diff.view_of(), "entity.publish") is .Some(resp) {
+            return .Err(resp)
         }
     }
 
-    let tx = StorageCommit.empty()
     let version = head_version ?? 0
     let audit: AuditEventMeta = if want.publish {
         let head = base.head ?? EntityHead.planned(w.target, w.scope_key, col.name)
@@ -1578,39 +1255,21 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
             kind: EntryKind.Hotfix,
             author: w.author.clone(),
             note: w.audit.reason.clone(),
-            now: server_now,
-        }, w.col) catch { err => return kernel_error_response(err) }
+            now: w.now,
+        }, w.col) catch { err => return .Err(kernel_error_response(err)) }
         version = done.version
         live_write_audit(w.action, head, done, delta.len())
     } else {
-        w.stage_side_revision(mut tx, base, want.draft, delta) catch { err => return kernel_error_response(err) }
+        w.stage_side_revision(mut tx, base, want.draft, delta) catch { err => return .Err(kernel_error_response(err)) }
     }
-
-    let ack_json = std.json.encode(EntityWriteAckDto {
-        entity_id: w.target.clone(),
-        collection: col.name.clone(),
-        scope_key: w.scope_key.clone(),
-        rev_id: 0,
+    .Ok(StagedEntity {
         version,
-        mode: if want.validation == ValidationMode.Draft { "draft" } else { "strict" },
-        published: want.publish,
-        overlay: want.draft.clone(),
-        changed_fields_count: delta.len(),
-        publish_blockers: move blockers,
-    })
-    let body = if w.q.lookup("return") == .Some("data") {
-        let data_json = project_fields_to_json_str(col, next_shown) catch { err => return kernel_error_response(err) }
-        "${ack_json[0..(ack_json.len() - 1)]},\"data\":${data_json}}"
-    } else {
-        ack_json
-    }
-    w.commit(cfg, move tx, WriteDone {
-        status: if base.rev_id.is_none() { 201 } else { 200 },
-        etag: if version > 0 { .Some(gw_etag_for_version(version)) } else { .None },
-        body,
-        new_id: NewId.Revision("rev_id"),
-        audit: .Some(move audit),
-        event: .Some(WriteEvent { kind: if want.publish { "entity.published" } else if want.draft.is_some() { "draft.saved" } else { "revision.committed" } }),
+        created: base.rev_id.is_none(),
+        changed: delta.len(),
+        before: move shown,
+        shown: move next_shown,
+        blockers: move blockers,
+        audit: move audit,
     })
 }
 
@@ -1620,6 +1279,8 @@ priv struct EntityWriteQuery {
     pub draft: Option<str>,
     pub validation: ValidationMode,
     pub publish: bool,
+    /// `X-Expected-Rev`: the revision this change was made on.
+    pub base_rev: Option<u64> = .None,
 }
 
 priv fn parse_entity_write_query(q: Map<str, str>) -> Result<EntityWriteQuery, http.Response> {
@@ -1786,7 +1447,7 @@ priv fn handle_post_draft(req: http.Request, cfg: ApiConfig, server_now: u64) ->
     })
 }
 
-/// `GET /v1/fast/{id}?scope=PL` — reads a `MutableFast` `EntityHead` as clean nested JSON 1:1 with TS/Zod + `ETag`.
+/// `GET /v1/fast/{id}?scope=PL` — reads a `MutableFast` `EntityHead` as nested JSON + `ETag`.
 priv fn handle_get_fast(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
@@ -2076,7 +1737,7 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
     let caller = extract_http_caller(req)
     let list_ctx = ReadContext.live(server_now, scope_chain.clone())
     list_ctx.as_of = as_of_ts
-    apply_campaign_preview(mut list_ctx, q.lookup("campaign"), q.lookup("as_of").is_some()) catch { err => return kernel_error_response(err) }
+    apply_release_group_preview(mut list_ctx, q.lookup("release_group"), q.lookup("as_of").is_some()) catch { err => return kernel_error_response(err) }
     let is_preview = list_ctx.is_preview()
     if is_preview {
         if require_strict_identity(req, cfg) is .Err(resp) {
@@ -2303,8 +1964,8 @@ priv fn is_entity_write_route(route: u32) -> bool {
     }
 }
 
-priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> http.Response needs { Storage, ReadCache, BlobStore } {
-    // Every write lands on top of what was already due (campaign and batch writes settle their own members).
+priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> http.Response needs { Storage, ReadCache } {
+    // Every write lands on top of what was already due (release group and batch writes settle their own members).
     if is_entity_write_route(req.route_id()) && req.param(0) is .Some(eid) {
         let scope = parse_query_map(req.query()).lookup("scope") ?? "global"
         settle_entity(eid, scope, now, cfg.schema) catch { err => return kernel_error_response(err) }
@@ -2316,15 +1977,12 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_PATCH_ENTITY => handle_write_entity(req, cfg, now, WriteKind.Patch),
         ROUTE_DELETE_ENTITY => handle_delete_entity(req, cfg, now),
         ROUTE_POST_DRAFT => handle_post_draft(req, cfg, now),
-        ROUTE_GET_RENDERED => handle_get_rendered(req, cfg, now),
         ROUTE_POST_MGET => handle_post_mget(req, cfg, now),
-        ROUTE_POST_BATCH_PLAN => handle_post_batch_plan(req, cfg, now),
-        ROUTE_POST_BATCH_APPLY => handle_post_batch_apply(req, cfg, now),
+        ROUTE_POST_BATCH => handle_post_batch(req, cfg, now),
         ROUTE_GET_UPCOMING => handle_get_upcoming(req, cfg, now),
         ROUTE_GET_OUTBOX => handle_get_outbox(req, cfg, now),
         ROUTE_GET_PROBLEMS => handle_get_problems(req, cfg, now),
         ROUTE_GET_AUDIT => handle_get_audit(req, cfg, now),
-        ROUTE_GET_AUDIT_PAYLOAD => handle_get_audit_payload(req, cfg, now),
         ROUTE_POST_LEDGER => handle_post_ledger(req, cfg, now),
         ROUTE_GET_LEDGER => handle_get_ledger(req, cfg, now),
         ROUTE_GET_FAST => handle_get_fast(req, cfg, now),
@@ -2351,15 +2009,11 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_POST_RESTORE => handle_post_restore(req, cfg, now),
         ROUTE_GET_USED_BY => handle_get_used_by(req, cfg, now),
         ROUTE_GET_APPROVALS_INBOX => handle_get_approvals_inbox(req, cfg, now),
-        ROUTE_POST_CAMPAIGN => handle_post_campaign(req, cfg, now),
-        ROUTE_LIST_CAMPAIGNS => handle_list_campaigns(req, cfg, now),
-        ROUTE_GET_CAMPAIGN => handle_get_campaign(req, cfg, now),
-        ROUTE_PATCH_CAMPAIGN => handle_patch_campaign(req, cfg, now),
-        ROUTE_POST_CAMPAIGN_REVOKE => handle_post_campaign_revoke(req, cfg, now),
-        ROUTE_POST_MEDIA_UPLOAD => handle_post_media_upload(req, cfg, now),
-        ROUTE_POST_MEDIA_PRESIGN => handle_post_media_presign(req, cfg, now),
-        ROUTE_GET_MEDIA => handle_get_media(req, cfg, now),
-        ROUTE_DELETE_MEDIA => handle_delete_media(req, cfg, now),
+        ROUTE_POST_RELEASE_GROUP => handle_post_release_group(req, cfg, now),
+        ROUTE_LIST_RELEASE_GROUPS => handle_list_release_groups(req, cfg, now),
+        ROUTE_GET_RELEASE_GROUP => handle_get_release_group(req, cfg, now),
+        ROUTE_PATCH_RELEASE_GROUP => handle_patch_release_group(req, cfg, now),
+        ROUTE_POST_RELEASE_GROUP_REVOKE => handle_post_release_group_revoke(req, cfg, now),
         _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
     }
 }
@@ -2390,20 +2044,17 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Post, "/v1/entities/{id}/overlays", ROUTE_POST_OVERLAY)?
     b.add(http.Method.Post, "/v1/entities/{id}/overlays/{oid}/approve", ROUTE_POST_OVERLAY_APPROVE)?
     b.add(http.Method.Get, "/v1/approvals/inbox", ROUTE_GET_APPROVALS_INBOX)?
-    b.add(http.Method.Post, "/v1/campaigns", ROUTE_POST_CAMPAIGN)?
-    b.add(http.Method.Get, "/v1/campaigns", ROUTE_LIST_CAMPAIGNS)?
-    b.add(http.Method.Get, "/v1/campaigns/{cid}", ROUTE_GET_CAMPAIGN)?
-    b.add(http.Method.Patch, "/v1/campaigns/{cid}", ROUTE_PATCH_CAMPAIGN)?
-    b.add(http.Method.Post, "/v1/campaigns/{cid}/revoke", ROUTE_POST_CAMPAIGN_REVOKE)?
-    b.add(http.Method.Get, "/v1/rendered/{id}", ROUTE_GET_RENDERED)?
+    b.add(http.Method.Post, "/v1/release-groups", ROUTE_POST_RELEASE_GROUP)?
+    b.add(http.Method.Get, "/v1/release-groups", ROUTE_LIST_RELEASE_GROUPS)?
+    b.add(http.Method.Get, "/v1/release-groups/{cid}", ROUTE_GET_RELEASE_GROUP)?
+    b.add(http.Method.Patch, "/v1/release-groups/{cid}", ROUTE_PATCH_RELEASE_GROUP)?
+    b.add(http.Method.Post, "/v1/release-groups/{cid}/revoke", ROUTE_POST_RELEASE_GROUP_REVOKE)?
     b.add(http.Method.Post, "/v1/mget", ROUTE_POST_MGET)?
-    b.add(http.Method.Post, "/v1/batch/plan", ROUTE_POST_BATCH_PLAN)?
-    b.add(http.Method.Post, "/v1/batch/apply", ROUTE_POST_BATCH_APPLY)?
+    b.add(http.Method.Post, "/v1/batch", ROUTE_POST_BATCH)?
     b.add(http.Method.Get, "/v1/upcoming", ROUTE_GET_UPCOMING)?
     b.add(http.Method.Get, "/v1/outbox", ROUTE_GET_OUTBOX)?
     b.add(http.Method.Get, "/v1/problems", ROUTE_GET_PROBLEMS)?
     b.add(http.Method.Get, "/v1/audit", ROUTE_GET_AUDIT)?
-    b.add(http.Method.Get, "/v1/audit/payload/{id}", ROUTE_GET_AUDIT_PAYLOAD)?
     b.add(http.Method.Post, "/v1/ledger/{id}", ROUTE_POST_LEDGER)?
     b.add(http.Method.Get, "/v1/ledger/{id}", ROUTE_GET_LEDGER)?
     b.add(http.Method.Get, "/v1/fast/{id}", ROUTE_GET_FAST)?
@@ -2411,32 +2062,11 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Patch, "/v1/fast/{id}", ROUTE_PATCH_FAST)?
     b.add(http.Method.Get, "/v1/schema", ROUTE_GET_SCHEMA)?
     b.add(http.Method.Get, "/v1/openapi.json", ROUTE_GET_OPENAPI)?
-    b.add(http.Method.Post, "/v1/media/uploads", ROUTE_POST_MEDIA_UPLOAD)?
-    b.add(http.Method.Post, "/v1/media/presign", ROUTE_POST_MEDIA_PRESIGN)?
-    b.add(http.Method.Get, "/v1/media/{id}", ROUTE_GET_MEDIA)?
-    b.add(http.Method.Delete, "/v1/media/{id}", ROUTE_DELETE_MEDIA)?
 }
 
 /// Deterministic domain-agnostic `http.App` layer for `bd` using `cfg.server_now`
-/// with built-in in-memory `BlobStore` (`needs { Storage, ReadCache }`).
+/// (`needs { Storage, ReadCache }`).
 pub layer BdApi(cfg: ApiConfig): http.App needs { Storage, ReadCache } {
-    let blobs: std.sync.Mutex<MemBlobState> = mem_blob_new()
-    defer drop_blob_mutex(move blobs)
-
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        register_bd_routes(mut b)?
-    }
-
-    fn handle(mut req: http.Request) -> http.Response {
-        provide { BlobStore.MemoryWith(blobs) } {
-            dispatch_bd_request_at(req, cfg, cfg.server_now)
-        }
-    }
-}
-
-/// Deterministic domain-agnostic `http.App` layer injecting an external `BlobStore`
-/// (`BlobStore.Memory`, `BlobStore.LocalFs`, or `BlobStore.PresignContract`).
-pub layer BdApiWithBlobs(cfg: ApiConfig): http.App needs { Storage, ReadCache, BlobStore } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_bd_routes(mut b)?
     }
@@ -2446,8 +2076,8 @@ pub layer BdApiWithBlobs(cfg: ApiConfig): http.App needs { Storage, ReadCache, B
     }
 }
 
-/// Live-clock domain-agnostic `http.App` layer for production servers (`needs { Storage, ReadCache, BlobStore, std.sys.Clock }`).
-pub layer BdApiLive(cfg: ApiConfig): http.App needs { Storage, ReadCache, BlobStore, std.sys.Clock } {
+/// Live-clock domain-agnostic `http.App` layer for production servers (`needs { Storage, ReadCache, std.sys.Clock }`).
+pub layer BdApiLive(cfg: ApiConfig): http.App needs { Storage, ReadCache, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_bd_routes(mut b)?
     }

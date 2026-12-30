@@ -28,7 +28,7 @@ pub struct UpcomingChangeDto {
     pub brings_live: bool,
     pub withdraws: bool,
     @std.Json(omit_empty: true)
-    pub campaign_id: Option<str>,
+    pub release_group_id: Option<str>,
 }
 
 @derive(std.Json)
@@ -94,7 +94,7 @@ priv fn upcoming_of_scope(
             overdue: r.effective_at <= now,
             brings_live: r.brings_live,
             withdraws: r.withdraw.is_some(),
-            campaign_id: r.campaign_id.clone(),
+            release_group_id: r.release_group_id.clone(),
         }
         if waiting && r.effective_at <= until { out.push(base.clone()) }
         if (waiting || r.status == ReleaseStatus.Entered) && r.effective_until is .Some(end) {
@@ -121,7 +121,7 @@ priv fn upcoming_of_scope(
             overdue: !ov.approved && ov.from_ts <= now,
             brings_live: false,
             withdraws: false,
-            campaign_id: .None,
+            release_group_id: .None,
         }
         // An approved overlay has started already; one still waiting has only missed its start.
         if ov.from_ts <= until && ov.to_ts > now && (ov.from_ts > now || !ov.approved) { out.push(base.clone()) }

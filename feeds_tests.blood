@@ -28,7 +28,7 @@ priv fn fd_rows(u: UpcomingResponseDto) -> str {
 test "FD-1: the upcoming list shows starts and ends of every planned change by time" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
-        cl_seed_campaign("atomic", ",\"effective_until\":3000")?
+        cl_seed_release_group("atomic", ",\"effective_until\":3000")?
         let _ = pr_post(1000, "/v1/entities/offer:new/releases", "{\"release_id\":\"n\",\"effective_at\":1800,\"patch\":{\"name\":\"New\"}}", 201)?
         cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/overlays", CL_ED, "{\"overlay_id\":\"o\",\"from_ts\":1500,\"to_ts\":1700,\"patch\":{\"hero\":\"Flash\"}}")?, 201)?
 
@@ -37,7 +37,7 @@ test "FD-1: the upcoming list shows starts and ends of every planned change by t
         let first = fd_upcoming(1100, "?limit=2")?
         assert first.truncated && first.count == 2 && first.changes[1].at == 1700
 
-        // The campaign's day has come and `offer:b` still waits for the CFO: that is what an editor has to see.
+        // The release group's day has come and `offer:b` still waits for the CFO: that is what an editor has to see.
         let _ = scheduler_tick(2100, .Some(r3_build_schema()))?
         assert fd_rows(fd_upcoming(2100, "")?) == "2000 release_start offer:a overdue;2000 release_start offer:b overdue;3000 release_end offer:a;3000 release_end offer:b waiting;"
         cl_ok(cl_at(1100, http.Method.Get, "/v1/upcoming", CL_VIEWER, "")?, 403)?

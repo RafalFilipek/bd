@@ -9,7 +9,7 @@ namespace cms_poc
 //   CC-3: a rollback, an approval and an overlay are checked the same way
 //   CC-4: `ProblemPolicy.Refuse` lets nobody accept
 //   CC-5: a required field that leaves with a release is found without any validator
-//   CC-6: an atomic campaign is checked both going ahead and held back
+//   CC-6: an atomic release group is checked both going ahead and held back
 //   CC-7: an import is checked too
 //   CC-8: conditions of `ContentRule`
 //   CC-9: a child scope is checked with what it inherits
@@ -117,8 +117,8 @@ priv fn cc_rows(ps: [PlanProblemDto]) -> str {
 /// `event:a` has 50 seats and 40 booked. Release `big` gives it 100 seats from 200 to 300.
 priv fn cc_seed() needs { Storage, ReadCache } fails { KernelError } {
     let _ = cc_ok(cc_do(100, http.Method.Put, "/entities/event:a", CL_ADMIN, "{\"title\":\"A\",\"seats\":50,\"booked\":40}")?)?
-    let _ = cc_ok(cc_do(100, http.Method.Post, "/campaigns", CL_ED, "{\"campaign_id\":\"hall\",\"name\":\"Hall\",\"effective_at\":200,\"effective_until\":300,\"policy\":\"partial\"}")?)?
-    let _ = cc_ok(cc_do(100, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"big\",\"campaign_id\":\"hall\",\"patch\":{\"seats\":100}}")?)?
+    let _ = cc_ok(cc_do(100, http.Method.Post, "/release-groups", CL_ED, "{\"release_group_id\":\"hall\",\"name\":\"Hall\",\"effective_at\":200,\"effective_until\":300,\"policy\":\"partial\"}")?)?
+    let _ = cc_ok(cc_do(100, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"big\",\"release_group_id\":\"hall\",\"patch\":{\"seats\":100}}")?)?
 }
 
 test "CC-1: a write that breaks a rule when a live release ends is explained, and can be accepted" {
@@ -179,8 +179,8 @@ test "CC-3: a rollback, an approval and an overlay are checked the same way" {
     provide { Storage.Memory, ReadCache.Memory(16) } {
         cc_seed()?
         // `more` fits only while `big` gives the seats.
-        let _ = cc_ok(cc_do(100, http.Method.Post, "/campaigns", CL_ED, "{\"campaign_id\":\"m\",\"name\":\"M\",\"effective_at\":220,\"effective_until\":280,\"policy\":\"partial\"}")?)?
-        let _ = cc_ok(cc_do(101, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"more\",\"campaign_id\":\"m\",\"patch\":{\"booked\":90}}")?)?
+        let _ = cc_ok(cc_do(100, http.Method.Post, "/release-groups", CL_ED, "{\"release_group_id\":\"m\",\"name\":\"M\",\"effective_at\":220,\"effective_until\":280,\"policy\":\"partial\"}")?)?
+        let _ = cc_ok(cc_do(101, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"more\",\"release_group_id\":\"m\",\"patch\":{\"booked\":90}}")?)?
         // Both are live by now, so the rollback itself is what breaks the rule.
         let off = cc_do(230, http.Method.Post, "/entities/event:a/releases/big/revoke", CL_ADMIN, "{}")?
         assert cc_rows(cc_refusal(off)?.problems.view_of()) == "230 now: booked;"
@@ -236,19 +236,19 @@ test "CC-5: a required field that leaves with a release is found from the schema
             entry_kind: EntryKind.Initial,
         })?
         assert cc_rows(cc_list(100)?.problems.view_of()) == "100 now: title;"
-        let _ = cc_ok(cc_do(100, http.Method.Post, "/campaigns", CL_ED, "{\"campaign_id\":\"c\",\"name\":\"C\",\"effective_at\":200,\"effective_until\":300,\"policy\":\"partial\"}")?)?
-        let no = cc_refusal(cc_do(101, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"t\",\"campaign_id\":\"c\",\"patch\":{\"title\":\"T\"}}")?)?
+        let _ = cc_ok(cc_do(100, http.Method.Post, "/release-groups", CL_ED, "{\"release_group_id\":\"c\",\"name\":\"C\",\"effective_at\":200,\"effective_until\":300,\"policy\":\"partial\"}")?)?
+        let no = cc_refusal(cc_do(101, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"t\",\"release_group_id\":\"c\",\"patch\":{\"title\":\"T\"}}")?)?
         assert cc_rows(no.problems.view_of()) == "300 release_end:t title;"
         assert no.problems[0].code == "required"
     }
 }
 
-test "CC-6: a release that fits only next to an atomic campaign is held to the case where it does not start" {
+test "CC-6: a release that fits only next to an atomic release group is held to the case where it does not start" {
     provide { Storage.Memory, ReadCache.Memory(16) } {
         let _ = cc_ok(cc_do(100, http.Method.Put, "/entities/event:a", CL_ADMIN, "{\"title\":\"A\",\"seats\":50,\"booked\":40}")?)?
-        let _ = cc_ok(cc_do(100, http.Method.Post, "/campaigns", CL_ED, "{\"campaign_id\":\"all\",\"name\":\"All\",\"effective_at\":200,\"policy\":\"atomic\"}")?)?
-        let _ = cc_ok(cc_do(100, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"big\",\"campaign_id\":\"all\",\"patch\":{\"seats\":100}}")?)?
-        let _ = cc_ok(cc_do(101, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"low\",\"campaign_id\":\"all\",\"patch\":{\"title\":\"Low\"}}")?)?
+        let _ = cc_ok(cc_do(100, http.Method.Post, "/release-groups", CL_ED, "{\"release_group_id\":\"all\",\"name\":\"All\",\"effective_at\":200,\"policy\":\"atomic\"}")?)?
+        let _ = cc_ok(cc_do(100, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"big\",\"release_group_id\":\"all\",\"patch\":{\"seats\":100}}")?)?
+        let _ = cc_ok(cc_do(101, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"low\",\"release_group_id\":\"all\",\"patch\":{\"title\":\"Low\"}}")?)?
         let no = cc_refusal(cc_do(102, http.Method.Post, "/entities/event:a/releases", CL_ED, "{\"release_id\":\"more\",\"effective_at\":210,\"patch\":{\"booked\":90}}")?)?
         assert cc_rows(no.problems.view_of()) == "210 release_start:more booked;"
     }
@@ -258,12 +258,12 @@ priv fn cc_cmp(doc: Map<str, Val>, left: str, op: CompareOp, right: str) -> bool
     Condition.Compare { left: left.clone(), op, right: Operand.Field(right.clone()) }.holds(doc)
 }
 
-test "CC-7: an import is checked like every other write" {
+test "CC-7: a batch is checked like every other write" {
     provide { Storage.Memory, ReadCache.Memory(16) } {
         cl_seed_offers()?
-        // A `hero` lasts until 3000; the import below may only go with one.
-        cl_ok(cl_at(1000, http.Method.Post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"c\",\"name\":\"C\",\"effective_at\":2000,\"effective_until\":3000,\"policy\":\"partial\"}")?, 201)?
-        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"campaign_id\":\"c\",\"release_id\":\"r\",\"patch\":{\"hero\":\"Sale\"}}")?, 201)?
+        // A `hero` lasts until 3000; the batch below may only go with one.
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/release-groups", CL_ED, "{\"release_group_id\":\"c\",\"name\":\"C\",\"effective_at\":2000,\"effective_until\":3000,\"policy\":\"partial\"}")?, 201)?
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/entities/offer:a/releases", CL_ED, "{\"release_group_id\":\"c\",\"release_id\":\"r\",\"patch\":{\"hero\":\"Sale\"}}")?, 201)?
         let cfg = r3_api_cfg(2500, GovernanceOptions.standard())
         cfg.add_validators("offer", [ContentValidator.Rule(ContentRule {
             id: "sale_name",
@@ -273,13 +273,13 @@ test "CC-7: an import is checked like every other write" {
             message: "'{name}' needs the sale hero, not '{hero}'",
         })])
         let hdr = "X-Roles: editor\r\nX-Actor-Sub: editor1\r\nX-Idempotency-Key: "
-        let script = "Zmiana: Nazwa\na\n  nazwa: Sale offer\n"
-        let path = "/v1/batch/apply?profile=offers&scope=global&format=script"
-        let first = cc_ask(cfg, http.Method.Post, path, "${hdr}k1\r\n", script)?
+        let body = "{\"writes\":[{\"op\":\"patch\",\"entity_id\":\"offer:a\",\"data\":{\"name\":\"Sale offer\"}}]}"
+        let path = "/v1/batch"
+        let first = cc_ask(cfg, http.Method.Post, path, "${hdr}k1\r\n", body)?
         let no = cc_refusal(first)?
         assert cc_rows(no.problems.view_of()) == "3000 release_end:r name;"
         let code = no.accept ?? ""
-        let _ = cc_ok(cc_ask(cfg, http.Method.Post, path, "${hdr}k2\r\nX-Accept-Problems: ${code}\r\n", script)?)?
+        let _ = cc_ok(cc_ask(cfg, http.Method.Post, path, "${hdr}k2\r\nX-Accept-Problems: ${code}\r\n", body)?)?
         assert cl_get(2600, "/v1/entities/offer:a")?.contains("Sale offer")
     }
 }

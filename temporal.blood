@@ -184,20 +184,20 @@ pub fn compute_effective_scope(
     compute_effective_scope_in(entity_id, scope_key, as_of, now, .None)?
 }
 
-/// `compute_effective_scope` that can also show `preview_campaign` as if all its members were approved.
+/// `compute_effective_scope` that can also show `preview_release_group` as if all its members were approved.
 pub fn compute_effective_scope_in(
     entity_id: str,
     scope_key: str,
     as_of: u64,
     now: u64,
-    preview_campaign: Option<str>,
+    preview_release_group: Option<str>,
 ) -> Option<EffectiveScopeState> needs { Storage } fails { KernelError } {
     let .Some(head) = Storage.get_head(entity_id, scope_key)? else {
         return .None
     }
 
     // Fast path: live read with no due transition -> O(1) directly from materialized `EntityHead`!
-    if as_of == now && preview_campaign.is_none() {
+    if as_of == now && preview_release_group.is_none() {
         let is_due = match (head.next_transition_at) {
             .Some(nt) => nt <= now,
             .None => false,
@@ -229,7 +229,7 @@ pub fn compute_effective_scope_in(
 
     let releases = Storage.list_releases(entity_id, scope_key)?
     let memo: Map<str, Option<u64>> = Map.new()
-    let first_step = next_release_step(head.state, releases.view_of(), as_of, preview_campaign, mut memo)?
+    let first_step = next_release_step(head.state, releases.view_of(), as_of, preview_release_group, mut memo)?
 
     // Past time-travel read (`as_of < now`): immutable timeline + bounded ≤32-hop materialization!
     // A transition due by `as_of` that nobody promoted yet is not in the timeline; every write promotes
@@ -284,7 +284,7 @@ pub fn compute_effective_scope_in(
     let step_opt = first_step
     while step_opt is .Some(step) {
         let _ = live.apply_step(step, [])
-        step_opt = next_release_step(live.state, live.releases.view_of(), as_of, preview_campaign, mut memo)?
+        step_opt = next_release_step(live.state, live.releases.view_of(), as_of, preview_release_group, mut memo)?
     }
     let cur_state = live.state
     if cur_state == HeadState.Planned { return .None }
@@ -303,14 +303,14 @@ pub fn compute_effective_scope_in(
         }
     }
     let next_t = compute_future_transition(as_of, live.releases.view_of(), overlays.view_of())
-    // A due release still waiting here may enter by itself once the last member of its campaign is due.
+    // A due release still waiting here may enter by itself once the last member of its release group is due.
     let held = for i in 0..live.releases.len() {
         if live.releases[i].status == ReleaseStatus.Armed && live.releases[i].effective_at <= as_of { break true }
     } else {
         false
     }
     if held {
-        if next_release_step(live.state, live.releases.view_of(), 18_446_744_073_709_551_615, preview_campaign, mut memo)? is .Some(step) {
+        if next_release_step(live.state, live.releases.view_of(), 18_446_744_073_709_551_615, preview_release_group, mut memo)? is .Some(step) {
             next_t = earliest_ts(next_t, step.at)
         }
     }
@@ -475,7 +475,7 @@ priv fn missed_its_moment(r: ReleaseRecord, now: u64) -> bool {
 /// The patch itself never changes here. It is what the editor scheduled, so a field that happens to equal
 /// Live today must stay in it: an earlier release may change that field before this one enters.
 /// Every write promotes due releases first (`settle_entity`), so an `Armed` release that is due and still
-/// here is one its campaign holds back: it is waiting like any other and must not count as live.
+/// here is one its release group holds back: it is waiting like any other and must not count as live.
 pub fn propagate_delta_to_releases(
     col_name: str,
     entity_id: str,
