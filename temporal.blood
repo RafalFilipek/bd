@@ -374,6 +374,36 @@ pub fn release_passes_validators(
     (try run_validators(col_name, validators, release_target(live, r))).is_ok()
 }
 
+/// Requirements no approval covers. An approval counts only for the change, version and rules it was given to.
+pub fn unsigned_requirements(
+    reqs: [ApprovalRequirement],
+    approvals: [RuleApproval],
+    epoch: u64,
+    d_hash: str,
+    cfg_hash: str,
+) -> Vec<ApprovalRequirement> {
+    let missing: Vec<ApprovalRequirement> = []
+    for i in 0..reqs.len() {
+        let req = reqs[i]
+        let signed = for j in 0..approvals.len() {
+            let a = approvals[j]
+            if a.rule_id == req.rule_id
+                && a.rule_version == req.rule_version
+                && a.role == req.role
+                && a.delta_hash == d_hash
+                && a.delta_version == epoch
+                && a.config_hash == cfg_hash
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !signed { missing.push(req.clone()) }
+    }
+    missing
+}
+
 /// Evaluates missing `ApprovalRequirement`s for a normalized `ReleaseRecord` against LIVE `rules` & `validators`.
 pub fn compute_release_missing(
     col_name: str,
@@ -402,28 +432,7 @@ pub fn compute_release_missing(
     } else {
         evaluate_required_approvals(rules, subj, "publish", delta.view_of())
     }
-    let missing: Vec<ApprovalRequirement> = []
-    for i in 0..reqs.len() {
-        let req = reqs[i]
-        let satisfied = for j in 0..r.approvals.len() {
-            if r.approvals.get_view(j) is .Some(a) {
-                if a.rule_id == req.rule_id
-                    && a.rule_version == req.rule_version
-                    && a.role == req.role
-                    && a.delta_hash == d_hash
-                    && a.delta_version == r.epoch
-                    && a.config_hash == cfg_hash
-                {
-                    break true
-                }
-            }
-        } else {
-            false
-        }
-        if !satisfied {
-            missing.push(req.clone())
-        }
-    }
+    let missing = unsigned_requirements(reqs.view_of(), r.approvals.view_of(), r.epoch, d_hash, cfg_hash)
     (move missing, move d_hash, move b_hash, move cfg_hash)
 }
 

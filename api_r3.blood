@@ -850,14 +850,7 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
             let .Some(ov) = find_overlay_by_id(ovs.view_of(), pref.item_id) else { continue }
             if ov.approved { continue }
             let (missing, _, _, _, token) = compute_overlay_missing(head, ov, rules.view_of(), validators.view_of())
-            let mroles: Vec<str> = []
-            for mi in 0..missing.len() {
-                if missing.get_view(mi) is .Some(mr) {
-                    if !mroles.contains(mr.role) {
-                        mroles.push(mr.role.clone())
-                    }
-                }
-            }
+            let mroles = distinct_roles(missing.view_of())
             let holds_role = for ri in 0..mroles.len() {
                 if caller.can_satisfy_rule_role(mroles[ri]) {
                     break true

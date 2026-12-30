@@ -304,9 +304,10 @@ pub fn OpenWrite.allow(
     })
 }
 
-/// `409` when the caller sent a version and it is not `actual`.
+/// `409` when the caller sent a version and it is not `actual` (`v:0` stands for nothing stored yet).
 pub fn OpenWrite.refuse_stale(w: OpenWrite, actual: Option<u64>) -> Option<http.Response> {
-    if w.seen.is_none() || w.seen == actual { return .None }
+    let .Some(seen) = w.seen else { return .None }
+    if seen == (actual ?? 0) { return .None }
     .Some(kernel_error_response(KernelError.CasConflict {
         key: "${w.target}@${w.scope_key}",
         expected: w.seen,
@@ -349,7 +350,7 @@ pub fn OpenWrite.commit(
     move done: WriteDone,
 ) -> http.Response needs { Storage, ReadCache } {
     if done.audit is .Some(meta) {
-        tx.audit_events.push(build_audit_event(w.audit, meta.clone()))
+        tx.audit_events.push(build_audit_event(w.audit, meta))
     }
     if done.event is .Some(ev) {
         tx.outbox_events.push(OutboxEvent {
