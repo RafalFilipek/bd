@@ -717,7 +717,7 @@ priv fn mem_commit(mut s: MemStore, move tx: StorageCommit) -> CommitResult fail
             }
             if !hp.head.collection.is_empty() {
                 let col_ek = make_entidx_key(hp.head.collection, hp.head.scope_key, hp.head.entity_id)
-                if hp.head.state == HeadState.Withdrawn {
+                if hp.head.state != HeadState.Visible {
                     let _ = s.col_entities.remove(col_ek)
                 } else {
                     s.col_entities.insert(move col_ek, true)
@@ -2159,7 +2159,7 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
                     }
                     if !hp.head.collection.is_empty() {
                         let col_ck = std.bytes.of_str("colent:${make_entidx_key(hp.head.collection, hp.head.scope_key, hp.head.entity_id)}")
-                        if hp.head.state == HeadState.Withdrawn {
+                        if hp.head.state != HeadState.Visible {
                             batch.delete(col_ck.view_of())
                         } else {
                             batch.put(col_ck.view_of(), empty_v.view_of())

@@ -203,6 +203,7 @@ pub fn compute_effective_scope_in(
             .None => false,
         }
         if !is_due {
+            if head.state == HeadState.Planned { return .None }
             let overlays = Storage.list_overlays(entity_id, scope_key)?
             let (with_ov, ov_id) = apply_active_overlays(head.fields, overlays.view_of(), as_of)
             let src = match (ov_id) {
@@ -228,7 +229,7 @@ pub fn compute_effective_scope_in(
 
     let releases = Storage.list_releases(entity_id, scope_key)?
     let memo: Map<str, Option<u64>> = Map.new()
-    let first_step = next_release_step(releases.view_of(), as_of, preview_campaign, mut memo)?
+    let first_step = next_release_step(head.state, releases.view_of(), as_of, preview_campaign, mut memo)?
 
     // Past time-travel read (`as_of < now`): immutable timeline + bounded ≤32-hop materialization!
     // A transition due by `as_of` that nobody promoted yet is not in the timeline; every write promotes
@@ -252,10 +253,9 @@ pub fn compute_effective_scope_in(
                 next_transition_at: .None,
             })
         }
-        let base_fields: Map<str, Val> = match (ev.rev_id) {
-            .Some(rid) => materialize_lineage(rid)?,
-            .None => Map.new(),
-        }
+        // An event without a revision: the release that had brought the entity live ended.
+        let .Some(ev_rev) = ev.rev_id else { return .None }
+        let base_fields = materialize_lineage(ev_rev)?
         let overlays = Storage.list_overlays(entity_id, scope_key)?
         let (with_ov, ov_id) = apply_active_overlays(base_fields, overlays.view_of(), as_of)
         let src = match (ov_id) {
@@ -271,7 +271,7 @@ pub fn compute_effective_scope_in(
             version: head.version,
             state: HeadState.Visible,
             withdrawal: .None,
-            rev_id: ev.rev_id ?? head.version,
+            rev_id: ev_rev,
             fields: move with_ov,
             source_label: move src,
             next_transition_at: .None,
@@ -284,9 +284,10 @@ pub fn compute_effective_scope_in(
     let step_opt = first_step
     while step_opt is .Some(step) {
         let _ = live.apply_step(step, [])
-        step_opt = next_release_step(live.releases.view_of(), as_of, preview_campaign, mut memo)?
+        step_opt = next_release_step(live.state, live.releases.view_of(), as_of, preview_campaign, mut memo)?
     }
     let cur_state = live.state
+    if cur_state == HeadState.Planned { return .None }
     let cur_withdrawal = live.withdrawal.clone()
     let cur_fields = live.fields.clone()
     let cur_src: str = match (live.source_release_id) {
@@ -309,7 +310,7 @@ pub fn compute_effective_scope_in(
         false
     }
     if held {
-        if next_release_step(live.releases.view_of(), 18_446_744_073_709_551_615, preview_campaign, mut memo)? is .Some(step) {
+        if next_release_step(live.state, live.releases.view_of(), 18_446_744_073_709_551_615, preview_campaign, mut memo)? is .Some(step) {
             next_t = earliest_ts(next_t, step.at)
         }
     }
@@ -340,6 +341,39 @@ pub fn caller_satisfies_all_requirements(
     true
 }
 
+/// What `r` makes of `live`. A withdrawal counts as removing every field, so a rule that guards a field
+/// also guards taking the entity off live.
+pub fn release_target(live: Map<str, Val>, r: ReleaseRecord) -> Map<str, Val> {
+    if r.withdraw.is_some() { Map.new() } else { apply_patch_map(live, r.candidate_patch) }
+}
+
+/// Approvals for taking an entity off live: rules for `delete`, and rules that guard any field it removes.
+pub fn withdrawal_approvals(
+    rules: [ApprovalRule],
+    subj: RuleSubject,
+    removed: [FieldDiff],
+) -> Vec<ApprovalRequirement> {
+    let out = evaluate_required_approvals(rules, subj, "delete", removed)
+    let publish = evaluate_required_approvals(rules, subj, "publish", removed)
+    for i in 0..publish.len() {
+        if !out.contains(publish[i]) { out.push(publish[i].clone()) }
+    }
+    out
+}
+
+/// Whether the document `r` leaves live passes the collection's validators. A withdrawal leaves none, and a
+/// release waiting for an entity that does not exist was checked against the plan when it was scheduled.
+pub fn release_passes_validators(
+    col_name: str,
+    validators: [ContentValidator],
+    state: HeadState,
+    live: Map<str, Val>,
+    r: ReleaseRecord,
+) -> bool {
+    if r.withdraw.is_some() || (state == HeadState.Planned && !r.brings_live) { return true }
+    (try run_validators(col_name, validators, release_target(live, r))).is_ok()
+}
+
 /// Evaluates missing `ApprovalRequirement`s for a normalized `ReleaseRecord` against LIVE `rules` & `validators`.
 pub fn compute_release_missing(
     col_name: str,
@@ -349,9 +383,12 @@ pub fn compute_release_missing(
     rules: [ApprovalRule],
     validators: [ContentValidator],
 ) -> (Vec<ApprovalRequirement>, str, str, str) {
-    let target = apply_patch_map(base_fields, r.candidate_patch)
-    let delta = compute_delta(base_fields, target)
-    let d_hash = delta_hash(delta.view_of())
+    let delta = compute_delta(base_fields, release_target(base_fields, r))
+    // What a withdrawal does never depends on the fields, so editing them keeps its approvals.
+    let d_hash = match (r.withdraw) {
+        .Some(w) => canonical_str_hash("withdraw|${withdrawal_to_dto(w).kind}|${w.redirect_hint ?? ""}"),
+        .None => delta_hash(delta.view_of()),
+    }
     let b_hash = canonical_map_hash(base_fields)
     let full_tag = "v1|${validators_canonical_tag(validators)}"
     let cfg_hash = compute_config_hash(rules, full_tag)
@@ -360,7 +397,11 @@ pub fn compute_release_missing(
         type_name: col_name.clone(),
         tags: [],
     }
-    let reqs = evaluate_required_approvals(rules, subj, "publish", delta.view_of())
+    let reqs = if r.withdraw.is_some() {
+        withdrawal_approvals(rules, subj, delta.view_of())
+    } else {
+        evaluate_required_approvals(rules, subj, "publish", delta.view_of())
+    }
     let missing: Vec<ApprovalRequirement> = []
     for i in 0..reqs.len() {
         let req = reqs[i]
@@ -452,8 +493,7 @@ pub fn propagate_delta_to_releases(
         }
         next_r.conflicts = move conflicts
         let (missing, _, _, _) = compute_release_missing(col_name, entity_id, new_live, next_r, rules, validators)
-        let new_target = apply_patch_map(new_live, r.candidate_patch)
-        let val_ok = (try run_validators(col_name, validators, new_target)).is_ok()
+        let val_ok = release_passes_validators(col_name, validators, HeadState.Visible, new_live, r)
         if missing.is_empty() && val_ok && next_r.conflicts.is_empty() {
             next_r.armed_patch = .Some(next_r.candidate_patch.clone())
             next_r.status = ReleaseStatus.Armed

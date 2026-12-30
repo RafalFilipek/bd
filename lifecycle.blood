@@ -19,6 +19,8 @@ namespace cms_poc
 // - A release enters at the later of its `effective_at` and its last approval. Members of an atomic
 //   campaign all enter at the latest such moment among them.
 // - The end of a release gives back only fields that still hold the value the release put there.
+// - Only two kinds of release change whether the entity is live: `brings_live` and `withdraw`. Their end
+//   restores the state from before. When that is "no entity", the whole entity leaves, later edits included.
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Copy)
@@ -54,7 +56,7 @@ pub struct FieldsChange {
     pub removed: bool,
     /// Fields left alone because someone changed them after the release entered.
     pub collisions: Vec<str>,
-    /// The entity went from visible to withdrawn or back.
+    /// The entity became visible, withdrawn or absent, or its withdrawal changed.
     pub state_changed: bool,
 }
 
@@ -160,7 +162,9 @@ pub fn is_campaign_ready_for_entry(campaign_id: str, as_of: u64) -> bool needs {
 
 /// The earliest step due by `as_of`. At the same moment an end goes before an entry, so back-to-back
 /// campaigns hand over cleanly; entries keep the order of `Storage.list_releases`.
+/// While the entity does not exist (`state`), a release that only changes fields waits for it.
 pub fn next_release_step(
+    state: HeadState,
     releases: [ReleaseRecord],
     as_of: u64,
     preview_campaign: Option<str>,
@@ -180,7 +184,11 @@ pub fn next_release_step(
                 if r.effective_at > as_of && !until_due {
                     .None
                 } else {
-                    let entry = release_entry_time(r, preview_campaign, mut memo)?
+                    let entry: Option<u64> = if state == HeadState.Planned && !r.brings_live && r.withdraw.is_none() {
+                        .None
+                    } else {
+                        release_entry_time(r, preview_campaign, mut memo)?
+                    }
                     match (r.effective_until) {
                         .Some(until) => {
                             if entry is .Some(t) && t < until {
@@ -230,7 +238,10 @@ pub fn LiveScope.apply_step(mut live: LiveScope, step: ReleaseStep, keep: [str])
 priv fn LiveScope.enter(mut live: LiveScope, index: u64) -> FieldsChange {
     let r = live.releases[index].clone()
     // In a preview the release may still be waiting for approval.
-    let patch = r.armed_patch ?? r.candidate_patch.clone()
+    let patch: Map<str, Val> = match (r.armed_patch) {
+        .Some(p) => p.clone(),
+        .None => r.candidate_patch.clone(),
+    }
     let undo: Map<str, Val> = Map.new()
     let ks = patch.keys_view()
     for i in 0..ks.len() {
@@ -242,9 +253,13 @@ priv fn LiveScope.enter(mut live: LiveScope, index: u64) -> FieldsChange {
     for i in 0..live.releases.len() {
         order = later_of(order, (live.releases[i].entry_order ?? 0) + 1)
     }
-    let was_withdrawn = live.state == HeadState.Withdrawn
-    if was_withdrawn {
+    let state_changed = false
+    if r.brings_live || r.withdraw.is_some() {
+        r.undo_state = .Some(live.state)
         r.undo_withdrawal = live.withdrawal.clone()
+        state_changed = live.state != ReleaseRecord.live_state(r) || live.withdrawal != r.withdraw
+        live.state = ReleaseRecord.live_state(r)
+        live.withdrawal = r.withdraw.clone()
     }
     r.armed_patch = .Some(patch.clone())
     r.undo_patch = .Some(move undo)
@@ -253,11 +268,64 @@ priv fn LiveScope.enter(mut live: LiveScope, index: u64) -> FieldsChange {
     r.status = ReleaseStatus.Entered
 
     live.fields = apply_scope_patch(live.fields, patch)
-    live.state = HeadState.Visible
-    live.withdrawal = .None
     live.source_release_id = .Some(r.release_id.clone())
     live.releases[index] = move r
-    FieldsChange { patch, removed: false, collisions: [], state_changed: was_withdrawn }
+    FieldsChange { patch, removed: false, collisions: [], state_changed }
+}
+
+/// The state a `brings_live` or `withdraw` release gives the entity.
+priv fn ReleaseRecord.live_state(r: ReleaseRecord) -> HeadState {
+    if r.withdraw.is_some() { HeadState.Withdrawn } else { HeadState.Visible }
+}
+
+/// Gives back the state from before release `index`, which is ending. When a later release also set the
+/// state, that release inherits what to restore. A state someone set by hand meanwhile stays.
+priv fn LiveScope.undo_state(mut live: LiveScope, index: u64) -> bool {
+    let r = live.releases[index].clone()
+    let .Some(old_state) = r.undo_state else { return false }
+    let heir: Option<u64> = .None
+    let heir_order: u64 = 0
+    for j in 0..live.releases.len() {
+        let o = live.releases[j]
+        let ord = o.entry_order ?? 0
+        if o.status == ReleaseStatus.Entered && o.undo_state.is_some() && ord > (r.entry_order ?? 0) {
+            if heir.is_none() || ord < heir_order {
+                heir = .Some(j)
+                heir_order = ord
+            }
+        }
+    }
+    if heir is .Some(j) {
+        let o = live.releases[j].clone()
+        if o.undo_state == .Some(ReleaseRecord.live_state(r)) && o.undo_withdrawal == r.withdraw {
+            o.undo_state = .Some(old_state)
+            o.undo_withdrawal = r.undo_withdrawal.clone()
+            live.releases[j] = move o
+        }
+        return false
+    }
+    if live.state != ReleaseRecord.live_state(r) || live.withdrawal != r.withdraw {
+        return false
+    }
+    let changed = live.state != old_state || live.withdrawal != r.undo_withdrawal
+    live.state = old_state
+    live.withdrawal = r.undo_withdrawal.clone()
+    changed
+}
+
+/// The entity stops existing in this scope: no fields, and every release lying on it is over.
+priv fn LiveScope.leave(mut live: LiveScope, status: ReleaseStatus) -> FieldsChange {
+    live.fields = Map.new()
+    live.source_release_id = .None
+    for i in 0..live.releases.len() {
+        if live.releases[i].status == ReleaseStatus.Entered {
+            let r = live.releases[i].clone()
+            r.status = status
+            r.armed_patch = .None
+            live.releases[i] = move r
+        }
+    }
+    FieldsChange { patch: Map.new(), removed: true, collisions: [], state_changed: true }
 }
 
 /// Takes an entered release off the live fields and gives it `status`:
@@ -265,6 +333,10 @@ priv fn LiveScope.enter(mut live: LiveScope, index: u64) -> FieldsChange {
 /// - a field covered by a later release stays, and that release now gives back what this one replaced,
 /// - a field someone changed by hand stays and is reported in `collisions`.
 priv fn LiveScope.undo(mut live: LiveScope, index: u64, status: ReleaseStatus, keep: [str]) -> FieldsChange {
+    let state_changed = live.undo_state(index)
+    if state_changed && live.state == HeadState.Planned {
+        return live.leave(status)
+    }
     let r = live.releases[index].clone()
     let armed: Map<str, Val> = r.armed_patch ?? Map.new()
     let before: Map<str, Val> = r.undo_patch ?? Map.new()
@@ -328,14 +400,8 @@ priv fn LiveScope.undo(mut live: LiveScope, index: u64, status: ReleaseStatus, k
         }
     }
 
-    let state_changed = false
     if live.source_release_id == .Some(r.release_id.clone()) {
         live.source_release_id = .None
-        if r.undo_withdrawal is .Some(w) && live.state == HeadState.Visible {
-            live.state = HeadState.Withdrawn
-            live.withdrawal = .Some(w.clone())
-            state_changed = true
-        }
     }
     r.status = status
     r.armed_patch = .None
@@ -351,7 +417,7 @@ priv fn LiveScope.undo(mut live: LiveScope, index: u64, status: ReleaseStatus, k
 /// Who and what a scope change is recorded as.
 priv struct ScopeWrite {
     pub kind: EntryKind,
-    pub release_id: str,
+    pub release_id: Option<str>,
     pub author: str,
     pub note: str,
     /// When the change took effect (history) and when it is written (`updated_at`).
@@ -383,12 +449,18 @@ priv fn stage_scope_write(
     tx.head_cas.push(HeadCasCheck {
         entity_id: head.entity_id.clone(),
         scope_key: head.scope_key.clone(),
-        expected_version: .Some(head.version),
+        expected_version: EntityHead.stored_version(head),
     })
     let rev_idx: Option<u64> = .None
     let ckpt_idx: Option<u64> = .None
-    if !change.is_empty() {
-        let make_ckpt = change.removed || head.delta_depth + 1 >= CHECKPOINT_INTERVAL
+    let absent = live.state == HeadState.Planned
+    if absent {
+        // No revision stands for "no entity": the next one starts a new lineage.
+        next.live_rev_id = .None
+        next.last_checkpoint_rev_id = .None
+        next.delta_depth = 0
+    } else if !change.is_empty() {
+        let make_ckpt = change.removed || head.live_rev_id.is_none() || head.delta_depth + 1 >= CHECKPOINT_INTERVAL
         let idx = tx.revs.len()
         rev_idx = .Some(idx)
         if make_ckpt { ckpt_idx = .Some(idx) }
@@ -404,29 +476,29 @@ priv fn stage_scope_write(
             created_at: w.at,
             note: w.note.clone(),
         })
-        // A change under a withdrawn entity is not visible, so it does not open a new chapter of its history.
-        if live.state == HeadState.Visible || change.state_changed {
-            let tl = Storage.list_timeline(head.entity_id, head.scope_key, .None, 0)?
-            let last_seq: u64 = if tl.is_empty() { 0 } else { tl[tl.len() - 1].seq }
-            let last_at: u64 = if tl.is_empty() { 0 } else { tl[tl.len() - 1].at }
-            let withdrawn = live.state == HeadState.Withdrawn
-            tx.timeline_puts.push(TimelinePut {
-                event: TimelineEventRecord {
-                    entity_id: head.entity_id.clone(),
-                    scope_key: head.scope_key.clone(),
-                    seq: last_seq + 1,
-                    at: later_of(w.at, last_at),
-                    kind: if withdrawn { EntryKind.Withdrawal } else { w.kind },
-                    rev_id: .None,
-                    withdrawal: if withdrawn { live.withdrawal.clone() } else { .None },
-                    source_release_id: .Some(w.release_id.clone()),
-                },
-                rev_index: .Some(idx),
-            })
-        }
+    }
+    // A change under a withdrawn entity is not visible, so it does not open a new chapter of its history.
+    if change.state_changed || (!change.is_empty() && live.state == HeadState.Visible) {
+        let tl = Storage.list_timeline(head.entity_id, head.scope_key, .None, 0)?
+        let last_seq: u64 = if tl.is_empty() { 0 } else { tl[tl.len() - 1].seq }
+        let last_at: u64 = if tl.is_empty() { 0 } else { tl[tl.len() - 1].at }
+        let withdrawn = live.state == HeadState.Withdrawn
+        tx.timeline_puts.push(TimelinePut {
+            event: TimelineEventRecord {
+                entity_id: head.entity_id.clone(),
+                scope_key: head.scope_key.clone(),
+                seq: last_seq + 1,
+                at: later_of(w.at, last_at),
+                kind: if withdrawn { EntryKind.Withdrawal } else { w.kind },
+                rev_id: .None,
+                withdrawal: live.withdrawal.clone(),
+                source_release_id: w.release_id.clone(),
+            },
+            rev_index: rev_idx,
+        })
     }
     if col_opt is .Some(col) {
-        if live.state == HeadState.Withdrawn {
+        if live.state != HeadState.Visible {
             tx.index_updates.push(EntityIndexUpdate {
                 collection: col.name.clone(),
                 entity_id: head.entity_id.clone(),
@@ -444,6 +516,7 @@ priv fn stage_scope_write(
     for i in 0..live.releases.len() {
         let r = live.releases[i].clone()
         let same = before[i].status == r.status && before[i].undo_patch == r.undo_patch
+            && before[i].undo_state == r.undo_state && before[i].undo_withdrawal == r.undo_withdrawal
         if !same {
             tx.release_puts.push(move r)
         }
@@ -487,7 +560,7 @@ priv fn promote_entity_steps(
         let due = match (head.next_transition_at) { .Some(nt) => nt <= now, .None => false }
         if !due { return out }
         let releases = Storage.list_releases(entity_id, scope_key)?
-        let .Some(step) = next_release_step(releases.view_of(), now, .None, mut memo)? else {
+        let .Some(step) = next_release_step(head.state, releases.view_of(), now, .None, mut memo)? else {
             if promote_overlay_boundary(head, releases, now, col_opt)? { out.changed = true }
             return out
         }
@@ -509,7 +582,7 @@ priv fn promote_entity_steps(
         let tx = StorageCommit.empty()
         stage_scope_write(mut tx, head, releases.view_of(), live, change, col_opt, ScopeWrite {
             kind: if entering { EntryKind.Release } else { EntryKind.ReleaseEnd },
-            release_id: r.release_id.clone(),
+            release_id: .Some(r.release_id.clone()),
             author: "scheduler",
             note: if entering { "release:${r.release_id}" } else { "release_end:${r.release_id}" },
             at: step.at,
@@ -528,7 +601,7 @@ priv fn promote_entity_steps(
         }))
         tx.outbox_events.push(OutboxEvent {
             seq: 0,
-            event_type: "entity.promoted",
+            event_type: if live.state == HeadState.Visible { "entity.promoted" } else { "entity.withdrawn" },
             collection: head.collection.clone(),
             entity_id: entity_id.clone(),
             scope_key: scope_key.clone(),
@@ -645,7 +718,7 @@ priv fn promote_overlay_boundary(
     let tx = StorageCommit.empty()
     stage_scope_write(mut tx, head, releases.view_of(), live, none, col_opt, ScopeWrite {
         kind: EntryKind.Release,
-        release_id: "",
+        release_id: .None,
         author: "scheduler",
         note: "overlay_boundary",
         at: now,
@@ -898,6 +971,8 @@ priv fn stage_revoke(
     let last_id = ""
     for i in 0..entered.len() {
         let idx = entered[i].1
+        // Gone already: undoing the release under it took the whole entity away.
+        if live.releases[idx].status != ReleaseStatus.Entered { continue }
         last_id = live.releases[idx].release_id.clone()
         let c = live.undo(idx, ReleaseStatus.Revoked, [])
         total.patch = apply_scope_patch(total.patch, c.patch)
@@ -910,7 +985,7 @@ priv fn stage_revoke(
     }
     stage_scope_write(mut tx, head, releases.view_of(), live, total, resolve_col_opt(schema_opt, head.entity_id), ScopeWrite {
         kind: EntryKind.Rollback,
-        release_id: last_id.clone(),
+        release_id: .Some(last_id.clone()),
         author: author.clone(),
         note: "rollback:${last_id}",
         at: now,
@@ -926,4 +1001,44 @@ priv fn stage_revoke(
         occurred_at: now,
     })
     .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Withdraw
+// ---------------------------------------------------------------------------
+
+/// Stages taking `head` off live right now. Its fields stay in the head, so history and a later release keep
+/// them. Callers run `settle_entity` first. Returns the new version.
+priv fn stage_withdrawal(
+    mut tx: StorageCommit,
+    head: EntityHead,
+    info: WithdrawalInfo,
+    schema_opt: Option<SchemaRegistry>,
+    author: str,
+    now: u64,
+) -> u64 needs { Storage } fails { KernelError } {
+    let releases = Storage.list_releases(head.entity_id, head.scope_key)?
+    let live = LiveScope.from_head(head, releases)
+    live.state = HeadState.Withdrawn
+    live.withdrawal = .Some(info.clone())
+    live.source_release_id = .None
+    let change = FieldsChange { patch: Map.new(), removed: false, collisions: [], state_changed: true }
+    stage_scope_write(mut tx, head, releases.view_of(), live, change, resolve_col_opt(schema_opt, head.entity_id), ScopeWrite {
+        kind: EntryKind.Withdrawal,
+        release_id: .None,
+        author: author.clone(),
+        note: "withdraw",
+        at: now,
+        now,
+    })?
+    tx.outbox_events.push(OutboxEvent {
+        seq: 0,
+        event_type: "entity.withdrawn",
+        collection: head.collection.clone(),
+        entity_id: head.entity_id.clone(),
+        scope_key: head.scope_key.clone(),
+        rev_id: head.live_rev_id,
+        occurred_at: now,
+    })
+    head.version + 1
 }

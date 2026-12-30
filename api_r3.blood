@@ -588,7 +588,7 @@ priv fn handle_post_restore(req: http.Request, cfg: ApiConfig, server_now: u64) 
     let next_seq: u64 = if tl.is_empty() { 1 } else { tl[tl.len() - 1].seq + 1 }
 
     let delta_patch = compute_put_delta(head.fields, target_fields)
-    let make_ckpt = head.delta_depth + 1 >= CHECKPOINT_INTERVAL
+    let make_ckpt = head.live_rev_id.is_none() || head.delta_depth + 1 >= CHECKPOINT_INTERVAL
     let rev_patch = if make_ckpt { target_fields.clone() } else { delta_patch.clone() }
     let next_depth = if make_ckpt { 0 } else { head.delta_depth + 1 }
     let next_ver = head.version + 1

@@ -463,7 +463,18 @@ pub fn gw_enforce_live_rules(
     }
     let subj = RuleSubject { type_name: col_name.clone(), element_id: entity_id.clone(), tags: [] }
     let reqs = evaluate_required_approvals(rules, subj, "publish", d_eval)
-    if !reqs.is_empty() && !caller_satisfies_all_requirements(caller, reqs.view_of()) {
+    gw_refuse_unmet_requirements(req, caller, server_now, entity_id, action_label, reqs.view_of())
+}
+
+priv fn gw_refuse_unmet_requirements(
+    req: http.Request,
+    caller: CallerIdentity,
+    server_now: u64,
+    entity_id: str,
+    action_label: str,
+    reqs: [ApprovalRequirement],
+) -> Option<http.Response> needs { Storage } {
+    if !reqs.is_empty() && !caller_satisfies_all_requirements(caller, reqs) {
         if record_http_security_denial(req, caller, server_now, action_label, entity_id, "approval rule requires '${reqs[0].role}'") is .Some(er) {
             return .Some(er)
         }
@@ -474,6 +485,22 @@ pub fn gw_enforce_live_rules(
         }))
     }
     .None
+}
+
+/// The same gate for taking an entity off live.
+pub fn gw_enforce_withdrawal_rules(
+    req: http.Request,
+    caller: CallerIdentity,
+    server_now: u64,
+    entity_id: str,
+    col_name: str,
+    rules: [ApprovalRule],
+    live: Map<str, Val>,
+) -> Option<http.Response> needs { Storage } {
+    let subj = RuleSubject { type_name: col_name.clone(), element_id: entity_id.clone(), tags: [] }
+    let removed = compute_delta(live, Map.new())
+    let reqs = withdrawal_approvals(rules, subj, removed.view_of())
+    gw_refuse_unmet_requirements(req, caller, server_now, entity_id, "entity.withdraw", reqs.view_of())
 }
 
 /// Single 4-eyes (`require_distinct_approver`) check used uniformly by release & overlay approval doors.

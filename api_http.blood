@@ -46,6 +46,7 @@ priv const ROUTE_POST_MEDIA_PRESIGN: u32 = 46
 priv const ROUTE_GET_MEDIA: u32 = 47
 priv const ROUTE_DELETE_MEDIA: u32 = 48
 priv const ROUTE_PATCH_CAMPAIGN: u32 = 49
+priv const ROUTE_DELETE_ENTITY: u32 = 50
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -1605,9 +1606,10 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
     }
 
     // Load current effective live head (Wzorzec C catch-up!) + optional draft overlay.
-    let head_opt = Storage.get_head(entity_id, scope_key) catch {
+    let stored_head = Storage.get_head(entity_id, scope_key) catch {
         err => return kernel_error_response(err),
     }
+    let head_opt = unless_planned(stored_head)
     let eff_live_opt = compute_effective_scope(entity_id, scope_key, server_now, server_now) catch {
         err => return kernel_error_response(err),
     }
@@ -2605,7 +2607,7 @@ priv fn is_entity_write_route(route: u32) -> bool {
     match (route) {
         ROUTE_PUT_ENTITY | ROUTE_PATCH_ENTITY | ROUTE_POST_DRAFT | ROUTE_POST_RELEASE | ROUTE_PATCH_RELEASE
         | ROUTE_POST_RELEASE_APPROVE | ROUTE_POST_RELEASE_REVOKE | ROUTE_POST_RELEASE_RESOLVE | ROUTE_POST_HOTFIX
-        | ROUTE_POST_OVERLAY | ROUTE_POST_OVERLAY_APPROVE | ROUTE_POST_RESTORE => true,
+        | ROUTE_POST_OVERLAY | ROUTE_POST_OVERLAY_APPROVE | ROUTE_POST_RESTORE | ROUTE_DELETE_ENTITY => true,
         _ => false,
     }
 }
@@ -2621,6 +2623,7 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_GET_ENTITY => handle_get_entity(req, cfg, now),
         ROUTE_PUT_ENTITY => handle_write_entity(req, cfg, now, WriteKind.Put),
         ROUTE_PATCH_ENTITY => handle_write_entity(req, cfg, now, WriteKind.Patch),
+        ROUTE_DELETE_ENTITY => handle_delete_entity(req, cfg, now),
         ROUTE_POST_DRAFT => handle_post_draft(req, cfg, now),
         ROUTE_GET_RENDERED => handle_get_rendered(req, cfg, now),
         ROUTE_POST_MGET => handle_post_mget(req, cfg, now),
@@ -2673,6 +2676,7 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
     b.add(http.Method.Put, "/v1/entities/{id}", ROUTE_PUT_ENTITY)?
     b.add(http.Method.Patch, "/v1/entities/{id}", ROUTE_PATCH_ENTITY)?
+    b.add(http.Method.Delete, "/v1/entities/{id}", ROUTE_DELETE_ENTITY)?
     b.add(http.Method.Get, "/v1/entities/{id}/drafts", ROUTE_LIST_DRAFTS)?
     b.add(http.Method.Post, "/v1/entities/{id}/drafts", ROUTE_POST_DRAFT)?
     b.add(http.Method.Delete, "/v1/entities/{id}/drafts", ROUTE_DELETE_DRAFT_QUERY)?

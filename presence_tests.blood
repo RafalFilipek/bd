@@ -1,0 +1,252 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Presence Tests (`presence_tests.blood`): releases that bring an entity live or take it off
+// ---------------------------------------------------------------------------
+//   PR-1: a campaign publishes an entity that did not exist and takes it away at its end
+//   PR-2: a release that only changes fields waits for the entity, and never shows a withdrawn one
+//   PR-3: a withdrawal inside a campaign gives the entity back at the campaign's end
+//   PR-4: overlapping withdrawals hand over instead of showing the entity too early
+//   PR-5: `DELETE /v1/entities/{id}`: in-use guard, rules, restore
+//   PR-6: a child scope can plan its own version, or hide what it inherits
+//   PR-7: a page cached without its target shows the target once it goes live
+//   PR-8: a batch staged into a campaign creates and withdraws entities
+// PR-1 and PR-3 run on `Storage.Memory` and `Storage.Kv`, each with and without the scheduler.
+// ---------------------------------------------------------------------------
+
+/// The status an anonymous reader gets for `path` at `now`; `tick` runs the scheduler first.
+priv fn pr_seen(now: u64, tick: bool, path: str) -> (u16, str) needs { Storage, ReadCache } fails { KernelError } {
+    if tick { let _ = scheduler_tick(now, .Some(r3_build_schema()))? }
+    cl_at(now, http.Method.Get, path, CL_VIEWER, "")?
+}
+
+priv fn pr_post(now: u64, path: str, body: str, want: u16) -> str needs { Storage, ReadCache } fails { KernelError } {
+    let got = cl_at(now, http.Method.Post, path, CL_ED, body)?
+    cl_ok(got, want)?
+    got.1
+}
+
+priv fn pr_campaign(id: str, from: u64, until: u64) needs { Storage, ReadCache } fails { KernelError } {
+    let _ = pr_post(1000, "/v1/campaigns", "{\"campaign_id\":\"${id}\",\"name\":\"${id}\",\"effective_at\":${from},\"effective_until\":${until},\"policy\":\"atomic\"}", 201)?
+}
+
+priv fn pr_new_entity_scenario(tick: bool) needs { Storage, ReadCache } fails { KernelError } {
+    pr_campaign("c", 2000, 3000)?
+    let rel = "/v1/entities/offer:new/releases"
+    // The document has to be whole: nothing else would supply the missing name.
+    let bad = pr_post(1000, rel, "{\"campaign_id\":\"c\",\"release_id\":\"r\",\"patch\":{\"hero\":\"New\"}}", 422)?
+    assert bad.contains("name")
+    let created = pr_post(1000, rel, "{\"campaign_id\":\"c\",\"release_id\":\"r\",\"patch\":{\"name\":\"New offer\",\"hero\":\"New\"}}", 201)?
+    assert created.contains("\"brings_live\":true")
+
+    // Before the campaign: nobody sees it, an editor can look ahead.
+    assert pr_seen(1500, tick, "/v1/entities/offer:new")?.0 == 404
+    assert !pr_seen(1500, tick, "/v1/collections/offer/entities")?.1.contains("offer:new")
+    assert cl_get(1500, rel)?.contains("\"state\":\"planned\"")
+    assert cl_get(1500, "/v1/entities/offer:new?as_of=2500")?.contains("New offer")
+    assert cl_get(1500, "/v1/entities/offer:new?campaign=c")?.contains("New offer")
+
+    // Live, then an editor corrects it.
+    assert pr_seen(2500, tick, "/v1/entities/offer:new")?.1.contains("New offer")
+    cl_ok(cl_at(2600, http.Method.Patch, "/v1/entities/offer:new", CL_ED, "{\"name\":\"Newer offer\"}")?, 200)?
+    assert pr_seen(2700, tick, "/v1/collections/offer/entities")?.1.contains("Newer offer")
+
+    // The end takes the whole entity away, the correction included, and the past stays as it was.
+    assert pr_seen(3100, tick, "/v1/entities/offer:new")?.0 == 404
+    assert cl_at(3100, http.Method.Get, "/v1/entities/offer:new?as_of=1500", CL_ED, "")?.0 == 404
+    assert cl_get(3100, "/v1/entities/offer:new?as_of=2550")?.contains("New offer")
+    assert cl_get(3100, "/v1/entities/offer:new?as_of=2650")?.contains("Newer offer")
+
+    // Creating it by hand afterwards starts from nothing.
+    cl_ok(cl_at(3200, http.Method.Put, "/v1/entities/offer:new", CL_ED, "{\"name\":\"By hand\"}")?, 201)?
+    let after = pr_seen(3300, tick, "/v1/entities/offer:new")?
+    assert after.1.contains("By hand") && !after.1.contains("hero")
+    assert cl_at(3300, http.Method.Get, "/v1/entities/offer:new?as_of=3050", CL_ED, "")?.0 == 404
+    assert !pr_seen(3300, tick, "/v1/collections/offer/entities")?.1.contains("Newer offer")
+    assert cl_get(3300, "/v1/campaigns/c")?.contains("\"status\":\"ended\"") || !tick
+}
+
+test "PR-1: a campaign publishes an entity that did not exist and takes it away at its end" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { pr_new_entity_scenario(false)? }
+    provide { Storage.Memory, ReadCache.Memory(64) } { pr_new_entity_scenario(true)? }
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/pr1a"), ReadCache.Memory(64) } { pr_new_entity_scenario(false)? }
+        provide { Storage.Kv("/pr1b"), ReadCache.Memory(64) } { pr_new_entity_scenario(true)? }
+    }
+}
+
+test "PR-1b: calling off the release of a new entity, before and after it went live" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        let rel = "/v1/entities/offer:new/releases"
+        let _ = pr_post(1000, rel, "{\"release_id\":\"r1\",\"effective_at\":2000,\"patch\":{\"name\":\"First\"}}", 201)?
+        cl_ok(cl_at(1100, http.Method.Post, "${rel}/r1/revoke", CL_ADMIN, "")?, 200)?
+        assert pr_seen(2100, true, "/v1/entities/offer:new")?.0 == 404
+
+        let _ = pr_post(2100, rel, "{\"release_id\":\"r2\",\"effective_at\":2200,\"patch\":{\"name\":\"Second\"}}", 201)?
+        assert pr_seen(2300, true, "/v1/entities/offer:new")?.0 == 200
+        cl_ok(cl_at(2400, http.Method.Post, "${rel}/r2/revoke", CL_ADMIN, "")?, 200)?
+        assert pr_seen(2500, true, "/v1/entities/offer:new")?.0 == 404
+        assert cl_get(2500, "/v1/entities/offer:new?as_of=2350")?.contains("Second")
+        // A revision of it can still be restored.
+        let hist = cl_get(2500, "/v1/entities/offer:new/history")?
+        let dto = std.json.decode<HistoryResponseDto>(hist) catch { std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad history" } }
+        assert dto.entries.len() == 2
+        let rid = dto.entries[0].rev_id ?? 0
+        cl_ok(cl_at(2600, http.Method.Post, "/v1/entities/offer:new/restore", CL_ADMIN, "{\"rev_id\":${rid}}")?, 200)?
+        assert pr_seen(2700, true, "/v1/entities/offer:new")?.1.contains("Second")
+    }
+}
+
+test "PR-2: a release that only changes fields waits for the entity and never shows a withdrawn one" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        let rel = "/v1/entities/offer:new/releases"
+        let _ = pr_post(1000, rel, "{\"release_id\":\"r1\",\"effective_at\":2000,\"patch\":{\"name\":\"First\"}}", 201)?
+        // Planned on top of the first one, so a single field is enough.
+        let r2 = pr_post(1000, rel, "{\"release_id\":\"r2\",\"effective_at\":2500,\"patch\":{\"hero\":\"Later\"}}", 201)?
+        assert r2.contains("\"brings_live\":false")
+        cl_ok(cl_at(1100, http.Method.Patch, "${rel}/r2", CL_ED, "{\"patch\":{\"hero\":\"Later!\"}}")?, 200)?
+        // The entity is moved past its own update. The update waits instead of publishing half a document.
+        cl_ok(cl_at(1200, http.Method.Patch, "${rel}/r1", CL_ED, "{\"effective_at\":2800}")?, 200)?
+        assert pr_seen(2600, true, "/v1/entities/offer:new")?.0 == 404
+        let live = pr_seen(2900, true, "/v1/entities/offer:new")?
+        assert live.1.contains("First") && live.1.contains("Later!")
+
+        // Withdrawn by hand with a change still planned: the change lands, the entity stays hidden.
+        let _ = pr_post(2950, rel, "{\"release_id\":\"r3\",\"effective_at\":3200,\"patch\":{\"hero\":\"Third\"}}", 201)?
+        cl_ok(cl_at(3000, http.Method.Delete, "/v1/entities/offer:new", CL_ED, "")?, 200)?
+        assert pr_seen(3300, false, "/v1/entities/offer:new")?.0 == 404
+        assert pr_seen(3300, true, "/v1/entities/offer:new")?.0 == 404
+        // Scheduled while it is withdrawn: this one is meant to bring it back, so it needs a whole document.
+        let _ = pr_post(3300, rel, "{\"release_id\":\"r4\",\"effective_at\":3500,\"patch\":{\"name\":\"Back\"}}", 201)?
+        let back = pr_seen(3600, true, "/v1/entities/offer:new")?
+        assert back.1.contains("Back") && back.1.contains("Third")
+    }
+}
+
+priv fn pr_withdraw_scenario(tick: bool) needs { Storage, ReadCache } fails { KernelError } {
+    cl_seed_offers()?
+    pr_campaign("c", 2000, 3000)?
+    let rel = "/v1/entities/offer:a/releases"
+    let _ = pr_post(1000, rel, "{\"campaign_id\":\"c\",\"release_id\":\"w\",\"withdraw\":true,\"patch\":{}}", 400)?
+    let _ = pr_post(1000, "/v1/entities/offer:none/releases", "{\"campaign_id\":\"c\",\"release_id\":\"w\",\"withdraw\":true}", 404)?
+    let made = pr_post(1000, rel, "{\"campaign_id\":\"c\",\"release_id\":\"w\",\"withdraw\":{\"kind\":\"temporary\",\"redirect_hint\":\"offer:b\"}}", 201)?
+    // Taking the offer off live removes its guarded price too.
+    assert made.contains("\"missing_roles\":[\"cfo\"]")
+    // An edit of the offer meanwhile does not void the approval: the decision does not depend on it.
+    cl_approve(1100, "offer:a", "w")?
+    cl_ok(cl_at(1200, http.Method.Patch, "/v1/entities/offer:a", CL_ED, "{\"hero\":\"Fresh A\"}")?, 200)?
+
+    assert pr_seen(1900, tick, "/v1/entities/offer:a")?.0 == 200
+    assert pr_seen(2100, tick, "/v1/entities/offer:a")?.0 == 404
+    assert !pr_seen(2100, true, "/v1/collections/offer/entities")?.1.contains("offer:a")
+    let hist = cl_get(2100, "/v1/entities/offer:a/history")?
+    assert hist.contains("withdrawal")
+    let back = pr_seen(3100, tick, "/v1/entities/offer:a")?
+    assert back.1.contains("Fresh A") && back.1.contains("50.00")
+    assert pr_seen(3100, true, "/v1/collections/offer/entities")?.1.contains("offer:a")
+    assert cl_at(3100, http.Method.Get, "/v1/entities/offer:a?as_of=2500", CL_ED, "")?.0 == 404
+}
+
+test "PR-3: a withdrawal inside a campaign gives the entity back at the campaign's end" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { pr_withdraw_scenario(false)? }
+    provide { Storage.Memory, ReadCache.Memory(64) } { pr_withdraw_scenario(true)? }
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/pr3a"), ReadCache.Memory(64) } { pr_withdraw_scenario(false)? }
+        provide { Storage.Kv("/pr3b"), ReadCache.Memory(64) } { pr_withdraw_scenario(true)? }
+    }
+}
+
+test "PR-4: overlapping withdrawals hand over instead of showing the entity too early" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/offer:x", CL_ED, "{\"name\":\"Offer X\"}")?, 201)?
+        pr_campaign("early", 2000, 3000)?
+        pr_campaign("late", 2500, 4000)?
+        let rel = "/v1/entities/offer:x/releases"
+        let _ = pr_post(1000, rel, "{\"campaign_id\":\"early\",\"release_id\":\"w1\",\"withdraw\":true}", 201)?
+        // Planned while `early` already hides the offer at that time.
+        let _ = pr_post(1000, rel, "{\"campaign_id\":\"late\",\"release_id\":\"w2\",\"withdraw\":true}", 404)?
+        // Moving it there afterwards is allowed.
+        let _ = pr_post(1000, rel, "{\"release_id\":\"w2\",\"effective_at\":1500,\"withdraw\":true}", 201)?
+        cl_ok(cl_at(1100, http.Method.Patch, "${rel}/w2", CL_ED, "{\"effective_at\":2500}")?, 200)?
+
+        assert pr_seen(2100, true, "/v1/entities/offer:x")?.0 == 404
+        assert pr_seen(3100, true, "/v1/entities/offer:x")?.0 == 404
+        cl_ok(cl_at(3500, http.Method.Post, "${rel}/w2/revoke", CL_ADMIN, "")?, 200)?
+        assert pr_seen(3600, true, "/v1/entities/offer:x")?.1.contains("Offer X")
+    }
+}
+
+test "PR-5: DELETE takes an entity off live, unless others still point at it" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_seed_offers()?
+        cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/article:n", CL_ED, "{\"title\":\"News\",\"published_at\":\"2026-01-01T00:00:00Z\",\"featured_offer\":{\"kind\":\"ref\",\"ref_id\":\"offer:a\"}}")?, 201)?
+
+        cl_ok(cl_at(1100, http.Method.Delete, "/v1/entities/offer:none", CL_ED, "")?, 404)?
+        cl_ok(cl_at(1100, http.Method.Delete, "/v1/entities/offer:a", CL_VIEWER, "")?, 403)?
+        cl_ok(cl_at(1100, http.Method.Delete, "/v1/entities/offer:a?kind=odd", CL_ADMIN, "")?, 400)?
+        // The price is guarded by the CFO's rule, so an editor cannot remove it either.
+        let guarded = cl_at(1100, http.Method.Delete, "/v1/entities/offer:a", CL_ED, "")?
+        assert guarded.0 == 403 || guarded.0 == 409
+        let used = cl_at(1100, http.Method.Delete, "/v1/entities/offer:a", CL_ADMIN, "")?
+        assert used.0 == 409 && used.1.contains("entity_in_use") && used.1.contains("article:n")
+        assert pr_seen(1100, false, "/v1/entities/offer:a")?.0 == 200
+
+        let done = cl_at(1200, http.Method.Delete, "/v1/entities/offer:a?force=true&kind=permanent&redirect_hint=offer:b", CL_ADMIN, "")?
+        cl_ok(done, 200)?
+        assert done.1.contains("\"kind\":\"permanent\"") && done.1.contains("article:n")
+        assert pr_seen(1300, false, "/v1/entities/offer:a")?.0 == 404
+        assert cl_get(1300, "/v1/entities/offer:a?as_of=1150")?.contains("Old A")
+        cl_ok(cl_at(1300, http.Method.Delete, "/v1/entities/offer:a", CL_ADMIN, "")?, 404)?
+        cl_ok(cl_at(1400, http.Method.Put, "/v1/entities/offer:a", CL_ADMIN, "{\"name\":\"Offer A2\"}")?, 200)?
+        assert pr_seen(1500, false, "/v1/entities/offer:a")?.1.contains("Offer A2")
+    }
+}
+
+test "PR-6: a child scope can plan its own version, or hide what it inherits" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/offer:x", CL_ED, "{\"name\":\"Offer X\",\"hero\":\"Global\"}")?, 201)?
+        let chain = "scope=PL&scope_chain=global,PL"
+        let rel = "/v1/entities/offer:x/releases"
+        // Without the chain the scope has nothing to add the change to.
+        let _ = pr_post(1000, "${rel}?scope=PL", "{\"release_id\":\"p\",\"effective_at\":2000,\"patch\":{\"hero\":\"PL\"}}", 422)?
+        let _ = pr_post(1000, "${rel}?${chain}", "{\"release_id\":\"p\",\"effective_at\":2000,\"patch\":{\"hero\":\"PL\"}}", 201)?
+        let read = "/v1/entities/offer:x?scope=global,PL"
+        assert pr_seen(1500, true, read)?.1.contains("Global")
+        let own = pr_seen(2100, true, read)?
+        assert own.1.contains("\"PL\"") && own.1.contains("Offer X")
+        // Calling it off gives the inherited version back.
+        cl_ok(cl_at(2200, http.Method.Post, "${rel}/p/revoke?scope=PL", CL_ADMIN, "")?, 200)?
+        assert pr_seen(2300, true, read)?.1.contains("Global")
+
+        cl_ok(cl_at(2400, http.Method.Delete, "/v1/entities/offer:x?${chain}", CL_ED, "")?, 200)?
+        assert pr_seen(2500, true, read)?.0 == 404
+        assert pr_seen(2500, true, "/v1/entities/offer:x")?.0 == 200
+    }
+}
+
+test "PR-7: a page cached without its target shows the target once it goes live" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/article:n", CL_ED, "{\"title\":\"News\",\"published_at\":\"2026-01-01T00:00:00Z\",\"featured_offer\":{\"kind\":\"ref\",\"ref_id\":\"offer:new\"}}")?, 201)?
+        let page = "/v1/entities/article:n?include=*"
+        assert !pr_seen(1100, false, page)?.1.contains("Soon")
+        let _ = pr_post(1200, "/v1/entities/offer:new/releases", "{\"release_id\":\"r\",\"effective_at\":2000,\"patch\":{\"name\":\"Soon here\"}}", 201)?
+        assert !pr_seen(1900, false, page)?.1.contains("Soon")
+        assert pr_seen(2100, false, page)?.1.contains("Soon here")
+    }
+}
+
+test "PR-8: a batch staged into a campaign creates and withdraws entities" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/offer:old", CL_ED, "{\"name\":\"Old offer\",\"hero\":\"Old\"}")?, 201)?
+        pr_campaign("c", 2000, 3000)?
+        let hdr = "X-Roles: editor\r\nX-Actor-Sub: editor1\r\nX-Idempotency-Key: b1\r\n"
+        let script = "Zmiana: Wymiana oferty\n+fresh\n  nazwa: Fresh offer\n  haslo: Fresh\n-old\n"
+        cl_ok(cl_at(1000, http.Method.Post, "/v1/batch/apply?profile=offers&scope=global&format=script&campaign_id=c", hdr, script)?, 200)?
+        assert pr_seen(1500, true, "/v1/entities/offer:old")?.0 == 200
+        assert pr_seen(1500, true, "/v1/entities/offer:fresh")?.0 == 404
+        assert pr_seen(2100, true, "/v1/entities/offer:old")?.0 == 404
+        assert pr_seen(2100, true, "/v1/entities/offer:fresh")?.1.contains("Fresh offer")
+        assert pr_seen(3100, true, "/v1/entities/offer:old")?.1.contains("Old offer")
+        assert pr_seen(3100, true, "/v1/entities/offer:fresh")?.0 == 404
+    }
+}

@@ -394,7 +394,7 @@ test "M5-5: TypeScript MediaRef, Zod MediaRefSchema, JSON Introspection & OpenAP
         let oa_raw = m5_body_str(r_oa)?
         let parsed = std.json.decode<std.json.Value>(oa_raw)?
         assert parsed is std.json.Value.Object { .. }
-        assert bd_route_specs().len() == 46
+        assert bd_route_specs().len() == 47
         assert oa_raw.contains("\"/v1/media/uploads\"")
         assert oa_raw.contains("\"/v1/media/presign\"")
         assert oa_raw.contains("\"/v1/media/{id}\"")

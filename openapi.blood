@@ -181,6 +181,27 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
             requires_auth: true,
         },
         RouteSpec {
+            method: "delete",
+            path: "/v1/entities/{id}",
+            operation_id: "withdrawEntity",
+            tag: "Entities",
+            summary: "Take an entity off live in one scope now (409 while other live entities reference it, unless ?force=true); history stays",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                scope_q.clone(),
+                oa_query_param("scope_chain", "Parent scopes, to hide an inherited entity in a child scope"),
+                oa_query_param("kind", "temporary (default), permanent or urgent"),
+                oa_query_param("redirect_hint", "Optional replacement, stored with the withdrawal"),
+                oa_query_param("force", "Set to true to withdraw even when referenced by live entities"),
+                idem_h.clone(),
+                if_match_h.clone(),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "EntityWithdrawResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
             method: "get",
             path: "/v1/rendered/{id}",
             operation_id: "getRenderedEntity",
@@ -1211,7 +1232,9 @@ priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str(",\"RestoreRequest\":{\"type\":\"object\",\"properties\":{\"rev_id\":{\"type\":\"integer\"},\"note\":{\"type\":\"string\"}},\"required\":[\"rev_id\"]}")
     out.push_str(",\"RestoreResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"restored_from_rev_id\":{\"type\":\"integer\"},\"new_rev_id\":{\"type\":\"integer\"},\"version\":{\"type\":\"integer\"},\"changed_fields_count\":{\"type\":\"integer\"}},\"required\":[\"entity_id\",\"scope_key\",\"restored_from_rev_id\",\"new_rev_id\",\"version\"]}")
     out.push_str(",\"UsedByResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"referenced_by\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"count\",\"referenced_by\"]}")
-    out.push_str(",\"ReleaseCreateRequest\":{\"type\":\"object\",\"properties\":{\"release_id\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"campaign_id\":{\"type\":\"string\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"required\":[\"release_id\",\"patch\"]}")
+    out.push_str(",\"Withdrawal\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"temporary\",\"permanent\",\"urgent\"]},\"redirect_hint\":{\"type\":\"string\"}}}")
+    out.push_str(",\"EntityWithdrawResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"version\":{\"type\":\"integer\"},\"withdrawal\":{\"$$ref\":\"#/components/schemas/Withdrawal\"},\"referenced_by\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"version\",\"withdrawal\",\"referenced_by\"]}")
+    out.push_str(",\"ReleaseCreateRequest\":{\"type\":\"object\",\"description\":\"Exactly one of patch and withdraw. When the entity is not live at effective_at, patch must hold the whole document.\",\"properties\":{\"release_id\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"campaign_id\":{\"type\":\"string\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"},\"withdraw\":{\"oneOf\":[{\"type\":\"boolean\"},{\"$$ref\":\"#/components/schemas/Withdrawal\"}]}},\"required\":[\"release_id\"]}")
     out.push_str(",\"ReleasePatchRequest\":{\"type\":\"object\",\"properties\":{\"effective_at\":{\"type\":\"integer\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}}")
     out.push_str(",\"ReleasePreview\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"release_id\":{\"type\":\"string\"},\"token\":{\"type\":\"string\"},\"delta_hash\":{\"type\":\"string\"},\"armed\":{\"type\":\"boolean\"},\"has_conflict\":{\"type\":\"boolean\"},\"missing_roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"conflicts\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"changes\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"release_id\",\"token\",\"armed\"]}")
     out.push_str(",\"ReleaseListResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"epoch\":{\"type\":\"integer\"},\"state\":{\"type\":\"string\"},\"seen_head\":{\"type\":\"string\"},\"next_transition\":{\"type\":\"integer\"},\"releases\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"overlays\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"releases\",\"overlays\"]}")
