@@ -1,0 +1,416 @@
+namespace bd_script
+
+// ---------------------------------------------------------------------------
+// Scripts and tables against the real engine (`script_tests.blood`)
+// ---------------------------------------------------------------------------
+// Everything goes through `BdApi` in memory, with the same requests as over the network.
+//   S-1: a table: defaults, formulas, ranges in a cell and in their own table, position, approval, running it twice
+//   S-2: a script: macros, `like`, conditions, templates, a table inside, removal
+//   S-3: every mistake is reported at once, with its place and a hint
+//   S-4: the order of blocks and lines never matters
+//   S-5: rules that were broken once
+//   S-6: another domain needs only another schema and columns file
+//   S-7: into a release group: planned on the content of that day, visible only when the group starts
+//   S-8: the command line
+// ---------------------------------------------------------------------------
+
+pub fn t_field(pattern: str, field_type: cms_poc.FieldType) -> cms_poc.FieldSpec {
+    cms_poc.FieldSpec { pattern: pattern.clone(), field_type: field_type.clone(), required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false }
+}
+
+pub fn t_text() -> cms_poc.FieldType { cms_poc.FieldType.Text { min_len: 1, max_len: 200 } }
+
+pub fn t_money() -> cms_poc.FieldType { cms_poc.FieldType.Money { allow_negative: false } }
+
+priv fn t_offer_cfg() -> cms_poc.ApiConfig {
+    let reg = cms_poc.SchemaRegistry.new()
+    let offer = cms_poc.CollectionSchema.new("offer", "offer:", cms_poc.CollectionMode.Versioned)
+    let texts: Vec<str> = ["name", "hero", "notice", "badge"]
+    for i in 0..texts.len() { offer.fields.push(t_field(texts[i], t_text())) }
+    offer.fields.push(t_field("price", t_money()))
+    offer.fields.push(t_field("price_2", t_money()))
+    offer.fields.push(t_field("contract_months", cms_poc.FieldType.Int { min: 0, max: 120 }))
+    offer.fields.push(t_field("tv", cms_poc.FieldType.Bool))
+    offer.fields.push(t_field("order", cms_poc.FieldType.Int { min: 0, max: 10_000_000 }))
+    offer.fields.push(t_field("product", cms_poc.FieldType.Ref { target_collection: "product" }))
+    offer.keyed_maps.push(cms_poc.KeyedMapSchema {
+        name: "prices",
+        key_prefix: "price:",
+        strict_fields: true,
+        fields: [t_field("amount", t_money()), t_field("unit", t_text())],
+    })
+    reg.register(move offer)
+    let product = cms_poc.CollectionSchema.new("product", "prod:", cms_poc.CollectionMode.Versioned)
+    product.fields.push(t_field("name", t_text()))
+    reg.register(move product)
+    let cfg = cms_poc.ApiConfig.dev()
+    cfg.schema = .Some(move reg)
+    cfg.collection_rules.insert("offer", [cms_poc.ApprovalRule {
+        id: "cfo_drop_15",
+        version: 1,
+        actions: ["publish"],
+        selector: cms_poc.RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["price"] },
+        condition: .Some(cms_poc.RuleCondition.PctChange { path: "price", min_pct: 15, direction: cms_poc.PctDirection.Down }),
+        role: "cfo",
+    }])
+    cfg
+}
+
+priv const T_COLUMNS: str = "{\"table\":\"Oferty\",\"id_column\":\"Kod oferty\",\"columns\":{\"Nazwa\":\"name\",\"Wyróżnienie\":\"hero\",\"hasło\":\"hero\",\"haslo\":\"hero\",\"Cena\":\"price\",\"Cena_2\":\"price_2\",\"Ceny\":\"prices\",\"Umowa\":\"contract_months\",\"Telewizja\":\"tv\",\"Produkt\":\"product\",\"Pozycja\":\"order\",\"Dopisek\":\"notice\"},\"ranges\":[{\"map\":\"prices\",\"table\":\"Oferty › Ceny\",\"value\":\"amount\",\"value_column\":\"Kwota\",\"from_column\":\"Od miesiąca\",\"to_column\":\"Do miesiąca\",\"unit\":\"unit\",\"unit_column\":\"Jednostka\"}]}"
+
+pub fn t_columns(raw: str) -> ColumnsFile fails { ScriptError } {
+    std.json.decode<ColumnsFile>(raw) catch { std.json.Bad { .. } => fail ScriptError.Failed { message: "bad columns" } }
+}
+
+pub fn t_target(collection: str, roles: str) -> ScriptTarget {
+    ScriptTarget { base_url: "http://bd.test", collection: collection.clone(), scope_key: "PL", headers: [("X-Roles", roles.clone()), ("X-Actor-Sub", "ania")] }
+}
+
+/// One write by hand, past the script.
+pub fn t_send(method: http.Method, path: str, body: str) needs { http.Call } fails { ScriptError } {
+    let t = t_target("offer", "admin,cfo")
+    let r = t.ask(http.ClientRequest.new(method, "http://bd.test${path}").with_json_body(body))?
+    if r.status >= 300 { fail ScriptError.Failed { message: "${path}: ${answer_text(r)}" } }
+}
+
+priv fn t_seed() needs { http.Call } fails { ScriptError } {
+    let put = http.Method.Put
+    t_send(put, "/v1/entities/offer:love-24?scope=PL", "{\"name\":\"Love 24m\",\"price\":\"100.00\",\"contract_months\":24,\"hero\":\"Standard\",\"notice\":\"przez 24 miesiące\",\"order\":10}")?
+    t_send(put, "/v1/entities/offer:love-12?scope=PL", "{\"name\":\"Love 12m\",\"price\":\"120.00\",\"contract_months\":12,\"hero\":\"Krótka umowa\",\"order\":20}")?
+    t_send(put, "/v1/entities/offer:love-old?scope=PL", "{\"name\":\"Stara Oferta\",\"price\":\"80.00\",\"contract_months\":24,\"order\":30}")?
+    t_send(put, "/v1/entities/prod:fiber?scope=PL", "{\"name\":\"Światłowód\"}")?
+}
+
+pub fn t_doc(id: str) -> Map<str, Val> needs { http.Call } fails { ScriptError } {
+    t_target("offer", "editor").read_docs([id.clone()], .None)?.lookup(id) ?? Map.new()
+}
+
+priv fn t_money_val(s: str) -> Val { Val.Money(decimal.Decimal.parse(s) ?? decimal.Decimal.zero()) }
+
+priv fn t_plan(source: str, format: SourceFormat) -> CheckedPlan needs { http.Call } fails { ScriptError } {
+    check_source(t_target("offer", "editor"), source, format, t_columns(T_COLUMNS)?, .None)?
+}
+
+pub fn t_problems(p: BatchPlan) -> str {
+    let out = ""
+    for i in 0..p.problems.len() { out.push("${p.problems[i].where_text}: ${p.problems[i].message}\n") }
+    out
+}
+
+test "S-1: a table with defaults, formulas, ranges, position and an approval is stored once" {
+    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(64), cms_poc.BdApi(t_offer_cfg()), http.Call.Loopback } {
+        t_seed()?
+        let tsv = "Zmiana\tZGL-1024 Ceny zimowe\n\n"
+        tsv.push("Internet\tOferty\tdodaj lub zmień\n")
+        tsv.push("Kod oferty\tNazwa\tCena\tWyróżnienie\tCeny\tPozycja\n")
+        tsv.push("*\t\t\tPromocja Zima\t\t\n")
+        tsv.push("love-24\t\t= -20%\t\t1-6: 30; 7-24: 80\t\n")
+        tsv.push("love-12\t\t= @love-24 + 20\t(wyczyść)\t\tpoczątek\n")
+        tsv.push("net-2g\tInternet 2 Gb/s\t149,99\t\t\tpo:love-24\n\n")
+        tsv.push("Internet\tOferty › Ceny\tzastąp\n")
+        tsv.push("Kod oferty\tOd miesiąca\tDo miesiąca\tKwota\tJednostka\n")
+        tsv.push("*\t\t\t\tzł/mies.\n")
+        tsv.push("net-2g\t1\t6\t50\t\n")
+        tsv.push("net-2g\t7\t24\t149,99\t\n")
+
+        // The price of love-24 goes down by 20%, so it needs the CFO.
+        let blocked = t_plan(tsv, SourceFormat.Table)?
+        assert !blocked.can_store() && t_problems(blocked.plan).contains("offer:love-24") && t_problems(blocked.plan).contains("wymaga czyjejś zgody")
+
+        let t = t_target("offer", "editor,cfo")
+        let checked = check_source(t, tsv, SourceFormat.Table, t_columns(T_COLUMNS)?, .None)?
+        assert t_problems(checked.plan) == ""
+        assert checked.plan.change_name == "ZGL-1024 Ceny zimowe" && checked.plan.entities.len() == 4
+        assert !checked.plan.warnings.is_empty()
+        let first = store_plan(t, checked)?
+        let again = store_plan(t, checked)?
+        assert first.stored == 4 && !first.replayed && again.replayed
+
+        let l24 = t_doc("offer:love-24")?
+        assert l24.lookup("price") == .Some(t_money_val("80.00")) && l24.lookup("hero") == .Some(Val.Text("Promocja Zima"))
+        assert l24.lookup("price:1-6.amount") == .Some(t_money_val("30")) && l24.lookup("price:7-24.amount") == .Some(t_money_val("80"))
+        let l12 = t_doc("offer:love-12")?
+        assert l12.lookup("price") == .Some(t_money_val("100.00")) && l12.lookup("hero") == .None
+        let net = t_doc("offer:net-2g")?
+        assert net.lookup("name") == .Some(Val.Text("Internet 2 Gb/s")) && net.lookup("price:1-6.unit") == .Some(Val.Text("zł/mies."))
+        assert l12.lookup("order") == .Some(Val.Int(10)) && l24.lookup("order") == .Some(Val.Int(20))
+        assert net.lookup("order") == .Some(Val.Int(30)) && t_doc("offer:love-old")?.lookup("order") == .Some(Val.Int(40))
+
+        // The same file again would lower the price once more. Its key says it is stored already.
+        let second = check_source(t, tsv, SourceFormat.Table, t_columns(T_COLUMNS)?, .None)?
+        assert second.can_store()
+        assert (try store_plan(t, second)) is .Err(ScriptError.AlreadyApplied { .. })
+        assert t_doc("offer:love-24")?.lookup("price") == .Some(t_money_val("80.00"))
+    }
+}
+
+test "S-2: a script with macros, like, conditions, templates, a table inside and a removal" {
+    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(64), cms_poc.BdApi(t_offer_cfg()), http.Call.Loopback } {
+        t_seed()?
+        let script = "Zmiana: ZGL-2048 Święta\n$$swieta\n  haslo: Hit na swieta\n\n"
+        script.push("* if umowa = 24 and cena > 90\n  badge: VIP24\n\n")
+        script.push("love-24\n  $$swieta\n  cena: 99,99\n  cena_2 = cena + 20\n  dopisek: Tylko {cena} zl miesiecznie\n\n")
+        script.push("+love-36 like love-24\n  umowa: 36\n  cena = @love-24.cena - 10%\n  - haslo\n\n")
+        script.push("-love-old\n\n")
+        script.push("id | cena | haslo\n  love-12 | = @love-24.cena + 20 | Nowy hit\n")
+        // Taking an offer away is a price drop too, so the CFO does it.
+        let t = t_target("offer", "editor,cfo")
+        let checked = check_source(t, script, SourceFormat.Script, t_columns(T_COLUMNS)?, .None)?
+        assert t_problems(checked.plan) == ""
+        // Text taken over by `like` that still says "24" is worth a look.
+        let stale = for i in 0..checked.plan.warnings.len() {
+            let w = checked.plan.warnings[i].clone()
+            if w.entity_id == "offer:love-36" && w.field == "notice" && w.message.contains("24") { break true }
+        } else { false }
+        assert stale
+        assert store_plan(t, checked)?.stored == 4
+
+        let l24 = t_doc("offer:love-24")?
+        assert l24.lookup("price_2") == .Some(t_money_val("119.99")) && l24.lookup("hero") == .Some(Val.Text("Hit na swieta"))
+        assert l24.lookup("badge") == .Some(Val.Text("VIP24")) && l24.lookup("notice") == .Some(Val.Text("Tylko 99.99 zl miesiecznie"))
+        let l36 = t_doc("offer:love-36")?
+        assert l36.lookup("price") == .Some(t_money_val("89.99")) && l36.lookup("contract_months") == .Some(Val.Int(36)) && l36.lookup("hero") == .None
+        assert t_doc("offer:love-12")?.lookup("price") == .Some(t_money_val("119.99"))
+        assert t_doc("offer:love-old")?.is_empty()
+    }
+}
+
+test "S-3: every mistake is reported at once, with its place and a hint, and nothing is stored" {
+    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(64), cms_poc.BdApi(t_offer_cfg()), http.Call.Loopback } {
+        t_seed()?
+        let bad = t_plan("Oferty\tzmień\nKod oferty\tCnea\tCena\tCeny\nlove-25\tx\tduzo\t1-6: 30; 5-12: 60\n", SourceFormat.Table)?
+        let said = t_problems(bad.plan)
+        assert bad.plan.problems.len() >= 4 && !bad.can_store()
+        assert said.contains("czy chodziło o „Cena”") && said.contains("wartością dziesiętną")
+        assert said.contains("nachodzą na siebie") && said.contains("czy chodziło o „offer:love-24”")
+
+        let cycle = t_plan("love-24\n  cena = @love-12.cena + 10\nlove-12\n  cena = @love-24.cena + 10\n", SourceFormat.Script)?
+        assert t_problems(cycle.plan).contains("cykl zależności")
+        let twice = t_problems(t_plan("love-24\n  cena: 50,00\nlove-24\n  cena: 60,00\n", SourceFormat.Script)?.plan)
+        assert twice.contains("konflikt zapisu") && twice.contains("linia 2") && twice.contains("linia 4")
+        // What only the engine knows comes back with the place in the file.
+        let nowhere = t_plan("Oferty\tzmień\nKod oferty\tProdukt\nlove-24\tprod:missing-99\nlove-12\tprod:fiber\n", SourceFormat.Table)?
+        assert nowhere.plan.problems.len() == 1 && nowhere.plan.problems[0].loc.row > 0
+        assert t_problems(nowhere.plan).contains("prod:missing-99")
+
+        assert (try check_source(t_target("ofer", "editor"), "x", SourceFormat.Script, ColumnsFile.empty(), .None)) is .Err(ScriptError.Failed { message }) && message.contains("czy chodziło o „offer”")
+        let typo = t_columns("{\"columns\":{\"Cena\":\"prise\"}}")?
+        assert (try check_source(t_target("offer", "editor"), "x", SourceFormat.Script, typo, .None)) is .Err(ScriptError.Failed { message }) && message.contains("czy chodziło o „price”")
+        // A viewer may not even check a change.
+        let viewer = check_source(t_target("offer", "viewer"), "love-24\n  haslo: X\n", SourceFormat.Script, t_columns(T_COLUMNS)?, .None)?
+        assert !viewer.can_store()
+        assert t_doc("offer:love-24")?.lookup("hero") == .Some(Val.Text("Standard"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The planner alone
+// ---------------------------------------------------------------------------
+
+priv fn p_dict() -> BatchDictionary fails { ScriptError } {
+    // The planner sees the schema only as the API describes it.
+    let raw = std.json.encode(cms_poc.schema_to_dto(t_offer_cfg().schema ?? cms_poc.SchemaRegistry.new()))
+    let schema = std.json.decode<SchemaDto>(raw) catch { std.json.Bad { .. } => fail ScriptError.Failed { message: "schema" } }
+    match (build_dictionary(schema.collections[0], t_columns(T_COLUMNS)?)) { .Ok(d) => d, .Err(message) => fail ScriptError.Failed { message } }
+}
+
+priv fn p_known() -> KnownContent {
+    let docs: Map<str, Map<str, Val>> = Map.new()
+    let rows: Vec<(str, str, i64, str, i64)> = [("offer:love-24", "100.00", 24, "Standard", 10), ("offer:love-12", "120.00", 12, "Krótka umowa", 20), ("offer:love-old", "80.00", 24, "", 30)]
+    for i in 0..rows.len() {
+        let d: Map<str, Val> = Map.new()
+        d.insert("name", Val.Text(rows[i].0.clone()))
+        d.insert("price", t_money_val(rows[i].1))
+        d.insert("contract_months", Val.Int(rows[i].2))
+        if !rows[i].3.is_empty() { d.insert("hero", Val.Text(rows[i].3.clone())) }
+        d.insert("order", Val.Int(rows[i].4))
+        docs.insert(rows[i].0.clone(), move d)
+    }
+    KnownContent { docs: move docs, existing_ids: ["offer:love-12", "offer:love-24", "offer:love-old"] }
+}
+
+priv fn p_plan(script: str) -> BatchPlan fails { ScriptError } { plan_batch_program(parse_script_batch(script, p_dict()?), p_known()) }
+
+/// Everything a plan does, without the places it came from.
+priv fn p_sig(p: BatchPlan) -> str {
+    let out: Vec<str> = []
+    for i in 0..p.entities.len() {
+        let .Some(e) = p.entities.get_cloned(i) else { continue }
+        let one = "${e.action.as_str()} ${e.entity_id}"
+        for j in 0..e.changes.len() {
+            let .Some(c) = e.changes.get_cloned(j) else { continue }
+            one.push(" ${c.field}=${shown(c.before)}>${shown(c.after)}")
+        }
+        out.push(move one)
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+priv fn p_after(p: BatchPlan, id: str, field: str) -> Option<Val> {
+    match (p.find(id)) { .Some(e) => e.after.lookup(field), .None => .None }
+}
+
+priv fn p_shuffle(mut t: std.Tape, items: [str]) -> Vec<str> {
+    let left = items.to_vec()
+    let out: Vec<str> = []
+    while !left.is_empty() {
+        let k = t.pick(left.len())
+        let rest: Vec<str> = []
+        for i in 0..left.len() { if i == k { out.push(left[i].clone()) } else { rest.push(left[i].clone()) } }
+        left = move rest
+    }
+    out
+}
+
+priv fn p_order_never_matters(mut t: std.Tape) -> bool fails { ScriptError } {
+    let delta = 5 + t.pick(25)
+    let lines_24: Vec<str> = ["  $$m1", "  cena: ${80 + t.pick(80)},00", "  cena_2 = cena + ${delta}", "  ceny: 1-6: 30; 7-24: 80"]
+    let lines_12: Vec<str> = ["  cena = @love-24.cena + ${delta}", "  haslo: Direct_${t.pick(5)}"]
+    let lines_36: Vec<str> = ["  umowa: 36", "  cena = @love-24.cena - ${5 + t.pick(20)}%"]
+    let make = p_blocks(lines_24.view_of(), lines_12.view_of(), lines_36.view_of())
+    let mixed = p_blocks(p_shuffle(mut t, lines_24.view_of()).view_of(), p_shuffle(mut t, lines_12.view_of()).view_of(), p_shuffle(mut t, lines_36.view_of()).view_of())
+    let a = p_plan(std.text.join(make, "\n"))?
+    let b = p_plan(std.text.join(p_shuffle(mut t, mixed.view_of()), "\n"))?
+    a.problems.is_empty() && b.problems.is_empty() && !a.entities.is_empty() && p_sig(a) == p_sig(b)
+}
+
+priv fn p_blocks(l24: [str], l12: [str], l36: [str]) -> Vec<str> {
+    [
+        "$$m1\n  haslo: Promo\n",
+        "*\n  dopisek: Cena {cena} zl\n",
+        "* if umowa >= 24 AND cena > 70\n  badge: HIT24\n",
+        "* if badge != HIT24\n  tv: tak\n",
+        "love-24\n${std.text.join(l24.to_vec(), "\n")}\n",
+        "love-12\n${std.text.join(l12.to_vec(), "\n")}\n",
+        "+love-36 like love-24\n${std.text.join(l36.to_vec(), "\n")}\n",
+        "-love-old\n",
+    ]
+}
+
+test "S-4: the order of blocks and lines never changes the plan" {
+    verify.property(.{ name: "script_order", seed: 20261230, trials: 1000 }) { mut t =>
+        match (try p_order_never_matters(mut t)) { .Ok(ok) => ok, .Err(_) => false }
+    }
+}
+
+test "S-5: chained conditions, chained like, typos, templates, single ranges, overlapping ranges and positions" {
+    // Another collection is out of reach.
+    let all = p_plan("*\n  haslo: Promo\nlove-12\n  pozycja: początek\n")?
+    assert all.problems.is_empty()
+    for i in 0..all.entities.len() { assert all.entities.get_cloned(i) is .Some(e) && e.entity_id.starts_with("offer:") }
+
+    let ab = "* if badge != TOP\n  haslo: Normal\n\n"
+    let ba = "* if umowa >= 24 AND cena <= 100\n  badge: TOP\n\n"
+    assert p_sig(p_plan("${ab}${ba}")?) == p_sig(p_plan("${ba}${ab}")?)
+
+    let chain = p_plan("+c like b\n  cena: 50,00\n\n+b like love-24\n  nazwa: Plan B\n  haslo: Z B\n")?
+    assert chain.problems.is_empty() && p_after(chain, "offer:c", "name") == .Some(Val.Text("Plan B"))
+    assert p_after(chain, "offer:c", "hero") == .Some(Val.Text("Z B")) && p_after(chain, "offer:c", "price") == .Some(t_money_val("50.00"))
+
+    assert p_plan("love-24\n  cnea: 50,00\n  opis: Brak {nieistniejace}\n")?.problems.len() >= 2
+    assert p_after(p_plan("love-24\n  dopisek: Cena {{cena}} = {cena}\n")?, "offer:love-24", "notice") == .Some(Val.Text("Cena {cena} = 100.00"))
+
+    let known = p_known()
+    let l24 = known.docs.lookup("offer:love-24") ?? Map.new()
+    l24.insert("price:1-6.amount", t_money_val("50.00"))
+    known.docs.insert("offer:love-24", move l24)
+    let one = plan_batch_program(parse_script_batch("$$inner\n  badge: NESTED\n$$outer\n  $$inner\n  haslo: Outer\nlove-24\n  $$outer\n  price:1-6.amount = price:1-6.amount - 10%\n", p_dict()?), known)
+    assert t_problems(one) == ""
+    assert p_after(one, "offer:love-24", "price:1-6.amount") == .Some(t_money_val("45.00")) && p_after(one, "offer:love-24", "badge") == .Some(Val.Text("NESTED"))
+    // 1-6 is stored and 4-12 is new: together they overlap.
+    let overlap = plan_batch_program(parse_tsv_batch("Oferty › Ceny\tdodaj lub zmień\nKod oferty\tOd miesiąca\tDo miesiąca\tKwota\nlove-24\t4\t12\t60\n", p_dict()?), known)
+    assert !overlap.problems.is_empty()
+
+    assert !p_plan("love-24\n  pozycja: początek\nlove-12\n  pozycja: początek\n")?.problems.is_empty()
+    assert !p_plan("love-24\n  pozycja: po:love-12\nlove-12\n  pozycja: po:love-24\n")?.problems.is_empty()
+}
+
+priv fn t_zone_cfg() -> cms_poc.ApiConfig {
+    let reg = cms_poc.SchemaRegistry.new()
+    let zone = cms_poc.CollectionSchema.new("shipping_zone", "zone:", cms_poc.CollectionMode.Versioned)
+    zone.fields.push(t_field("label", t_text()))
+    zone.fields.push(t_field("max_kg", cms_poc.FieldType.Int { min: 1, max: 50000 }))
+    zone.fields.push(t_field("express", cms_poc.FieldType.Bool))
+    zone.fields.push(t_field("order", cms_poc.FieldType.Int { min: 0, max: 100000 }))
+    zone.keyed_maps.push(cms_poc.KeyedMapSchema { name: "rates", key_prefix: "rate:", strict_fields: true, fields: [t_field("cost", cms_poc.FieldType.Int { min: 0, max: 100000 }), t_field("currency", t_text())] })
+    reg.register(move zone)
+    let cfg = cms_poc.ApiConfig.dev()
+    cfg.schema = .Some(move reg)
+    cfg
+}
+
+test "S-6: shipping zones need only their own schema and columns file" {
+    let names = t_columns("{\"table\":\"Strefy\",\"id_column\":\"Kod strefy\",\"columns\":{\"Nazwa\":\"label\",\"Limit kg\":\"max_kg\",\"Ekspres\":\"express\",\"Stawki\":\"rates\",\"Pozycja\":\"order\"},\"ranges\":[{\"map\":\"rates\",\"table\":\"Strefy › Stawki\",\"value\":\"cost\",\"value_column\":\"Stawka\",\"from_column\":\"Od km\",\"to_column\":\"Do km\",\"unit\":\"currency\",\"unit_column\":\"Waluta\",\"default_unit\":\"PLN\"}]}")?
+    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(64), cms_poc.BdApi(t_zone_cfg()), http.Call.Loopback } {
+        let t = t_target("shipping_zone", "editor")
+        let tsv = "Zmiana\tLOG-42 Taryfy kurierskie\n\nStrefy\tdodaj lub zmień\nKod strefy\tNazwa\tLimit kg\tEkspres\tStawki\tPozycja\n"
+        tsv.push("eu-north\tEuropa Północna\t30\ttak\t0-50: 15; 51-200: 29\tpoczątek\neu-south\tEuropa Południowa\t25\tnie\t\tpo:eu-north\n\n")
+        tsv.push("Strefy › Stawki\tzastąp\nKod strefy\tOd km\tDo km\tStawka\neu-south\t0\t100\t22\neu-south\t101\t500\t45\n")
+        let checked = check_source(t, tsv, SourceFormat.Table, names, .None)?
+        assert t_problems(checked.plan) == ""
+        assert store_plan(t, checked)?.stored == 2
+        let fuel = check_source(t, "Zmiana: LOG-43 Korekta paliwowa\neu-north\n  rate:0-50.cost = rate:0-50.cost + 3\n", SourceFormat.Script, names, .None)?
+        assert store_plan(t, fuel)?.stored == 1
+        let north = t_doc("zone:eu-north")?
+        assert north.lookup("max_kg") == .Some(Val.Int(30)) && north.lookup("express") == .Some(Val.Bool(true))
+        assert north.lookup("rate:0-50.cost") == .Some(Val.Int(18)) && north.lookup("rate:51-200.cost") == .Some(Val.Int(29))
+        let south = t_doc("zone:eu-south")?
+        assert south.lookup("rate:0-100.currency") == .Some(Val.Text("PLN")) && south.lookup("rate:101-500.cost") == .Some(Val.Int(45))
+        // Without a columns file the names of the schema work.
+        let plain = check_source(t, "eu-north\n  max_kg: 40\n", SourceFormat.Script, ColumnsFile.empty(), .None)?
+        assert t_problems(plain.plan) == "" && plain.plan.entities.len() == 1
+    }
+}
+
+priv fn t_cfg_at(now: u64) -> cms_poc.ApiConfig {
+    let cfg = t_offer_cfg()
+    cfg.server_now = now
+    cfg
+}
+
+test "S-7: into a release group: planned on the content of that day and visible only from its start" {
+    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(64) } {
+        let t = t_target("offer", "editor")
+        t.release_group = .Some("lato")
+        provide { cms_poc.BdApi(t_cfg_at(1000)), http.Call.Loopback } {
+            t_seed()?
+            t_send(http.Method.Post, "/v1/release-groups", "{\"release_group_id\":\"lato\",\"effective_at\":3000}")?
+            // Before the group starts another release sets the price to 200.
+            t_send(http.Method.Post, "/v1/entities/offer:love-24/releases?scope=PL", "{\"release_id\":\"r\",\"effective_at\":2000,\"patch\":{\"price\":\"200.00\"}}")?
+        }
+        provide { cms_poc.BdApi(t_cfg_at(1100)), http.Call.Loopback } {
+            let checked = check_source(t, "love-24\n  cena = cena - 20%\n+nowa\n  nazwa: Nowa\n-love-old\n", SourceFormat.Script, t_columns(T_COLUMNS)?, .None)?
+            assert t_problems(checked.plan) == ""
+            assert p_after(checked.plan, "offer:love-24", "price") == .Some(t_money_val("160.00"))
+            // An approval does not stop the plan; it is waited for in the group.
+            assert checked.approvals.len() == 1 && checked.approvals[0].1 == "cfo"
+            assert store_plan(t, checked)?.stored == 3
+            assert t_doc("offer:love-24")?.lookup("price") == .Some(t_money_val("100.00"))
+        }
+        provide { cms_poc.BdApi(t_cfg_at(2999)), http.Call.Loopback } { assert t_doc("offer:nowa")?.is_empty() && !t_doc("offer:love-old")?.is_empty() }
+        // The group is atomic and the CFO has not signed, so nothing of it shows.
+        provide { cms_poc.BdApi(t_cfg_at(3000)), http.Call.Loopback } { assert t_doc("offer:nowa")?.is_empty() && !t_doc("offer:love-old")?.is_empty() }
+    }
+}
+
+test "S-8: the command line says what it will do, does it and explains itself" {
+    assert parse_command(["plan"]) is .Err(_) && parse_command(["apply", "a.txt"]) is .Err(_)
+    assert parse_command(["plan", "a", "--collection", "offer", "--release-id", "x"]) is .Err(_)
+    assert parse_command(["plan", "a", "--collection", "offer", "--colour", "x"]) is .Err(_)
+    assert parse_command(["plan", "a", "--collection", "offer", "--url", "https://bd.test"]) is .Err(_)
+    let args: Vec<str> = ["apply", "zmiany.tsv", "--collection", "offer", "--scope", "PL", "--url", "http://bd.test/", "--header", "X-Roles: editor"]
+    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(64), cms_poc.BdApi(t_offer_cfg()), http.Call.Loopback } {
+        t_seed()?
+        let .Ok(c) = parse_command(args.view_of()) else { fail ScriptError.Failed { message: "refused" } }
+        assert c.format == SourceFormat.Table && c.target.base_url == "http://bd.test"
+        let tsv = "Oferty\tzmień\nKod oferty\tCena\nlove-24\t110,00\n"
+        let (text, ok) = run_command(c, tsv, .Some(T_COLUMNS))?
+        assert ok && text.contains("price: 100.00 -> 110.00") && text.contains("Zapisano, rekordów: 1.")
+        // Nothing left to change.
+        assert run_command(c, tsv, .Some(T_COLUMNS))?.0.contains("Nic do zrobienia.")
+        c.json = true
+        let (raw, bad) = run_command(c, "Oferty\tzmień\nKod oferty\tCena\nlove-24\tdrogo\n", .Some(T_COLUMNS))?
+        assert !bad && raw.contains("\"ok\":false") && raw.contains("\"stored\":false")
+    }
+}

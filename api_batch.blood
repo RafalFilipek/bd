@@ -5,8 +5,11 @@ namespace cms_poc
 // ---------------------------------------------------------------------------
 // `POST /v1/batch` changes many entities of one scope at once: all of them or none. Every write passes the
 // same checks as `PUT`, `PATCH` or `DELETE` of its entity, and a refusal lists what is wrong with each of them.
-// With `?dry_run=true` nothing is stored; the answer shows what would change. An importer, a script language or
-// a synchronisation is a program that sends this request. The engine does not read spreadsheets.
+// With `?dry_run=true` nothing is stored; the answer shows what would change.
+// With `?release_group=<cid>` nothing goes live now: every write becomes a release of that group, all of them or
+// none, with the checks of `POST /v1/entities/{id}/releases`. What needs approval waits for it there.
+// An importer, a script language (`script/`) or a synchronisation is a program that sends this request. The
+// engine does not read spreadsheets.
 // ---------------------------------------------------------------------------
 
 priv const MAX_BATCH_WRITES: u64 = 1000
@@ -43,17 +46,33 @@ pub struct BatchWriteResultDto {
     pub version_before: str,
     pub version: str,
     pub changes: Vec<FieldChangeDto>,
+    /// Only for a batch into a release group.
+    @std.Json(omit_empty: true)
+    pub release: Option<BatchReleaseDto> = .None,
+}
+
+@derive(std.Json)
+pub struct BatchReleaseDto {
+    pub release_id: str,
+    pub effective_at: u64,
+    /// `armed`, or `pending` while it waits for `missing_roles`.
+    pub status: str,
+    pub missing_roles: Vec<str>,
+    /// What it would break when it starts (`consistency.blood`).
+    pub problems: Vec<PlanProblemDto>,
 }
 
 @derive(std.Json)
 pub struct BatchResponseDto {
     pub scope_key: str,
     pub dry_run: bool,
+    @std.Json(omit_empty: true)
+    pub release_group_id: Option<str> = .None,
     pub writes: Vec<BatchWriteResultDto>,
 }
 
-/// `POST /v1/batch?scope=&scope_chain=&dry_run=&force=` with
-/// `{ "writes": [{ "op": "put"|"patch"|"delete", "entity_id", "if_match", "data" }] }`.
+/// `POST /v1/batch?scope=&scope_chain=&dry_run=&force=&release_group=` with
+/// `{ "writes": [{ "op": "put"|"patch"|"delete", "entity_id", "if_match", "data" }], "release_id" }`.
 priv fn handle_post_batch(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage, ReadCache } {
     let .Some(reg) = cfg.schema else { return no_schema_response("POST /v1/batch") }
     let writes = match (parse_batch(req)) {
@@ -84,6 +103,7 @@ priv fn handle_post_batch(req: http.Request, cfg: ApiConfig, server_now: u64) ->
     }
     validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
     let info = match (parse_withdrawal(.None, .None)) { .Ok(x) => x, .Err(resp) => return resp }
+    if q.lookup("release_group") is .Some(cid) { return schedule_batch(w, req, cfg, reg, writes.view_of(), info, cid) }
 
     let tx = StorageCommit.empty()
     let refused: Map<u64, str> = Map.new()
@@ -118,12 +138,7 @@ priv fn handle_post_batch(req: http.Request, cfg: ApiConfig, server_now: u64) ->
         if !errors.is_empty() { let _ = refused.insert(i, refused_write_json(i, writes[i], gw_validation_error_response(move errors))) }
     }
     if !refused.is_empty() {
-        let listed: Vec<str> = []
-        for i in 0..writes.len() {
-            if refused.lookup(i) is .Some(one) { listed.push(move one) }
-        }
-        return http.Response.text(422, "{\"error\":\"batch_refused\",\"message\":\"nothing was stored; ${refused.len()} of ${writes.len()} writes refused\",\"writes\":[${std.text.join(listed, ",")}]}")
-            .with_content_type("application/json; charset=utf-8")
+        return batch_refused(writes.view_of(), refused)
     }
 
     let ordered: Vec<BatchWriteResultDto> = Vec.with_capacity(writes.len())
@@ -212,6 +227,121 @@ priv fn batch_result(one: BatchWrite, seen: u64, version: u64, before: Map<str, 
         version: "v:${version}",
         changes: field_changes_of(compute_delta(before, after)),
     }
+}
+
+priv fn batch_refused(writes: [BatchWrite], refused: Map<u64, str>) -> http.Response {
+    let listed: Vec<str> = []
+    for i in 0..writes.len() {
+        if refused.lookup(i) is .Some(one) { listed.push(move one) }
+    }
+    http.Response.text(422, "{\"error\":\"batch_refused\",\"message\":\"nothing was stored; ${refused.len()} of ${writes.len()} writes refused\",\"writes\":[${std.text.join(listed, ",")}]}")
+        .with_content_type("application/json; charset=utf-8")
+}
+
+/// The batch as releases of `cid`. The group, every release and every head are stored in one commit, each with
+/// its version checked, so two batches at once cannot lose each other's members.
+priv fn schedule_batch(
+    w: OpenWrite,
+    req: http.Request,
+    cfg: ApiConfig,
+    reg: SchemaRegistry,
+    writes: [BatchWrite],
+    info: WithdrawalInfo,
+    cid: str,
+) -> http.Response needs { Storage, ReadCache } {
+    let group = match (load_open_release_group(cid, w.now)) { .Ok(g) => g, .Err(resp) => return resp }
+    if group.effective_at <= w.now {
+        return kernel_error_response(KernelError.InvalidSchedule {
+            reason: "release group '${cid}' started at ${group.effective_at}; a batch goes only into a group that has not started",
+        })
+    }
+    let root = match (w.json()) { .Ok(v) => v, .Err(resp) => return resp }
+    let release_id = match (rel_jget(root, "release_id")) {
+        .Some(v) => v.as_str() ?? "",
+        .None => cid.clone(),
+    }
+    validate_ident("release_id", release_id) catch { err => return kernel_error_response(err) }
+
+    let tx = StorageCommit.empty()
+    let next_group = ReleaseGroupRecord.next(group, w.now)
+    let refused: Map<u64, str> = Map.new()
+    let staged: Vec<NewRelease> = []
+    for i in 0..writes.len() {
+        let one = writes[i].clone()
+        match (stage_batch_release(mut tx, w, req, cfg, reg, one, ReleaseWant {
+            release_id: release_id.clone(),
+            effective_at: group.effective_at,
+            group: .Some(group.clone()),
+            content: match (one.op) {
+                BatchOp.Put => ReleaseContent.Put(one.data.clone()),
+                BatchOp.Patch => ReleaseContent.Patch(one.data.clone()),
+                BatchOp.Delete => ReleaseContent.Withdraw(info.clone()),
+            },
+        })) {
+            .Ok(done) => {
+                add_member(mut next_group, done.release)
+                staged.push(move done)
+            },
+            .Err(resp) => { let _ = refused.insert(i, refused_write_json(i, one, resp)) },
+        }
+    }
+    if !refused.is_empty() { return batch_refused(writes, refused) }
+    tx.release_group_puts.push(move next_group)
+
+    let results: Vec<BatchWriteResultDto> = Vec.with_capacity(writes.len())
+    let written = PlannedWrites.of(tx)
+    for i in 0..staged.len() {
+        let head = staged[i].head.clone()
+        let r = staged[i].release.clone()
+        let next = head.clone()
+        next.version = head.version + 1
+        let (rules, validators) = resolve_col_rules_and_validators(cfg, head.collection)
+        let result = batch_result(writes[i], EntityHead.stored_version(head) ?? 0, next.version, staged[i].before, staged[i].after)
+        result.release = .Some(BatchReleaseDto {
+            release_id: release_id.clone(),
+            effective_at: r.effective_at,
+            status: rel_status_label(r.status),
+            missing_roles: missing_release_roles(head, r, rules.view_of(), validators.view_of()),
+            problems: problems_of_release(cfg, next, r, w.q, w.now, written) catch { err => return kernel_error_response(err) },
+        })
+        results.push(move result)
+    }
+    let dry_run = query_truthy(w.q, "dry_run")
+    let body = std.json.encode(BatchResponseDto { scope_key: w.scope_key.clone(), dry_run, release_group_id: .Some(cid.clone()), writes: move results })
+    if dry_run {
+        let kept = w.keep_plan(cfg, mut tx) catch { err => return kernel_error_response(err) }
+        let resp = gw_json_resp_with_etag(200, .None, body)
+        if kept.held.is_empty() { return resp }
+        return resp.with_added_header("X-Held-Releases", std.text.join(kept.held, ","))
+    }
+    let audit = w.audit_of(.None, .Some("release_group:${cid}"), .None, "writes=${writes.len()} release_id=${release_id}")
+    w.commit(cfg, move tx, WriteDone { status: 200, body, audit: .Some(move audit), event: .None })
+}
+
+priv fn stage_batch_release(
+    mut tx: StorageCommit,
+    w: OpenWrite,
+    req: http.Request,
+    cfg: ApiConfig,
+    reg: SchemaRegistry,
+    one: BatchWrite,
+    want: ReleaseWant,
+) -> Result<NewRelease, http.Response> needs { Storage } {
+    validate_ident("entity_id", one.entity_id) catch { err => return .Err(kernel_error_response(err)) }
+    let col = reg.resolve_collection(one.entity_id) catch { err => return .Err(kernel_error_response(err)) }
+    if refuse_mode(col.name, col.mode, CollectionMode.Versioned) is .Some(resp) { return .Err(resp) }
+    let part = w.part("release.add", one.entity_id, col.clone(), one.seen)
+    let made = match (new_release(part, req, cfg, reg, col, want)) { .Ok(x) => x, .Err(resp) => return .Err(resp) }
+    tx.release_puts.push(made.release.clone())
+    let _ = stage_schedule_change(mut tx, made.head, part.col, w.now) catch { err => return .Err(kernel_error_response(err)) }
+    tx.audit_events.push(build_audit_event(w.audit, part.audit_of(
+        head_version_ref(made.head),
+        .Some("release:${want.release_id}@${want.effective_at}"),
+        made.head.live_rev_id,
+        "status=${rel_status_label(made.release.status)}",
+    )))
+    tx.outbox_events.push(plan_event("release.scheduled", made.head, w.now))
+    .Ok(move made)
 }
 
 /// The answer `PUT`, `PATCH` or `DELETE` of this entity would give, with its place in the request.

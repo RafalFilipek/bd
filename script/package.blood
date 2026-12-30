@@ -1,0 +1,14 @@
+Package {
+    name: "bd_script"
+    version: "0.1.0"
+    entry: "bd_script.main"
+    deps: [
+        Dep { name: "decimal", source: .Blood },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+    ]
+    test_deps: [
+        Dep { name: "cms_poc", source: .Path { path: ".." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "verify", source: .Blood },
+    ]
+}

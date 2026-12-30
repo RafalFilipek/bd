@@ -335,7 +335,8 @@ priv fn hold_release(mut r: ReleaseRecord) {
 }
 
 /// What release `r` would break once it is approved; for one that is approved, what it breaks as it is.
-priv fn release_problems(p: EntityPlan, rules: PlanRules, r: ReleaseRecord) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
+/// `written`: the commit that stores it, whose other entities it may point at.
+priv fn release_problems(p: EntityPlan, rules: PlanRules, r: ReleaseRecord, written: PlannedWrites) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
     if (r.status != ReleaseStatus.Pending && r.status != ReleaseStatus.Armed) || !r.conflicts.is_empty() { return [] }
     let without = r.clone()
     hold_release(mut without)
@@ -343,14 +344,14 @@ priv fn release_problems(p: EntityPlan, rules: PlanRules, r: ReleaseRecord) -> V
     arm_release(mut with_it, rules.now)
     let a = EntityPlan { head: p.head.clone(), releases: replace_release_in_list(p.releases.view_of(), without), overlays: p.overlays.clone() }
     let b = EntityPlan { head: p.head.clone(), releases: replace_release_in_list(p.releases.view_of(), with_it), overlays: p.overlays.clone() }
-    added_problems(plan_problems(b, rules, PlannedWrites.none())?, plan_problems(a, rules, PlannedWrites.none())?.view_of())
+    added_problems(plan_problems(b, rules, written)?, plan_problems(a, rules, written)?.view_of())
 }
 
 /// `release_problems` for `r` as it will be stored on `head`.
-priv fn problems_of_release(cfg: ApiConfig, head: EntityHead, r: ReleaseRecord, q: Map<str, str>, now: u64) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
+priv fn problems_of_release(cfg: ApiConfig, head: EntityHead, r: ReleaseRecord, q: Map<str, str>, now: u64, written: PlannedWrites) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
     let plan = load_plan(head)?
     plan.releases = replace_release_in_list(plan.releases.view_of(), r)
-    release_problems(plan, plan_rules(cfg, head, q.lookup("scope_chain"), now)?, r)?
+    release_problems(plan, plan_rules(cfg, head, q.lookup("scope_chain"), now)?, r, written)?
 }
 
 /// What `keep_consistent` did besides letting the write through.

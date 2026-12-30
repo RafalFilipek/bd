@@ -1,0 +1,228 @@
+namespace bd_script
+
+// ---------------------------------------------------------------------------
+// The command (`main.blood`)
+// ---------------------------------------------------------------------------
+
+priv const USAGE: str = "bd_script: masowe zmiany w bd ze skryptu albo z tabeli skopiowanej z arkusza\n\n  plan  PLIK --collection NAZWA   pokazuje, co się zmieni; nic nie zapisuje\n  apply PLIK --collection NAZWA   zapisuje wszystko albo nic\n\n  --url ADRES            API bd (domyślnie http://127.0.0.1:8080)\n  --scope ZAKRES         domyślnie global\n  --release-group ID     zmiany wejdą razem z tą grupą wydań, a nie teraz\n  --release-id ID        nazwa wydań w grupie (domyślnie ID grupy)\n  --columns PLIK.json    nazwy kolumn i przedziały\n  --format tsv|script    domyślnie: .tsv to tabela, reszta to skrypt\n  --key KLUCZ            domyślnie z treści pliku, więc drugi raz ten sam plik nic nie zmieni\n  --header \"X-Role: Editor\"   można podać wiele razy\n  --json                 wynik dla programu\n"
+
+pub struct Command {
+    pub store: bool,
+    pub file: str,
+    pub target: ScriptTarget,
+    pub columns: Option<str>,
+    pub format: SourceFormat,
+    pub key: Option<str>,
+    pub json: bool,
+}
+
+pub fn parse_command(args: [str]) -> Result<Command, str> {
+    if args.len() < 2 || (args[0] != "plan" && args[0] != "apply") { return .Err(USAGE) }
+    let c = Command {
+        store: args[0] == "apply",
+        file: args[1].clone(),
+        target: ScriptTarget { base_url: "http://127.0.0.1:8080", collection: "" },
+        columns: .None,
+        format: if args[1].ends_with(".tsv") { SourceFormat.Table } else { SourceFormat.Script },
+        key: .None,
+        json: false,
+    }
+    let i: u64 = 2
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--json" {
+            c.json = true
+            continue
+        }
+        if i >= args.len() { return .Err("${flag}: brakuje wartości albo nie ma takiej opcji\n") }
+        let value = args[i].clone()
+        i += 1
+        if flag == "--url" {
+            // Blood's TLS has not been audited, so the gateway does it here as well (ADR-014).
+            if !value.starts_with("http://") { return .Err("--url: adres musi zaczynać się od http://; do API za https połącz się przez tunel, np. ssh -L 8080:localhost:8080\n") }
+            c.target.base_url = if value.ends_with("/") { value[0..(value.len() - 1)].clone() } else { value }
+        } else if flag == "--collection" {
+            c.target.collection = value
+        } else if flag == "--scope" {
+            c.target.scope_key = value
+        } else if flag == "--release-group" {
+            c.target.release_group = .Some(value)
+        } else if flag == "--release-id" {
+            c.target.release_id = .Some(value)
+        } else if flag == "--columns" {
+            c.columns = .Some(value)
+        } else if flag == "--key" {
+            c.key = .Some(value)
+        } else if flag == "--format" {
+            if value == "tsv" { c.format = SourceFormat.Table } else if value == "script" { c.format = SourceFormat.Script } else {
+                return .Err("--format: tsv albo script, a nie „${value}”\n")
+            }
+        } else if flag == "--header" {
+            let at = value.find(":") catch { NotFound { .. } => return .Err("--header: podaj „Nazwa: wartość”\n") }
+            c.target.headers.push((value[0..at].trim(), value[(at + 1)..value.len()].trim()))
+        } else {
+            return .Err("nie ma opcji ${flag}\n\n${USAGE}")
+        }
+    }
+    if c.target.collection.is_empty() { return .Err("podaj kolekcję: --collection\n") }
+    if c.target.release_id.is_some() && c.target.release_group.is_none() { return .Err("--release-id działa tylko z --release-group\n") }
+    .Ok(move c)
+}
+
+// ---------------------------------------------------------------------------
+// What a person reads
+// ---------------------------------------------------------------------------
+
+priv fn shown(v: Option<Val>) -> str {
+    match (v) {
+        .None | .Some(Val.Tombstone) => "(brak)",
+        .Some(Val.Text(s)) => "„${s}”",
+        .Some(Val.Int(n)) => "${n}",
+        .Some(Val.Money(d)) => d.to_str(),
+        .Some(Val.Bool(b)) => if b { "tak" } else { "nie" },
+        .Some(Val.Ref(id)) => id.clone(),
+    }
+}
+
+pub fn plan_text(p: CheckedPlan) -> str {
+    let out = ""
+    if !p.plan.change_name.is_empty() { out.push("Zmiana: ${p.plan.change_name}\n") }
+    for i in 0..p.plan.entities.len() {
+        let .Some(e) = p.plan.entities.get_view(i) else { continue }
+        out.push(match (e.action) {
+            BatchEntityAction.Create => "+ ${e.entity_id} (nowy)\n",
+            BatchEntityAction.Update => "~ ${e.entity_id}\n",
+            BatchEntityAction.Delete => "- ${e.entity_id} (do wycofania)\n",
+        })
+        if e.action == BatchEntityAction.Delete { continue }
+        for j in 0..e.changes.len() {
+            let .Some(c) = e.changes.get_cloned(j) else { continue }
+            out.push(if c.before.is_none() { "    ${c.field}: ${shown(c.after)}\n" } else { "    ${c.field}: ${shown(c.before)} -> ${shown(c.after)}\n" })
+        }
+    }
+    for i in 0..p.approvals.len() { out.push("Czeka na zgodę: ${p.approvals[i].0}, rola ${p.approvals[i].1}\n") }
+    for i in 0..p.plan.warnings.len() { out.push("Uwaga, ${p.plan.warnings[i].where_text}: ${p.plan.warnings[i].message}\n") }
+    for i in 0..p.plan.problems.len() { out.push("Problem, ${p.plan.problems[i].where_text}: ${p.plan.problems[i].message}\n") }
+    if p.plan.problems.is_empty() && p.plan.entities.is_empty() { out.push("Nic do zrobienia.\n") }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// What a program reads
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct ReportChangeDto {
+    pub field: str,
+    @std.Json(omit_empty: true)
+    pub before: Option<ValDto>,
+    @std.Json(omit_empty: true)
+    pub after: Option<ValDto>,
+}
+
+@derive(std.Json)
+pub struct ReportEntityDto {
+    pub entity_id: str,
+    pub action: str,
+    pub changes: Vec<ReportChangeDto>,
+}
+
+@derive(std.Json)
+pub struct ReportApprovalDto {
+    pub entity_id: str,
+    pub role: str,
+}
+
+@derive(std.Json)
+pub struct ReportDto {
+    pub ok: bool,
+    pub stored: bool,
+    pub change_name: str,
+    pub entities: Vec<ReportEntityDto>,
+    pub approvals: Vec<ReportApprovalDto>,
+    pub warnings: Vec<BatchWarning>,
+    pub problems: Vec<BatchProblem>,
+}
+
+pub fn plan_report(p: CheckedPlan, stored: bool) -> ReportDto {
+    let entities: Vec<ReportEntityDto> = []
+    for i in 0..p.plan.entities.len() {
+        let .Some(e) = p.plan.entities.get_cloned(i) else { continue }
+        let changes: Vec<ReportChangeDto> = []
+        for j in 0..e.changes.len() {
+            let .Some(c) = e.changes.get_cloned(j) else { continue }
+            changes.push(ReportChangeDto { field: c.field.clone(), before: opt_dto(c.before), after: opt_dto(c.after) })
+        }
+        entities.push(ReportEntityDto { entity_id: e.entity_id.clone(), action: e.action.as_str(), changes: move changes })
+    }
+    let approvals: Vec<ReportApprovalDto> = []
+    for i in 0..p.approvals.len() { approvals.push(ReportApprovalDto { entity_id: p.approvals[i].0.clone(), role: p.approvals[i].1.clone() }) }
+    ReportDto {
+        ok: p.plan.problems.is_empty(),
+        stored,
+        change_name: p.plan.change_name.clone(),
+        entities: move entities,
+        approvals: move approvals,
+        warnings: p.plan.warnings.clone(),
+        problems: p.plan.problems.clone(),
+    }
+}
+
+priv fn opt_dto(v: Option<Val>) -> Option<ValDto> {
+    match (v) { .Some(x) => .Some(x.to_dto()), .None => .None }
+}
+
+/// Runs a command on the text of its files. The answer is what to print and whether it went well.
+pub fn run_command(c: Command, source: str, columns: Option<str>) -> (str, bool) needs { http.Call } fails { ScriptError } {
+    let names = match (columns) {
+        .Some(raw) => std.json.decode<ColumnsFile>(raw) catch {
+            std.json.Bad { .. } => fail ScriptError.Failed { message: "plik kolumn nie jest poprawnym JSON-em albo ma inny kształt niż w README" },
+        },
+        .None => ColumnsFile.empty(),
+    }
+    let checked = check_source(c.target, source, c.format, names, c.key)?
+    let ok = checked.plan.problems.is_empty()
+    let stored = c.store && checked.can_store()
+    let done: Option<StoredPlan> = if stored { .Some(store_plan(c.target, checked)?) } else { .None }
+    if c.json { return ("${std.json.encode(plan_report(checked, stored))}\n", ok) }
+    let out = plan_text(checked)
+    if done is .Some(d) { out.push(if d.replayed { "Było już zapisane.\n" } else { if c.target.release_group is .Some(g) { "Zaplanowano w grupie „${g}”, rekordów: ${d.stored}.\n" } else { "Zapisano, rekordów: ${d.stored}.\n" } }) }
+    if !ok { out.push("Nic nie zapisano.\n") }
+    (out, ok)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let c = match (parse_command(std.os.args().view_of())) {
+            .Ok(c) => c,
+            .Err(text) => {
+                std.sys.Stdio.eprintln(text)
+                return 2
+            },
+        }
+        let source = std.sys.Fs.read_text(c.file) catch { std.sys.IoError { .. } | std.Malformed { .. } => return unreadable(c.file) }
+        let columns: Option<str> = match (c.columns) {
+            .Some(path) => .Some(std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return unreadable(path) }),
+            .None => .None,
+        }
+        let done = provide { tls.Disabled, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), http.Call.FromClient } {
+            try run_command(c, source, columns)
+        }
+        match (done) {
+            .Ok(pair) => {
+                std.sys.Stdio.write_out(pair.0) catch { std.sys.IoError { .. } => return 1 }
+                if pair.1 { 0 } else { 1 }
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("Błąd: ${err.message()}")
+                1
+            },
+        }
+    }
+}
+
+priv fn unreadable(path: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Błąd: nie da się przeczytać pliku ${path} (musi być w UTF-8)")
+    2
+}
