@@ -15,6 +15,9 @@ namespace cms_poc
 // - Any other problem (the end of something live, a rollback, the very release or overlay being written) goes
 //   back to the caller with an explanation. `ProblemPolicy` says whether the caller may accept it.
 //
+// A reference is checked the same way (`references.blood`): content breaks when an entity it points at goes away,
+// also when the content itself has no plan. So planning a withdrawal looks at everything live that points there.
+//
 // The end of a release itself never fails: old content must not stay live because of a rule.
 // ---------------------------------------------------------------------------
 
@@ -31,9 +34,10 @@ pub enum ProblemPolicy {
 /// What changes the content at some moment.
 @derive(std.Json, Eq)
 pub struct PlanCauseDto {
-    /// `release_start`, `release_end`, `overlay_start`, `overlay_end`, or `now` for what is live already.
+    /// `release_start`, `release_end`, `overlay_start`, `overlay_end`, `reference_end` when an entity the content
+    /// points at goes away, `reference_start` when it comes, or `now` for what is live already.
     pub kind: str,
-    /// Release or overlay id; empty for `now`.
+    /// Release or overlay id, the entity for `reference_*`; empty for `now`.
     pub id: str,
 }
 
@@ -95,6 +99,9 @@ priv struct PlanRules {
 }
 
 priv const END_OF_TIME: u64 = 18_446_744_073_709_551_615
+
+/// No limit: a check that skips some content proves nothing.
+priv const EVERYTHING: u64 = 1_000_000_000
 
 pub fn EntityPlan.is_empty(p: EntityPlan) -> bool {
     for i in 0..p.releases.len() {
@@ -222,13 +229,12 @@ priv fn play_plan(p: EntityPlan, now: u64, mut release_groups: Map<str, Option<u
     out
 }
 
-/// What is wrong with the content shown at `at`; `going` are the release groups in by then.
-priv fn PlanRules.errors_of(r: PlanRules, own: Map<str, Val>, at: u64, going: [str], written: PlannedWrites) -> Vec<FieldErrorDto> needs { Storage } fails { KernelError } {
+/// What is wrong with the content shown at `view.at`.
+priv fn PlanRules.errors_of(r: PlanRules, own: Map<str, Val>, view: RefView, written: PlannedWrites) -> Vec<FieldErrorDto> needs { Storage } fails { KernelError } {
     let doc = apply_patch_map(r.inherited, own)
     let all: Vec<FieldErrorDto> = match ((r.schema, r.col)) {
         (.Some(reg), .Some(col)) => {
             let found = collect_document_validation(reg, col, doc, .None, r.validators.view_of(), ValidationMode.Strict)?.errors
-            let view = RefView { scopes: r.scopes.clone(), at, now: r.now, going: going.to_vec() }
             let broken = broken_references(reg, references_by_field(col, doc).view_of(), view, written)?
             for i in 0..broken.len() { found.push(broken[i].clone()) }
             found
@@ -260,6 +266,63 @@ priv fn has_problem(problems: [PlanProblemDto], p: PlanProblemDto) -> bool {
     false
 }
 
+/// Atomic release groups that cannot go ahead while `p` is as it is: held back in this round, or waiting for the
+/// approval of a release of `p`.
+priv fn waiting_for(p: EntityPlan, release_groups: Map<str, Option<u64>>) -> Vec<str> {
+    let out: Vec<str> = []
+    let cids = release_groups.keys_view()
+    for i in 0..cids.len() {
+        let go = release_groups.lookup(cids[i])
+        // Not atomic: its members enter one by one.
+        if go == .Some(.Some(0)) { continue }
+        let armed = false
+        for j in 0..p.releases.len() {
+            if p.releases[j].release_group_id == .Some(cids[i].clone()) && p.releases[j].status == ReleaseStatus.Armed { armed = true }
+        }
+        if go == .Some(.None) || !armed { out.push(cids[i].clone()) }
+    }
+    out
+}
+
+/// `moments` and those at which something the content points at comes or goes, although the content itself
+/// stays as it is.
+priv fn with_references(move moments: Vec<PlanMoment>, r: PlanRules, view: RefView, written: PlannedWrites) -> Vec<PlanMoment> needs { Storage } fails { KernelError } {
+    let (.Some(reg), .Some(col)) = (r.schema.clone(), r.col.clone()) else { return moments }
+    let ref_ids: Vec<str> = []
+    let held: Vec<Vec<str>> = []
+    for i in 0..moments.len() {
+        let here: Vec<str> = []
+        if moments[i].doc is .Some(own) {
+            let refs = references_by_field(col, apply_patch_map(r.inherited, own))
+            for j in 0..refs.len() {
+                here.push(refs[j].ref_id.clone())
+                if !ref_ids.contains(refs[j].ref_id) { ref_ids.push(refs[j].ref_id.clone()) }
+            }
+        }
+        held.push(move here)
+    }
+    if ref_ids.is_empty() { return moments }
+    let changes = reference_changes(reg, ref_ids.view_of(), view, written)?
+    let out: Vec<PlanMoment> = []
+    let next: u64 = 0
+    for i in 0..moments.len() {
+        out.push(moments[i].clone())
+        while next < changes.len() && (i + 1 == moments.len() || changes[next].at < moments[i + 1].at) {
+            let c = changes[next].clone()
+            next += 1
+            if c.at <= moments[i].at || !held[i].contains(c.ref_id) { continue }
+            let cause = PlanCauseDto { kind: if c.live { "reference_start" } else { "reference_end" }, id: c.ref_id.clone() }
+            let last = out.len() - 1
+            if out[last].at == c.at {
+                out[last].causes.push(move cause)
+            } else {
+                out.push(PlanMoment { at: c.at, causes: [cause], doc: moments[i].doc.clone() })
+            }
+        }
+    }
+    out
+}
+
 /// Rules the plan breaks, each where it starts to be broken. `written`: what is about to be stored.
 priv fn plan_problems(p: EntityPlan, r: PlanRules, written: PlannedWrites) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
     let out: Vec<PlanProblemDto> = []
@@ -273,12 +336,14 @@ priv fn plan_problems(p: EntityPlan, r: PlanRules, written: PlannedWrites) -> Ve
             // No atomic group to hold back: the first round said it all.
             if going.len() == cids.len() { break }
         }
-        let moments = play_plan(p, r.now, mut release_groups)?
+        let view = RefView { scopes: r.scopes.clone(), at: r.now, now: r.now, going: move going, blocked: waiting_for(p, release_groups) }
+        let moments = with_references(play_plan(p, r.now, mut release_groups)?, r, view, written)?
         let open: Vec<PlanProblemDto> = []
         for i in 0..moments.len() {
             let m = moments[i].clone()
+            view.at = m.at
             let errors: Vec<FieldErrorDto> = match (m.doc) {
-                .Some(doc) => r.errors_of(doc, m.at, going.view_of(), written)?,
+                .Some(doc) => r.errors_of(doc, view, written)?,
                 .None => [],
             }
             let still: Vec<PlanProblemDto> = []
@@ -347,11 +412,79 @@ priv fn release_problems(p: EntityPlan, rules: PlanRules, r: ReleaseRecord, writ
     added_problems(plan_problems(b, rules, written)?, plan_problems(a, rules, written)?.view_of())
 }
 
-/// `release_problems` for `r` as it will be stored on `head`.
-priv fn problems_of_release(cfg: ApiConfig, head: EntityHead, r: ReleaseRecord, q: Map<str, str>, now: u64, written: PlannedWrites) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
+priv fn add_refs(mut out: Vec<FieldRef>, more: Vec<FieldRef>) { for i in 0..more.len() { out.push(more[i].clone()) } }
+
+/// Which content with a plan may point at what one day: scopes by the entity their plan mentions. Read once for a
+/// whole commit, because a batch may take away a thousand entities.
+priv fn planned_users(cfg: ApiConfig) -> Map<str, Vec<ScopeEntityKey>> needs { Storage } fails { KernelError } {
+    let out: Map<str, Vec<ScopeEntityKey>> = Map.new()
+    let planned = Storage.list_due_transitions(END_OF_TIME, EVERYTHING)?
+    for i in 0..planned.len() {
+        let one = ScopeEntityKey { entity_id: planned[i].entity_id.clone(), scope_key: planned[i].scope_key.clone() }
+        let .Some(col) = resolve_col_opt(cfg.schema, one.entity_id) else { continue }
+        let .Some(head) = Storage.get_head(one.entity_id, one.scope_key)? else { continue }
+        let plan = load_plan(head)?
+        let refs: Vec<FieldRef> = []
+        for j in 0..plan.releases.len() {
+            let r = plan.releases[j].clone()
+            add_refs(mut refs, references_by_field(col, r.candidate_patch))
+            if r.armed_patch is .Some(p) { add_refs(mut refs, references_by_field(col, p)) }
+        }
+        for j in 0..plan.overlays.len() { add_refs(mut refs, references_by_field(col, plan.overlays[j].patch)) }
+        for j in 0..refs.len() {
+            let users = out.lookup(refs[j].ref_id) ?? []
+            if users.contains(one) { continue }
+            users.push(one.clone())
+            out.insert(refs[j].ref_id.clone(), move users)
+        }
+    }
+    out
+}
+
+/// Whether `head` is gone at some moment from `now` on.
+priv fn is_taken_away(head: EntityHead, now: u64, written: PlannedWrites) -> bool needs { Storage } fails { KernelError } {
+    let view = RefView { scopes: [head.scope_key.clone()], at: now, now, going: [] }
+    let moments = target_moments(head, view, written)?
+    for i in 0..moments.len() { if moments[i].doc.is_none() { return true } }
+    false
+}
+
+/// What other content would break later because of what `written` does to `head`: content that points at it now,
+/// and content with a plan, which may point at it one day. Entities in `written` are left out: their own plan is
+/// checked.
+priv fn problems_of_users(cfg: ApiConfig, head: EntityHead, scope_chain: Option<str>, now: u64, planned: Map<str, Vec<ScopeEntityKey>>, written: PlannedWrites) -> Vec<(PlanProblemDto, ProblemPolicy)> needs { Storage } fails { KernelError } {
+    let out: Vec<(PlanProblemDto, ProblemPolicy)> = []
+    let users = Storage.list_reverse_refs(head.entity_id, EVERYTHING)?
+    let later = planned.lookup(head.entity_id) ?? []
+    for i in 0..later.len() { if !users.contains(later[i]) { users.push(later[i].clone()) } }
+    for i in 0..users.len() {
+        if written.heads.contains("${users[i].entity_id}@${users[i].scope_key}") { continue }
+        let .Some(user) = Storage.get_head(users[i].entity_id, users[i].scope_key)? else { continue }
+        // The chain the caller sent is about the scope of this write.
+        let rules = if user.scope_key == head.scope_key { plan_rules(cfg, user, scope_chain, now)? } else { plan_rules(cfg, user, .None, now)? }
+        let plan = load_plan(user)?
+        let known = plan_problems(plan, rules, PlannedWrites.none())?
+        let added = added_problems(plan_problems(plan, rules, written)?, known.view_of())
+        // What is broken right now is up to the withdrawal itself.
+        for j in 0..added.len() { if added[j].at > now { out.push((added[j].clone(), rules.policy)) } }
+    }
+    out
+}
+
+/// `release_problems` for `r` as it will be stored on `head`, with what a withdrawal breaks elsewhere. `planned`:
+/// `planned_users`, which only a withdrawal needs.
+priv fn problems_of_release(cfg: ApiConfig, head: EntityHead, r: ReleaseRecord, q: Map<str, str>, now: u64, planned: Map<str, Vec<ScopeEntityKey>>, written: PlannedWrites) -> Vec<PlanProblemDto> needs { Storage } fails { KernelError } {
     let plan = load_plan(head)?
     plan.releases = replace_release_in_list(plan.releases.view_of(), r)
-    release_problems(plan, plan_rules(cfg, head, q.lookup("scope_chain"), now)?, r, written)?
+    let out = release_problems(plan, plan_rules(cfg, head, q.lookup("scope_chain"), now)?, r, written)?
+    if r.withdraw.is_none() || (r.status != ReleaseStatus.Pending && r.status != ReleaseStatus.Armed) || !r.conflicts.is_empty() { return out }
+    let approved = PlannedWrites { release_groups: written.release_groups.clone(), heads: written.heads.clone(), releases: written.releases.clone() }
+    let armed = r.clone()
+    if armed.status == ReleaseStatus.Pending { arm_release(mut armed, now) }
+    approved.releases.push(move armed)
+    let users = problems_of_users(cfg, head, q.lookup("scope_chain"), now, planned, approved)?
+    for i in 0..users.len() { out.push(users[i].0.clone()) }
+    out
 }
 
 /// What `keep_consistent` did besides letting the write through.
@@ -403,7 +536,13 @@ pub fn keep_consistent(mut tx: StorageCommit, cfg: ApiConfig, who: PlanCaller) -
                 after.overlays = replace_overlay_in_list(after.overlays.view_of(), ov)
             }
         }
-        if before.is_empty() && after.is_empty() { continue }
+        if before.is_empty() && after.is_empty() {
+            let .Some(col) = resolve_col_opt(cfg.schema, head.entity_id) else { continue }
+            let all = to_store ?? PlannedWrites.of(tx)
+            let matters = points_at_planned(col, stored, head, read_scopes(head.scope_key, who.scope_chain).view_of(), all)?
+            to_store = .Some(move all)
+            if !matters { continue }
+        }
         let rules = plan_rules(cfg, head, who.scope_chain, who.now)?
         if rules.col.is_none() && rules.validators.is_empty() { continue }
         let known = plan_problems(before, rules, PlannedWrites.none())?
@@ -436,6 +575,21 @@ pub fn keep_consistent(mut tx: StorageCommit, cfg: ApiConfig, who: PlanCaller) -
             if saved && left[i].at <= who.now { continue }
             asked.push(left[i].clone())
             if rules.policy == ProblemPolicy.Refuse { may_accept = false }
+        }
+    }
+    // Content nobody writes now may point at an entity this commit plans to take away.
+    let stored_now = PlannedWrites.of(tx)
+    let planned: Option<Map<str, Vec<ScopeEntityKey>>> = .None
+    for hi in 0..tx.head_puts.len() {
+        let head = tx.head_puts[hi].head.clone()
+        if head.mode != CollectionMode.Versioned || (head.next_transition_at.is_none() && head.state == HeadState.Visible) { continue }
+        if !is_taken_away(head, who.now, stored_now)? { continue }
+        let by_target = planned ?? planned_users(cfg)?
+        let users = problems_of_users(cfg, head, who.scope_chain, who.now, by_target, stored_now)?
+        planned = .Some(move by_target)
+        for i in 0..users.len() {
+            asked.push(users[i].0.clone())
+            if users[i].1 == ProblemPolicy.Refuse { may_accept = false }
         }
     }
     if asked.is_empty() { return kept }

@@ -11,7 +11,8 @@ namespace cms_poc
 // - A save is refused when it adds a reference to an entity that is not live in the scopes the content is read
 //   in. References that were broken before do not stand in the way of fixing something else.
 // - At planned moments a missing entity is one more rule the content can break (`consistency.blood`).
-// - The other direction, taking away an entity somebody points at, is `api_withdraw.blood`.
+// - The other direction: taking away an entity somebody points at is refused by `api_withdraw.blood` when it
+//   happens now, and by `keep_consistent` when it is planned. Both look at live content that points at it.
 // ---------------------------------------------------------------------------
 
 /// What a commit is about to store, for questions about other entities.
@@ -49,6 +50,15 @@ priv struct RefView {
     pub now: u64,
     /// Release groups that go ahead by then: their members count as approved.
     pub going: Vec<str>,
+    /// Atomic release groups that wait for the content holding the reference: none of their members enters.
+    pub blocked: Vec<str> = [],
+}
+
+/// A planned moment at which an entity stops or starts being there for those who point at it.
+priv struct ReferenceChange {
+    pub at: u64,
+    pub ref_id: str,
+    pub live: bool,
 }
 
 /// The scopes a reader of `scope_key` sees: itself, `global` and what the caller named in `?scope_chain=`.
@@ -68,9 +78,7 @@ priv fn is_live_at(col: CollectionSchema, entity_id: str, view: RefView, written
     }
     for i in 0..view.scopes.len() {
         let scope_key = view.scopes[i].clone()
-        let planned = written.heads.lookup("${entity_id}@${scope_key}")
-        let head_opt: Option<EntityHead> = match (planned) { .Some(h) => .Some(move h), .None => Storage.get_head(entity_id, scope_key)? }
-        let .Some(head) = head_opt else { continue }
+        let .Some(head) = stored_or_written(entity_id, scope_key, written)? else { continue }
         if col.mode == CollectionMode.MutableFast || shows_at(head, view, written)? { return true }
     }
     false
@@ -78,6 +86,14 @@ priv fn is_live_at(col: CollectionSchema, entity_id: str, view: RefView, written
 
 /// Whether `head` is live at `view.at`, after everything planned on it until then.
 priv fn shows_at(head: EntityHead, view: RefView, written: PlannedWrites) -> bool needs { Storage } fails { KernelError } {
+    let moments = target_moments(head, view, written)?
+    let live = false
+    for i in 0..moments.len() { if moments[i].at <= view.at { live = moments[i].doc.is_some() } }
+    live
+}
+
+/// What is shown of `head` from `view.now` on, with what the commit is about to store.
+priv fn target_moments(head: EntityHead, view: RefView, written: PlannedWrites) -> Vec<PlanMoment> needs { Storage } fails { KernelError } {
     let plan = EntityPlan { head: head.clone(), releases: Storage.list_releases(head.entity_id, head.scope_key)?, overlays: [] }
     for i in 0..written.releases.len() {
         let r = written.releases[i].clone()
@@ -85,7 +101,10 @@ priv fn shows_at(head: EntityHead, view: RefView, written: PlannedWrites) -> boo
             plan.releases = replace_release_in_list(plan.releases.view_of(), r)
         }
     }
-    if plan.is_empty() { return head.state == HeadState.Visible }
+    if plan.is_empty() {
+        let doc: Option<Map<str, Val>> = if head.state == HeadState.Visible { .Some(head.fields.clone()) } else { .None }
+        return [PlanMoment { at: view.now, causes: [], doc: move doc }]
+    }
     for i in 0..plan.releases.len() {
         let r = plan.releases[i].clone()
         let going = match (r.release_group_id) { .Some(id) => view.going.contains(id), .None => false }
@@ -95,10 +114,62 @@ priv fn shows_at(head: EntityHead, view: RefView, written: PlannedWrites) -> boo
         }
     }
     let groups = release_group_guess(plan.releases.view_of(), written.release_groups.view_of(), true)?
-    let moments = play_plan(plan, view.now, mut groups)?
-    let live = false
-    for i in 0..moments.len() { if moments[i].at <= view.at { live = moments[i].doc.is_some() } }
-    live
+    for i in 0..view.blocked.len() {
+        if groups.contains(view.blocked[i]) { groups.insert(view.blocked[i].clone(), .None) }
+    }
+    play_plan(plan, view.now, mut groups)?
+}
+
+/// When the entities in `ref_ids` come and go after `view.now`.
+priv fn reference_changes(reg: SchemaRegistry, ref_ids: [str], view: RefView, written: PlannedWrites) -> Vec<ReferenceChange> needs { Storage } fails { KernelError } {
+    let out: Vec<ReferenceChange> = []
+    for i in 0..ref_ids.len() {
+        let ref_id = ref_ids[i].clone()
+        if reg.resolve_collection(ref_id)?.mode != CollectionMode.Versioned { continue }
+        let shown: Vec<Vec<PlanMoment>> = []
+        let times: Vec<u64> = [view.now]
+        for j in 0..view.scopes.len() {
+            let .Some(head) = stored_or_written(ref_id, view.scopes[j], written)? else { continue }
+            let moments = target_moments(head, view, written)?
+            for k in 0..moments.len() { if !times.contains(moments[k].at) { times.push(moments[k].at) } }
+            shown.push(move moments)
+        }
+        times.sort()
+        let was = false
+        for t in 0..times.len() {
+            let live = false
+            for j in 0..shown.len() {
+                let here = false
+                for k in 0..shown[j].len() { if shown[j][k].at <= times[t] { here = shown[j][k].doc.is_some() } }
+                if here { live = true }
+            }
+            if t > 0 && live != was { out.push(ReferenceChange { at: times[t], ref_id: ref_id.clone(), live }) }
+            was = live
+        }
+    }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}
+
+priv fn stored_or_written(entity_id: str, scope_key: str, written: PlannedWrites) -> Option<EntityHead> needs { Storage } fails { KernelError } {
+    match (written.heads.lookup("${entity_id}@${scope_key}")) { .Some(h) => .Some(move h), .None => Storage.get_head(entity_id, scope_key)? }
+}
+
+/// Whether `head` points at something whose plan matters to it: a reference this commit adds, or an entity it
+/// writes as well. Anything else was checked when it was stored.
+priv fn points_at_planned(col: CollectionSchema, stored: EntityHead, head: EntityHead, scopes: [str], written: PlannedWrites) -> bool needs { Storage } fails { KernelError } {
+    let refs = references_by_field(col, head.fields)
+    if refs.is_empty() || head.state != HeadState.Visible { return false }
+    let old: Vec<FieldRef> = if stored.state == HeadState.Visible { references_by_field(col, stored.fields) } else { [] }
+    for i in 0..refs.len() {
+        for j in 0..scopes.len() {
+            let here = written.heads.contains("${refs[i].ref_id}@${scopes[j]}")
+            if here { return true }
+            if old.contains(refs[i]) { continue }
+            if Storage.get_head(refs[i].ref_id, scopes[j])? is .Some(h) && h.next_transition_at.is_some() { return true }
+        }
+    }
+    false
 }
 
 /// Which of `refs` lead nowhere.

@@ -136,7 +136,6 @@ Pierwsze trzy zasady sprawdza [`script_verify_tests.blood`](script_verify_tests.
 - Jedno uruchomienie to jedna kolekcja, jeden zakres (`--scope`) i do 1000 zmienionych rekordów.
 - Zmienia tylko kolekcje z historią (tryb `Versioned`) i tylko rekordy, które mają treść w podanym zakresie.
 - Rekord, do którego skrypt tylko się odwołuje (`@love-24.cena`), jest sprawdzany tuż przed zapisem, ale nie w samym zapisie. Zmiana dokładnie w tym momencie może umknąć.
-- Wycofanie (`-love-12`) rekordu, na który inny wskazuje, jest odrzucane tylko wtedy, gdy ma wejść od razu. Z `--release-group` silnik je przyjmie, a zerwany odnośnik pokaże w `GET /v1/problems` dopiero po starcie kampanii.
 - Adres musi zaczynać się od `http://`, bo TLS w Blood nie przeszedł audytu. Do zdalnego serwera połącz się tunelem, na przykład `ssh -L 8080:localhost:8080 serwer`.
 
 Polecenie kończy się kodem `0`, gdy się udało, `1`, gdy się nie udało, i `2`, gdy źle je wywołano. `--json` daje wynik dla innego programu. Uruchom je bez argumentów, żeby zobaczyć wszystkie opcje.

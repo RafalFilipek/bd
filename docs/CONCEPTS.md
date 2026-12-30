@@ -167,7 +167,8 @@ Plik: [`references.blood`](../references.blood), testy: [`references_tests.blood
 - **Zakresy:** encja musi być na żywo w zapisywanym zakresie, w `global` albo w zakresie z `?scope_chain=`.
 - **Usunięcie** wskazywanej encji zatrzymuje `409 entity_in_use`. Po `?force=true` zepsute odnośniki pokazuje `GET /v1/problems`.
 
-Zaplanowane wycofanie nie sprawdza, kto na encję wskazuje. Skutek widać w `GET /v1/problems`, gdy wejdzie w życie.
+- **Zaplanowane wycofanie** jest sprawdzane już przy planowaniu. Przykład: artykuł poleca ofertę X, a ktoś planuje wycofać X na 1 września. Zapis dostaje `422 inconsistent_plan`, w `problems` stoi artykuł, a w `causes` `reference_end` z ID oferty. Wyjścia są trzy: usunąć odnośnik wcześniej, zaplanować usunięcie odnośnika i wycofanie w jednej grupie `Atomic` albo świadomie zapisać z `X-Accept-Problems`.
+- **W drugą stronę** działa tak samo: nie da się dodać odnośnika do encji, która ma zaplanowane zniknięcie, chyba że sam odnośnik zniknie najpóźniej razem z nią.
 
 ### Ograniczenia
 

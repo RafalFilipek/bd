@@ -1,0 +1,338 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Formal model of references in time (`references_verify_tests.blood`), ADR-020, ADR-022
+// ---------------------------------------------------------------------------
+// `LinkModel` says which plans must be refused so that no reader ever follows a reference to nothing; the HTTP
+// API is then compared with it after every action, in every state the model can reach.
+//
+//   LK-1: no reachable state of the model shows a reference to nothing
+//   LK-2: a model that looks only at the present, or only at live content, is caught
+//   LK-3: the HTTP API over `Storage` accepts and refuses exactly what the model does
+//
+// The world: `note:a` may point at `note:b`. Three releases can be planned: `point` adds the reference, `drop`
+// removes it and `leave` takes `note:b` away. The clock stands at 0, 1 or 2 (100, 200 or 300 in the engine).
+// ---------------------------------------------------------------------------
+
+/// A release that is planned at most once.
+@derive(Eq, Ord, Hash, Copy)
+pub enum LinkPlan {
+    Never,
+    At1,
+    At2,
+    /// Entered or called off.
+    Spent,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct LinkState {
+    pub clock: u8,
+    /// `note:a` points at `note:b` now.
+    pub points: bool,
+    /// `note:b` is live now.
+    pub there: bool,
+    pub point: LinkPlan,
+    pub drop: LinkPlan,
+    pub leave: LinkPlan,
+    /// A reader meets a reference to nothing now, or an editor who looks ahead.
+    pub dangling: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum LinkAct {
+    AddRef,
+    DropRef,
+    PlanPoint1,
+    PlanDrop1,
+    PlanDrop2,
+    PlanLeave1,
+    PlanLeave2,
+    CancelPoint,
+    CancelDrop,
+    CancelLeave,
+    Delete,
+    Tick,
+}
+
+priv const LINK_ACTS: [LinkAct; 12] = [
+    LinkAct.AddRef,
+    LinkAct.DropRef,
+    LinkAct.PlanPoint1,
+    LinkAct.PlanDrop1,
+    LinkAct.PlanDrop2,
+    LinkAct.PlanLeave1,
+    LinkAct.PlanLeave2,
+    LinkAct.CancelPoint,
+    LinkAct.CancelDrop,
+    LinkAct.CancelLeave,
+    LinkAct.Delete,
+    LinkAct.Tick,
+]
+
+/// Each flag removes one rule (`LK-2`).
+@derive(Copy)
+pub struct LinkModel {
+    pub sees_only_now: bool = false,
+    pub forgets_planned_references: bool = false,
+}
+
+priv fn link_act_name(a: LinkAct) -> str {
+    match (a) {
+        LinkAct.AddRef => "add_ref",
+        LinkAct.DropRef => "drop_ref",
+        LinkAct.PlanPoint1 => "plan_point_1",
+        LinkAct.PlanDrop1 => "plan_drop_1",
+        LinkAct.PlanDrop2 => "plan_drop_2",
+        LinkAct.PlanLeave1 => "plan_leave_1",
+        LinkAct.PlanLeave2 => "plan_leave_2",
+        LinkAct.CancelPoint => "cancel_point",
+        LinkAct.CancelDrop => "cancel_drop",
+        LinkAct.CancelLeave => "cancel_leave",
+        LinkAct.Delete => "delete",
+        LinkAct.Tick => "tick",
+    }
+}
+
+impl verify.Named<LinkAct> for LinkModel {
+    fn action_name(_m: Self, a: LinkAct) -> str { link_act_name(a) }
+}
+
+priv fn link_start(points: bool) -> LinkState {
+    LinkState { clock: 0, points, there: true, point: LinkPlan.Never, drop: LinkPlan.Never, leave: LinkPlan.Never, dangling: false }
+}
+
+pub fn LinkPlan.waits(p: LinkPlan) -> bool { p == LinkPlan.At1 || p == LinkPlan.At2 }
+
+pub fn LinkPlan.due(p: LinkPlan, clock: u8) -> bool { (p == LinkPlan.At1 && clock >= 1) || (p == LinkPlan.At2 && clock >= 2) }
+
+/// `s` as it will be at `clock` if nobody does anything.
+priv fn link_at(s: LinkState, clock: u8) -> LinkState {
+    let n = s
+    n.clock = clock
+    if n.point.due(clock) { n.points = true; n.point = LinkPlan.Spent }
+    if n.drop.due(clock) { n.points = false; n.drop = LinkPlan.Spent }
+    if n.leave.due(clock) { n.there = false; n.leave = LinkPlan.Spent }
+    n.dangling = n.points && !n.there
+    n
+}
+
+priv fn link_breaks(s: LinkState) -> bool {
+    for t in s.clock..3 { if link_at(s, t).dangling { return true } }
+    false
+}
+
+/// The state after `a`, or `.None` when the API must refuse it and change nothing.
+priv fn LinkModel.next(m: LinkModel, s: LinkState, a: LinkAct) -> Option<LinkState> {
+    let n = s
+    match (a) {
+        LinkAct.AddRef => n.points = true,
+        LinkAct.DropRef => n.points = false,
+        LinkAct.PlanPoint1 => n.point = LinkPlan.At1,
+        LinkAct.PlanDrop1 => n.drop = LinkPlan.At1,
+        LinkAct.PlanDrop2 => n.drop = LinkPlan.At2,
+        LinkAct.PlanLeave1 => n.leave = LinkPlan.At1,
+        LinkAct.PlanLeave2 => n.leave = LinkPlan.At2,
+        LinkAct.CancelPoint => n.point = LinkPlan.Spent,
+        LinkAct.CancelDrop => n.drop = LinkPlan.Spent,
+        LinkAct.CancelLeave => n.leave = LinkPlan.Spent,
+        // A withdrawal that still waits stays on the list and has nothing left to do.
+        LinkAct.Delete => n.there = false,
+        LinkAct.Tick => return .Some(link_at(s, s.clock + 1)),
+    }
+    let seen = n
+    let takes = a == LinkAct.Delete || a == LinkAct.PlanLeave1 || a == LinkAct.PlanLeave2
+    if m.forgets_planned_references && takes && !s.points { seen.point = LinkPlan.Never }
+    let refused = if m.sees_only_now { n.points && !n.there } else { link_breaks(seen) }
+    if refused { return .None }
+    n.dangling = n.points && !n.there
+    .Some(n)
+}
+
+impl verify.Model<LinkState, LinkAct> for LinkModel {
+    fn init(_m: Self, mut out: Vec<LinkState>) { out.push(link_start(false)) }
+
+    /// Every action that means something in `s`, also those the API has to refuse. Editing by hand a field that a
+    /// waiting release changes is a conflict to resolve (`temporal.blood`), which is another model's business.
+    fn actions(_m: Self, s: LinkState, mut out: Vec<LinkAct>) {
+        let edits = !s.point.waits() && !s.drop.waits()
+        for i in 0..LINK_ACTS.len() {
+            let a = LINK_ACTS[i]
+            let offered = match (a) {
+                LinkAct.AddRef => edits && !s.points,
+                LinkAct.DropRef => edits && s.points,
+                LinkAct.PlanPoint1 => s.point == LinkPlan.Never && !s.drop.waits() && s.clock == 0 && !s.points,
+                LinkAct.PlanDrop1 => s.drop == LinkPlan.Never && s.clock == 0 && s.points,
+                LinkAct.PlanDrop2 => s.drop == LinkPlan.Never && s.clock < 2 && (s.points || s.point.waits()),
+                LinkAct.PlanLeave1 => s.leave == LinkPlan.Never && s.clock == 0 && s.there,
+                LinkAct.PlanLeave2 => s.leave == LinkPlan.Never && s.clock < 2 && s.there,
+                LinkAct.CancelPoint => s.point.waits(),
+                LinkAct.CancelDrop => s.drop.waits(),
+                LinkAct.CancelLeave => s.leave.waits(),
+                LinkAct.Delete => s.there,
+                LinkAct.Tick => s.clock < 2,
+            }
+            if offered { out.push(a) }
+        }
+    }
+
+    fn step(m: Self, s: LinkState, a: LinkAct) -> Option<LinkState> { m.next(s, a) }
+
+    fn check(_m: Self, s: LinkState, mut broken: Vec<verify.FailureId>) {
+        if s.dangling { broken.push(verify.FailureId.invariant("link", verify.FailureKind.Custom("dangling"))) }
+    }
+}
+
+priv fn link_verdict(m: LinkModel, name: str) -> verify.Proof<LinkAct> {
+    verify.spec<LinkModel, LinkState, LinkAct>(m).try_explore(.{ name: name.clone() }).verdict
+}
+
+test "LK-1: no reachable state of the model shows a reference to nothing" {
+    assert link_verdict(LinkModel {}, "link") is verify.Proof.Proved { stats: .Graph { states: n, .. } } && n > 50
+}
+
+test "LK-2: a model that looks only at the present, or only at live content, is caught" {
+    let kind: Option<verify.FailureKind> = .Some(verify.FailureKind.Custom("dangling"))
+    verify.assert_all_break([
+        verify.breaks("now", link_verdict(LinkModel { sees_only_now: true }, "now"), op: .Some("link"), kind: kind.clone()),
+        verify.breaks("planned", link_verdict(LinkModel { forgets_planned_references: true }, "planned"), op: .Some("link"), kind: kind.clone()),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// The real engine under the model
+// ---------------------------------------------------------------------------
+
+/// `false` when refused. A refusal has to be about references, so anything else fails the test.
+priv fn link_ask(now: u64, method: http.Method, path: str, body: str) -> bool needs { Storage, ReadCache } fails { KernelError } {
+    let (status, raw) = wr_call(now, method, path, CL_ADMIN, body)?
+    if status < 400 { return true }
+    if (status == 422 && raw.contains("ref_not_found")) || (status == 409 && raw.contains("entity_in_use")) { return false }
+    fail KernelError.StorageError { detail: "${path} answered ${status}: ${raw}" }
+}
+
+priv fn link_plan(now: u64, id: str, name: str, at: u64, what: str) -> bool needs { Storage, ReadCache } fails { KernelError } {
+    link_ask(now, http.Method.Post, "/v1/entities/${id}/releases", "{\"release_id\":\"${name}\",\"effective_at\":${at},${what}}")?
+}
+
+priv fn link_do(now: u64, a: LinkAct) -> bool needs { Storage, ReadCache } fails { KernelError } {
+    let post = http.Method.Post
+    let on = "{${ba_link("b")}}"
+    let off = "{\"next\":null}"
+    match (a) {
+        LinkAct.AddRef => link_ask(now, http.Method.Patch, "/v1/entities/note:a", on)?,
+        LinkAct.DropRef => link_ask(now, http.Method.Patch, "/v1/entities/note:a", off)?,
+        LinkAct.PlanPoint1 => link_plan(now, "note:a", "point", 200, "\"patch\":${on}")?,
+        LinkAct.PlanDrop1 => link_plan(now, "note:a", "drop", 200, "\"patch\":${off}")?,
+        LinkAct.PlanDrop2 => link_plan(now, "note:a", "drop", 300, "\"patch\":${off}")?,
+        LinkAct.PlanLeave1 => link_plan(now, "note:b", "leave", 200, "\"withdraw\":true")?,
+        LinkAct.PlanLeave2 => link_plan(now, "note:b", "leave", 300, "\"withdraw\":true")?,
+        LinkAct.CancelPoint => link_ask(now, post, "/v1/entities/note:a/releases/point/revoke", "")?,
+        LinkAct.CancelDrop => link_ask(now, post, "/v1/entities/note:a/releases/drop/revoke", "")?,
+        LinkAct.CancelLeave => link_ask(now, post, "/v1/entities/note:b/releases/leave/revoke", "")?,
+        LinkAct.Delete => link_ask(now, http.Method.Delete, "/v1/entities/note:b", "")?,
+        LinkAct.Tick => true,
+    }
+}
+
+priv fn link_release(now: u64, id: str, name: str) -> LinkPlan needs { Storage, ReadCache } fails { KernelError } {
+    let raw = wr_do(now, http.Method.Get, "/v1/entities/${id}/releases", "", 200)?
+    let list = std.json.decode<ReleaseListResponseDto>(raw) catch { std.json.Bad { .. } => fail KernelError.StorageError { detail: raw } }
+    for i in 0..list.releases.len() {
+        let r = list.releases[i].clone()
+        if r.release_id != name { continue }
+        if r.status != "armed" && r.status != "pending" { return LinkPlan.Spent }
+        return if r.effective_at == 200 { LinkPlan.At1 } else { LinkPlan.At2 }
+    }
+    LinkPlan.Never
+}
+
+/// Whether `note:a` points at `note:b`, and whether `note:b` is there, for somebody who looks at `at`.
+priv fn link_seen(now: u64, at: u64) -> (bool, bool) needs { Storage, ReadCache } fails { KernelError } {
+    let q = if at > now { "?as_of=${at}" } else { "" }
+    let a = wr_do(now, http.Method.Get, "/v1/entities/note:a${q}", "", 200)?
+    let (b, _) = wr_call(now, http.Method.Get, "/v1/entities/note:b${q}", CL_ADMIN, "")?
+    (a.contains("note:b"), b == 200)
+}
+
+priv fn link_observe(now: u64, clock: u8) -> LinkState needs { Storage, ReadCache } fails { KernelError } {
+    let (points, there) = link_seen(now, now)?
+    let dangling = points && !there
+    for t in clock.to_u64() + 1..3 {
+        let (p, e) = link_seen(now, t * 100 + 100)?
+        if p && !e { dangling = true }
+    }
+    LinkState {
+        clock,
+        points,
+        there,
+        point: link_release(now, "note:a", "point")?,
+        drop: link_release(now, "note:a", "drop")?,
+        leave: link_release(now, "note:b", "leave")?,
+        dangling,
+    }
+}
+
+/// Replays `acts` on a fresh store; `.None` when the API refused the last one.
+priv fn link_replay(acts: [LinkAct]) -> Option<LinkState> fails { KernelError } {
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        wr_put(1, "note:b", "{\"title\":\"B\"}")?
+        wr_put(1, "note:a", "{\"title\":\"A\"}")?
+        let clock: u8 = 0
+        for i in 0..acts.len() {
+            if acts[i] == LinkAct.Tick { clock += 1 }
+            let now = clock.to_u64() * 100 + 101 + i
+            let _ = scheduler_tick(now, .Some(wr_schema()))?
+            if !link_do(now, acts[i])? { return .None }
+        }
+        .Some(link_observe(clock.to_u64() * 100 + 150, clock)?)
+    }
+}
+
+/// The engine as a system under test. Paths share their beginnings, so each one runs only once.
+priv struct LinkEngine {
+    pub acts: Vec<LinkAct>,
+    pub now: LinkState,
+    pub known: Map<str, Option<LinkState>>,
+    pub trouble: str,
+}
+
+impl verify.Sut<LinkState, LinkAct> for LinkEngine {
+    fn reset(mut e: Self) {
+        e.acts.clear()
+        e.now = link_start(false)
+    }
+
+    fn apply(mut e: Self, a: LinkAct) fails { verify.Refused } {
+        e.acts.push(a)
+        let key = ""
+        for i in 0..e.acts.len() { key.push("${link_act_name(e.acts[i])} ") }
+        let got: Option<LinkState> = match (e.known.lookup(key)) {
+            .Some(known) => known,
+            .None => {
+                let fresh: Option<LinkState> = match (try link_replay(e.acts.view_of())) {
+                    .Ok(got) => got,
+                    .Err(err) => {
+                        if e.trouble.is_empty() { e.trouble = "${key}: ${kernel_error_response(err).status}" }
+                        .None
+                    },
+                }
+                e.known.insert(move key, fresh)
+                fresh
+            },
+        }
+        let .Some(s) = got else { fail verify.Refused {} }
+        e.now = s
+    }
+
+    fn observe(e: Self) -> LinkState { e.now }
+}
+
+test "LK-3: the engine accepts and refuses exactly what the model does" {
+    let sp = verify.spec<LinkModel, LinkState, LinkAct>(LinkModel {})
+    let space = sp.explore(.{ name: "link_space" })
+    let engine = LinkEngine { acts: [], now: link_start(false), known: Map.new(), trouble: "" }
+    let verdict = sp.try_conform(space, mut engine, .{ name: "link_engine" })
+    // A refusal the model expects must be a refusal, not a crash.
+    std.test.assert_eq_str("trouble", engine.trouble, "")
+    verdict.assert_proved()
+}

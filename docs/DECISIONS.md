@@ -95,6 +95,6 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 
 ## ADR-022: Odnośnik zawsze prowadzi do istniejącej encji
 
-- **Decyzja:** Zapis, który dodaje odnośnik do nieistniejącej encji, jest odrzucany. Sprawdza to jeden moduł na całym zatwierdzeniu, tuż przed zapisem. Dla wydań i nakładek brak encji jest kolejnym problemem planu (ADR-021).
+- **Decyzja:** Zapis, który dodaje odnośnik do nieistniejącej encji, jest odrzucany. Sprawdza to jeden moduł na całym zatwierdzeniu, tuż przed zapisem. Dla wydań i nakładek brak encji jest kolejnym problemem planu (ADR-021). Tak samo oceniane jest zniknięcie encji: zaplanowane wycofanie sprawdza treść, która na nią wskazuje teraz albo ma wskazywać w przyszłości, i jest odrzucane w dniu planowania. Model tych zasad jest porównywany z API ([`references_verify_tests.blood`](../references_verify_tests.blood)).
 - **Dlaczego:** Usuwanie już pilnowało odnośników, a zapis nie, więc literówka w ID trafiała na żywo. Sprawdzanie pojedynczych pól przy zapisie nie pozwoliłoby utworzyć naraz encji, które wskazują na siebie.
-- **Koszt:** Dane trzeba tworzyć od wskazywanych encji albo w jednej paczce. Dwa równoległe żądania, z których jedno usuwa encję, a drugie dodaje do niej odnośnik, mogą się minąć; pokaże to `GET /v1/problems`.
+- **Koszt:** Dane trzeba tworzyć od wskazywanych encji albo w jednej paczce. Dwa równoległe żądania, z których jedno usuwa encję, a drugie dodaje do niej odnośnik, mogą się minąć; pokaże to `GET /v1/problems`. Wycofanie czyta plany wszystkich encji, które coś zaplanowały, bo indeks odnośników zna tylko treść na żywo.
