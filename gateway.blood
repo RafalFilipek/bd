@@ -3,16 +3,13 @@ namespace cms_poc
 // ---------------------------------------------------------------------------
 // Unified CommandGateway & QueryService (`gateway.blood`) — Architectural Reset R2
 // ---------------------------------------------------------------------------
-// Single canonical gate for ALL write doors (`PUT`, `PATCH`, `POST /drafts`,
-// `POST/PATCH /releases`, `approve`, `revoke`, `resolve-conflict`, `hotfix`,
-// `overlays`, `overlays/approve`, `fast`, `ledger`, `batch`) and ALL read doors
-// (`GET /entities`, `GET /rendered`, `POST /mget`):
-//   1. Universal `X-Idempotency-Key` check + atomic replay/conflict (`409`)
-//   2. Universal `ETag: "v:<n>"` + `If-Match` / `X-Expected-Version` CAS
-//   3. Single authorization + `IdentityMode.Strict` + denial SHA-256 audit gate
-//   4. Multi-error structured `422` validation (`errors: [{ path, code, message, params }]`)
-//   5. Uniform live `ApprovalRule` & 4-eyes `GovernanceOptions` enforcement
-//   6. Unified 1:1 nested TS/Zod `QueryService` with `ReadCache` across GET/rendered/mget
+// Checks and answers that the HTTP handlers share. The order of a write, its idempotency and its commit
+// live in `writes.blood`.
+//   1. `ETag: "v:<n>"` and `If-Match` / `X-Expected-Version`
+//   2. `AccessPolicy` check with a denial in the audit log
+//   3. Multi-error structured `422` validation (`errors: [{ path, code, message, params }]`)
+//   4. Live `ApprovalRule` & 4-eyes `GovernanceOptions` enforcement
+//   5. Unified 1:1 nested TS/Zod `QueryService` with `ReadCache` across GET/rendered/mget
 // ---------------------------------------------------------------------------
 
 /// Structured multi-error HTTP `422` payload returned by ALL write doors.

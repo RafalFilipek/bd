@@ -160,7 +160,7 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 - **Kontekst:** Działy bezpieczeństwa i compliance (CMS + systemy zgód RODO / BOK) wymagają pełnej odpowiedzi na pytania *kto, co, kiedy, z jakiego kanału, na czyją rzecz, z jakim dowodem i na jakiej wersji treści* — w szczególności przy działaniach delegowanych (np. konsultant BOK wycofujący zgodę klienta po rozmowie telefonicznej), przy jednoczesnym zachowaniu spójności z firmowym systemem Identity (IdP/CIAM) i braku domenowych tabel użytkowników w rdzeniu `bd`.
 - **Decyzja:** W [`audit.blood`](../audit.blood), [`storage.blood`](../storage.blood) (30 operacji) i [`api_http.blood`](../api_http.blood) wprowadziliśmy generyczny, tamper-evident dziennik audytowy:
   1. **`PrincipalRef { idp, subject, display, kind }` + `AuditContext { actor, on_behalf_of, auth_context, channel, correlation_id, ticket_ref, reason, at }`:** `bd` nie zarządza kontami; wiąże każde zdarzenie z niemutowalnym `(idp, subject)` z firmowego IdP/CIAM oraz opcjonalnym podmiotem delegacji `on_behalf_of` (np. konsultant `corp-oidc:emp-402` działający w imieniu `ciam:cust-7781` z `ticket_ref: "call-rec:..."`).
-  2. **Atomowość w `Storage` + łańcuch hashy (`prev_hash -> event_hash`):** `Storage.commit_batch` (Batch/CMS + archiwizacja surowego pliku TSV/skryptu) oraz `Storage.append_ledger_audited` (`AppendOnly`) zapisują mutację i zapieczętowany `AuditEvent` w **jednym `kv.WriteBatch`**. `verify_audit_chain()` wykrywa usunięcie, przestawienie lub zmianę choćby jednego bajtu na dysku.
+  2. **Atomowość w `Storage` + łańcuch hashy (`prev_hash -> event_hash`):** `Storage.commit_batch` (Batch/CMS + archiwizacja surowego pliku TSV/skryptu) (wszystkie tryby kolekcji, także `AppendOnly`) zapisuje mutację i zapieczętowany `AuditEvent` w **jednym `kv.WriteBatch`**. `verify_audit_chain()` wykrywa usunięcie, przestawienie lub zmianę choćby jednego bajtu na dysku.
   3. **Ścisła bramka HTTP (`BdApi(ApiConfig.strict(...))`) i fail-closed odmowy:** tryb produkcyjny odrzuca żądania bez zweryfikowanych nagłówków bramki (`X-Actor-Idp` + `X-Actor-Sub`) kodem `401 Unauthorized`, loguje odmowy (`outcome: "denied"`), a odczyt audytu (`GET /v1/audit`, `GET /v1/audit/payload/{id}`) jest dostępny wyłącznie dla `Reviewer`/`Admin` (`private, no-store`).
   4. **Deklaratywna polityka audytu w `CollectionSchema.audit` (`AuditPolicy`):** kolekcje `MutableFast` mogą zostać ciche (`Default`), audytować każdy zapis (`AllWrites`) albo audytować wyłącznie realną zmianę wartości wybranych pól/wzorców (`OnlyFields(["desc:*", "channel:*"])`) bez szumu z częstych synchronizacji stanów z ERP.
 - **Konsekwencje:**
@@ -225,6 +225,24 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
   - `+` Nowy rodzaj treści nie wymaga zmian w silniku.
   - `−` Koniec wydania, które wprowadziło encję, zabiera także poprawki zrobione po jej wejściu.
   - `−` Tabela stref czasowych jest w repozytorium i wymaga odświeżenia, gdy zmienią się przepisy. Dla dat sprzed zmiany przepisów reguła może się pomylić o godzinę.
+
+---
+
+## ADR-019: Jeden moduł zapisu
+
+- **Kontekst:** ADR-011 i ADR-013 opisywały jedną drogę zapisu, ale każda ścieżka HTTP składała ją sama z tych samych kroków. Wystarczyło pominąć jeden krok i powstawał błąd: hotfix przywracał wycofaną encję, klucz idempotencji zapisywał się osobno od zmiany, a import kasował to, co `DELETE` wycofuje.
+- **Decyzja:**
+  1. **Zapis przez HTTP ma trzy kroki** ([`writes.blood`](../writes.blood)): `open_write` wpuszcza żądanie, handler mówi, co się zmienia, `OpenWrite.commit` zapisuje i odpowiada. Handler nie woła `Storage.commit`.
+  2. **Kolejność wejścia jest stała:** tożsamość, prawa, powtórka po `X-Idempotency-Key`, tryb kolekcji, wersja. Zapamiętaną odpowiedź dostaje tylko ktoś, kto nadal ma prawo zapisu.
+  3. **Zmiana, indeksy, audyt, zdarzenie i odpowiedź dla klucza idempotencji idą w jednym `Storage.commit`.** Zapis bez zdarzenia, bez audytu albo bez porównania wersji jest odrzucany. Wyjątkiem jest `MutableFast`, gdzie o audycie decyduje `AuditPolicy` kolekcji.
+  4. **Nowy stan encji składają tylko funkcje `stage_*`** (`stage_live_write`, `stage_schedule_change`, `stage_withdrawal`, `stage_revoke`, `stage_fast_write`, `stage_ledger_append`, `stage_revision`). Używają ich HTTP, import i zegar.
+  5. **Usunięcie w imporcie to wycofanie**, takie samo jak `DELETE`: historia zostaje, encję można przywrócić. Import jest odrzucany, gdy wskazują na nią inne żywe encje, a plan ostrzega o tym wcześniej.
+  6. **Hotfix poprawia tylko to, co jest na żywo.** Wycofaną encję przywraca `PUT`, przywrócenie wersji albo wydanie z całą treścią.
+- **Konsekwencje:**
+  - `+` Nowa ścieżka zapisu dostaje te zasady od razu, a poprawka w jednym miejscu działa wszędzie.
+  - `+` Każdy zapis widać w `GET /v1/outbox`, także szkice, rejestr i kampanie.
+  - `−` Równoległy zapis `MutableFast` albo tego samego szkicu dostaje `409` zamiast cicho nadpisać cudzą zmianę.
+  - `−` Import ma własne zatwierdzenie, bo obejmuje wiele encji i zwraca własny wynik. Korzysta z tych samych funkcji `stage_*`.
 
 ---
 

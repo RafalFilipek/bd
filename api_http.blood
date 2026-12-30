@@ -1222,26 +1222,26 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -
     let parsed_nested = false
 
     if w.col is .Some(col) {
-            if (try std.json.decode<std.json.Value>(w.body)) is .Ok(jv) {
-                let data_opt: Option<std.json.Value> = try { .Some(jv.get("data")?) } catch { NotFound { .. } => .None }
-                if data_opt is .Some(data_val) {
-                    let ref_opt: Option<std.json.Value> = try { .Some(jv.get("content_rev_ref")?) } catch { NotFound { .. } => .None }
-                    if ref_opt is .Some(rv) {
-                        if rv is std.json.Value.Number { value } {
-                            let rid = std.num.parse_u64(value.text) catch {
-                                std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid content_rev_ref" }),
-                            }
-                            content_rev_ref = .Some(rid)
-                        } else if rv != std.json.Value.Null {
-                            return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "content_rev_ref must be integer or null" })
+        if (try std.json.decode<std.json.Value>(w.body)) is .Ok(jv) {
+            let data_opt: Option<std.json.Value> = try { .Some(jv.get("data")?) } catch { NotFound { .. } => .None }
+            if data_opt is .Some(data_val) {
+                let ref_opt: Option<std.json.Value> = try { .Some(jv.get("content_rev_ref")?) } catch { NotFound { .. } => .None }
+                if ref_opt is .Some(rv) {
+                    if rv is std.json.Value.Number { value } {
+                        let rid = std.num.parse_u64(value.text) catch {
+                            std.Malformed { .. } | std.Overflow { .. } => return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "invalid content_rev_ref" }),
                         }
+                        content_rev_ref = .Some(rid)
+                    } else if rv != std.json.Value.Null {
+                        return http.Response.json(400, ApiErrorDto { error: "bad_json", message: "content_rev_ref must be integer or null" })
                     }
-                    payload = dehydrate_put_json(col, data_val) catch {
-                        err => return kernel_error_response(err),
-                    }
-                    parsed_nested = true
                 }
+                payload = dehydrate_put_json(col, data_val) catch {
+                    err => return kernel_error_response(err),
+                }
+                parsed_nested = true
             }
+        }
     }
 
     if !parsed_nested {

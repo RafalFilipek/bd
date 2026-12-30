@@ -1,0 +1,326 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Rules of the one write module (`writes_tests.blood`), ADR-019
+// ---------------------------------------------------------------------------
+// Each scenario runs on `Storage.Memory` and on `Storage.Kv`:
+//   WR-1: every write leaves an audit entry and an outbox event, and a repeated request changes nothing
+//   WR-2: the stored answer of a repeated request is only for somebody who may write
+//   WR-3: a write that leaves something out is refused before it is stored
+//   WR-4: a hotfix does not bring a withdrawn entity back
+//   WR-5: releases, overlays and hotfixes refuse a `MutableFast` collection
+//   WR-6: lists find an entity by what an active overlay shows, also after an edit under it
+//   WR-7: an import deletes the way `DELETE` does
+//   WR-8: a fast write or a draft that did not see the newest one is refused
+//   WR-9: a media file goes only with its asset, and assets have history
+// ---------------------------------------------------------------------------
+
+priv fn wr_field(pattern: str, field_type: FieldType, required: bool, indexed: bool) -> FieldSpec {
+    FieldSpec { pattern: pattern.clone(), field_type: field_type.clone(), required, allow_tombstone: !required, indexed, unique: false, unique_per_scope: false }
+}
+
+/// `note` is ordinary content, `stock` is fast data, `consent` is a ledger.
+priv fn wr_schema() -> SchemaRegistry {
+    let text = FieldType.Text { min_len: 1, max_len: 80 }
+    let reg = SchemaRegistry.new()
+    let note = CollectionSchema.new("note", "note:", CollectionMode.Versioned)
+    note.fields = [
+        wr_field("title", text, true, false),
+        wr_field("price", FieldType.Money { allow_negative: false }, false, true),
+        wr_field("next", FieldType.Ref { target_collection: "note" }, false, false),
+    ]
+    reg.register(move note)
+    let stock = CollectionSchema.new("stock", "stock:", CollectionMode.MutableFast)
+    stock.fields = [wr_field("qty", FieldType.Int { min: 0, max: 1000 }, true, false)]
+    stock.audit = AuditPolicy.AllWrites
+    reg.register(move stock)
+    let consent = CollectionSchema.new("consent", "consent:", CollectionMode.AppendOnly)
+    consent.fields = [wr_field("kind", text, true, false)]
+    reg.register(move consent)
+    reg
+}
+
+priv fn wr_cfg(now: u64) -> ApiConfig {
+    let schema = wr_schema()
+    let cfg = ApiConfig.dev()
+    cfg.server_now = now
+    cfg.schema = .Some(schema.clone())
+    let dict = BatchDictionary.new("note:")
+    dict.register_schema_fields(schema.find_by_name("note") ?? CollectionSchema.new("note", "note:", CollectionMode.Versioned))
+    let breg = BatchRegistry.new()
+    breg.register(BatchProfile {
+        name: "note",
+        entity_type: "note",
+        dict: move dict,
+        schema: .Some(move schema),
+        validators: [],
+        rules: [],
+    })
+    cfg.batch_registry = move breg
+    cfg
+}
+
+priv fn wr_call(now: u64, method: http.Method, path: str, headers: str, body: str) -> (u16, str) needs { Storage, ReadCache } fails { KernelError } {
+    provide { BdApi(wr_cfg(now)) } {
+        let resp = http.call(method, path, headers, body)
+        (resp.status, r3_body(resp)?)
+    }
+}
+
+/// A write by an admin that has to end with `want`.
+priv fn wr_do(now: u64, method: http.Method, path: str, body: str, want: u16) -> str needs { Storage, ReadCache } fails { KernelError } {
+    let got = wr_call(now, method, path, CL_ADMIN, body)?
+    cl_ok(got, want)?
+    got.1
+}
+
+priv fn wr_put(now: u64, id: str, body: str) needs { Storage, ReadCache } fails { KernelError } {
+    let _ = wr_do(now, http.Method.Put, "/v1/entities/${id}", body, 201)?
+}
+
+priv struct WrStep {
+    pub method: http.Method,
+    pub path: str,
+    pub body: str,
+    pub want: u16,
+}
+
+priv fn wr_step(method: http.Method, path: str, body: str, want: u16) -> WrStep {
+    WrStep { method, path: path.clone(), body: body.clone(), want }
+}
+
+/// The HTTP writes, in an order in which each one succeeds. Approvals, conflicts and media need more set up;
+/// they go through the same `OpenWrite.commit`, and `releases_http_tests.blood` and `m5_media_tests.blood` drive them.
+priv fn wr_every_write() -> Vec<WrStep> {
+    let n = "/v1/entities/note:a"
+    [
+        wr_step(http.Method.Put, n, "{\"title\":\"One\",\"price\":\"10.00\"}", 201),
+        wr_step(http.Method.Patch, n, "{\"title\":\"Two\"}", 200),
+        wr_step(http.Method.Post, "${n}/drafts", "{\"draft_name\":\"d\",\"patch\":{\"title\":\"Draft\"}}", 201),
+        wr_step(http.Method.Delete, "${n}/drafts/d", "", 200),
+        wr_step(http.Method.Post, "${n}/restore", "{\"rev_id\":1}", 200),
+        wr_step(http.Method.Post, "${n}/hotfix", "{\"seen_head\":\"v:3\",\"patch\":{\"title\":\"Fixed\"}}", 200),
+        wr_step(http.Method.Post, "${n}/overlays", "{\"overlay_id\":\"o\",\"from_ts\":500,\"to_ts\":5000,\"patch\":{\"title\":\"Over\"}}", 201),
+        wr_step(http.Method.Post, "/v1/campaigns", "{\"campaign_id\":\"c\",\"effective_at\":2000}", 201),
+        wr_step(http.Method.Post, "${n}/releases", "{\"release_id\":\"r\",\"campaign_id\":\"c\",\"patch\":{\"title\":\"Rel\"}}", 201),
+        wr_step(http.Method.Patch, "${n}/releases/r", "{\"patch\":{\"title\":\"Rel 2\"}}", 200),
+        wr_step(http.Method.Patch, "/v1/campaigns/c", "{\"effective_at\":2500}", 200),
+        wr_step(http.Method.Post, "${n}/releases/r/revoke", "", 200),
+        wr_step(http.Method.Post, "/v1/campaigns/c/revoke", "", 200),
+        wr_step(http.Method.Delete, n, "", 200),
+        wr_step(http.Method.Put, "/v1/fast/stock:a", "{\"qty\":5}", 200),
+        wr_step(http.Method.Patch, "/v1/fast/stock:a", "{\"qty\":4}", 200),
+        wr_step(http.Method.Post, "/v1/ledger/consent:a", "{\"data\":{\"kind\":\"given\"}}", 201),
+    ]
+}
+
+priv fn wr_audit_count() -> u64 needs { Storage } fails { KernelError } {
+    let q = AuditQuery.empty()
+    q.limit = 500
+    Storage.query_audit(q, .None)?.events.len()
+}
+
+priv fn wr_every_write_scenario() needs { Storage, ReadCache } fails { KernelError } {
+    let steps = wr_every_write()
+    for i in 0..steps.len() {
+        let s = steps[i]
+        let what = "${s.path} #${i}"
+        let events = Storage.poll_outbox(0, 500)?.len()
+        let audits = wr_audit_count()?
+        let key = "${CL_ADMIN}X-Idempotency-Key: k${i}\r\n"
+        let first = wr_call(1000 + i, s.method, s.path, key, s.body)?
+        assert "${what}: ${first.0} ${if first.0 == s.want { "" } else { first.1.clone() }}" == "${what}: ${s.want} "
+        let events_after = Storage.poll_outbox(0, 500)?.len()
+        let audits_after = wr_audit_count()?
+        assert "${what} event=${events_after > events} audit=${audits_after > audits}" == "${what} event=true audit=true"
+
+        // The answer got lost on the way and the client asks again.
+        let again = wr_call(1500 + i, s.method, s.path, key, s.body)?
+        assert "${what}: ${again.0} ${again.1}" == "${what}: ${first.0} ${first.1}"
+        assert Storage.poll_outbox(0, 500)?.len() == events_after
+        assert wr_audit_count()? == audits_after
+    }
+}
+
+test "WR-1: every write is audited, announced and safe to repeat" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { wr_every_write_scenario()? }
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/wr1"), ReadCache.Memory(64) } { wr_every_write_scenario()? }
+    }
+}
+
+test "WR-2: a stored answer is only for somebody who may write" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        let key = "X-Idempotency-Key: same\r\n"
+        let body = "{\"title\":\"Secret plan\"}"
+        cl_ok(wr_call(1000, http.Method.Put, "/v1/entities/note:a", "${CL_ED}${key}", body)?, 201)?
+        let viewer = wr_call(1001, http.Method.Put, "/v1/entities/note:a", "${CL_VIEWER}${key}", body)?
+        assert viewer.0 == 403
+        // The same key for something else is a mistake of the client.
+        assert wr_call(1002, http.Method.Put, "/v1/entities/note:a", "${CL_ED}${key}", "{\"title\":\"Other\"}")?.0 == 409
+    }
+}
+
+test "WR-3: a write that leaves something out is refused" {
+    let head = EntityHead.planned("note:a", "global", "note")
+    let tx = StorageCommit.empty()
+    tx.head_puts.push(HeadPut { head: head.clone(), live_rev_index: .None, checkpoint_rev_index: .None })
+    assert (try check_whole_write(tx)) is .Err(KernelError.StorageError { .. })
+    tx.outbox_events.push(OutboxEvent {
+        seq: 0,
+        event_type: "entity.published",
+        collection: "note",
+        entity_id: "note:a",
+        scope_key: "global",
+        rev_id: .None,
+        occurred_at: 1,
+    })
+    assert (try check_whole_write(tx)) is .Err(KernelError.StorageError { .. })
+    tx.head_cas.push(HeadCasCheck { entity_id: "note:a", scope_key: "global", expected_version: .None })
+    assert (try check_whole_write(tx)) is .Err(KernelError.StorageError { .. })
+    tx.audit_events.push(build_audit_event(AuditContext.internal("ed", "editor", 1, "test"), AuditEventMeta {
+        action: "entity.put",
+        outcome: "ok",
+        target_id: "note:a",
+        scope_key: "global",
+        before_ref: .None,
+        after_ref: .None,
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: "",
+    }))
+    assert (try check_whole_write(tx)).is_ok()
+}
+
+priv fn wr_hotfix_scenario() needs { Storage, ReadCache } fails { KernelError } {
+    wr_put(1000, "note:a", "{\"title\":\"One\"}")?
+    let _ = wr_do(1100, http.Method.Delete, "/v1/entities/note:a", "", 200)?
+    let _ = wr_do(1200, http.Method.Post, "/v1/entities/note:a/hotfix", "{\"seen_head\":\"v:2\",\"patch\":{\"title\":\"Back\"}}", 404)?
+    assert wr_call(1300, http.Method.Get, "/v1/entities/note:a", CL_ADMIN, "")?.0 == 404
+    // Restoring is how it comes back.
+    let _ = wr_do(1400, http.Method.Post, "/v1/entities/note:a/restore", "{\"rev_id\":1}", 200)?
+    assert wr_do(1500, http.Method.Get, "/v1/entities/note:a", "", 200)?.contains("One")
+}
+
+test "WR-4: a hotfix does not bring a withdrawn entity back" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { wr_hotfix_scenario()? }
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/wr4"), ReadCache.Memory(64) } { wr_hotfix_scenario()? }
+    }
+}
+
+test "WR-5: releases, overlays and hotfixes refuse fast data" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        let _ = wr_do(1000, http.Method.Put, "/v1/fast/stock:a", "{\"qty\":5}", 200)?
+        let p = "/v1/entities/stock:a"
+        let hot = wr_call(1100, http.Method.Post, "${p}/hotfix", CL_ADMIN, "{\"seen_head\":\"v:1\",\"patch\":{\"qty\":9}}")?
+        let over = wr_call(1100, http.Method.Post, "${p}/overlays", CL_ADMIN, "{\"overlay_id\":\"o\",\"from_ts\":1000,\"to_ts\":5000,\"patch\":{\"qty\":9}}")?
+        let rel = wr_call(1100, http.Method.Post, "${p}/releases", CL_ADMIN, "{\"release_id\":\"r\",\"effective_at\":2000,\"patch\":{\"qty\":9}}")?
+        assert "${hot.1.contains("mode_mismatch")} ${over.1.contains("mode_mismatch")} ${rel.1.contains("mode_mismatch")}" == "true true true"
+        let .Some(head) = Storage.get_head("stock:a", "global")? else { fail KernelError.NotFound { what: "stock:a" } }
+        assert head.mode == CollectionMode.MutableFast && head.version == 1
+    }
+}
+
+priv fn wr_overlay_scenario() needs { Storage, ReadCache } fails { KernelError } {
+    let list = "/v1/collections/note/entities?filter[price]="
+    wr_put(1000, "note:a", "{\"title\":\"One\",\"price\":\"10.00\"}")?
+    let _ = wr_do(1100, http.Method.Post, "/v1/entities/note:a/overlays", "{\"overlay_id\":\"o\",\"from_ts\":1100,\"to_ts\":5000,\"patch\":{\"price\":\"7.00\"}}", 201)?
+    assert wr_do(1200, http.Method.Get, "${list}7.00", "", 200)?.contains("note:a")
+    assert !wr_do(1200, http.Method.Get, "${list}10.00", "", 200)?.contains("note:a")
+
+    // An edit under the overlay changes what comes after it, not what is shown now.
+    let _ = wr_do(1300, http.Method.Patch, "/v1/entities/note:a", "{\"price\":\"12.00\"}", 200)?
+    assert wr_do(1400, http.Method.Get, "${list}7.00", "", 200)?.contains("note:a")
+    assert !wr_do(1400, http.Method.Get, "${list}12.00", "", 200)?.contains("note:a")
+    assert wr_do(5000, http.Method.Get, "/v1/entities/note:a", "", 200)?.contains("12.00")
+}
+
+test "WR-6: lists find an entity by what an active overlay shows" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { wr_overlay_scenario()? }
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/wr6"), ReadCache.Memory(64) } { wr_overlay_scenario()? }
+    }
+}
+
+priv fn wr_import(now: u64, key: str, script: str, want: u16) -> str needs { Storage, ReadCache } fails { KernelError } {
+    let got = wr_call(now, http.Method.Post, "/v1/batch/apply?format=script&scope=global&collection=note", "${CL_ADMIN}X-Idempotency-Key: ${key}\r\n", script)?
+    cl_ok(got, want)?
+    got.1
+}
+
+priv fn wr_import_scenario() needs { Storage, ReadCache } fails { KernelError } {
+    wr_put(1000, "note:a", "{\"title\":\"One\"}")?
+    wr_put(1000, "note:b", "{\"title\":\"Points at a\",\"next\":{\"kind\":\"ref\",\"ref_id\":\"note:a\"}}")?
+
+    // Somebody still points at it. The plan already says so.
+    let plan = wr_call(1100, http.Method.Post, "/v1/batch/plan?format=script&scope=global&collection=note", CL_ADMIN, "-a\n")?
+    assert plan.0 == 200 && plan.1.contains("note:b@global")
+    assert wr_import(1100, "i1", "-a\n", 400)?.contains("note:b@global")
+    assert wr_do(1150, http.Method.Get, "/v1/entities/note:a", "", 200)?.contains("One")
+
+    // Both together leave nothing pointing nowhere.
+    let _ = wr_import(1200, "i2", "-a\n-b\n", 200)?
+    assert wr_call(1300, http.Method.Get, "/v1/entities/note:a", CL_ADMIN, "")?.0 == 404
+    assert wr_do(1300, http.Method.Get, "/v1/entities/note:a?as_of=1150", "", 200)?.contains("One")
+    let _ = wr_do(1400, http.Method.Post, "/v1/entities/note:a/restore", "{\"rev_id\":1}", 200)?
+    assert wr_do(1500, http.Method.Get, "/v1/entities/note:a", "", 200)?.contains("One")
+}
+
+test "WR-7: an import deletes the way DELETE does" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { wr_import_scenario()? }
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/wr7"), ReadCache.Memory(64) } { wr_import_scenario()? }
+    }
+}
+
+priv fn wr_lost_update_scenario() needs { Storage, ReadCache } fails { KernelError } {
+    let _ = wr_do(1000, http.Method.Put, "/v1/fast/stock:a", "{\"qty\":5}", 200)?
+    let .Some(col) = wr_schema().find_by_name("stock") else { fail KernelError.NotFound { what: "stock" } }
+    // Two requests read the same version and both write.
+    let seen = Storage.get_head("stock:a", "global")?
+    let fields: Map<str, Val> = Map.new()
+    fields.insert("qty", Val.Int(4))
+    let tx1 = StorageCommit.empty()
+    let _ = stage_fast_write(mut tx1, col, "stock:a", "global", seen, fields, 1100)
+    let _ = Storage.commit(move tx1)?
+    let tx2 = StorageCommit.empty()
+    let _ = stage_fast_write(mut tx2, col, "stock:a", "global", seen, fields, 1100)
+    assert (try Storage.commit(move tx2)) is .Err(KernelError.CasConflict { .. })
+
+    wr_put(1000, "note:a", "{\"title\":\"One\"}")?
+    let _ = wr_do(1100, http.Method.Post, "/v1/entities/note:a/drafts", "{\"draft_name\":\"d\",\"patch\":{\"title\":\"Mine\"}}", 201)?
+    let .Some(draft) = Storage.get_draft("note:a", "global", "d")? else { fail KernelError.NotFound { what: "d" } }
+    let late = StorageCommit.empty()
+    late.draft_puts.push(DraftPut { draft, rev_index: .None, prev_rev_id: .None })
+    assert (try Storage.commit(move late)) is .Err(KernelError.CasConflict { .. })
+}
+
+test "WR-8: a fast write or a draft that did not see the newest one is refused" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { wr_lost_update_scenario()? }
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/wr8"), ReadCache.Memory(64) } { wr_lost_update_scenario()? }
+    }
+}
+
+test "WR-9: a media file goes only with its asset, and assets have history" {
+    provide { Storage.Memory, ReadCache.Memory(64), BdApi(wr_cfg(1000)) } {
+        let json = "${CL_ADMIN}Content-Type: application/json\r\n"
+        let up = "{\"media_id\":\"logo\",\"mime\":\"text/plain\",\"data_text\":\"LOGO\",\"alt\":\"Our logo\"}"
+        assert http.call(http.Method.Post, "/v1/media/uploads", json, up).status == 201
+        // A text for one market leaves the common one alone.
+        let up_de = "{\"media_id\":\"logo\",\"mime\":\"text/plain\",\"data_text\":\"LOGO\",\"alt\":\"Unser Logo\"}"
+        assert http.call(http.Method.Post, "/v1/media/uploads?scope=DE", json, up_de).status == 201
+        assert r3_body(http.call(http.Method.Get, "/v1/media/logo", CL_ADMIN, ""))?.contains("Our logo")
+        assert r3_body(http.call(http.Method.Get, "/v1/media/logo?scope=DE", CL_ADMIN, ""))?.contains("Unser Logo")
+        assert Storage.list_timeline("media:logo", "global", .None, 0)?.len() == 2
+
+        // Somebody deletes a version that is no longer the newest: the asset stays, and so does its file.
+        let stale = http.call(http.Method.Delete, "/v1/media/logo", "${CL_ADMIN}If-Match: \"v:1\"\r\n", "")
+        assert stale.status == 409
+        assert http.call(http.Method.Get, "/v1/media/logo?download=1", CL_ADMIN, "").status == 200
+
+        assert http.call(http.Method.Delete, "/v1/media/logo", CL_ADMIN, "").status == 200
+        assert http.call(http.Method.Get, "/v1/media/logo?download=1", CL_ADMIN, "").status == 404
+    }
+}

@@ -91,7 +91,7 @@ curl -sS -X POST "http://127.0.0.1:8080/v1/ledger/consent:cust-7781" \
 ```
 
 Odpowiedź (`201 Created`):
-- Zapisuje wpis w dzienniku `consent:cust-7781` **oraz** zapieczętowany `AuditEvent` w **jednym atomowym `Storage.append_ledger_audited`** (jeden `WriteBatch` w `Storage.Kv`).
+- Zapisuje wpis w dzienniku `consent:cust-7781` **oraz** zapieczętowany `AuditEvent` w **jednym atomowym `Storage.commit`** (jeden `WriteBatch` w `Storage.Kv`).
 
 ---
 
