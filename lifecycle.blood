@@ -443,6 +443,36 @@ priv struct ScopeWrite {
     pub indexed: Option<Map<str, Val>> = .None,
 }
 
+/// What a visible scope is indexed as at `now`: its own fields with the active overlays on top. Values it
+/// inherits from `global` can be found and sorted by too, but claim nothing: `unique` belongs to `global`.
+priv fn scope_index_update(
+    col: CollectionSchema,
+    entity_id: str,
+    scope_key: str,
+    fields: Map<str, Val>,
+    overlays: [TimeOverlayRecord],
+    now: u64,
+) -> EntityIndexUpdate needs { Storage } fails { KernelError } {
+    let (own, _) = apply_active_overlays(fields, overlays, now)
+    if scope_key == "global" || col.mode != CollectionMode.Versioned {
+        return extract_entity_index_update(col, entity_id, scope_key, own)
+    }
+    let parent = Storage.get_head(entity_id, "global")?
+    let shown = match (parent) {
+        .Some(g) => if g.state == HeadState.Visible { apply_patch_map(g.fields, own) } else { own.clone() },
+        .None => own.clone(),
+    }
+    let out = extract_entity_index_update(col, entity_id, scope_key, shown)
+    for i in 0..out.entries.len() {
+        let e = out.entries[i].clone()
+        if e.unique && !own.contains(e.field) {
+            e.unique = false
+            out.entries[i] = move e
+        }
+    }
+    out
+}
+
 /// Stages `live` as the new head of `head`'s scope: CAS, head, revision, timeline event, index, releases
 /// that differ from `before`. Returns the staged revision's index when the fields changed.
 priv fn stage_scope_write(
@@ -526,8 +556,13 @@ priv fn stage_scope_write(
                 outbound_refs: [],
             })
         } else {
-            let (indexed, _) = apply_active_overlays(w.indexed ?? live.fields, overlays.view_of(), w.now)
-            tx.index_updates.push(extract_entity_index_update(col, head.entity_id, head.scope_key, indexed))
+            tx.index_updates.push(match (w.indexed) {
+                .Some(shown) => {
+                    let (indexed, _) = apply_active_overlays(shown, overlays.view_of(), w.now)
+                    extract_entity_index_update(col, head.entity_id, head.scope_key, indexed)
+                },
+                .None => scope_index_update(col, head.entity_id, head.scope_key, live.fields, overlays.view_of(), w.now)?,
+            })
         }
     }
     tx.head_puts.push(HeadPut { head: move next, live_rev_index: rev_idx, checkpoint_rev_index: ckpt_idx })
@@ -648,8 +683,7 @@ priv fn stage_schedule_change(
         expected_version: EntityHead.stored_version(head),
     })
     if overlay_changed && head.state == HeadState.Visible && col_opt is .Some(col) {
-        let (indexed, _) = apply_active_overlays(head.fields, overlays.view_of(), now)
-        tx.index_updates.push(extract_entity_index_update(col, head.entity_id, head.scope_key, indexed))
+        tx.index_updates.push(scope_index_update(col, head.entity_id, head.scope_key, head.fields, overlays.view_of(), now)?)
     }
     tx.head_puts.push(HeadPut { head: next.clone(), live_rev_index: .None, checkpoint_rev_index: .None })
     next
@@ -1004,9 +1038,22 @@ pub fn promote_due_transitions(
     promote_due_batch(now, limit, schema_opt)?.promoted
 }
 
+/// Whether writes work, after trying to bring them back when a disk failure stopped them.
+/// Every HTTP write, `GET /health` and every scheduler tick starts here.
+pub fn ensure_storage_ready() -> bool needs { Storage, ReadCache } {
+    if Storage.is_ready() { return true }
+    let ready = Storage.recover()
+    // A write that failed with an unclear result may have turned out to exist.
+    if ready { ReadCache.invalidate_all() }
+    ready
+}
+
 /// The scheduler tick of a running server: promotes what is due and drops it from `ReadCache`.
 /// `bd serve` calls it every second; an app that embeds `BdApiLive` calls it from its own timer.
 pub fn scheduler_tick(now: u64, schema_opt: Option<SchemaRegistry>) -> u64 needs { Storage, ReadCache } fails { KernelError } {
+    if !ensure_storage_ready() {
+        fail KernelError.StorageError { detail: "the disk refuses writes" }
+    }
     let res = promote_due_batch(now, SCHEDULER_TICK_LIMIT, schema_opt)?
     for i in 0..res.entities.len() {
         ReadCache.invalidate_entity(res.entities[i])

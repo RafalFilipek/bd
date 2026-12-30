@@ -1135,7 +1135,7 @@ priv fn oa_push_collection_doc_schema(
 priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str("\"JsonObject\":{\"type\":\"object\",\"additionalProperties\":true}")
     out.push_str(",\"OpenApiDocument\":{\"type\":\"object\",\"additionalProperties\":true}")
-    out.push_str(",\"Health\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"}},\"required\":[\"status\"]}")
+    out.push_str(",\"Health\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"ok\",\"storage_unavailable\"]}},\"required\":[\"status\"]}")
     out.push_str(",\"ApiError\":{\"type\":\"object\",\"properties\":{\"error\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"error\",\"message\"]}")
     out.push_str(",\"FieldError\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"params\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}}},\"required\":[\"path\",\"code\",\"message\"]}")
     out.push_str(",\"ApiValidationError\":{\"type\":\"object\",\"properties\":{\"error\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"errors\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/FieldError\"}}},\"required\":[\"error\",\"message\",\"errors\"]}")
@@ -1262,6 +1262,11 @@ priv fn oa_push_operation(mut out: std.bytes.Bytes, r: RouteSpec) {
     }
     if changes_plan {
         out.push_str(",\"422\":{\"description\":\"Broken schema or content rule; 'inconsistent_plan' when it would break at a planned moment\",\"content\":{\"application/json\":{\"schema\":{\"oneOf\":[{\"$$ref\":\"#/components/schemas/ApiValidationError\"},{\"$$ref\":\"#/components/schemas/InconsistentPlan\"}]}}}}")
+    }
+    if r.path == "/health" {
+        out.push_str(",\"503\":{\"description\":\"The disk refuses writes\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/Health\"}}}}")
+    } else if r.method != "get" && r.path != "/v1/mget" {
+        out.push_str(",\"503\":{\"description\":\"'storage_unavailable': the disk refuses writes and nothing was saved\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ApiError\"}}}}")
     }
     out.push_str("}}")
 }

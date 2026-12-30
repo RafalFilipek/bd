@@ -1,0 +1,119 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Rebuilding indexes when the schema changes
+// ---------------------------------------------------------------------------
+// Writes index an entity by the schema they run under. When a field becomes `indexed` or `unique` later,
+// content saved before has no entry for it, and a filtered list would leave it out without a word. So the
+// database remembers what its indexes were built for, and a program started with another schema builds them
+// again from the content before it serves anything.
+
+/// Raise when the same schema starts to give other index entries (`index.blood`, `scope_index_update`).
+priv const INDEX_RULES: u64 = 1
+priv const REBUILD_BATCH: u64 = 200
+/// Conflicts named in one refusal; there may be more.
+priv const MAX_NAMED_CONFLICTS: u64 = 20
+
+/// What the indexes depend on. Any change of the schema counts: a needless rebuild costs time, a missed one
+/// costs right answers.
+pub fn index_fingerprint(schema_opt: Option<SchemaRegistry>) -> str {
+    match (schema_opt) {
+        .Some(reg) => "${INDEX_RULES}:${sha256_hex(schema_to_json(reg))}",
+        .None => "${INDEX_RULES}:no-schema",
+    }
+}
+
+/// What `ensure_indexes` did.
+pub struct IndexRebuild {
+    pub rebuilt: bool,
+    /// Entity scopes read.
+    pub scopes: u64,
+    /// Values that a `unique` field holds in more than one entity. Not empty: the indexes are incomplete and
+    /// the program must not serve with this schema.
+    pub conflicts: Vec<str>,
+}
+
+/// Makes the indexes match `schema_opt`, before the first request. Reads the whole content when the schema
+/// changed since the last start, and one key when it did not. A rebuild that was cut short starts over.
+pub fn ensure_indexes(now: u64, schema_opt: Option<SchemaRegistry>) -> IndexRebuild needs { Storage } fails { KernelError } {
+    let want = index_fingerprint(schema_opt)
+    let out = IndexRebuild { rebuilt: false, scopes: 0, conflicts: [] }
+    if Storage.index_built_for()? == .Some(want.clone()) { return out }
+    out.rebuilt = true
+    Storage.clear_indexes()?
+    let after: Option<ScopeEntityKey> = .None
+    while true {
+        let heads = Storage.list_heads(after, REBUILD_BATCH)?
+        if heads.is_empty() { break }
+        let updates: Vec<EntityIndexUpdate> = []
+        for i in 0..heads.len() {
+            if head_index_update(heads[i], schema_opt, now)? is .Some(u) { updates.push(move u) }
+        }
+        write_index_updates(updates, mut out.conflicts)?
+        out.scopes += heads.len()
+        if out.conflicts.len() >= MAX_NAMED_CONFLICTS { return out }
+        let last = heads[heads.len() - 1].clone()
+        after = .Some(ScopeEntityKey { entity_id: last.entity_id, scope_key: last.scope_key })
+    }
+    if out.conflicts.is_empty() {
+        let done = StorageCommit.empty()
+        done.index_built_for = .Some(move want)
+        let _ = Storage.commit(move done)?
+    }
+    out
+}
+
+/// `ensure_indexes` for a program that is starting: values that break `unique` stop it with their list.
+pub fn require_indexes(now: u64, schema_opt: Option<SchemaRegistry>) -> IndexRebuild needs { Storage } fails { KernelError } {
+    let res = ensure_indexes(now, schema_opt)?
+    if !res.conflicts.is_empty() {
+        let named = std.text.join(res.conflicts, "\n  ")
+        fail KernelError.StorageError {
+            detail: "the schema asks for unique values, but saved content repeats them:\n  ${named}\nStart with the previous schema, fix the content, then change the schema",
+        }
+    }
+    res
+}
+
+/// The index entry of one stored head; `.None` when the scope shows nothing.
+priv fn head_index_update(head: EntityHead, schema_opt: Option<SchemaRegistry>, now: u64) -> Option<EntityIndexUpdate> needs { Storage } fails { KernelError } {
+    if head.state != HeadState.Visible { return .None }
+    let .Some(col) = resolve_col_opt(schema_opt, head.entity_id) else {
+        // Written without a schema, or the collection is gone from it: listed, nothing to filter by.
+        if head.collection.is_empty() { return .None }
+        return .Some(EntityIndexUpdate {
+            collection: head.collection.clone(),
+            entity_id: head.entity_id.clone(),
+            scope_key: head.scope_key.clone(),
+            deleted: false,
+            entries: [],
+            outbound_refs: [],
+        })
+    }
+    let overlays = Storage.list_overlays(head.entity_id, head.scope_key)?
+    .Some(scope_index_update(col, head.entity_id, head.scope_key, head.fields, overlays.view_of(), now)?)
+}
+
+/// One commit for all of them; when a value repeats, one commit each, to name every entity that repeats one.
+priv fn write_index_updates(updates: Vec<EntityIndexUpdate>, mut conflicts: Vec<str>) needs { Storage } fails { KernelError } {
+    if updates.is_empty() { return }
+    let all = StorageCommit.empty()
+    all.index_updates = updates.clone()
+    match (try Storage.commit(move all)) {
+        .Ok(_) => return,
+        .Err(KernelError.UniqueViolation { .. }) => {},
+        .Err(e) => fail e,
+    }
+    for i in 0..updates.len() {
+        let one = StorageCommit.empty()
+        one.index_updates.push(updates[i].clone())
+        match (try Storage.commit(move one)) {
+            .Ok(_) => {},
+            .Err(KernelError.UniqueViolation { collection, field, value, owner_entity_id }) => {
+                let u = updates[i].clone()
+                conflicts.push("${collection}.${field} = '${value}': ${owner_entity_id} and ${u.entity_id} (scope ${u.scope_key})")
+            },
+            .Err(e) => fail e,
+        }
+    }
+}
