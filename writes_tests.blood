@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Rules of the one write module (`writes_tests.blood`), ADR-019

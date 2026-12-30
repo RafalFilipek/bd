@@ -13,6 +13,7 @@ Każda część odpowiada na jedno pytanie i można czytać je osobno. Zakładam
 - [Import i masowe zmiany](#import-i-masowe-zmiany)
 - [Dwie osoby edytują to samo](#dwie-osoby-edytują-to-samo)
 - [Powiadamianie innych systemów](#powiadamianie-innych-systemów)
+- [Osobny projekt](#osobny-projekt)
 
 ## Wybierz tryb kolekcji
 
@@ -75,14 +76,14 @@ Opcja `-g` jest potrzebna tylko w `curl`, żeby przyjął nawiasy kwadratowe. Na
 
 ## Własna reguła
 
-Schemat sprawdza pojedyncze pola. Regułę, która porównuje pola ze sobą, dodaj w `main.blood`, pod linią ze schematem. Tu cena promocyjna nie może przekroczyć zwykłej. Przykład zakłada, że produkt ma w schemacie nieobowiązkowe pole `promo_price` typu `Money`.
+Schemat sprawdza pojedyncze pola. Regułę, która porównuje pola ze sobą, dodaj w `server/main.blood`, w funkcji `configure`, pod linią ze schematem. Tu cena promocyjna nie może przekroczyć zwykłej. Przykład zakłada, że produkt ma w schemacie nieobowiązkowe pole `promo_price` typu `Money`.
 
 ```
-api_cfg.add_validators("product", [
-    ContentValidator.Rule(ContentRule {
+cfg.add_validators("product", [
+    bd.ContentValidator.Rule(bd.ContentRule {
         id: "promo_at_most_price",
         field: "promo_price",
-        must: Condition.Compare { left: "promo_price", op: CompareOp.AtMost, right: Operand.Field("price") },
+        must: bd.Condition.Compare { left: "promo_price", op: bd.CompareOp.AtMost, right: bd.Operand.Field("price") },
         message: "Cena promocyjna {promo_price} jest wyższa niż zwykła {price}",
     }),
 ])
@@ -122,16 +123,16 @@ W drugą stronę jest prościej. Gdy cena promocyjna 249 zł już jest, a ktoś 
 
 ## Zgoda na zmianę
 
-Możesz ustalić, że zmianę wybranego pola musi ktoś zatwierdzić. Tu każdą zmianę ceny zatwierdza osoba z rolą `cfo`. Kod dodaj w `main.blood`, pod linią ze schematem:
+Możesz ustalić, że zmianę wybranego pola musi ktoś zatwierdzić. Tu każdą zmianę ceny zatwierdza osoba z rolą `cfo`. Kod dodaj w `server/main.blood`, w funkcji `configure`, pod linią ze schematem:
 
 ```
-api_cfg.add_rules("product", [
-    ApprovalRule {
+cfg.add_rules("product", [
+    bd.ApprovalRule {
         id: "price_needs_cfo",
         version: 1,
         actions: ["publish"],
-        selector: RuleSelector { types: ["product"], elements: [], tags: [], paths: ["price"] },
-        condition: .Some(RuleCondition.Changed { path: "price" }),
+        selector: bd.RuleSelector { types: ["product"], elements: [], tags: [], paths: ["price"] },
+        condition: .Some(bd.RuleCondition.Changed { path: "price" }),
         role: "cfo",
     },
 ])
@@ -183,7 +184,7 @@ curl -H 'X-Roles: editor' "$H/v1/release-groups/lato"                         # 
 | Inna data startu lub końca | `PATCH /v1/release-groups/lato` z nowym `effective_at` lub `effective_until` |
 | Odwołanie całej kampanii, przed startem lub w trakcie | `POST /v1/release-groups/lato/revoke`; gdy kampania już trwa, trzeba roli `reviewer` albo `admin` |
 
-Kampanię ze zgodą na cenę, przesunięciem i odwołaniem zobaczysz po uruchomieniu `blood run -- example 12`.
+Kampanię ze zgodą na cenę, przesunięciem i odwołaniem zobaczysz po uruchomieniu `blood run bd_server.main -- example 12`.
 
 ## Uprawnienia i logowanie
 
@@ -206,7 +207,7 @@ Role wbudowane:
 | `reviewer` | także odwoływanie wydań i odczyt audytu |
 | `admin` | wszystko, także pilne poprawki (`/hotfix`) |
 
-Gdy to za mało, dodaj `AccessPolicy`: reguły według roli, kolekcji, zakresu i pola. Od tej chwili wszystko, na co nie ma reguły, jest zabronione, także zwykły odczyt. Przykład: `blood run -- example 11`.
+Gdy to za mało, dodaj `AccessPolicy`: reguły według roli, kolekcji, zakresu i pola. Od tej chwili wszystko, na co nie ma reguły, jest zabronione, także zwykły odczyt. Przykład: `blood run bd_server.main -- example 11`.
 
 ## Import i masowe zmiany
 
@@ -247,3 +248,72 @@ curl -H 'X-Roles: reviewer' "$H/v1/outbox?after_seq=0&limit=100"
 Odpowiedź zawiera zdarzenia w kolejności zapisu i `next_after_seq`. Zapamiętaj tę liczbę i podaj ją następnym razem jako `after_seq`.
 
 `GET /v1/upcoming` pokazuje, co się zmieni w najbliższych 30 dniach, a `GET /v1/problems?collection=product`, co w danej kolekcji jest albo będzie niespójne.
+
+## Osobny projekt
+
+Twój system nie musi leżeć w tym repo. Może być osobną paczką Blood, która pobiera silnik z GitHuba jako bibliotekę. Przykład: katalog `sklep` z czterema plikami.
+
+`package.blood` mówi, z czego projekt korzysta:
+
+```
+Package {
+    name: "sklep"
+    version: "0.1.0"
+    entry: "sklep.main"
+    deps: [
+        Dep {
+            name: "bd",
+            source: .Git { url: "https://github.com/RafalFilipek/bd", branch: "main" },
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio],
+        },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+}
+```
+
+`workspace.blood` pozwala bibliotekom, z których korzysta silnik, sięgać do dysku, sieci i zegara:
+
+```
+Workspace {
+    members: ["."]
+    grants: [
+        Grant { via: ["bd", "kv"], source: .Blood, caps: [.Fs] },
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+    ]
+    toolchain: "0.0.28"
+}
+```
+
+`main.blood` uruchamia serwer:
+
+```
+namespace sklep
+
+pub fn main() fails { std.sys.IoError, bd.KernelError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let cfg = bd.ApiConfig.production()
+        cfg.use_system_clock = true
+        cfg.schema = .Some(catalog_schema())
+        let start = bd.ServerStart { port: 8080, schema: cfg.schema.clone(), label: "sklep" }
+        provide { bd.Storage.Kv("./dane"), bd.ReadCache.Memory(4096), bd.BdApiLive(cfg) } {
+            bd.run_server(start)?
+        }
+    }
+}
+```
+
+Czwarty plik to `catalog.blood` z [`START.md`](START.md#1-opisz-dane), tylko z `namespace sklep` w pierwszej linii. Potem:
+
+```bash
+blood pkg lock     # pobiera silnik i zapisuje jego dokładną wersję w package.lock
+blood check
+blood run
+```
+
+`run_server` buduje indeksy, dogania zaległe wydania i pilnuje zegara, więc nie musisz tego robić sam. Nowszą wersję silnika pobierzesz przez `blood pkg update bd`.
+
+`ApiConfig.production()` odrzuca zapis bez tożsamości. Do prób na własnym komputerze użyj `ApiConfig.dev()`.
+
+Ten przykład buduje przy każdym pull requeście [`server/check_guides.sh`](../server/check_guides.sh).

@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // A storage that forgets (`rehearsal.blood`), for `dry_run`

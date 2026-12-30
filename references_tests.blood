@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // References point at something (`references.blood`)

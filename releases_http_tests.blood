@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // Milestone M2 End-to-End Tests:
 // 1. Unified temporal publishing under `/v1/entities/{id}` (`POST /releases`, `PreviewToken`, `POST /approve`,

@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Time rules and values of other entities inside text (`time_rule_tests.blood`)

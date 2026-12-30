@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 /// Three generic storage/lifecycle modes available to any collection defined in Schema-as-Code.
 /// What a collection means is only in its schema; the kernel never knows.

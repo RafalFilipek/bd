@@ -1,0 +1,48 @@
+namespace bd
+
+/// What `run_server` was started with, for the first line of the log.
+pub struct ServerStart {
+    pub port: u16,
+    pub schema: Option<SchemaRegistry>,
+    /// Shown in the log only.
+    pub label: str,
+}
+
+/// Serves the `http.App` in scope until the process ends: indexes that fit the schema first, then everything
+/// that came due while the server was off, then requests, with a scheduler pass every second.
+/// A program of your own provides `Storage.Kv(dir)`, `ReadCache.Memory(n)` and `BdApiLive(cfg)` around it.
+pub fn run_server(start: ServerStart) needs {
+    Storage, ReadCache, http.App, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio
+} fails { KernelError, std.sys.IoError, http.RouteConflict } {
+    let indexes = require_indexes(wall_unix_secs(), start.schema)?
+    if indexes.rebuilt { std.sys.Stdio.eprintln("Indexes built for the current schema (${indexes.scopes} entity scopes)") }
+    let boot = scheduler_pass(wall_unix_secs(), start.schema)?
+    report_failed(boot)
+    std.sys.Stdio.eprintln("Starting bd on http://127.0.0.1:${start.port} (${start.label}, boot_promoted=${boot.promoted})")
+    http.serve_with(start.port, http.ServeOptions { tick_ms: .Some(SCHEDULER_TICK_MS) }, |_ms: u64| -> http.TickAction {
+        // A failed pass is retried on the next tick; reads show due content meanwhile.
+        match (try scheduler_pass(wall_unix_secs(), start.schema)) {
+            .Ok(res) => report_failed(res),
+            .Err(err) => std.sys.Stdio.eprintln("scheduler tick failed: ${error_text(err)}"),
+        }
+        http.TickAction.Continue
+    })?
+}
+
+/// Entities a pass had to leave behind; the rest of the data goes on without them.
+priv fn report_failed(res: PromoteBatch) needs { std.sys.Stdio } {
+    for i in 0..res.failed.len() {
+        let f = res.failed[i].clone()
+        std.sys.Stdio.eprintln("scheduler could not promote ${f.entity_id}@${f.scope_key}: ${error_text(f.error)}")
+    }
+}
+
+/// What the operator reads in the log when a pass fails.
+pub fn error_text(err: KernelError) -> str {
+    match (err) {
+        KernelError.StorageError { detail } => detail.clone(),
+        KernelError.CasConflict { key, .. } => "concurrent update on '${key}'",
+        KernelError.UniqueViolation { field, value, owner_entity_id, .. } => "'${field}' = '${value}' belongs to ${owner_entity_id}",
+        _ => "a due transition could not be promoted",
+    }
+}

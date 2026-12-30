@@ -37,18 +37,20 @@ Dane na dysku
 Potrzebujesz [Blood](https://blood-lang.org) `0.0.28` ([instalacja](docs/START.md#instalacja-blood)).
 
 ```bash
-blood run -- examples                      # pokaz możliwości, w pamięci
-blood run -- serve 8080 ./dane             # serwer; bez schematu odmawia zapisu, patrz START
-blood check && blood test && blood lint    # sprawdzenie po zmianach w kodzie
+blood run bd_server.main -- examples             # pokaz możliwości, w pamięci
+blood run bd_server.main -- serve 8080 ./dane    # serwer; bez schematu odmawia zapisu, patrz START
+blood check && blood test && blood lint         # sprawdzenie po zmianach w kodzie
 ```
 
 Działający serwer opisuje swoje API pod `GET /v1/openapi.json`.
 
 ## Kod
 
+Silnik to biblioteka `bd` w głównym katalogu. Program, który ją uruchamia, to osobna paczka [`server/`](server/main.blood). Własny system może też być [osobnym projektem](docs/BUDOWANIE.md#osobny-projekt).
+
 | Część | Pliki |
 | :--- | :--- |
-| Uruchomienie | [`main`](main.blood) |
+| Program serwera | [`server/main`](server/main.blood) (tu podłączasz swój schemat), [`serve`](serve.blood) (start i zegar) |
 | Dane i schemat | [`model`](model.blood), [`schema`](schema.blood), [`schema_export`](schema_export.blood), [`time_rule`](time_rule.blood), [`time_zones`](time_zones.blood), [`patches`](patches.blood), [`projection`](projection.blood) (zagnieżdżony JSON na płaskie pola i z powrotem) |
 | Baza | [`storage`](storage.blood) (pamięć i dysk), [`index`](index.blood), [`collection_at`](collection_at.blood) (lista na wybraną chwilę), [`index_rebuild`](index_rebuild.blood) (indeksy po zmianie schematu), [`rehearsal`](rehearsal.blood) (baza dla `dry_run`), [`read_cache`](read_cache.blood) |
 | Czas | [`engine`](engine.blood), [`temporal`](temporal.blood), [`lifecycle`](lifecycle.blood) (zasady startu i końca wydania), [`promoter`](promoter.blood) (jedyne miejsce, które je zapisuje), [`consistency`](consistency.blood), [`references`](references.blood) |
@@ -57,4 +59,4 @@ Działający serwer opisuje swoje API pod `GET /v1/openapi.json`.
 
 Paczka [`script/`](script/README.md) to osobne narzędzie do masowych zmian. Korzysta z silnika tylko przez HTTP.
 
-Testy leżą obok kodu w plikach `*_tests.blood`. [`lifecycle_verify_tests.blood`](lifecycle_verify_tests.blood) i [`presence_verify_tests.blood`](presence_verify_tests.blood) to modele formalne porównywane z prawdziwym API po każdej akcji. `blood bench` uruchamia pomiary z [`bench.blood`](bench.blood).
+Testy leżą obok kodu w plikach `*_tests.blood`. [`lifecycle_verify_tests.blood`](lifecycle_verify_tests.blood) i [`presence_verify_tests.blood`](presence_verify_tests.blood) to modele formalne porównywane z prawdziwym API po każdej akcji. `blood bench` uruchamia pomiary z [`server/bench.blood`](server/bench.blood).

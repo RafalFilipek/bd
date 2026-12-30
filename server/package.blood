@@ -1,0 +1,9 @@
+Package {
+    name: "bd_server"
+    version: "0.1.0"
+    entry: "bd_server.main"
+    deps: [
+        Dep { name: "bd", source: .Path { path: ".." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+}

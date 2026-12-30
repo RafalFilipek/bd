@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // What a reader gets has to agree with itself: a list with the content it shows, an `ETag` with the body under it,
 // a cached answer with the plan. Helpers `ec_*` come from `engine_consistency_tests.blood`.

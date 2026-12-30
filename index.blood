@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Portable Secondary Index & Unique Constraint Model (`index.blood`)

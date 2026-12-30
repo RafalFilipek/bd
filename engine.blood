@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Unified Core Kernel Engine (`engine.blood`)
@@ -707,6 +707,11 @@ pub struct CachedGraphResult {
     pub valid_until: Option<u64>,
     pub hit_cache: bool,
     pub etag: str,
+}
+
+/// `resolve_graph` through `ReadCache`, as `GET /v1/entities/{id}` answers a reader without a schema.
+pub fn read_graph_cached(entity_id: str, includes: [str], ctx: ReadContext) -> CachedGraphResult needs { Storage, ReadCache } fails { KernelError } {
+    resolve_graph_cached(entity_id, includes, ctx, .None, false, true)?
 }
 
 /// Resolves an entity graph and caches live responses in the decoupled `service ReadCache`

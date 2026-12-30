@@ -110,4 +110,10 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 
 - **Decyzja:** Baza trzyma skrót schematu, dla którego zbudowano indeksy. Gdy serwer startuje z innym, czyści wszystkie indeksy i buduje je z treści, zanim przyjmie żądanie ([`index_rebuild.blood`](../index_rebuild.blood)). Powtórzone wartości w polu `unique` zatrzymują start. Osobno zapisany jest numer formatu danych: nieznany numer też zatrzymuje start.
 - **Dlaczego:** Włączenie `indexed` na istniejących danych dawało pustą listę bez ostrzeżenia. Budowanie od zera daje ten sam wynik co indeksowanie zapis po zapisie i nie wymaga zgadywania, która zmiana schematu ma znaczenie.
-- **Koszt:** Start po zmianie schematu trwa tym dłużej, im więcej jest treści, także gdy zmiana nie dotyczyła indeksów (zmierzone: 4454 encje w około 0,1 s). Aplikacja, która osadza rdzeń bez `bd serve`, musi sama wywołać `require_indexes` przed pierwszym żądaniem.
+- **Koszt:** Start po zmianie schematu trwa tym dłużej, im więcej jest treści, także gdy zmiana nie dotyczyła indeksów (zmierzone: 4454 encje w około 0,1 s). Aplikacja, która nie używa `run_server`, musi sama wywołać `require_indexes` przed pierwszym żądaniem.
+
+## ADR-025: Silnik jest biblioteką, a serwer osobnym programem
+
+- **Decyzja:** Paczka `bd` nie ma `main`. Program z `main` to paczka [`server/`](../server/main.blood), która ustawia schemat i woła `bd.run_server` ([`serve.blood`](../serve.blood)).
+- **Dlaczego:** Blood nie pozwala dodać do zależności paczki, której `main` dostaje dostęp do całego systemu. Dopóki silnik miał `main`, żaden inny projekt nie mógł go użyć.
+- **Koszt:** Komendy są dłuższe (`blood run bd_server.main -- serve`), a w kodzie aplikacji nazwy silnika mają przedrostek `bd.`.

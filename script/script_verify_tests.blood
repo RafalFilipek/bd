@@ -265,7 +265,7 @@ priv const RUN_REQUESTS: u64 = 7
 
 /// Runs the file until it says the change is stored; returns what is wrong, or "".
 priv fn disturbed_run(at1: u64, what1: Disturbance, at2: u64, what2: Disturbance) -> str fails { ScriptError } {
-    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(16), cms_poc.BdApi(t_offer_cfg()), http.Call.Loopback } {
+    provide { bd.Storage.Memory, bd.ReadCache.Memory(16), bd.BdApi(t_offer_cfg()), http.Call.Loopback } {
         t_send(http.Method.Put, "/v1/entities/offer:a?scope=PL", "{\"name\":\"A\",\"price\":\"100.00\"}")?
         let t = t_target("offer", "editor,cfo")
         let source = "a\n  price = price - 15%\n"
@@ -288,7 +288,7 @@ priv fn disturbed_run(at1: u64, what1: Disturbance, at2: u64, what2: Disturbance
         if !done { return "never stored: ${said}" }
         // Every stored change is a revision: the first save, ours once, and theirs when it happened.
         let price = match (t_doc("offer:a")?.lookup("price")) { .Some(Val.Money(d)) => d.to_str(), _ => "none" }
-        let revisions = match (try cms_poc.Storage.list_timeline("offer:a", "PL", .None, 0)) { .Ok(l) => l.len(), .Err(_) => 0 }
+        let revisions = match (try bd.Storage.list_timeline("offer:a", "PL", .None, 0)) { .Ok(l) => l.len(), .Err(_) => 0 }
         let others: u64 = revisions - 2
         if others == 0 && price != "85.00" { return "alone, price ${price}" }
         // One write of theirs: before ours (170) or after it (200).
@@ -322,38 +322,38 @@ test "SV-3: with any two disturbances at any requests the file is stored once an
 // The plan is what gets stored
 // ---------------------------------------------------------------------------
 
-priv fn page_cfg() -> cms_poc.ApiConfig {
-    let reg = cms_poc.SchemaRegistry.new()
-    let page = cms_poc.CollectionSchema.new("page", "page:", cms_poc.CollectionMode.Versioned)
+priv fn page_cfg() -> bd.ApiConfig {
+    let reg = bd.SchemaRegistry.new()
+    let page = bd.CollectionSchema.new("page", "page:", bd.CollectionMode.Versioned)
     page.fields.push(t_field("title", t_text()))
-    page.fields.push(t_field("tags", cms_poc.FieldType.StringList { delimiter: "|", min_items: 1, max_items: 5 }))
-    page.fields.push(t_field("extra", cms_poc.FieldType.Json { max_objects: 0, allowed_ref_collections: [] }))
-    page.fields.push(t_field("related", cms_poc.FieldType.RefList { target_collection: "page", min_items: 1, max_items: 5 }))
+    page.fields.push(t_field("tags", bd.FieldType.StringList { delimiter: "|", min_items: 1, max_items: 5 }))
+    page.fields.push(t_field("extra", bd.FieldType.Json { max_objects: 0, allowed_ref_collections: [] }))
+    page.fields.push(t_field("related", bd.FieldType.RefList { target_collection: "page", min_items: 1, max_items: 5 }))
     page.fields.push(t_field("layout_order", t_text()))
-    page.groups.push(cms_poc.GroupSchema { name: "seo", required: false, strict_fields: true, fields: [t_field("title", t_text()), t_field("index", cms_poc.FieldType.Bool)] })
-    page.keyed_maps.push(cms_poc.KeyedMapSchema { name: "prices", key_prefix: "price:", strict_fields: true, fields: [t_field("amount", t_money()), t_field("unit", t_text())] })
-    page.block_groups.push(cms_poc.BlockGroupSchema {
+    page.groups.push(bd.GroupSchema { name: "seo", required: false, strict_fields: true, fields: [t_field("title", t_text()), t_field("index", bd.FieldType.Bool)] })
+    page.keyed_maps.push(bd.KeyedMapSchema { name: "prices", key_prefix: "price:", strict_fields: true, fields: [t_field("amount", t_money()), t_field("unit", t_text())] })
+    page.block_groups.push(bd.BlockGroupSchema {
         name: "layout",
         key_prefix: "comp:",
         order_field: "layout_order",
         allowed_blocks: [
-            cms_poc.BlockSchema { block_type: "hero", strict_fields: true, fields: [t_field("title", t_text())], sublists: [] },
-            cms_poc.BlockSchema {
+            bd.BlockSchema { block_type: "hero", strict_fields: true, fields: [t_field("title", t_text())], sublists: [] },
+            bd.BlockSchema {
                 block_type: "carousel",
                 strict_fields: true,
                 fields: [t_field("title", t_text())],
-                sublists: [cms_poc.KeyedMapSchema { name: "slides", key_prefix: "slide:", strict_fields: true, fields: [t_field("caption", t_text())] }],
+                sublists: [bd.KeyedMapSchema { name: "slides", key_prefix: "slide:", strict_fields: true, fields: [t_field("caption", t_text())] }],
             },
         ],
     })
     reg.register(move page)
-    let cfg = cms_poc.ApiConfig.dev()
+    let cfg = bd.ApiConfig.dev()
     cfg.schema = .Some(move reg)
     cfg
 }
 
 priv fn page_col() -> CollectionDto fails { ScriptError } {
-    let raw = std.json.encode(cms_poc.schema_to_dto(page_cfg().schema ?? cms_poc.SchemaRegistry.new()))
+    let raw = std.json.encode(bd.schema_to_dto(page_cfg().schema ?? bd.SchemaRegistry.new()))
     let schema = std.json.decode<SchemaDto>(raw) catch { std.json.Bad { .. } => fail ScriptError.Failed { message: "schema" } }
     schema.collections[0].clone()
 }
@@ -481,7 +481,7 @@ priv fn check_all_pairs(docs: [Map<str, Val>]) needs { std.test.Asserts } fails 
     let from: u64 = 0
     while from < pairs.len() {
         let to = if from + 300 < pairs.len() { from + 300 } else { pairs.len() }
-        provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(16), cms_poc.BdApi(page_cfg()), http.Call.Loopback } {
+        provide { bd.Storage.Memory, bd.ReadCache.Memory(16), bd.BdApi(page_cfg()), http.Call.Loopback } {
             let t = t_target("page", "editor")
             t_send(http.Method.Put, "/v1/entities/page:r1?scope=PL", "{\"title\":\"R\"}")?
             t_send(http.Method.Put, "/v1/entities/page:r2?scope=PL", "{\"title\":\"R\"}")?
@@ -514,7 +514,7 @@ priv fn mixed_holds(mut t: std.Tape) -> str fails { ScriptError } {
     let a = mixed_doc(mut t, flat.view_of(), blocks.view_of())
     let b = mixed_doc(mut t, flat.view_of(), blocks.view_of())
     let col = page_col()?
-    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(16), cms_poc.BdApi(page_cfg()), http.Call.Loopback } {
+    provide { bd.Storage.Memory, bd.ReadCache.Memory(16), bd.BdApi(page_cfg()), http.Call.Loopback } {
         let target = t_target("page", "editor")
         t_send(http.Method.Put, "/v1/entities/page:r1?scope=PL", "{\"title\":\"R\"}")?
         t_send(http.Method.Put, "/v1/entities/page:r2?scope=PL", "{\"title\":\"R\"}")?

@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Consistent content at every planned moment (`consistency.blood`), ADR-021

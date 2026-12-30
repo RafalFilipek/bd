@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 /// Version constants for canonical hashing, delta encoding, and preview tokens.
 pub const DELTA_VERSION: u64 = 1

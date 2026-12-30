@@ -14,43 +14,43 @@ namespace bd_script
 //   S-8: the command line
 // ---------------------------------------------------------------------------
 
-pub fn t_field(pattern: str, field_type: cms_poc.FieldType) -> cms_poc.FieldSpec {
-    cms_poc.FieldSpec { pattern: pattern.clone(), field_type: field_type.clone(), required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false }
+pub fn t_field(pattern: str, field_type: bd.FieldType) -> bd.FieldSpec {
+    bd.FieldSpec { pattern: pattern.clone(), field_type: field_type.clone(), required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false }
 }
 
-pub fn t_text() -> cms_poc.FieldType { cms_poc.FieldType.Text { min_len: 1, max_len: 200 } }
+pub fn t_text() -> bd.FieldType { bd.FieldType.Text { min_len: 1, max_len: 200 } }
 
-pub fn t_money() -> cms_poc.FieldType { cms_poc.FieldType.Money { allow_negative: false } }
+pub fn t_money() -> bd.FieldType { bd.FieldType.Money { allow_negative: false } }
 
-priv fn t_offer_cfg() -> cms_poc.ApiConfig {
-    let reg = cms_poc.SchemaRegistry.new()
-    let offer = cms_poc.CollectionSchema.new("offer", "offer:", cms_poc.CollectionMode.Versioned)
+priv fn t_offer_cfg() -> bd.ApiConfig {
+    let reg = bd.SchemaRegistry.new()
+    let offer = bd.CollectionSchema.new("offer", "offer:", bd.CollectionMode.Versioned)
     let texts: Vec<str> = ["name", "hero", "notice", "badge"]
     for i in 0..texts.len() { offer.fields.push(t_field(texts[i], t_text())) }
     offer.fields.push(t_field("price", t_money()))
     offer.fields.push(t_field("price_2", t_money()))
-    offer.fields.push(t_field("contract_months", cms_poc.FieldType.Int { min: 0, max: 120 }))
-    offer.fields.push(t_field("tv", cms_poc.FieldType.Bool))
-    offer.fields.push(t_field("order", cms_poc.FieldType.Int { min: 0, max: 10_000_000 }))
-    offer.fields.push(t_field("product", cms_poc.FieldType.Ref { target_collection: "product" }))
-    offer.keyed_maps.push(cms_poc.KeyedMapSchema {
+    offer.fields.push(t_field("contract_months", bd.FieldType.Int { min: 0, max: 120 }))
+    offer.fields.push(t_field("tv", bd.FieldType.Bool))
+    offer.fields.push(t_field("order", bd.FieldType.Int { min: 0, max: 10_000_000 }))
+    offer.fields.push(t_field("product", bd.FieldType.Ref { target_collection: "product" }))
+    offer.keyed_maps.push(bd.KeyedMapSchema {
         name: "prices",
         key_prefix: "price:",
         strict_fields: true,
         fields: [t_field("amount", t_money()), t_field("unit", t_text())],
     })
     reg.register(move offer)
-    let product = cms_poc.CollectionSchema.new("product", "prod:", cms_poc.CollectionMode.Versioned)
+    let product = bd.CollectionSchema.new("product", "prod:", bd.CollectionMode.Versioned)
     product.fields.push(t_field("name", t_text()))
     reg.register(move product)
-    let cfg = cms_poc.ApiConfig.dev()
+    let cfg = bd.ApiConfig.dev()
     cfg.schema = .Some(move reg)
-    cfg.collection_rules.insert("offer", [cms_poc.ApprovalRule {
+    cfg.collection_rules.insert("offer", [bd.ApprovalRule {
         id: "cfo_drop_15",
         version: 1,
         actions: ["publish"],
-        selector: cms_poc.RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["price"] },
-        condition: .Some(cms_poc.RuleCondition.PctChange { path: "price", min_pct: 15, direction: cms_poc.PctDirection.Down }),
+        selector: bd.RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["price"] },
+        condition: .Some(bd.RuleCondition.PctChange { path: "price", min_pct: 15, direction: bd.PctDirection.Down }),
         role: "cfo",
     }])
     cfg
@@ -98,7 +98,7 @@ pub fn t_problems(p: BatchPlan) -> str {
 }
 
 test "S-1: a table with defaults, formulas, ranges, position and an approval is stored once" {
-    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(64), cms_poc.BdApi(t_offer_cfg()), http.Call.Loopback } {
+    provide { bd.Storage.Memory, bd.ReadCache.Memory(64), bd.BdApi(t_offer_cfg()), http.Call.Loopback } {
         t_seed()?
         let tsv = "Zmiana\tZGL-1024 Ceny zimowe\n\n"
         tsv.push("Internet\tOferty\tdodaj lub zmień\n")
@@ -145,7 +145,7 @@ test "S-1: a table with defaults, formulas, ranges, position and an approval is 
 }
 
 test "S-2: a script with macros, like, conditions, templates, a table inside and a removal" {
-    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(64), cms_poc.BdApi(t_offer_cfg()), http.Call.Loopback } {
+    provide { bd.Storage.Memory, bd.ReadCache.Memory(64), bd.BdApi(t_offer_cfg()), http.Call.Loopback } {
         t_seed()?
         let script = "Zmiana: ZGL-2048 Święta\n$$swieta\n  haslo: Hit na swieta\n\n"
         script.push("* if umowa = 24 and cena > 90\n  badge: VIP24\n\n")
@@ -176,7 +176,7 @@ test "S-2: a script with macros, like, conditions, templates, a table inside and
 }
 
 test "S-3: every mistake is reported at once, with its place and a hint, and nothing is stored" {
-    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(64), cms_poc.BdApi(t_offer_cfg()), http.Call.Loopback } {
+    provide { bd.Storage.Memory, bd.ReadCache.Memory(64), bd.BdApi(t_offer_cfg()), http.Call.Loopback } {
         t_seed()?
         let bad = t_plan("Oferty\tzmień\nKod oferty\tCnea\tCena\tCeny\nlove-25\tx\tduzo\t1-6: 30; 5-12: 60\n", SourceFormat.Table)?
         let said = t_problems(bad.plan)
@@ -209,7 +209,7 @@ test "S-3: every mistake is reported at once, with its place and a hint, and not
 
 priv fn p_dict() -> BatchDictionary fails { ScriptError } {
     // The planner sees the schema only as the API describes it.
-    let raw = std.json.encode(cms_poc.schema_to_dto(t_offer_cfg().schema ?? cms_poc.SchemaRegistry.new()))
+    let raw = std.json.encode(bd.schema_to_dto(t_offer_cfg().schema ?? bd.SchemaRegistry.new()))
     let schema = std.json.decode<SchemaDto>(raw) catch { std.json.Bad { .. } => fail ScriptError.Failed { message: "schema" } }
     match (build_dictionary(schema.collections[0], t_columns(T_COLUMNS)?)) { .Ok(d) => d, .Err(message) => fail ScriptError.Failed { message } }
 }
@@ -326,23 +326,23 @@ test "S-5: chained conditions, chained like, typos, templates, single ranges, ov
     assert !p_plan("love-24\n  pozycja: po:love-12\nlove-12\n  pozycja: po:love-24\n")?.problems.is_empty()
 }
 
-priv fn t_zone_cfg() -> cms_poc.ApiConfig {
-    let reg = cms_poc.SchemaRegistry.new()
-    let zone = cms_poc.CollectionSchema.new("shipping_zone", "zone:", cms_poc.CollectionMode.Versioned)
+priv fn t_zone_cfg() -> bd.ApiConfig {
+    let reg = bd.SchemaRegistry.new()
+    let zone = bd.CollectionSchema.new("shipping_zone", "zone:", bd.CollectionMode.Versioned)
     zone.fields.push(t_field("label", t_text()))
-    zone.fields.push(t_field("max_kg", cms_poc.FieldType.Int { min: 1, max: 50000 }))
-    zone.fields.push(t_field("express", cms_poc.FieldType.Bool))
-    zone.fields.push(t_field("order", cms_poc.FieldType.Int { min: 0, max: 100000 }))
-    zone.keyed_maps.push(cms_poc.KeyedMapSchema { name: "rates", key_prefix: "rate:", strict_fields: true, fields: [t_field("cost", cms_poc.FieldType.Int { min: 0, max: 100000 }), t_field("currency", t_text())] })
+    zone.fields.push(t_field("max_kg", bd.FieldType.Int { min: 1, max: 50000 }))
+    zone.fields.push(t_field("express", bd.FieldType.Bool))
+    zone.fields.push(t_field("order", bd.FieldType.Int { min: 0, max: 100000 }))
+    zone.keyed_maps.push(bd.KeyedMapSchema { name: "rates", key_prefix: "rate:", strict_fields: true, fields: [t_field("cost", bd.FieldType.Int { min: 0, max: 100000 }), t_field("currency", t_text())] })
     reg.register(move zone)
-    let cfg = cms_poc.ApiConfig.dev()
+    let cfg = bd.ApiConfig.dev()
     cfg.schema = .Some(move reg)
     cfg
 }
 
 test "S-6: shipping zones need only their own schema and columns file" {
     let names = t_columns("{\"table\":\"Strefy\",\"id_column\":\"Kod strefy\",\"columns\":{\"Nazwa\":\"label\",\"Limit kg\":\"max_kg\",\"Ekspres\":\"express\",\"Stawki\":\"rates\",\"Pozycja\":\"order\"},\"ranges\":[{\"map\":\"rates\",\"table\":\"Strefy › Stawki\",\"value\":\"cost\",\"value_column\":\"Stawka\",\"from_column\":\"Od km\",\"to_column\":\"Do km\",\"unit\":\"currency\",\"unit_column\":\"Waluta\",\"default_unit\":\"PLN\"}]}")?
-    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(64), cms_poc.BdApi(t_zone_cfg()), http.Call.Loopback } {
+    provide { bd.Storage.Memory, bd.ReadCache.Memory(64), bd.BdApi(t_zone_cfg()), http.Call.Loopback } {
         let t = t_target("shipping_zone", "editor")
         let tsv = "Zmiana\tLOG-42 Taryfy kurierskie\n\nStrefy\tdodaj lub zmień\nKod strefy\tNazwa\tLimit kg\tEkspres\tStawki\tPozycja\n"
         tsv.push("eu-north\tEuropa Północna\t30\ttak\t0-50: 15; 51-200: 29\tpoczątek\neu-south\tEuropa Południowa\t25\tnie\t\tpo:eu-north\n\n")
@@ -363,23 +363,23 @@ test "S-6: shipping zones need only their own schema and columns file" {
     }
 }
 
-priv fn t_cfg_at(now: u64) -> cms_poc.ApiConfig {
+priv fn t_cfg_at(now: u64) -> bd.ApiConfig {
     let cfg = t_offer_cfg()
     cfg.server_now = now
     cfg
 }
 
 test "S-7: into a release group: planned on the content of that day and visible only from its start" {
-    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(64) } {
+    provide { bd.Storage.Memory, bd.ReadCache.Memory(64) } {
         let t = t_target("offer", "editor")
         t.release_group = .Some("lato")
-        provide { cms_poc.BdApi(t_cfg_at(1000)), http.Call.Loopback } {
+        provide { bd.BdApi(t_cfg_at(1000)), http.Call.Loopback } {
             t_seed()?
             t_send(http.Method.Post, "/v1/release-groups", "{\"release_group_id\":\"lato\",\"effective_at\":3000}")?
             // Before the group starts another release sets the price to 200.
             t_send(http.Method.Post, "/v1/entities/offer:love-24/releases?scope=PL", "{\"release_id\":\"r\",\"effective_at\":2000,\"patch\":{\"price\":\"200.00\"}}")?
         }
-        provide { cms_poc.BdApi(t_cfg_at(1100)), http.Call.Loopback } {
+        provide { bd.BdApi(t_cfg_at(1100)), http.Call.Loopback } {
             let checked = check_source(t, "love-24\n  cena = cena - 20%\n+nowa\n  nazwa: Nowa\n-love-old\n", SourceFormat.Script, t_columns(T_COLUMNS)?, .None)?
             assert t_problems(checked.plan) == ""
             assert p_after(checked.plan, "offer:love-24", "price") == .Some(t_money_val("160.00"))
@@ -388,9 +388,9 @@ test "S-7: into a release group: planned on the content of that day and visible 
             assert store_plan(t, checked)?.stored == 3
             assert t_doc("offer:love-24")?.lookup("price") == .Some(t_money_val("100.00"))
         }
-        provide { cms_poc.BdApi(t_cfg_at(2999)), http.Call.Loopback } { assert t_doc("offer:nowa")?.is_empty() && !t_doc("offer:love-old")?.is_empty() }
+        provide { bd.BdApi(t_cfg_at(2999)), http.Call.Loopback } { assert t_doc("offer:nowa")?.is_empty() && !t_doc("offer:love-old")?.is_empty() }
         // The group is atomic and the CFO has not signed, so nothing of it shows.
-        provide { cms_poc.BdApi(t_cfg_at(3000)), http.Call.Loopback } { assert t_doc("offer:nowa")?.is_empty() && !t_doc("offer:love-old")?.is_empty() }
+        provide { bd.BdApi(t_cfg_at(3000)), http.Call.Loopback } { assert t_doc("offer:nowa")?.is_empty() && !t_doc("offer:love-old")?.is_empty() }
     }
 }
 
@@ -400,7 +400,7 @@ test "S-8: the command line says what it will do, does it and explains itself" {
     assert parse_command(["plan", "a", "--collection", "offer", "--colour", "x"]) is .Err(_)
     assert parse_command(["plan", "a", "--collection", "offer", "--url", "https://bd.test"]) is .Err(_)
     let args: Vec<str> = ["apply", "zmiany.tsv", "--collection", "offer", "--scope", "PL", "--url", "http://bd.test/", "--header", "X-Roles: editor"]
-    provide { cms_poc.Storage.Memory, cms_poc.ReadCache.Memory(64), cms_poc.BdApi(t_offer_cfg()), http.Call.Loopback } {
+    provide { bd.Storage.Memory, bd.ReadCache.Memory(64), bd.BdApi(t_offer_cfg()), http.Call.Loopback } {
         t_seed()?
         let .Ok(c) = parse_command(args.view_of()) else { fail ScriptError.Failed { message: "refused" } }
         assert c.format == SourceFormat.Table && c.target.base_url == "http://bd.test"

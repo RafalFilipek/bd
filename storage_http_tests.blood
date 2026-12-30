@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 priv fn body_text(resp: http.Response) -> str fails { std.Malformed } {
     match (resp.body) {

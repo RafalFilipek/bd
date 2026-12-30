@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 test "all runnable examples execute cleanly and prove documented behavior" {
     provide { std.sim.SimDisk(), std.sys.SimFs } {

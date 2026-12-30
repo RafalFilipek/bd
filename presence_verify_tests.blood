@@ -1,4 +1,4 @@
-namespace cms_poc
+namespace bd
 
 // ---------------------------------------------------------------------------
 // Formal model of an entity that comes and goes (`presence_verify_tests.blood`), ADR-021
