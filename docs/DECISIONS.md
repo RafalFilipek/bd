@@ -77,37 +77,32 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 
 - **Kontekst:** Maszyny stanów publikacji (akceptacje, cofnięcia, draft na zaakceptowanej wersji, równoległe hotfixy) są źródłem najtrudniejszych bugów produkcyjnych, których testy jednostkowe często nie wykrywają.
 - **Decyzja:** Jako stały element `blood test` utrzymujemy:
-  1. Wyczerpujący model checking (`verify.spec.explore`) dla trybu ścisłego i otwartego,
-  2. **Conformance testing (`verify.spec.conform`)** podpinający **prawdziwy kod `engine.blood`** (bez ręcznych sprawdzeń po stronie harnessa!) i **`chain.blood`** pod specyfikację (zero dryfu model–kod),
-  3. **Mutation gates (`verify.assert_all_break`)** z 6 celowo zepsutymi wariantami modelu,
-  4. Property-based testing (500 prób: `merge3`, `ReleaseChain`, permutacje Batch) i deterministyczne scenariusze awarii dysku (`SimDisk` + `SimFs`, w tym atomowy `commit_batch`).
+  1. Wyczerpujący model checking (`verify.spec.explore`) cyklu życia wydania,
+  2. **Conformance testing (`verify.spec.conform`)** który po każdej akcji porównuje model z **prawdziwym API HTTP** (ADR-020),
+  3. **Mutation gates (`verify.assert_all_break`)** z celowo zepsutymi wariantami modelu,
+  4. Property-based testing (500 prób: `merge3`, losowe historie wydań, permutacje Batch) i deterministyczne scenariusze awarii dysku (`SimDisk` + `SimFs`, w tym atomowy `commit_batch`).
 - **Konsekwencje:**
   - `+` `verify.conform` wykrył już realne rozjazdy w semantyce `live`, `hotfix` oraz brakującą blokadę publikacji `R3` opartego na skonfliktowanym `R2`.
-  - `+` Cały pakiet 42 testów (włącznie z formalnymi dowodami i chaosem dyskowym) wykonuje się w kilkanaście sekund lokalnie i w CI.
-  - `−` Każda zmiana reguł workflow wymaga spójnej aktualizacji specyfikacji w `verify_model_tests.blood` / `chain_verify_tests.blood` (co jest celową barierą bezpieczeństwa).
+  - `+` Cały pakiet (włącznie z formalnymi dowodami i chaosem dyskowym) wykonuje się lokalnie w kilkanaście sekund.
+  - `−` Każda zmiana reguł workflow wymaga spójnej aktualizacji modelu w `lifecycle_verify_tests.blood` (co jest celową barierą bezpieczeństwa).
 
 ---
 
-## ADR-008: `ReleaseChain` (`based_on` / `candidate` / `armed_live`) i propagacja w przód z bramką `K2-1`
+## ADR-008: Agregat `ReleaseChain` — zastąpiony przez ADR-017 i ADR-020
 
-- **Kontekst:** Gdy wiele kampanii (np. Poniedziałek, Black Weekend, Święta) i równoległych hotfixów dotyka tego samego elementu w różnych terminach, samo gałęziowe commitowanie (`engine.blood`) nie wystarcza do automatycznego przekładania hotfixów na przyszłe wydania i bezpiecznego cofania już opublikowanych zmian.
-- **Decyzja:** Zaadaptowaliśmy i rozbudowaliśmy agregat [`ReleaseChain`](../chain.blood) z projektu `uber-cms`, przechowujący dla każdego przyszłego wydania jawne `(based_on, candidate, armed_live, armed_at)` oraz niemutowalną oś czasu `timeline`, z pełną persystencją JSON w `Storage` (`save_chain`/`load_chain`). Propagacja hotfixów i edycji działa atomowo przez `merge3_maps` z walidacją każdego downstreamowego kandydata przed zatwierdzeniem. Spóźnione akceptacje wchodzą w `max(it.at, it.armed_at, last_timeline_at)`, gwarantując niemutowalność przeszłości (`K2-4.2`).
-- **Weryfikacja:** Pełny port specyfikacji `ReleaseChain.tla` w [`chain_verify_tests.blood`](../chain_verify_tests.blood) z `verify.spec.conform` na prawdziwym `chain.blood`, mutation gates dla `K2-1` i `K2-3`, oraz 150-próbowy PBT (`verify.property`).
-- **Konsekwencje:**
-  - `+` Hotfix z innego pola przechodzi bez konfliktu przez cały łańcuch przyszłych wydań bez unieważniania zgód (`K2-2`).
-  - `+` Chirurgiczny `revoke` po wejściu (`K2-4`, `K3-3`) działa także dla wydań 0-approvalowych, zachowuje późniejsze hotfixy, a w razie naruszenia walidatorów przechodzi w kontrolowane `Withdrawn` (`K2-5`) blokujące przyszłe wydania.
-  - `−` Zapis w łańcuchu ma koszt proporcjonalny do liczby przyszłych zaplanowanych wydań jednego elementu (liniowy, zazwyczaj kilka–kilkanaście pozycji).
+- **Kontekst:** Wiele kampanii i pilnych poprawek dotyka tego samego elementu w różnych terminach.
+- **Decyzja (nieaktualna):** Jeden agregat trzymał całą oś czasu elementu i pełną treść każdego przyszłego wydania. Dziś wydania są osobnymi rekordami z rzadką łatą, a ich stan zmienia tylko [`lifecycle.blood`](../lifecycle.blood).
+- **Co zostało:** zasady `K2-1`..`K3-3`, opisane w [`CONCEPTS.md`, sekcja 7](CONCEPTS.md). Nie została `K2-5` (cofnięcie, które łamie walidatory, wycofywało element), a w `K2-1` późniejsze wydanie nie czeka już na wcześniejsze.
 
 ---
 
 ## ADR-009: Deklaratywne reguły akceptacji (`ApprovalRule`), kanoniczny `PreviewToken` i `ContentValidator`
 
 - **Kontekst:** Stała liczba akceptacji (np. "zawsze 2 recenzentów") nie odpowiada realnym procesom biznesowym (zmiana ceny o >10% wymaga CFO, zmiana `seo.*` wymaga SEO, a literówka w opisie nie wymaga żadnej akceptacji). Równocześnie okno przeglądarki recenzenta mogło zostać otwarte przed zmianą bazy lub konfiguracji reguł.
-- **Decyzja:** W [`rules.blood`](../rules.blood) wprowadziliśmy reguły akceptacji ewaluowane wyłącznie na różnicy pól (`FieldDiff` — zero kodu użytkownika w regułach), pełny `config_hash` reguł i walidatorów oraz jedną funkcję `compute_preview_token` (`pt1:...`, z prefiksowaniem długości pól). W [`chain.blood`](../chain.blood) dodaliśmy 8 deklaratywnych walidatorów UTF-8 (`RequiredField`, `RequiredIf`, `TextMinLen`, `TextMaxLen`, `NonNegativeMoney`, `PriceAtMost`, `IntRange`, `AllowedValues`) sprawdzanych przy zapisie i propagacji.
+- **Decyzja:** W [`rules.blood`](../rules.blood) wprowadziliśmy reguły akceptacji ewaluowane wyłącznie na różnicy pól (`FieldDiff` — zero kodu użytkownika w regułach), pełny `config_hash` reguł i walidatorów oraz jedną funkcję `compute_preview_token` (`pt1:...`, z prefiksowaniem długości pól). W [`validators.blood`](../validators.blood) dodaliśmy 8 deklaratywnych walidatorów UTF-8 (`RequiredField`, `RequiredIf`, `TextMinLen`, `TextMaxLen`, `NonNegativeMoney`, `PriceAtMost`, `IntRange`, `AllowedValues`) sprawdzanych przy zapisie i propagacji.
 - **Konsekwencje:**
   - `+` Zero pasujących reguł = zero narzutu i natychmiastowe uzbrojenie wydania.
-  - `+` Powrót `A -> B -> A` jest deterministyczny, a nieaktualny preview (`base_hash`, `epoch`, `config_hash`) jest twardo odrzucany.
-  - `+` `ApprovalRequest` jako typowana struktura eliminuje pomyłki kolejności parametrów `str` (wymuszone przez `blood lint`).
+  - `+` Nieaktualny preview (`base_hash`, `epoch`, `config_hash`) jest twardo odrzucany.
 
 ---
 
@@ -142,16 +137,15 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
 
 ## ADR-013: Zunifikowany potok zapisu z governance, zegar autorytatywny serwera i natywny LCA `merge3`
 
-- **Kontekst:** Kompleksowy audyt jakości (fale 1–3) ujawnił jeden strukturalny rozjazd architektoniczny: jądro `engine.blood`, agregat `ReleaseChain` oraz moduł `Batch/ImpEx` wyrosły jako 3 niezależne ścieżki zapisu (z różnym podejściem do idempotentności, uprawnień, reguł akceptacji, walidacji `SchemaRegistry`, atomowości i zegara HTTP).
+- **Kontekst:** Kompleksowy audyt jakości (fale 1–3) ujawnił jeden strukturalny rozjazd architektoniczny: jądro `engine.blood`, ówczesny agregat `ReleaseChain` oraz moduł `Batch/ImpEx` wyrosły jako 3 niezależne ścieżki zapisu (z różnym podejściem do idempotentności, uprawnień, reguł akceptacji, walidacji `SchemaRegistry`, atomowości i zegara HTTP).
 - **Decyzja:** Zespoliliśmy ścieżki wokół wspólnego kontraktu jądra:
   1. **Jedna atomowa prymitywa transakcyjna (`Storage.commit_batch`):** wszystkie wieloencyjne zapisy (`ingest_live_batch`, `apply_batch_plan`) przechodzą przez pojedynczą atomową transakcję obejmującą idempotentność, CAS, rewizje, refy/usunięcia i inwalidację snapshotów.
   2. **Spójne governance w HTTP i Batch:** `POST /v1/batch/plan` i `/v1/batch/apply` zawsze egzekwują `SchemaRegistry`, `ContentValidator`, `ApprovalRule` (np. obniżka ceny `>= 30%` wymaga roli `pricing`) oraz `ApprovalPolicy` z `Storage`, a nie tylko RBAC na bramce HTTP.
   3. **Natywny LCA `merge3` w `publish_live_cas`:** wykrywanie konfliktów z równoległym hotfixem jest wymuszane w samym `engine.blood`, a nie w testach czy kliencie.
   4. **Autorytatywny zegar serwera w HTTP:** klient nie może podszywać się pod przyszłość przez `?now=` ani `payload.now`; jedynym źródłem bieżącego czasu jest konfiguracja serwera (`ApiConfig.server_now` w `BdApi`).
-  5. **Trwałość `ReleaseChain`:** `save_chain` / `load_chain` i `GET /v1/chains/{id}/armed` łączą agregat harmonogramów bezpośrednio z `service Storage` i warstwą HTTP.
 - **Konsekwencje:**
   - `+` Brak „bocznych drzwi” (bypassów governance, niestabilnego idempotency w RAM czy częściowych zapisów po awarii dysku).
-  - `+` Jasna droga do pełnej integracji `Batch → ReleaseChain` (kolejny etap: opcjonalny cel `target_release_id` dla zaplanowanych zmian masowych).
+  - `+` Import może też zaplanować zmiany jako wydania kampanii (`target_campaign_id`).
 
 ---
 
@@ -243,6 +237,25 @@ Zapis najważniejszych decyzji projektowych podjętych w PoC `bd` — wraz z roz
   - `+` Każdy zapis widać w `GET /v1/outbox`, także szkice, rejestr i kampanie.
   - `−` Równoległy zapis `MutableFast` albo tego samego szkicu dostaje `409` zamiast cicho nadpisać cudzą zmianę.
   - `−` Import ma własne zatwierdzenie, bo obejmuje wiele encji i zwraca własny wynik. Korzysta z tych samych funkcji `stage_*`.
+
+---
+
+## ADR-020: Model formalny sprawdza kod, który działa
+
+- **Kontekst:** Model z `ReleaseChain.tla` był porównywany z agregatem `ReleaseChain`, którego nic już nie używało. Prawdziwe wydania szły przez `lifecycle.blood`, więc dowód nie mówił nic o tym, co widzi czytelnik, a błędy znajdowały dopiero przeglądy.
+- **Decyzja:**
+  1. **Model opisuje to, co widać z zewnątrz** ([`lifecycle_verify_tests.blood`](../lifecycle_verify_tests.blood)): pola jako stos warstw, a nie wartości do cofnięcia, które trzyma silnik. Model i kod dochodzą do wyniku dwiema drogami, więc ten sam błąd nie powstanie w obu.
+  2. **Sprawdzanym systemem jest API HTTP nad `Storage`**, w każdym osiągalnym stanie i po każdej akcji, także przed przebiegiem zegara i po nim. Decyzje, które nie mają sensu, API musi odrzucić.
+  3. **Każda zasada ma model, w którym jej brakuje.** Sprawdzenie ma go złapać.
+  4. **`ReleaseChain` znika razem ze swoimi testami.** Walidatory są w [`validators.blood`](../validators.blood), a łączenie łat w [`patches.blood`](../patches.blood).
+- **Co znalazł model od razu:**
+  - Zapis dowolnego pola po wejściu wcześniejszego wydania odbierał zgody późniejszemu i to wydanie nie wchodziło.
+  - Rozwiązanie konfliktu wydania, które już wygasło, przywracało je do życia.
+  - Zatwierdzone wydanie pokazywało, że czeka na podpis, i przyjmowało kolejny.
+- **Konsekwencje:**
+  - `+` Zmiana zasad wydań zaczyna się od modelu, a rozjazd z kodem zatrzymuje `blood test`.
+  - `−` Model obejmuje dwa wydania, jedną nakładkę i do dwóch ręcznych zapisów na ścieżkę. Dłuższe historie sprawdzają próby losowe. Wydania wprowadzające i wycofujące encję mają tylko zwykłe testy.
+  - `−` Podgląd pobrany w chwili, gdy coś jest już należne, a zegar jeszcze nie przebiegł, daje przy zgodzie `409`. Trzeba go odświeżyć. Zegar w `serve` działa co sekundę.
 
 ---
 

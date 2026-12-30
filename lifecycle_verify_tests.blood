@@ -1,0 +1,733 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Formal model of the release lifecycle (`lifecycle_verify_tests.blood`), ADR-020
+// ---------------------------------------------------------------------------
+// `LifeModel` says what readers must see, in terms of layers: a field is a pile of values, the hand-written
+// one at the bottom and one per live release on top. A release adds its layers when it enters and takes away
+// only its own when it ends or is revoked; a write by hand replaces the whole pile. `lifecycle.blood` stores
+// undo values instead, so model and code reach the same answer in two different ways.
+//
+//   LV-1: no reachable state of the model breaks a rule listed in `life_judge`
+//   LV-2: every rule can fail: a model with one rule removed is caught
+//   LV-3, LV-4: the HTTP API over `Storage` answers like the model after every action, in every state
+//   LV-5: longer random stories, with any number of releases and overlays, keep the past and the next change
+//
+// The world: entity `doc:1` with fields `f0`, `f1`, `f2`, all `0`.
+//   release A: enters at 100, sets f0=1, ends at 300
+//   release B: enters at 200, sets f0=2 and f1=2 (ends at 300 only in the atomic campaign)
+//   overlay:   shows f2=4 from 100 to 200
+// The clock stands at 0, 100, 200 or 300. Values: 0 original, 1 A, 2 B, 3 by hand, 4 overlay.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum LifeRelease {
+    Pending,
+    Conflict,
+    Armed,
+    Entered,
+    /// Ended or expired.
+    Over,
+    Revoked,
+}
+
+/// The first rule a path broke.
+@derive(Eq, Ord, Hash, Copy)
+pub enum LifeBreach {
+    None,
+    UnapprovedLive,
+    ContentLost,
+    ScheduleLost,
+    OverlaySaved,
+    PastChanged,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct LifeState {
+    pub clock: u8,
+    /// Whether the scheduler or a write already ran at this clock. Readers must not notice the difference.
+    pub settled: bool,
+    pub a: LifeRelease,
+    pub b: LifeRelease,
+    /// The pile of `f0`: the value at the bottom, whose layers lie on it, and which of the two is higher.
+    pub f0_base: u8,
+    pub f0_a: bool,
+    pub f0_b: bool,
+    pub f0_a_top: bool,
+    pub f1_base: u8,
+    pub f1_b: bool,
+    pub f2_base: u8,
+    /// What a reader asking for the moment right before the last tick gets.
+    pub past_f0: u8,
+    pub past_f1: u8,
+    pub past_f2: u8,
+    pub breach: LifeBreach,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum LifeAct {
+    ApproveA,
+    ApproveB,
+    RevokeA,
+    RevokeB,
+    ResolveA,
+    ResolveB,
+    HandF0,
+    HandF1,
+    HandF2,
+    Scheduler,
+    Tick,
+}
+
+/// `atomic`: A and B belong to one atomic campaign. Each other flag removes one rule (`LV-2`).
+@derive(Copy)
+pub struct LifeModel {
+    pub atomic: bool = false,
+    pub enters_unapproved: bool = false,
+    pub end_restores_old_value: bool = false,
+    pub any_write_disarms: bool = false,
+    pub write_saves_overlay: bool = false,
+    pub late_entry_backdated: bool = false,
+}
+
+impl verify.Named<LifeAct> for LifeModel {
+    fn action_name(_m: Self, a: LifeAct) -> str { life_act_name(a) }
+}
+
+priv fn life_act_name(a: LifeAct) -> str {
+    match (a) {
+        LifeAct.ApproveA => "approve_a",
+        LifeAct.ApproveB => "approve_b",
+        LifeAct.RevokeA => "revoke_a",
+        LifeAct.RevokeB => "revoke_b",
+        LifeAct.ResolveA => "resolve_a",
+        LifeAct.ResolveB => "resolve_b",
+        LifeAct.HandF0 => "hand_f0",
+        LifeAct.HandF1 => "hand_f1",
+        LifeAct.HandF2 => "hand_f2",
+        LifeAct.Scheduler => "scheduler",
+        LifeAct.Tick => "tick",
+    }
+}
+
+priv fn life_start() -> LifeState {
+    LifeState {
+        clock: 0,
+        settled: true,
+        a: LifeRelease.Pending,
+        b: LifeRelease.Pending,
+        f0_base: 0,
+        f0_a: false,
+        f0_b: false,
+        f0_a_top: false,
+        f1_base: 0,
+        f1_b: false,
+        f2_base: 0,
+        past_f0: 0,
+        past_f1: 0,
+        past_f2: 0,
+        breach: LifeBreach.None,
+    }
+}
+
+priv fn LifeState.seen_f0(s: LifeState) -> u8 {
+    if s.f0_a && (s.f0_a_top || !s.f0_b) { 1 } else if s.f0_b { 2 } else { s.f0_base }
+}
+
+priv fn LifeState.seen_f1(s: LifeState) -> u8 { if s.f1_b { 2 } else { s.f1_base } }
+
+priv fn LifeState.seen_f2(s: LifeState) -> u8 { if s.clock == 1 { 4 } else { s.f2_base } }
+
+priv fn LifeRelease.waits(r: LifeRelease) -> bool {
+    r == LifeRelease.Pending || r == LifeRelease.Conflict || r == LifeRelease.Armed
+}
+
+priv fn life_enter_a(s: LifeState) -> LifeState {
+    let n = s
+    n.a = LifeRelease.Entered
+    n.f0_a = true
+    n.f0_a_top = n.f0_b
+    n
+}
+
+priv fn life_enter_b(s: LifeState) -> LifeState {
+    let n = s
+    n.b = LifeRelease.Entered
+    n.f0_b = true
+    n.f0_a_top = false
+    n.f1_b = true
+    n
+}
+
+priv fn LifeModel.leave_a(m: LifeModel, s: LifeState, to: LifeRelease) -> LifeState {
+    let n = s
+    if m.end_restores_old_value && n.f0_a { n.f0_b = false }
+    n.a = to
+    n.f0_a = false
+    n.f0_a_top = false
+    n
+}
+
+priv fn life_leave_b(s: LifeState, to: LifeRelease) -> LifeState {
+    let n = s
+    n.b = to
+    n.f0_b = false
+    n.f0_a_top = false
+    n.f1_b = false
+    n
+}
+
+/// Everything due at the clock of `s`, ends before entries.
+priv fn LifeModel.due(m: LifeModel, s: LifeState) -> LifeState {
+    let n = s
+    if n.clock >= 3 {
+        if n.a == LifeRelease.Entered { n = m.leave_a(n, LifeRelease.Over) } else if n.a.waits() { n.a = LifeRelease.Over }
+        if m.atomic {
+            if n.b == LifeRelease.Entered { n = life_leave_b(n, LifeRelease.Over) } else if n.b.waits() { n.b = LifeRelease.Over }
+        }
+    }
+    let a_ready = n.a == LifeRelease.Armed || (m.enters_unapproved && n.a == LifeRelease.Pending)
+    let b_ready = n.b == LifeRelease.Armed
+    if m.atomic {
+        if n.clock >= 2 && a_ready && b_ready { n = life_enter_b(life_enter_a(n)) }
+        return n
+    }
+    if n.clock >= 1 && a_ready { n = life_enter_a(n) }
+    if n.clock >= 2 && b_ready { n = life_enter_b(n) }
+    n
+}
+
+/// What a write by hand does to waiting releases; `on_a`, `on_b`: whether they set the same field.
+priv fn LifeModel.carry(m: LifeModel, s: LifeState, on_a: bool, on_b: bool) -> LifeState {
+    let n = s
+    n.settled = true
+    if n.a.waits() && on_a { n.a = LifeRelease.Conflict }
+    if n.b.waits() && on_b { n.b = LifeRelease.Conflict }
+    if m.any_write_disarms {
+        if n.a == LifeRelease.Armed { n.a = LifeRelease.Pending }
+        if n.b == LifeRelease.Armed { n.b = LifeRelease.Pending }
+    }
+    if m.write_saves_overlay && n.clock == 1 { n.f2_base = 4 }
+    n
+}
+
+/// The state after `a`, or `.None` when the API must refuse it.
+priv fn LifeModel.next(m: LifeModel, s: LifeState, a: LifeAct) -> Option<LifeState> {
+    let n = s
+    match (a) {
+        LifeAct.ApproveA => {
+            if s.a != LifeRelease.Pending { return .None }
+            n.a = LifeRelease.Armed
+            n.settled = false
+            n = m.due(n)
+            if m.late_entry_backdated && n.a == LifeRelease.Entered && s.clock >= 2 { n.past_f0 = n.seen_f0() }
+        },
+        LifeAct.ApproveB => {
+            if s.b != LifeRelease.Pending { return .None }
+            n.b = LifeRelease.Armed
+            n.settled = false
+            n = m.due(n)
+        },
+        LifeAct.RevokeA => {
+            if s.a == LifeRelease.Over || s.a == LifeRelease.Revoked { return .None }
+            n = if s.a == LifeRelease.Entered { m.leave_a(n, LifeRelease.Revoked) } else { n }
+            n.a = LifeRelease.Revoked
+            n.settled = true
+        },
+        LifeAct.RevokeB => {
+            if s.b == LifeRelease.Over || s.b == LifeRelease.Revoked { return .None }
+            n = if s.b == LifeRelease.Entered { life_leave_b(n, LifeRelease.Revoked) } else { n }
+            n.b = LifeRelease.Revoked
+            n.settled = true
+        },
+        LifeAct.ResolveA => {
+            if s.a != LifeRelease.Conflict { return .None }
+            n.a = LifeRelease.Pending
+            n.settled = true
+        },
+        LifeAct.ResolveB => {
+            if s.b != LifeRelease.Conflict { return .None }
+            n.b = LifeRelease.Pending
+            n.settled = true
+        },
+        LifeAct.HandF0 => {
+            if s.f0_base == 3 { return .None }
+            n = m.carry(n, true, true)
+            n.f0_base = 3
+            n.f0_a = false
+            n.f0_b = false
+            n.f0_a_top = false
+        },
+        LifeAct.HandF1 => {
+            if s.f1_base == 3 { return .None }
+            n = m.carry(n, false, true)
+            n.f1_base = 3
+            n.f1_b = false
+        },
+        LifeAct.HandF2 => {
+            if s.f2_base == 3 { return .None }
+            n = m.carry(n, false, false)
+            n.f2_base = 3
+        },
+        LifeAct.Scheduler => {
+            if s.settled { return .None }
+            n.settled = true
+        },
+        LifeAct.Tick => {
+            if s.clock >= 3 { return .None }
+            n.past_f0 = s.seen_f0()
+            n.past_f1 = s.seen_f1()
+            n.past_f2 = s.seen_f2()
+            n.clock += 1
+            n.settled = false
+            n = m.due(n)
+        },
+    }
+    if n.breach == LifeBreach.None { n.breach = life_judge(s, a, n) }
+    .Some(n)
+}
+
+priv fn life_entered_unasked(before: LifeRelease, after: LifeRelease, approved_now: bool) -> bool {
+    after == LifeRelease.Entered && before != LifeRelease.Entered && before != LifeRelease.Armed && !approved_now
+}
+
+/// The rules, checked on every step without looking at how the model made it.
+priv fn life_judge(s: LifeState, a: LifeAct, n: LifeState) -> LifeBreach {
+    let tick = a == LifeAct.Tick
+    if life_entered_unasked(s.a, n.a, a == LifeAct.ApproveA) || life_entered_unasked(s.b, n.b, a == LifeAct.ApproveB) {
+        return LifeBreach.UnapprovedLive
+    }
+    // Content of a release goes away only with that release, or under a write by hand to the same field.
+    if a != LifeAct.HandF0 {
+        if s.f0_a && !n.f0_a && n.a == LifeRelease.Entered { return LifeBreach.ContentLost }
+        if s.f0_b && !n.f0_b && n.b == LifeRelease.Entered { return LifeBreach.ContentLost }
+        if s.f0_base != n.f0_base { return LifeBreach.ContentLost }
+    }
+    if a != LifeAct.HandF1 && ((s.f1_b && !n.f1_b && n.b == LifeRelease.Entered) || s.f1_base != n.f1_base) {
+        return LifeBreach.ContentLost
+    }
+    // An approved release goes back to waiting only when somebody changed a field it sets.
+    if s.a == LifeRelease.Armed && n.a == LifeRelease.Pending { return LifeBreach.ScheduleLost }
+    if s.b == LifeRelease.Armed && n.b == LifeRelease.Pending { return LifeBreach.ScheduleLost }
+    if n.f2_base == 4 { return LifeBreach.OverlaySaved }
+    if !tick && (s.past_f0 != n.past_f0 || s.past_f1 != n.past_f1 || s.past_f2 != n.past_f2) {
+        return LifeBreach.PastChanged
+    }
+    LifeBreach.None
+}
+
+priv const LIFE_ACTS: [LifeAct; 11] = [
+    LifeAct.ApproveA,
+    LifeAct.ApproveB,
+    LifeAct.RevokeA,
+    LifeAct.RevokeB,
+    LifeAct.ResolveA,
+    LifeAct.ResolveB,
+    LifeAct.HandF0,
+    LifeAct.HandF1,
+    LifeAct.HandF2,
+    LifeAct.Scheduler,
+    LifeAct.Tick,
+]
+
+/// Decisions about a release that is not waiting for them. They are offered too, so that `LV-3` and `LV-4`
+/// see the API refuse them. (Revoking twice is answered `already`, and a write may repeat a value.)
+priv fn life_must_refuse(s: LifeState, a: LifeAct) -> bool {
+    if !s.settled { return false }
+    match (a) {
+        LifeAct.ApproveA => s.a != LifeRelease.Pending,
+        LifeAct.ApproveB => s.b != LifeRelease.Pending,
+        LifeAct.ResolveA => s.a != LifeRelease.Conflict,
+        LifeAct.ResolveB => s.b != LifeRelease.Conflict,
+        LifeAct.RevokeA => s.a == LifeRelease.Over,
+        LifeAct.RevokeB => s.b == LifeRelease.Over,
+        _ => false,
+    }
+}
+
+impl verify.Model<LifeState, LifeAct> for LifeModel {
+    fn init(_m: Self, mut out: Vec<LifeState>) { out.push(life_start()) }
+
+    fn actions(m: Self, s: LifeState, mut out: Vec<LifeAct>) {
+        // Two writes by hand per path; a third adds states, not new situations.
+        let writes: u64 = (if s.f0_base == 3 { 1 } else { 0 }) + (if s.f1_base == 3 { 1 } else { 0 }) + (if s.f2_base == 3 { 1 } else { 0 })
+        for i in 0..LIFE_ACTS.len() {
+            let a = LIFE_ACTS[i]
+            if writes >= 2 && (a == LifeAct.HandF0 || a == LifeAct.HandF1 || a == LifeAct.HandF2) { continue }
+            if m.next(s, a).is_some() || life_must_refuse(s, a) { out.push(a) }
+        }
+    }
+
+    fn step(m: Self, s: LifeState, a: LifeAct) -> Option<LifeState> { m.next(s, a) }
+
+    fn check(_m: Self, s: LifeState, mut broken: Vec<verify.FailureId>) {
+        let what = match (s.breach) {
+            LifeBreach.None => return,
+            LifeBreach.UnapprovedLive => "unapproved-live",
+            LifeBreach.ContentLost => "content-lost",
+            LifeBreach.ScheduleLost => "schedule-lost",
+            LifeBreach.OverlaySaved => "overlay-saved",
+            LifeBreach.PastChanged => "past-changed",
+        }
+        broken.push(verify.FailureId.invariant("lifecycle", verify.FailureKind.Custom(what)))
+    }
+}
+
+priv fn life_verdict(m: LifeModel, name: str) -> verify.Proof<LifeAct> {
+    verify.spec<LifeModel, LifeState, LifeAct>(m).try_explore(.{ name: name.clone() }).verdict
+}
+
+test "LV-1: every reachable state of the lifecycle model keeps the rules" {
+    assert life_verdict(LifeModel {}, "lifecycle") is verify.Proof.Proved { stats: .Graph { states: n, .. } } && n > 500
+    assert life_verdict(LifeModel { atomic: true }, "lifecycle_atomic") is verify.Proof.Proved { stats: .Graph { states: n, .. } } && n > 500
+}
+
+priv fn life_breaks(kind: str, m: LifeModel) -> verify.BreakVerdict {
+    verify.breaks(kind, life_verdict(m, kind), op: .Some("lifecycle"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "LV-2: a model with any one rule removed is caught" {
+    verify.assert_all_break([
+        life_breaks("unapproved-live", LifeModel { enters_unapproved: true }),
+        life_breaks("content-lost", LifeModel { end_restores_old_value: true }),
+        life_breaks("schedule-lost", LifeModel { any_write_disarms: true }),
+        life_breaks("overlay-saved", LifeModel { write_saves_overlay: true }),
+        life_breaks("past-changed", LifeModel { late_entry_backdated: true }),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// The real engine under the model
+// ---------------------------------------------------------------------------
+
+priv const LIFE_LEAD: str = "X-Roles: lead\r\nX-Actor-Sub: lead1\r\n"
+
+priv fn life_cfg() -> ApiConfig {
+    let schema = SchemaRegistry.new()
+    let doc = CollectionSchema.new("doc", "doc:", CollectionMode.Versioned)
+    for i in 0..3 {
+        doc.fields.push(wr_field("f${i}", FieldType.Int { min: 0, max: 9 }, true, false))
+    }
+    schema.register(move doc)
+    let cfg = ApiConfig.dev()
+    cfg.schema = .Some(move schema)
+    cfg.collection_rules.insert("doc", [ApprovalRule {
+        id: "publish",
+        version: 1,
+        actions: ["publish"],
+        selector: RuleSelector { types: ["doc"], elements: [], tags: [], paths: [] },
+        condition: .None,
+        role: "lead",
+    }])
+    cfg
+}
+
+/// `BdApi` with only the routes used here. A router is built for every call, and this suite makes about
+/// a hundred thousand of them; the requests go to the same handlers.
+priv layer LifeApi(cfg: ApiConfig): http.App needs { Storage, ReadCache, BlobStore } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/v1/entities/{id}", ROUTE_GET_ENTITY)?
+        b.add(http.Method.Put, "/v1/entities/{id}", ROUTE_PUT_ENTITY)?
+        b.add(http.Method.Patch, "/v1/entities/{id}", ROUTE_PATCH_ENTITY)?
+        b.add(http.Method.Post, "/v1/entities/{id}/releases", ROUTE_POST_RELEASE)?
+        b.add(http.Method.Get, "/v1/entities/{id}/releases/{rid}/preview", ROUTE_GET_RELEASE_PREVIEW)?
+        b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/approve", ROUTE_POST_RELEASE_APPROVE)?
+        b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/revoke", ROUTE_POST_RELEASE_REVOKE)?
+        b.add(http.Method.Post, "/v1/entities/{id}/releases/{rid}/resolve-conflict", ROUTE_POST_RELEASE_RESOLVE)?
+        b.add(http.Method.Post, "/v1/entities/{id}/overlays", ROUTE_POST_OVERLAY)?
+        b.add(http.Method.Post, "/v1/campaigns", ROUTE_POST_CAMPAIGN)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch_bd_request_at(req, cfg, cfg.server_now)
+    }
+}
+
+/// One request at `now`; `.None` when the API refuses it.
+priv fn life_call(cfg: ApiConfig, now: u64, method: http.Method, path: str, headers: str, body: str) -> Option<str> needs { Storage, ReadCache } fails { KernelError } {
+    let at = cfg.clone()
+    at.server_now = now
+    provide { BlobStore.Memory } { provide { LifeApi(at) } {
+        let resp = http.call(method, path, headers, body)
+        if resp.status >= 500 { fail KernelError.StorageError { detail: "${path} answered ${resp.status}" } }
+        if resp.status >= 400 { return .None }
+        .Some(r3_body(resp)?)
+    } }
+}
+
+priv fn life_must(got: Option<str>, what: str) -> str fails { KernelError } {
+    let .Some(body) = got else { fail KernelError.StorageError { detail: "refused: ${what}" } }
+    body.clone()
+}
+
+priv fn life_seed(cfg: ApiConfig, atomic: bool) needs { Storage, ReadCache } fails { KernelError } {
+    let post = http.Method.Post
+    let policy = if atomic { "atomic" } else { "partial" }
+    let b_campaign = if atomic { ",\"campaign_id\":\"c\"" } else { "" }
+    let _ = life_must(life_call(cfg, 1, http.Method.Put, "/v1/entities/doc:1", CL_ADMIN, "{\"f0\":0,\"f1\":0,\"f2\":0}")?, "doc")?
+    let _ = life_must(life_call(cfg, 2, post, "/v1/campaigns", CL_ED, "{\"campaign_id\":\"c\",\"name\":\"C\",\"effective_at\":100,\"effective_until\":300,\"policy\":\"${policy}\"}")?, "campaign")?
+    let _ = life_must(life_call(cfg, 3, post, "/v1/entities/doc:1/releases", CL_ED, "{\"release_id\":\"a\",\"campaign_id\":\"c\",\"patch\":{\"f0\":1}}")?, "release a")?
+    let _ = life_must(life_call(cfg, 4, post, "/v1/entities/doc:1/releases", CL_ED, "{\"release_id\":\"b\"${b_campaign},\"effective_at\":200,\"patch\":{\"f0\":2,\"f1\":2}}")?, "release b")?
+    let _ = life_must(life_call(cfg, 5, post, "/v1/entities/doc:1/overlays", CL_ADMIN, "{\"overlay_id\":\"o\",\"from_ts\":100,\"to_ts\":200,\"priority\":1,\"patch\":{\"f2\":4}}")?, "overlay")?
+}
+
+priv fn life_preview(cfg: ApiConfig, now: u64, release: str) -> Option<ReleasePreviewResponseDto> needs { Storage, ReadCache } fails { KernelError } {
+    let .Some(raw) = life_call(cfg, now, http.Method.Get, "/v1/entities/doc:1/releases/${release}/preview", CL_ED, "")? else { return .None }
+    let dto = std.json.decode<ReleasePreviewResponseDto>(raw) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad preview" },
+    }
+    .Some(move dto)
+}
+
+priv fn life_needs_preview(a: LifeAct) -> bool {
+    match (a) {
+        LifeAct.ApproveA | LifeAct.ApproveB | LifeAct.ResolveA | LifeAct.ResolveB => true,
+        _ => false,
+    }
+}
+
+/// Does `a` through the API; `false` when it is refused.
+priv fn life_do(cfg: ApiConfig, now: u64, a: LifeAct) -> bool needs { Storage, ReadCache } fails { KernelError } {
+    let entity = "/v1/entities/doc:1"
+    let release = match (a) { LifeAct.ApproveB | LifeAct.RevokeB | LifeAct.ResolveB => "b", _ => "a" }
+    let at = "${entity}/releases/${release}"
+    let done: Option<str> = match (a) {
+        LifeAct.ApproveA | LifeAct.ApproveB => {
+            let .Some(p) = life_preview(cfg, now, release)? else { return false }
+            life_call(cfg, now, http.Method.Post, "${at}/approve", LIFE_LEAD, "{\"role\":\"lead\",\"token\":\"${p.token}\"}")?
+        },
+        LifeAct.ResolveA | LifeAct.ResolveB => {
+            let .Some(p) = life_preview(cfg, now, release)? else { return false }
+            life_call(cfg, now, http.Method.Post, "${at}/resolve-conflict", CL_ED, "{\"seen_pred\":\"${p.seen_pred ?? "v:0"}\",\"patch\":{}}")?
+        },
+        LifeAct.RevokeA | LifeAct.RevokeB => life_call(cfg, now, http.Method.Post, "${at}/revoke", CL_ADMIN, "{}")?,
+        LifeAct.HandF0 => life_call(cfg, now, http.Method.Patch, entity, CL_ADMIN, "{\"f0\":3}")?,
+        LifeAct.HandF1 => life_call(cfg, now, http.Method.Patch, entity, CL_ADMIN, "{\"f1\":3}")?,
+        LifeAct.HandF2 => life_call(cfg, now, http.Method.Patch, entity, CL_ADMIN, "{\"f2\":3}")?,
+        LifeAct.Scheduler => {
+            let _ = scheduler_tick(now, cfg.schema)?
+            .Some("")
+        },
+        LifeAct.Tick => .Some(""),
+    }
+    done.is_some()
+}
+
+priv fn life_int(fields: Map<str, Val>, field: str) -> u8 {
+    match (fields.lookup(field)) { .Some(Val.Int(n)) => n.to_u8(), _ => 9 }
+}
+
+/// The content a reader gets for `as_of`, through the API.
+priv fn life_read(cfg: ApiConfig, now: u64, as_of: u64) -> (u8, u8, u8) needs { Storage, ReadCache } fails { KernelError } {
+    let body = life_must(life_call(cfg, now, http.Method.Get, "/v1/entities/doc:1?as_of=${as_of}", CL_ED, "")?, "read at ${as_of}")?
+    let root = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad json" },
+    }
+    let .Some(data) = rel_jget(root, "data") else { fail KernelError.StorageError { detail: "no data in ${body}" } }
+    let got: Vec<u8> = []
+    for i in 0..3 {
+        let digit: u8 = match (rel_parse_u64_field(data, "f${i}")) { .Ok(n) => n.to_u8(), .Err(_) => 9 }
+        got.push(digit)
+    }
+    (got[0], got[1], got[2])
+}
+
+priv fn life_status(r: ReleaseRecord) -> LifeRelease {
+    match (r.status) {
+        ReleaseStatus.Pending => if r.conflicts.is_empty() { LifeRelease.Pending } else { LifeRelease.Conflict },
+        ReleaseStatus.Armed => LifeRelease.Armed,
+        ReleaseStatus.Entered => LifeRelease.Entered,
+        ReleaseStatus.Ended | ReleaseStatus.Expired => LifeRelease.Over,
+        ReleaseStatus.Revoked => LifeRelease.Revoked,
+    }
+}
+
+/// Fields of `live` after the releases in `gone` are taken off it.
+priv fn life_without(live: LiveScope, gone: [str]) -> Map<str, Val> {
+    let rest = LiveScope {
+        fields: live.fields.clone(),
+        state: live.state,
+        withdrawal: .None,
+        source_release_id: .None,
+        releases: live.releases.clone(),
+    }
+    for i in 0..rest.releases.len() {
+        if str_in(gone, rest.releases[i].release_id) && rest.releases[i].status == ReleaseStatus.Entered {
+            let _ = rest.apply_step(ReleaseStep { index: i, kind: ReleaseStepKind.End, at: 0 }, [])
+        }
+    }
+    rest.fields.clone()
+}
+
+/// Reads the model's state back from the engine. Layers are not stored, so each is found by asking the
+/// engine what would be left without a release.
+priv fn life_observe(cfg: ApiConfig, now: u64, clock: u8, settled: bool) -> LifeState needs { Storage, ReadCache } fails { KernelError } {
+    let .Some(head) = Storage.get_head("doc:1", "global")? else { fail KernelError.NotFound { what: "doc:1" } }
+    let live = LiveScope.from_head(head, Storage.list_releases("doc:1", "global")?)
+    let memo: Map<str, Option<u64>> = Map.new()
+    let step_opt = next_release_step(live.state, live.releases.view_of(), now, .None, mut memo)?
+    while step_opt is .Some(step) {
+        let _ = live.apply_step(step, [])
+        step_opt = next_release_step(live.state, live.releases.view_of(), now, .None, mut memo)?
+    }
+    let all = live.fields.clone()
+    let no_a = life_without(live, ["a"])
+    let no_b = life_without(live, ["b"])
+    let bare = life_without(live, ["a", "b"])
+    let (f0, f1, f2) = life_read(cfg, now, now)?
+    let past: (u8, u8, u8) = if clock == 0 { (0, 0, 0) } else { life_read(cfg, now, clock.to_u64() * 100 - 1)? }
+    let s = LifeState {
+        clock,
+        settled,
+        a: LifeRelease.Over,
+        b: LifeRelease.Over,
+        f0_base: life_int(bare, "f0"),
+        f0_a: life_int(no_b, "f0") == 1,
+        f0_b: life_int(no_a, "f0") == 2,
+        f0_a_top: life_int(no_a, "f0") == 2 && life_int(all, "f0") == 1,
+        f1_base: life_int(bare, "f1"),
+        f1_b: life_int(all, "f1") == 2,
+        f2_base: life_int(all, "f2"),
+        past_f0: past.0,
+        past_f1: past.1,
+        past_f2: past.2,
+        breach: LifeBreach.None,
+    }
+    for i in 0..live.releases.len() {
+        if live.releases[i].release_id == "a" { s.a = life_status(live.releases[i]) } else { s.b = life_status(live.releases[i]) }
+    }
+    if f0 != s.seen_f0() || f1 != s.seen_f1() || f2 != s.seen_f2() {
+        fail KernelError.StorageError { detail: "a reader sees ${f0},${f1},${f2}, the engine holds ${s.seen_f0()},${s.seen_f1()},${s.seen_f2()}" }
+    }
+    s
+}
+
+/// Replays `acts` on a fresh store; `.None` when the API refused the last one.
+priv fn life_replay(atomic: bool, acts: [LifeAct]) -> Option<LifeState> fails { KernelError } {
+    let cfg = life_cfg()
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        life_seed(cfg, atomic)?
+        let clock: u8 = 0
+        let settled = true
+        for i in 0..acts.len() {
+            let a = acts[i]
+            if a == LifeAct.Tick { clock += 1 }
+            // One millisecond per action; nobody acts at the exact moment of a tick.
+            let now = clock.to_u64() * 100 + (if clock == 0 { 10 } else { 0 }) + (if a == LifeAct.Tick { 0 } else { i + 1 })
+            // A preview taken after something became due but before the scheduler ran is refused as stale, and
+            // the refused write settles the entity. An editor refreshes and tries again, so this does too.
+            if !life_do(cfg, now, a)? && !(life_needs_preview(a) && life_do(cfg, now, a)?) { return .None }
+            settled = a != LifeAct.Tick && a != LifeAct.ApproveA && a != LifeAct.ApproveB
+        }
+        .Some(life_observe(cfg, clock.to_u64() * 100 + 50, clock, settled)?)
+    }
+}
+
+/// The engine as a system under test. Paths share their beginnings, so each one runs only once.
+priv struct LifeEngine {
+    pub atomic: bool,
+    pub acts: Vec<LifeAct>,
+    pub now: LifeState,
+    pub known: Map<str, Option<LifeState>>,
+}
+
+impl verify.Sut<LifeState, LifeAct> for LifeEngine {
+    fn reset(mut e: Self) {
+        e.acts.clear()
+        e.now = life_start()
+    }
+
+    fn apply(mut e: Self, a: LifeAct) fails { verify.Refused } {
+        e.acts.push(a)
+        let key = ""
+        for i in 0..e.acts.len() { key.push("${life_act_name(e.acts[i])} ") }
+        let got: Option<LifeState> = match (e.known.lookup(key)) {
+            .Some(known) => known,
+            .None => {
+                let fresh = match (try life_replay(e.atomic, e.acts.view_of())) { .Ok(s) => s, .Err(_) => .None }
+                e.known.insert(move key, fresh)
+                fresh
+            },
+        }
+        let .Some(s) = got else { fail verify.Refused {} }
+        e.now = s
+    }
+
+    fn observe(e: Self) -> LifeState { e.now }
+}
+
+priv fn life_conform(atomic: bool) -> verify.Proof<LifeAct> needs { std.test.Asserts } {
+    let sp = verify.spec<LifeModel, LifeState, LifeAct>(LifeModel { atomic })
+    let space = sp.explore(.{ name: "lifecycle_space" })
+    let engine = LifeEngine { atomic, acts: [], now: life_start(), known: Map.new() }
+    sp.try_conform(space, mut engine, .{ name: "lifecycle_engine" })
+}
+
+test "LV-3: the engine answers like the model after every action in every state" {
+    life_conform(false).assert_proved()
+}
+
+test "LV-4: the engine answers like the model for an atomic campaign" {
+    life_conform(true).assert_proved()
+}
+
+// ---------------------------------------------------------------------------
+// Longer random stories
+// ---------------------------------------------------------------------------
+
+/// Sixteen random actions on one entity with any number of releases and overlays, then three checks:
+/// what a reader saw at any past moment never changes, a reader sees the same before and after the scheduler
+/// runs, and `next_transition` is always ahead.
+priv fn life_story(mut tape: std.Tape) -> bool fails { KernelError } {
+    let cfg = life_cfg()
+    let post = http.Method.Post
+    let entity = "/v1/entities/doc:1"
+    provide { Storage.Memory, ReadCache.Memory(16) } {
+        let _ = life_must(life_call(cfg, 1, http.Method.Put, entity, CL_ADMIN, "{\"f0\":0,\"f1\":0,\"f2\":0}")?, "doc")?
+        let now: u64 = 10
+        let made: Vec<str> = []
+        let past: Vec<(u64, (u8, u8, u8))> = []
+        for step in 0..16 {
+            now += 1
+            let op = tape.pick(9)
+            let change = "{\"f${tape.pick(3)}\":${tape.pick(9) + 1}}"
+            let release = if made.is_empty() { "none" } else { made[tape.pick(made.len())].clone() }
+            // Refusals are part of the story: deciding about a release that is over, for example.
+            if op <= 1 {
+                let id = "r${step}"
+                let body = "{\"release_id\":\"${id}\",\"effective_at\":${now + 5 + tape.pick(80)},\"patch\":${change}}"
+                if life_call(cfg, now, post, "${entity}/releases", CL_ED, body)?.is_some() { made.push(move id) }
+            } else if op == 2 || op == 3 {
+                if life_preview(cfg, now, release)? is .Some(p) {
+                    let _ = life_call(cfg, now, post, "${entity}/releases/${release}/approve", LIFE_LEAD, "{\"role\":\"lead\",\"token\":\"${p.token}\"}")?
+                }
+            } else if op == 4 {
+                let _ = life_call(cfg, now, post, "${entity}/releases/${release}/revoke", CL_ADMIN, "{}")?
+            } else if op == 5 {
+                let _ = life_call(cfg, now, http.Method.Patch, entity, CL_ADMIN, change)?
+            } else if op == 6 {
+                let body = "{\"overlay_id\":\"o${step}\",\"from_ts\":${now + 5},\"to_ts\":${now + 35},\"priority\":1,\"patch\":${change}}"
+                let _ = life_call(cfg, now, post, "${entity}/overlays", CL_ADMIN, body)?
+            } else {
+                past.push((now, life_read(cfg, now, now)?))
+                now += 15 + tape.pick(40)
+                let before = life_read(cfg, now, now)?
+                let _ = scheduler_tick(now, cfg.schema)?
+                if life_read(cfg, now, now)? != before { return false }
+            }
+            for i in 0..past.len() {
+                if life_read(cfg, now, past[i].0)? != past[i].1 { return false }
+            }
+            if compute_effective_scope("doc:1", "global", now, now)? is .Some(s) && s.next_transition_at is .Some(t) && t <= now {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "LV-5: 150 random stories keep the past, the reader's view and the next change" {
+    verify.property(.{ name: "lifecycle_stories", seed: 20261230, trials: 150 }) { mut t =>
+        match (try life_story(mut t)) { .Ok(ok) => ok, .Err(_) => false }
+    }
+}

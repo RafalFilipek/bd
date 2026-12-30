@@ -79,8 +79,8 @@ Aby edytor mógł bezpiecznie zapisać rozgrzebany szkic strony, ale nigdy nie z
 
 ## 3. Jeden spójny model publikacji i czasu
 
-Likwidujemy rozdział między `ScheduledRef` (`engine.blood`) a `ReleaseChain` (`chain.blood`):
-- **Jedna prawda dla wszystkich encji `Versioned`:** każda publikacja (natychmiastowa lub przyszła), czasowa nakładka (`TimeOverlay`), hotfix, cofnięcie (`revoke`), rollback i wycofanie (`Withdrawn`) żyją w jednym ujednoliconym modelu łańcucha wydań.
+Publikacja i czas mają jeden model ([`lifecycle.blood`](../lifecycle.blood), [`temporal.blood`](../temporal.blood)):
+- **Jedna prawda dla wszystkich encji `Versioned`:** każda publikacja (natychmiastowa lub przyszła), czasowa nakładka (`TimeOverlay`), hotfix, cofnięcie (`revoke`), rollback i wycofanie (`Withdrawn`) działają na tej samej encji i jej wydaniach.
 - **Jeden punkt odczytu:** `GET /v1/entities/{id}?scope=...&as_of=...` oraz `GET /v1/rendered/{id}?scope=...&as_of=...` natywnie rozwiązują zarówno stan Live, jak i przyszły/przeszły stan na `as_of`, propagując ten sam `ReadContext` po grafie relacji i wyliczając `next_transition` dla nagłówka `Cache-Control: max-age`.
 - **Jedno spójne workflow po HTTP:**
   - `POST /v1/entities/{id}/drafts` (utworzenie/aktualizacja szkicu — także na bazie już zaakceptowanej wersji oczekującej),
@@ -196,7 +196,7 @@ Każdy kamień milowy jest pionowym, kompletnym przyrostem kończonym pełną br
   - Prawdziwy zegar: `BdApiLive(cfg)` (`std.sys.Clock`, `ApiConfig.production()`) w `serve` + czysty deterministyczny `BdApi(cfg)` w testach.
   - Tryb walidacji `draft` (`publish_blockers` dla `required` + cross-field `ContentValidator`) vs `strict` (twarde `422`).
   - Endpointy: `GET/PUT/PATCH /v1/entities/{id}` (`?meta=origins`, `?mode=draft|strict`, `?overlay=...`, `?return=ack|data`, `X-Expected-Rev`), `GET/PUT/PATCH /v1/fast/{id}`, `GET/POST /v1/ledger/{id}`.
-- **M2 — Jeden spójny model publikacji i czasu (`ReleaseChain` pod `/v1/entities`)** — ✅ **ZREALIZOWANE (`56/56` testów, `0` lintów)**
+- **M2 — Jeden spójny model publikacji i czasu (wydania pod `/v1/entities`)** — ✅ **ZREALIZOWANE (`56/56` testów, `0` lintów)**
   - Unifikacja odczytu w [`engine.blood`](../engine.blood) (`resolve_entity` i `next_scheduled_transition`): `GET /v1/entities/{id}?as_of=...` oraz `GET /v1/rendered/{id}?as_of=...` natywnie czytają `ReleaseChain`, wyliczają dynamiczny `Cache-Control: max-age` z `next_transition` i automatycznie unieważniają snapshoty przy każdym zapisie łańcucha (`save_chain_audited`).
   - Pełne HTTP workflow w [`api_releases.blood`](../api_releases.blood): `GET/POST /v1/entities/{id}/releases` (z auto-bootstrapem z Live), `GET .../preview` (`PreviewToken` + `seen_pred` + `conflicts`), `POST .../approve`, `POST .../revoke` (pre-entry `disarmed` + post-entry chirurgiczny `rolled_back` / `withdrawn`), `POST .../resolve-conflict`, `POST /v1/entities/{id}/hotfix` (`K2-2`), `POST /v1/entities/{id}/overlays` (`K2-3`), oraz synchronizacja bezpośrednich `PUT`/`PATCH` z istniejącym łańcuchem.
 - **M3 — Indeksy wtórne, `unique: true` i listowanie z paginacją kursorową** — ✅ **ZREALIZOWANE (`60/60` testów, `0` lintów)**
@@ -235,8 +235,10 @@ Każdy kamień milowy jest pionowym, kompletnym przyrostem kończonym pełną br
   - Testy: [`campaign_lifecycle_tests.blood`](../campaign_lifecycle_tests.blood) + [Przykład 13](examples/13-campaign-lifecycle.md).
 - **M5.2 — Istnienie encji i czas w rdzeniu** — ✅ **ZREALIZOWANE (`122/122` testów, `0` lintów)**
   - Wydanie wprowadza nową encję albo ją wycofuje, `DELETE /v1/entities/{id}`, `GET /v1/upcoming`, `GET /v1/outbox`, `FieldType.TimeRule` i `ref_value` w `RichText`. Zasady: [ADR-018](DECISIONS.md), opis: [`CONCEPTS.md`, sekcje 12 i 13](CONCEPTS.md).
+  - Testy: [`presence_tests.blood`](../presence_tests.blood), [`feeds_tests.blood`](../feeds_tests.blood), [`time_rule_tests.blood`](../time_rule_tests.blood).
 - **M5.3 — Jeden moduł zapisu** — ✅ **ZREALIZOWANE (`131/131` testów, `0` lintów)**
   - Wszystkie zapisy HTTP przechodzą przez [`writes.blood`](../writes.blood), a import i zegar używają tych samych funkcji `stage_*`. Zasady: [ADR-019](DECISIONS.md), testy: [`writes_tests.blood`](../writes_tests.blood).
-  - Testy: [`presence_tests.blood`](../presence_tests.blood), [`feeds_tests.blood`](../feeds_tests.blood), [`time_rule_tests.blood`](../time_rule_tests.blood).
+- **M5.4 — Model formalny na prawdziwym kodzie** — ✅ **ZREALIZOWANE (`129/129` testów, `0` lintów)**
+  - Model w [`lifecycle_verify_tests.blood`](../lifecycle_verify_tests.blood) sprawdza API HTTP, a nieużywany agregat `ReleaseChain` został usunięty. Zasady: [ADR-020](DECISIONS.md), opis: [`CONCEPTS.md`, sekcja 7](CONCEPTS.md).
 - **M6 — Transakcyjny Outbox i Migracje między środowiskami (`DEV → STAGE → PROD`)**
   - `ChangeBundle` (`export` / `plan` / `apply` z `schema_fingerprint`, wykrywaniem konfliktów i idempotentnością).

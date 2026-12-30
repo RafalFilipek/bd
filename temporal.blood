@@ -3,8 +3,8 @@ namespace cms_poc
 // ---------------------------------------------------------------------------
 // Normalized Temporal Engine & Wzorzec C Promoter (`temporal.blood`)
 // ---------------------------------------------------------------------------
-// Replaces monolithic 30–50 MB `ReleaseChain` JSON blobs with normalized delta-only
-// storage (`EntityHead` + `Revision` checkpoints + `TimelineEventRecord` + `ReleaseRecord`
+// Reads an entity at any moment over normalized delta-only storage (`EntityHead`
+// + `Revision` checkpoints + `TimelineEventRecord` + `ReleaseRecord`
 // + `TimeOverlayRecord`).
 //
 // Invariants enforced by construction:
@@ -461,8 +461,24 @@ priv fn release_conflicts(old_live: Map<str, Val>, new_live: Map<str, Val>, patc
     out
 }
 
+/// Whether an armed release keeps its approvals over a write: the write changed none of the fields it sets, and
+/// the rules are the ones it was signed under. A withdrawal touches every field, so it never qualifies.
+priv fn stays_signed(r: ReleaseRecord, old_live: Map<str, Val>, new_live: Map<str, Val>, cfg_hash: str) -> bool {
+    if r.withdraw.is_some() { return false }
+    let ks = r.candidate_patch.keys_view()
+    for i in 0..ks.len() {
+        if present_value(old_live, ks[i]) != present_value(new_live, ks[i]) { return false }
+    }
+    for i in 0..r.approvals.len() {
+        if r.approvals[i].config_hash != cfg_hash { return false }
+    }
+    true
+}
+
 /// Carries every waiting (`Pending`/`Armed`) release over a write that changed Live (`K2-2`):
-/// - Writes to other fields leave the release and its valid approvals alone.
+/// - A write to other fields leaves an armed release armed, also when an earlier release has gone live since
+///   its approval and the difference to Live is no longer the one that was signed. Only changed rules or a
+///   document that would fail its validators call for the editor again.
 /// - A write to a field the release also sets marks a `FieldConflict` and disarms the release.
 /// The patch itself never changes here. It is what the editor scheduled, so a field that happens to equal
 /// Live today must stay in it: an earlier release may change that field before this one enters.
@@ -501,9 +517,10 @@ pub fn propagate_delta_to_releases(
             if !again { conflicts.push(old.clone()) }
         }
         next_r.conflicts = move conflicts
-        let (missing, _, _, _) = compute_release_missing(col_name, entity_id, new_live, next_r, rules, validators)
+        let (missing, _, _, cfg_hash) = compute_release_missing(col_name, entity_id, new_live, next_r, rules, validators)
+        let signed = missing.is_empty() || (r.status == ReleaseStatus.Armed && stays_signed(r, old_live, new_live, cfg_hash))
         let val_ok = release_passes_validators(col_name, validators, HeadState.Visible, new_live, r)
-        if missing.is_empty() && val_ok && next_r.conflicts.is_empty() {
+        if signed && val_ok && next_r.conflicts.is_empty() {
             next_r.armed_patch = .Some(next_r.candidate_patch.clone())
             next_r.status = ReleaseStatus.Armed
             if next_r.armed_at == 0 {

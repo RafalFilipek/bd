@@ -69,4 +69,4 @@ After simulated power-loss crash -> WAL replay recovered:
 
 ---
 
-[← Poprzedni: 05. Schema-as-Code i 3 tryby](05-schema-and-modes.md) | [Spis przykładów](README.md) | [Następny: 07. ReleaseChain i reguły akceptacji →](07-release-chain.md)
+[← Poprzedni: 05. Schema-as-Code i 3 tryby](05-schema-and-modes.md) | [Spis przykładów](README.md) | [Następny: 07. Wydania i reguły akceptacji →](07-releases-and-rules.md)

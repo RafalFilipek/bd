@@ -71,7 +71,7 @@ Stale CAS publish rejected after hotfix:  true
 
 - Scenariusz: [`example_02_workflow_and_merge`](../../examples.blood#L76-L136)
 - `approve_rev`, `revoke_rev`, `publish_live_cas`, `publish_hotfix`, `merge3`: [`engine.blood`](../../engine.blood)
-- Formalna weryfikacja stanu akceptacji i wydań (model checking): [`chain_verify_tests.blood`](../../chain_verify_tests.blood)
+- Model formalny akceptacji i wydań: [`lifecycle_verify_tests.blood`](../../lifecycle_verify_tests.blood)
 
 ---
 

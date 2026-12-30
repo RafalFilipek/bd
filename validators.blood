@@ -1,0 +1,195 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Content validators (`validators.blood`)
+// ---------------------------------------------------------------------------
+// Rules about a whole document that one field's type cannot express ("the promo price is at most the
+// price"). A collection lists them in `ApiConfig.collection_validators` or in its `BatchProfile`. Every
+// save, scheduled release and import runs them, and so does carrying a waiting release over a write.
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum ContentValidator {
+    RequiredField { field: str },
+    RequiredIf { when_field: str, equals: Val, requires_field: str },
+    TextMinLen { field: str, min_len: u64 },
+    TextMaxLen { field: str, max_len: u64 },
+    NonNegativeMoney { field: str },
+    PriceAtMost { promo_field: str, base_field: str },
+    IntRange { field: str, min: i64, max: i64 },
+    AllowedValues { field: str, allowed: Vec<Val> },
+}
+
+priv fn utf8_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in std.text.chars(s) {
+        n += 1
+    }
+    n
+}
+
+/// Fails with the first rule `content` breaks.
+pub fn run_validators(
+    collection: str,
+    validators: [ContentValidator],
+    content: Map<str, Val>,
+) fails { KernelError } {
+    for i in 0..validators.len() {
+        match (validators[i]) {
+            ContentValidator.RequiredField { field } => {
+                match (content.lookup(field)) {
+                    .None | .Some(Val.Tombstone) => fail KernelError.SchemaViolation {
+                        collection: collection.clone(),
+                        field: field.clone(),
+                        reason: "required field missing",
+                    },
+                    .Some(_) => (),
+                }
+            },
+            ContentValidator.RequiredIf { when_field, equals, requires_field } => {
+                if content.lookup(when_field) is .Some(v) {
+                    if v == equals {
+                        match (content.lookup(requires_field)) {
+                            .None | .Some(Val.Tombstone) => fail KernelError.SchemaViolation {
+                                collection: collection.clone(),
+                                field: requires_field.clone(),
+                                reason: "required when ${when_field} matches condition",
+                            },
+                            .Some(_) => (),
+                        }
+                    }
+                }
+            },
+            ContentValidator.TextMinLen { field, min_len } => {
+                if content.lookup(field) is .Some(Val.Text(s)) {
+                    let clen = utf8_char_count(s)
+                    if clen < min_len {
+                        fail KernelError.SchemaViolation {
+                            collection: collection.clone(),
+                            field: field.clone(),
+                            reason: "text length ${clen} < min ${min_len}",
+                        }
+                    }
+                }
+            },
+            ContentValidator.TextMaxLen { field, max_len } => {
+                if content.lookup(field) is .Some(Val.Text(s)) {
+                    let clen = utf8_char_count(s)
+                    if clen > max_len {
+                        fail KernelError.SchemaViolation {
+                            collection: collection.clone(),
+                            field: field.clone(),
+                            reason: "text length ${clen} > max ${max_len}",
+                        }
+                    }
+                }
+            },
+            ContentValidator.NonNegativeMoney { field } => {
+                if content.lookup(field) is .Some(Val.Money(d)) {
+                    if d < decimal.Decimal.ZERO {
+                        fail KernelError.SchemaViolation {
+                            collection: collection.clone(),
+                            field: field.clone(),
+                            reason: "money value ${d.to_str()} must be >= 0",
+                        }
+                    }
+                }
+            },
+            ContentValidator.PriceAtMost { promo_field, base_field } => {
+                if content.lookup(promo_field) is .Some(Val.Money(promo)) {
+                    if content.lookup(base_field) is .Some(Val.Money(base_p)) {
+                        if promo > base_p {
+                            fail KernelError.SchemaViolation {
+                                collection: collection.clone(),
+                                field: promo_field.clone(),
+                                reason: "promo price ${promo.to_str()} exceeds base price ${base_p.to_str()}",
+                            }
+                        }
+                    }
+                }
+            },
+            ContentValidator.IntRange { field, min, max } => {
+                if content.lookup(field) is .Some(Val.Int(n)) {
+                    if n < min || n > max {
+                        fail KernelError.SchemaViolation {
+                            collection: collection.clone(),
+                            field: field.clone(),
+                            reason: "int ${n} outside [${min}, ${max}]",
+                        }
+                    }
+                }
+            },
+            ContentValidator.AllowedValues { field, allowed } => {
+                if content.lookup(field) is .Some(v) {
+                    if v != Val.Tombstone {
+                        let ok = for j in 0..allowed.len() {
+                            if allowed.get_view(j) is .Some(av) {
+                                if av == v {
+                                    break true
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                        if !ok {
+                            fail KernelError.SchemaViolation {
+                                collection: collection.clone(),
+                                field: field.clone(),
+                                reason: "value not in allowed set",
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn validator_val_repr(v: Val) -> str {
+    match (v) {
+        Val.Text(s) => "T:${s.len()}:${s}",
+        Val.Int(n) => "I:${n}",
+        Val.Money(d) => "M:${d.normalize().to_str()}",
+        Val.Bool(b) => if b { "B:1" } else { "B:0" },
+        Val.Ref(id) => "R:${id.len()}:${id}",
+        Val.Tombstone => "X",
+    }
+}
+
+/// The same text for the same set of validators in any order. Approvals carry its hash.
+priv fn validators_canonical_tag(validators: [ContentValidator]) -> str {
+    let parts: Vec<str> = []
+    for i in 0..validators.len() {
+        let s = match (validators[i]) {
+            ContentValidator.RequiredField { field } => "req:${field.len()}:${field}",
+            ContentValidator.RequiredIf { when_field, equals, requires_field } =>
+                "reqif:${when_field.len()}:${when_field}=${validator_val_repr(equals)}->${requires_field.len()}:${requires_field}",
+            ContentValidator.TextMinLen { field, min_len } => "tmin:${field.len()}:${field}:${min_len}",
+            ContentValidator.TextMaxLen { field, max_len } => "tmax:${field.len()}:${field}:${max_len}",
+            ContentValidator.NonNegativeMoney { field } => "nnm:${field.len()}:${field}",
+            ContentValidator.PriceAtMost { promo_field, base_field } =>
+                "pam:${promo_field.len()}:${promo_field}<=${base_field.len()}:${base_field}",
+            ContentValidator.IntRange { field, min, max } => "ir:${field.len()}:${field}:${min}..${max}",
+            ContentValidator.AllowedValues { field, allowed } => {
+                let vs: Vec<str> = []
+                for j in 0..allowed.len() {
+                    vs.push(validator_val_repr(allowed[j]))
+                }
+                vs.sort()
+                let buf = "av:${field.len()}:${field}["
+                for j in 0..vs.len() {
+                    buf.push("${vs[j].len()}:${vs[j]},")
+                }
+                buf.push("]")
+                buf
+            },
+        }
+        parts.push(move s)
+    }
+    parts.sort()
+    let out = "vals:${parts.len()}:"
+    for i in 0..parts.len() {
+        out.push("${parts[i].len()}:${parts[i]};")
+    }
+    out
+}

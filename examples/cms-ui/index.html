@@ -155,7 +155,7 @@
             <label>Kiedy opublikować?</label>
             <select id="publishWhen">
               <option value="now">Od razu (Live)</option>
-              <option value="future">W przyszłości (ReleaseChain)</option>
+              <option value="future">W przyszłości (wydanie)</option>
             </select>
           </div>
           <div id="futureTimeWrap" style="display:none;">
@@ -253,7 +253,7 @@ const state = {
       ]
     }
   ],
-  // Scheduled & pending releases (models ReleaseChain + ApprovalRule comp:*.price -> admin)
+  // Scheduled & pending releases (models releases + ApprovalRule comp:*.price -> admin)
   releases: []
 };
 
@@ -496,7 +496,7 @@ async function publishDraft() {
       status: "armed",
       author: role === "Admin" ? "Adam (Admin)" : "Ewa (Edytor)"
     });
-    fb.innerHTML = `<div class="status-box ok">Zaplanowano publikację w <code>ReleaseChain</code> na <strong>${esc(effectiveAt.replace("T", " "))}</strong>. Zobacz efekt w zakładce <em>Podgląd Aplikacji Frontowej</em> przestawiając czas <code>as_of</code>!</div>`;
+    fb.innerHTML = `<div class="status-box ok">Zaplanowano wydanie na <strong>${esc(effectiveAt.replace("T", " "))}</strong>. Zobacz efekt w zakładce <em>Podgląd Aplikacji Frontowej</em> przestawiając czas <code>as_of</code>!</div>`;
   } else {
     applySnapshotNow(draft);
     fb.innerHTML = `<div class="status-box ok">Opublikowano natychmiast jako <strong>${role}</strong> na ścieżce <code>${esc(draft.path)}</code>!</div>`;

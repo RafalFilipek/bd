@@ -439,130 +439,6 @@ pub fn example_06_storage_cas_and_batch() -> str needs { std.sys.Fs, std.sim.Dis
     }
 }
 
-/// Example 07: Pure `ReleaseChain` state machine, data-driven `ApprovalRule`s, canonical `PreviewToken`,
-/// forward propagation (`K2-2`), conflict resolution (`seen_pred`), `K2-3` overlay, and `K2-4` surgical rollback.
-pub fn example_07_release_chain_and_rules() -> str fails { KernelError } {
-    let rules: Vec<ApprovalRule> = [
-        ApprovalRule {
-            id: "big_price_drop",
-            version: 1,
-            actions: ["publish"],
-            selector: RuleSelector { types: ["offer"], elements: [], tags: ["b2c"], paths: ["price"] },
-            condition: .Some(RuleCondition.PctChange {
-                path: "price",
-                min_pct: 10,
-                direction: PctDirection.Down,
-            }),
-            role: "cfo",
-        },
-        ApprovalRule {
-            id: "headline_editor",
-            version: 1,
-            actions: ["publish"],
-            selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["headline"] },
-            condition: .Some(RuleCondition.Changed { path: "headline" }),
-            role: "editor_lead",
-        },
-    ]
-    let validators: Vec<ContentValidator> = [
-        ContentValidator.RequiredField { field: "headline" },
-        ContentValidator.TextMaxLen { field: "headline", max_len: 80 },
-        ContentValidator.NonNegativeMoney { field: "price" },
-        ContentValidator.PriceAtMost { promo_field: "promo_price", base_field: "price" },
-    ]
-
-    let init_m: Map<str, Val> = Map.new()
-    init_m.insert("headline", Val.Text("Fiber 1Gb"))
-    init_m.insert("price", ex_money("100.00")?)
-    init_m.insert("promo_price", ex_money("95.00")?)
-
-    let ch = ReleaseChain.create("offer:main", "offer", ["b2c"], move rules, move validators, "v1", 0, move init_m)?
-
-    let p_may: Map<str, Val> = Map.new()
-    p_may.insert("price", ex_money("80.00")?)
-    p_may.insert("promo_price", ex_money("75.00")?)
-    ch.add(10, "r_may", 1000, p_may)?
-
-    let p_jun: Map<str, Val> = Map.new()
-    p_jun.insert("headline", Val.Text("Summer Fiber"))
-    ch.add(20, "r_jun", 2000, p_jun)?
-    let p_jun_edit: Map<str, Val> = Map.new()
-    p_jun_edit.insert("headline", Val.Text("Summer Fiber 2027"))
-    ch.edit(25, "r_jun", p_jun_edit)?
-
-    let prev_may = ch.preview("r_may")?
-    let _ = ch.approve(30, ApprovalRequest {
-        release_id: "r_may",
-        actor: "anna_cfo",
-        role: "cfo",
-        token: prev_may.token.clone(),
-    })?
-    let prev_jun = ch.preview("r_jun")?
-    let _ = ch.approve(35, ApprovalRequest {
-        release_id: "r_jun",
-        actor: "jan_lead",
-        role: "editor_lead",
-        token: prev_jun.token,
-    })?
-
-    let hd = ch.head(100)
-    let p_hf: Map<str, Val> = Map.new()
-    p_hf.insert("promo_note", Val.Text("Bez ukrytych kosztow"))
-    ch.hotfix(100, p_hf, hd.seen_head)?
-
-    let p_ov: Map<str, Val> = Map.new()
-    p_ov.insert("badge", Val.Text("WEEKEND"))
-    ch.add_overlay(TimeOverlay {
-        overlay_id: "ov:weekend",
-        from_ts: 500,
-        to_ts: 1500,
-        priority: 10,
-        patch: move p_ov,
-        approved: true,
-    })?
-
-    let res_1200 = ch.resolve_armed(1200)
-    let next_tr = match (res_1200.next_transition) { .Some(t) => "${t}", .None => "none" }
-    let price_1200 = match (res_1200.state) {
-        ArmedState.Visible(m) => match (m.lookup("price")) { .Some(v) => Val.format(v), .None => "?" },
-        _ => "?",
-    }
-    let badge_1200 = match (res_1200.state) {
-        ArmedState.Visible(m) => match (m.lookup("badge")) { .Some(v) => Val.format(v), .None => "?" },
-        _ => "?",
-    }
-    let note_1200 = match (res_1200.state) {
-        ArmedState.Visible(m) => match (m.lookup("promo_note")) { .Some(v) => Val.format(v), .None => "?" },
-        _ => "?",
-    }
-
-    let hd_c = ch.head(1100)
-    let p_conf: Map<str, Val> = Map.new()
-    p_conf.insert("headline", Val.Text("Emergency Fiber 1Gb"))
-    ch.hotfix(1100, p_conf, hd_c.seen_head)?
-    let cinfo = ch.conflict_info("r_jun")?
-    let p_res: Map<str, Val> = Map.new()
-    p_res.insert("headline", Val.Text("Emergency Summer Fiber 2027"))
-    ch.resolve_conflict(1150, "r_jun", p_res, cinfo.seen_pred)?
-    let prev_jun2 = ch.preview("r_jun")?
-    let _ = ch.approve(1160, ApprovalRequest {
-        release_id: "r_jun",
-        actor: "jan_lead",
-        role: "editor_lead",
-        token: prev_jun2.token,
-    })?
-
-    let rev_out = ch.revoke(1300, "r_may")?
-    let rolled_ok = rev_out is RevokeOutcome.RolledBack { .. }
-
-    let out = "=== Example 07: ReleaseChain, ApprovalRules, PreviewToken & K2-1..K3-3 ===\n"
-    out.push("PreviewToken (r_may): ${prev_may.token} (missing roles: cfo)\n")
-    out.push("resolve_armed(1200):  price=${price_1200}, badge=${badge_1200}, hotfix_note=${note_1200}, next_transition=${next_tr}\n")
-    out.push("Conflict on r_jun detected (${cinfo.conflicts.len()} field) & resolved with seen_pred + re-approved\n")
-    out.push("Post-entry revoke(r_may) surgical rollback: ${rolled_ok}\n")
-    out
-}
-
 /// Example 08: Unified `GET /v1/rendered/{id}` (`include=*` + decoupled `ReadCache`)
 /// for Live and future `as_of=2500`.
 pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malformed } {
@@ -973,8 +849,8 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         example_05_schema_and_three_modes()?
     } else if name == "06" || name == "storage" {
         example_06_storage_cas_and_batch()?
-    } else if name == "07" || name == "chain" {
-        example_07_release_chain_and_rules()?
+    } else if name == "07" || name == "releases" {
+        example_07_releases_and_rules()?
     } else if name == "08" || name == "skeleton" {
         example_08_json_skeleton_rendering()?
     } else if name == "09" || name == "batch" || name == "impex" {
@@ -1001,7 +877,7 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         out.push("\n")
         out.push(example_06_storage_cas_and_batch()?)
         out.push("\n")
-        out.push(example_07_release_chain_and_rules()?)
+        out.push(example_07_releases_and_rules()?)
         out.push("\n")
         out.push(example_08_json_skeleton_rendering()?)
         out.push("\n")

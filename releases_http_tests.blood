@@ -75,7 +75,7 @@ priv fn m2_price_rules() -> Vec<ApprovalRule> {
     ]
 }
 
-test "M2 Unified Temporal Model: GET /v1/entities/{id}?as_of= reads ReleaseChain natively + Cache-Control max-age + overlays" {
+test "M2 Unified Temporal Model: GET /v1/entities/{id}?as_of= shows scheduled releases + Cache-Control max-age + overlays" {
     let cfg = ApiConfig.strict(2000)
     cfg.schema = .Some(build_m2_schema())
     cfg.add_rules("page", m2_price_rules())
@@ -316,5 +316,51 @@ test "M2 Hotfix Propagation (K2-2), Conflict Resolution (seen_pred), and Pre/Pos
             let r_live_restored = http.call(http.Method.Get, "/v1/entities/page:rb?scope=PL")
             assert m2_body(r_live_restored)?.contains("\"title\":\"Before\"")
         }
+    }
+}
+
+test "HTTP GET /v1/rendered/{id} resolves root + all refs via ReadCache for live, future, and missing refs" {
+    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
+        let _ = seed_offer_table_scenario()?
+
+        // Live render of offer:table -> includes prod:fiber with quoted decimal price "99.99"!
+        let r_live = http.call(
+            http.Method.Get,
+            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL",
+        )
+        assert r_live.status == 200
+        assert r_live.header("Cache-Tag") == .Some("entity:offer:table,entity:prod:fiber")
+        assert r_live.header("X-Materialized-Cache") == .Some("MISS")
+        let s_live = body_text(r_live)?
+        assert s_live.contains("\"Oferta Swiatlowodowa 2027\"")
+        assert s_live.contains("\"99.99\"")
+
+        // Second live render hits decoupled ReadCache!
+        let r_live2 = http.call(
+            http.Method.Get,
+            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL",
+        )
+        assert r_live2.status == 200
+        assert r_live2.header("X-Materialized-Cache") == .Some("HIT")
+
+        // Future render as Editor at t=2500 -> includes prod:fiber with May promo price "79.99"!
+        let r_may = http.call(
+            http.Method.Get,
+            "/v1/rendered/offer:table?scope=global,PL,PL/pl-PL&as_of=2500",
+            "X-Role: Editor\r\n",
+            "",
+        )
+        assert r_may.status == 200
+        assert r_may.header("Cache-Control") == .Some("private, no-store")
+        let s_may = body_text(r_may)?
+        assert s_may.contains("\"79.99\"")
+
+        // Missing/withdrawn ref omits missing entry cleanly from refs without failing the request.
+        let p_ghost: Map<str, Val> = Map.new()
+        p_ghost.insert("slot:0", Val.Ref("prod:withdrawn"))
+        let _ = publish_live_fields("page:ghost", "PL", move p_ghost, "ed", 100, "ghost")?
+        let r_ghost = http.call(http.Method.Get, "/v1/rendered/page:ghost?scope=PL")
+        assert r_ghost.status == 200
+        assert body_text(r_ghost)?.contains("\"refs\":[]")
     }
 }

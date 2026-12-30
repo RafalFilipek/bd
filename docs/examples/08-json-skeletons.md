@@ -62,4 +62,4 @@ GET /v1/rendered/offer:table (as_of=2500, status=200, Cache-Control=private, no-
 
 ---
 
-[← Poprzedni: 07. ReleaseChain](07-release-chain.md) | [Spis przykładów](README.md) | [Następny: 09. Headless Batch / ImpEx →](09-batch-impex.md)
+[← Poprzedni: 07. Wydania i reguły](07-releases-and-rules.md) | [Spis przykładów](README.md) | [Następny: 09. Headless Batch / ImpEx →](09-batch-impex.md)

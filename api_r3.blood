@@ -887,16 +887,9 @@ priv fn handle_get_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) 
             eff_at = r.effective_at
             armed = r.status == ReleaseStatus.Armed
             has_conf = !r.conflicts.is_empty()
-            if (r.status == ReleaseStatus.Pending || r.status == ReleaseStatus.Armed) && head_opt is .Some(h) {
+            if head_opt is .Some(h) {
                 let (rules, validators) = resolve_col_rules_and_validators(cfg, h.collection)
-                let (missing, _, _, _) = compute_release_missing(h.collection, h.entity_id, h.fields, r, rules.view_of(), validators.view_of())
-                for mi in 0..missing.len() {
-                    if missing.get_view(mi) is .Some(mr) {
-                        if !mroles.contains(mr.role) {
-                            mroles.push(mr.role.clone())
-                        }
-                    }
-                }
+                mroles = missing_release_roles(h, r, rules.view_of(), validators.view_of())
             }
         }
         member_dtos.push(CampaignMemberStatusDto {

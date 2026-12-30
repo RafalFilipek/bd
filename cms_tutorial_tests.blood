@@ -5,7 +5,7 @@ namespace cms_poc
 // 2. Pages (`page:*`) with `title`, native `unique: true` `path` (zero manual `route:*` entities!), and `description`
 // 3. Ordered page components: `banner`, `carousel`, and `offer` with `comp:*.price` (`Money`)
 // 4. Rule: Editor can edit/publish anything freely EXCEPT adding or changing ANY price (`comp:*.price`), which requires Admin approval!
-// 5. Publish immediately (`POST /v1/batch/apply`) OR schedule in the future (`ReleaseChain` + `GET /v1/entities/{id}?as_of=...`)
+// 5. Publish immediately (`POST /v1/batch/apply`) OR schedule in the future (`POST /v1/entities/{id}/releases` + `GET /v1/entities/{id}?as_of=...`)
 // 6. Global site settings (`site:global`: SEO + `robots_txt`)
 // 7. Frontend rendering directly by unique `path` (`GET /v1/collections/page/entities?scope=PL&filter[path]=...` + `site:global`)
 
@@ -144,7 +144,7 @@ priv fn cms_tut_settings_profile() -> BatchProfile {
     }
 }
 
-test "Tutorial 05 CMS end-to-end: Editor/Admin, components, price-only approval, future ReleaseChain, native unique path, global SEO/robots.txt, frontend render" {
+test "Tutorial 05 CMS end-to-end: Editor/Admin, components, price-only approval, future releases, native unique path, global SEO/robots.txt, frontend render" {
     let reg = BatchRegistry.new()
     reg.register(cms_tut_pages_profile())
     reg.register(cms_tut_settings_profile())

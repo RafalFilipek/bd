@@ -142,60 +142,48 @@ Każdy zapis przechodzi przez silnie typowany [`SchemaRegistry`](../schema.blood
 
 Cała logika biznesowa deklaruje wyłącznie `needs { Storage }` ([`storage.blood`](../storage.blood)):
 - **`Storage.Memory`** — czysty RAM (`caps: []`) z indeksami `O(1)`, zero I/O, testy w milisekundach.
-- **`Storage.Kv(dir)`** — wbudowany, crash-safe silnik **LSM + WAL + Blob** (`pkg/kv`), jedna atomowa transakcja `commit_batch` (CAS + rewizje + refy/usunięcia + inwalidacja snapshotów + trwały `IdempotencyRecord` w jednym `WriteBatch`), surowe ramkowanie snapshotów (bez podwójnego parsowania JSON) i persystencja `ReleaseChain` (`put_chain_json`/`get_chain_json`).
+- **`Storage.Kv(dir)`** — wbudowany, crash-safe silnik **LSM + WAL + Blob** (`pkg/kv`), jedna atomowa transakcja `commit_batch` (CAS + rewizje + refy/usunięcia + inwalidacja snapshotów + trwały `IdempotencyRecord` w jednym `WriteBatch`) i surowe ramkowanie snapshotów (bez podwójnego parsowania JSON).
 - **Gotowość pod korpo:** wąski kontrakt `service Storage` (30 operacji) mapuje się bezpośrednio na **PostgreSQL** (`pkg/pg` z transakcją SQL + `UPDATE ... WHERE rev = $1`) oraz **MongoDB** (Replica Set + transakcje wielodokumentowe / `findOneAndUpdate`).
 
-### Cztery warstwy weryfikacji jakości w repo (`50/50` testów)
+### Cztery warstwy weryfikacji jakości w repo
 1. **Kompilator + Linter (`blood check`, `blood lint`)** — typy linearne (`Mutex<kv.KvDb>`), kontrola `view`, jawne `caps` i wyczerpujące dopasowanie błędów (`0 lint findings`).
-2. **Formalny model checking + Conformance (`verify_model_tests.blood` + `chain_verify_tests.blood`)** — `pkg/verify` wyczerpująco sprawdza każdą osiągalną krawędź specyfikacji przeciwko **prawdziwemu `engine.blood`** (natywny LCA `merge3` w `publish_live_cas` — bez protez w harnessie!) oraz **prawdziwemu `chain.blood`** (port `ReleaseChain.tla`, `verify.spec.conform`) + 6 mutation gates.
-3. **Property-Based Testing (`quality_tests.blood`, `chain_tests.blood`, `batch_tests.blood`)** — 500 prób `std.Tape`: prawa algebraiczne `merge3`, 150 losowych łańcuchów `ReleaseChain` (`K2-1`..`K3-1`) oraz 150 losowych permutacji skryptów wsadowych (z `* if` i `ClearPrefix`).
+2. **Model formalny ([`lifecycle_verify_tests.blood`](../lifecycle_verify_tests.blood))** — `pkg/verify` sprawdza zasady cyklu życia wydania w każdym osiągalnym stanie modelu, a potem po każdej akcji porównuje model z **prawdziwym API HTTP**. Pięć modeli z usuniętą jedną zasadą pilnuje, że sprawdzenie naprawdę coś łapie.
+3. **Property-Based Testing (`quality_tests.blood`, `lifecycle_verify_tests.blood`, `batch_tests.blood`)** — 500 prób `std.Tape`: prawa algebraiczne `merge3`, 150 losowych historii jednej encji z wieloma wydaniami i nakładkami oraz 150 losowych permutacji skryptów wsadowych (z `* if` i `ClearPrefix`).
 4. **Deterministyczny chaos dyskowy (`SimDisk` + `SimFs`)** — wstrzykiwanie `EIO`/`ENOSPC` i nagłej utraty zasilania (`Disk.crash(seed)`) na `Storage.Kv`, w tym atomowy `commit_batch` (utworzenia + edycje + usunięcia + trwały rekord idempotentności + inwalidacja snapshotów) oraz testy bezpieczeństwa `Storage.Kv` (wstrzykiwanie separatorów, fail-closed na uszkodzonej atestacji, wygasanie `valid_until`).
 
 > Zobacz przykład: `blood run -- example 06` ([`example_06_storage_cas_and_batch`](../examples.blood)).
 
 ---
 
-## 7. `ReleaseChain` — łańcuch wydań, propagacja w przód i twarde niezmienniki (`K2-1`..`K3-3`)
+## 7. Wydania w czasie i ich niezmienniki (`K2-1`..`K3-3`)
 
-Pliki: [`chain.blood`](../chain.blood), [`chain_tests.blood`](../chain_tests.blood), [`chain_verify_tests.blood`](../chain_verify_tests.blood)
+Pliki: [`lifecycle.blood`](../lifecycle.blood), [`temporal.blood`](../temporal.blood), [`lifecycle_verify_tests.blood`](../lifecycle_verify_tests.blood)
 
-Dla elementów z harmonogramem wielu przyszłych zmian jednocześnie (np. *Poniedziałek → Black Weekend → Święta* + równoległe hotfixy) wprowadzamy agregat `ReleaseChain` (zaadaptowany i rozbudowany z architektury `uber-cms`, z pełną persystencją `save_chain`/`load_chain` w `Storage` oraz odczytem HTTP `GET /v1/chains/{id}/armed`):
+Na jednej encji może czekać wiele zmian naraz (*Poniedziałek → Black Weekend → Święta* i pilne poprawki obok). Każde wydanie to osobna, rzadka łata z własnym terminem i własnymi zgodami. Pola encji można sobie wyobrazić jako stos: na dole to, co ktoś zapisał ręcznie, wyżej po jednej warstwie na każde żywe wydanie. Wydanie kładzie swoje warstwy, gdy wchodzi, i zabiera tylko swoje, gdy się kończy.
 
-```mermaid
-flowchart LR
-    T0["Timeline (immutable past)\nInitial / Release / Hotfix / Rollback / Withdrawn"]
-    P1["ReleaseItem P1 (t=200)\nbased_on -> candidate\narmed_live (zamrożony po akceptacji)"]
-    P2["ReleaseItem P2 (t=400)\nbased_on -> candidate\narmed_live"]
-    OV["TimeOverlay (t=300..400)\nrzadka delta (K2-3)"]
-
-    T0 -- "merge3 propagacja\n(K2-2: zgody zachowane)" --> P1
-    P1 -- "K2-1 bramka:\nnieuzbrojony P1 blokuje P2" --> P2
-    T0 -. "resolve_armed(at) + next_transition (K3-1)" .-> OV
-```
-
-Najważniejsze niezmienniki wymuszane przez jądro i formalnie dowiedzione przez `pkg/verify`:
-
-| Niezmiennik | Mechanizm w [`chain.blood`](../chain.blood) |
+| Niezmiennik | Co to znaczy |
 | :--- | :--- |
-| **`K2-1` (Bramka łańcucha)** | `advance_clock` i `resolve_armed` zatrzymują się na pierwszym przeterminowanym, ale nieuzbrojonym lub skonfliktowanym elemencie — niezaakceptowana treść nigdy nie prześlizgnie się bokiem przez późniejsze wydanie `P2`. Szkic edycji na już uzbrojonym elemencie zachowuje zamrożone `armed_live` i nie zatruwa `based_on` kolejnych wydań. |
-| **`K2-2` (Akceptacja na delcie)** | `RuleApproval` wiąże `delta_hash` (`based_on -> candidate`) i `config_hash`, a nie `base_hash`. Czysta propagacja hotfixa z innego pola zachowuje ważne akceptacje bez ponownego obiegu. |
-| **`K2-3` (Nakładki jako delty)** | `TimeOverlay` jest rzadką łatą (`patch`), nakładaną w kolejności `priority` w oknie `[from_ts, to_ts)` (z zakazem retroaktywnego dodawania w przeszłość `from_ts < latest_timeline_at`). Nigdy nie nadpisuje hotfixów spoza swojego zbioru pól. |
-| **`K2-4` / `K2-4.2` / `K3-3` (Revoke po wejściu i niemutowalna przeszłość)** | `revoke` przed wejściem rozbraja (`Disarmed`); `revoke` po wejściu (również dla wydań 0-approvalowych!) dopisuje **chirurgiczny `Rollback`** cofający wyłącznie niezmienione później pola (zachowując późniejsze hotfixy i nigdy nie wskrzeszając wcześniej cofniętych wartości). Odczyty dla `t < now` nigdy nie ulegają zmianie — nawet po spóźnionej akceptacji (`armed_at`). |
-| **`K2-5` (Wycofanie `Withdrawn`)** | Jeśli chirurgiczny rollback narusza `ContentValidator` (np. `promo_price > base_price`), agregat przechodzi w stan `Withdrawn`, rozbraja przyszłe wydania i blokuje ich wejście (kolejny `revoke` pozostaje w `Withdrawn`, a referencje renderują się jako `null`). Przywrócenie hotfixem wymaga braku reguł akceptacji, inaczej zwraca `RestoreNeedsApproval`. |
-| **`K3-1` (Przełączanie zegarem bez crona)** | `resolve_armed(at)` działa w czasie `O(T)` i zwraca stan oraz dokładny znacznik `next_transition: Option<u64>` do wyznaczenia `Cache-Control: max-age`. |
+| **`K2-1` (bramka)** | Wchodzi tylko wydanie z kompletem zgód i bez konfliktu. Wydania nie czekają na siebie nawzajem: późniejsze wejdzie także wtedy, gdy wcześniejsze nie ma zgody, i nie wniesie jego treści, bo zawiera tylko własne pola. Wspólny start daje kampania `Atomic`. |
+| **`K2-2` (poprawka obok wydania)** | Zapis innych pól nie rusza zatwierdzonego wydania, także gdy w międzyczasie weszło wcześniejsze. Zapis pola, które wydanie ustawia, daje konflikt: redaktor decyduje, co ma być, i zgody zbiera się od nowa. Nowych zgód wymaga też zmiana samych reguł. |
+| **`K2-3` (nakładka)** | Nakładka zakrywa pola tylko w swoim oknie `[from_ts, to_ts)`. Zapis zrobiony pod nią trafia do treści, a wartość z nakładki nie. |
+| **`K2-4` / `K3-3` (koniec i cofnięcie)** | Znikają tylko wartości tego wydania. Poprawka zrobiona ręcznie i treść późniejszego wydania zostają. |
+| **`K2-4.2` (przeszłość)** | Odczyt przeszłej chwili nigdy się nie zmienia. Wydanie zatwierdzone po terminie wchodzi w chwili zgody, nie wstecz. |
+| **`K3-1` (zegar)** | Odczyt pokazuje to samo przed przebiegiem zegara i po nim, a `next_transition` mówi, do kiedy odpowiedź jest ważna. |
+
+Cofnięcie i koniec wydania nie uruchamiają walidatorów. Jeśli ktoś w międzyczasie ręcznie podniósł `promo_price`, powrót niższej ceny `price` może dać dokument, którego zapis by nie przeszedł.
 
 ---
 
-## 8. Deklaratywne reguły akceptacji, `PreviewToken`, walidatory i idempotentność (`CommandRunner`)
+## 8. Deklaratywne reguły akceptacji, `PreviewToken`, walidatory i idempotentność
 
-Pliki: [`rules.blood`](../rules.blood), [`temporal.blood`](../temporal.blood), [`chain.blood`](../chain.blood)
+Pliki: [`rules.blood`](../rules.blood), [`validators.blood`](../validators.blood), [`temporal.blood`](../temporal.blood)
 
 - **Reguły akceptacji napędzane danymi (`ApprovalRule`):** zero reguł pasujących do delty = zero wymaganych zgód. Selektor wspiera `types`, `elements`, `tags` oraz wzorce ścieżek z wieloma wildcardami (`seo.*`, `row:*.price`). Warunki: `Changed`, dokładny `PctChange` (arytmetyka krzyżowa na `decimal.Decimal` bez zaokrągleń, ścisłe kierunki `Up`/`Down`/`Any`, fail-closed przy przepełnieniu), `AfterEquals`, `All` (`All([]) == false`), `Any`.
-- **Kanoniczny `PreviewToken` (`pt1:...`):** jedna funkcja `compute_preview_token` (z prefiksowaniem długości pól — brak kolizji sklejania!) wiąże `item_id`, `delta_hash`, `base_hash`, `epoch` oraz pełny `config_hash` wszystkich reguł i walidatorów. Powrót treści `A -> B -> A` na tej samej bazie i epoce daje ten sam token; zmiana bazy, epoki lub reguł unieważnia nieaktualne okna UI (`ApprovalRejected` / `StaleToken`).
-- **Deklaratywne walidatory treści (`ContentValidator`):** `RequiredField`, `RequiredIf`, `TextMinLen` / `TextMaxLen` (liczone po znakach UTF-8), `NonNegativeMoney`, `PriceAtMost` (cross-field), `IntRange`, `AllowedValues`. Walidacja uruchamia się na każdym zapisie **oraz atomowo na wszystkich downstreamowych wydaniach po propagacji**.
+- **Kanoniczny `PreviewToken` (`pt1:...`):** jedna funkcja `compute_preview_token` (z prefiksowaniem długości pól — brak kolizji sklejania!) wiąże `item_id`, `delta_hash`, `base_hash`, `epoch` oraz pełny `config_hash` wszystkich reguł i walidatorów. Zmiana wydania, bazy albo reguł unieważnia otwarty podgląd (`StaleToken`).
+- **Deklaratywne walidatory treści (`ContentValidator`):** `RequiredField`, `RequiredIf`, `TextMinLen` / `TextMaxLen` (liczone po znakach UTF-8), `NonNegativeMoney`, `PriceAtMost` (cross-field), `IntRange`, `AllowedValues`. Walidatory działają przy każdym zapisie i przy planowaniu wydania. Gdy zapis sprawi, że czekające wydanie dałoby niepoprawny dokument, traci ono zatwierdzenie.
 - **Obowiązkowa idempotentność (`Storage.get_idempotency` + `Storage.commit`):** wymaga niepustego `idempotency_key` oraz `request_hash`, zgłasza `IdempotencyConflict` dla innego payloadu pod tym samym kluczem, a przy błędzie nie zostawia żadnego śladu (`P1b`). Dla zapisów wsadowych rekord idempotentności zapisuje się **trwale i atomowo** w tej samej transakcji `Storage.commit`.
 
-> Zobacz przykład: `blood run -- example 07` ([`example_07_release_chain_and_rules`](../examples.blood)).
+> Zobacz przykład: `blood run -- example 07` ([`example_releases.blood`](../example_releases.blood)).
 
 ---
 
