@@ -1,0 +1,170 @@
+namespace bd_script
+
+// ---------------------------------------------------------------------------
+// Names people use for fields (`columns.blood`)
+// ---------------------------------------------------------------------------
+// Without a columns file a script uses field names from the schema. The file adds names from a spreadsheet
+// ("Cena"), shorter ones for scripts ("cena") and says which map holds ranges (`1-6: 30; 7-24: 60`).
+// ---------------------------------------------------------------------------
+
+/// A map of the schema whose keys are ranges, like prices per month of a contract.
+@derive(std.Json)
+pub struct RangeColumns {
+    /// Name of the map in the schema.
+    pub map: str,
+    /// Title of the table that lists ranges row by row.
+    pub table: str,
+    /// Field of an entry that holds the value, and its column.
+    pub value: str,
+    pub value_column: str,
+    pub from_column: str,
+    pub to_column: str,
+    @std.Json(omit_empty: true)
+    pub unit: Option<str>,
+    @std.Json(omit_empty: true)
+    pub unit_column: Option<str>,
+    /// Unit of a row that does not give one.
+    @std.Json(omit_empty: true)
+    pub default_unit: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ColumnsFile {
+    /// Title of the main table. The name of the collection when missing.
+    @std.Json(omit_empty: true)
+    pub table: Option<str>,
+    /// Column with the ID. `ID` always works.
+    @std.Json(omit_empty: true)
+    pub id_column: Option<str>,
+    /// Column or script name -> field. The first name of a field is the one shown in hints.
+    @std.Json(omit_empty: true)
+    pub columns: Option<Map<str, str>>,
+    @std.Json(omit_empty: true)
+    pub ranges: Option<Vec<RangeColumns>>,
+}
+
+pub fn ColumnsFile.empty() -> ColumnsFile {
+    ColumnsFile { table: .None, id_column: .None, columns: .None, ranges: .None }
+}
+
+priv fn column_kind(ft: FieldTypeDto) -> BatchColumnKind {
+    if ft.kind == "int" { return BatchColumnKind.Int }
+    if ft.kind == "money" { return BatchColumnKind.Money }
+    if ft.kind == "bool" { return BatchColumnKind.Bool }
+    if ft.kind == "ref" { return BatchColumnKind.Ref }
+    BatchColumnKind.Text
+}
+
+priv struct KnownField {
+    pub field: str,
+    pub kind: BatchColumnKind,
+}
+
+priv fn push_fields(mut out: Vec<KnownField>, prefix: str, fields: [FieldSpecDto]) {
+    for i in 0..fields.len() {
+        out.push(KnownField { field: "${prefix}${fields[i].pattern}", kind: column_kind(fields[i].field_type) })
+    }
+}
+
+/// Every field of a collection the way a script names it: `title`, `seo.title`, `price:*.amount`, `comp:*.title`.
+priv fn known_fields(col: CollectionDto) -> Vec<KnownField> {
+    let out: Vec<KnownField> = []
+    for i in 0..col.fields.len() {
+        let .Some(f) = col.fields.get_view(i) else { continue }
+        // `order` is a position among the others, not a number to type in.
+        let kind = if f.pattern == "order" && f.field_type.kind == "int" { BatchColumnKind.OrderPos } else { column_kind(f.field_type) }
+        out.push(KnownField { field: f.pattern.clone(), kind })
+    }
+    for i in 0..col.groups.len() {
+        if col.groups.get_view(i) is .Some(g) { push_fields(mut out, "${g.name}.", g.fields.view_of()) }
+    }
+    for i in 0..col.keyed_maps.len() {
+        if col.keyed_maps.get_view(i) is .Some(km) { push_fields(mut out, "${km.key_prefix}*.", km.fields.view_of()) }
+    }
+    for i in 0..col.block_groups.len() {
+        let .Some(bg) = col.block_groups.get_view(i) else { continue }
+        out.push(KnownField { field: "${bg.key_prefix}*.type", kind: BatchColumnKind.Text })
+        for bi in 0..bg.allowed_blocks.len() {
+            let .Some(b) = bg.allowed_blocks.get_view(bi) else { continue }
+            for si in 0..b.sublists.len() {
+                if b.sublists.get_view(si) is .Some(sl) {
+                    out.push(KnownField { field: "${bg.key_prefix}*.${sl.name}_order", kind: BatchColumnKind.Text })
+                    push_fields(mut out, "${bg.key_prefix}*.${sl.key_prefix}*.", sl.fields.view_of())
+                }
+            }
+            push_fields(mut out, "${bg.key_prefix}*.", b.fields.view_of())
+        }
+    }
+    out
+}
+
+priv fn kind_of(fields: [KnownField], name: str) -> Option<BatchColumnKind> {
+    for i in 0..fields.len() {
+        if fields[i].field == name { return .Some(fields[i].kind) }
+    }
+    let low = std.text.lower(name)
+    for i in 0..fields.len() {
+        if fields[i].field.contains("*") && path_matches_rule(std.text.lower(fields[i].field), low) { return .Some(fields[i].kind) }
+    }
+    .None
+}
+
+/// Checks the names against the schema, so a mistake in the file is found before anybody uses it.
+pub fn build_dictionary(col: CollectionDto, names: ColumnsFile) -> Result<BatchDictionary, str> {
+    let fields = known_fields(col)
+    let d = BatchDictionary.new(col.id_prefix)
+    d.list_label = (names.table ?? col.name).clone()
+    d.id_column_label = (names.id_column ?? "ID").clone()
+
+    let range_fields: Set<str> = Set.new()
+    let ranges = names.ranges ?? []
+    for i in 0..ranges.len() {
+        let .Some(r) = ranges.get_cloned(i) else { continue }
+        let found: Option<KeyedMapDto> = .None
+        for ki in 0..col.keyed_maps.len() {
+            if col.keyed_maps.get_cloned(ki) is .Some(km) {
+                if km.name == r.map { found = .Some(move km) }
+            }
+        }
+        let .Some(km) = found else { return .Err("plik kolumn: kolekcja „${col.name}” nie ma mapy „${r.map}”") }
+        let .Some(value) = find_type(km.fields.view_of(), r.value) else {
+            return .Err("plik kolumn: mapa „${r.map}” nie ma pola „${r.value}”")
+        }
+        let unit = r.unit ?? ""
+        if !unit.is_empty() && find_type(km.fields.view_of(), unit).is_none() {
+            return .Err("plik kolumn: mapa „${r.map}” nie ma pola „${unit}”")
+        }
+        let _ = range_fields.insert(km.name.clone())
+        d.add_range_series(RangeSeriesSpec {
+            field: km.name.clone(),
+            subtable_label: r.table.clone(),
+            subtable_short_label: "",
+            key_prefix: km.key_prefix.clone(),
+            value_sub_field: r.value.clone(),
+            meta_sub_field: move unit,
+            value_kind: column_kind(value),
+            from_col_label: r.from_column.clone(),
+            to_col_label: r.to_column.clone(),
+            value_col_label: r.value_column.clone(),
+            meta_col_label: r.unit_column ?? "",
+            default_meta: r.default_unit ?? "",
+        })
+    }
+
+    let columns: Map<str, str> = names.columns ?? Map.new()
+    let labels = columns.keys_view()
+    for i in 0..labels.len() {
+        let target = columns.lookup(labels[i]) ?? ""
+        let kind: Option<BatchColumnKind> = if range_fields.contains(target) { .Some(BatchColumnKind.RangeSeries) } else { kind_of(fields.view_of(), target) }
+        let .Some(k) = kind else {
+            let all: Vec<str> = []
+            for fi in 0..fields.len() { all.push(fields[fi].field.clone()) }
+            return .Err("plik kolumn: „${labels[i]}” wskazuje na nieznane pole „${target}”${suggest_closest(target, all.view_of())}")
+        }
+        d.add_column(labels[i], target, k)
+    }
+    let ranged = range_fields.items_view()
+    for i in 0..ranged.len() { d.add_column(ranged[i], ranged[i], BatchColumnKind.RangeSeries) }
+    for i in 0..fields.len() { d.add_column(fields[i].field, fields[i].field, fields[i].kind) }
+    .Ok(move d)
+}

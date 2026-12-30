@@ -1,0 +1,1117 @@
+namespace bd_script
+
+// ---------------------------------------------------------------------------
+// Shared Expression, Template, and Order-Position Parsers
+// (Used by BOTH TSV tables and power-user scripts!)
+// ---------------------------------------------------------------------------
+
+/// Parses a row-order directive: `początek`/`first`, `koniec`/`last`, `przed:<id>`/`before:<id>`, `po:<id>`/`after:<id>`.
+pub fn parse_order_pos(raw: str, dict: BatchDictionary) -> Result<RowOrderPos, str> {
+    let s = raw.trim()
+    let low = std.text.lower(s)
+    if low == "początek" || low == "poczatek" || low == "first" {
+        return .Ok(RowOrderPos.First)
+    }
+    if low == "koniec" || low == "last" {
+        return .Ok(RowOrderPos.Last)
+    }
+    if low.starts_with("przed:") {
+        let target = s[6..s.len()].trim()
+        if target.is_empty() { return .Err("brak kodu docelowego po „przed:”") }
+        return .Ok(RowOrderPos.Before { target_id: dict.qualify_id(target) })
+    }
+    if low.starts_with("before:") {
+        let target = s[7..s.len()].trim()
+        if target.is_empty() { return .Err("brak kodu docelowego po „before:”") }
+        return .Ok(RowOrderPos.Before { target_id: dict.qualify_id(target) })
+    }
+    if low.starts_with("po:") {
+        let target = s[3..s.len()].trim()
+        if target.is_empty() { return .Err("brak kodu docelowego po „po:”") }
+        return .Ok(RowOrderPos.After { target_id: dict.qualify_id(target) })
+    }
+    if low.starts_with("after:") {
+        let target = s[6..s.len()].trim()
+        if target.is_empty() { return .Err("brak kodu docelowego po „after:”") }
+        return .Ok(RowOrderPos.After { target_id: dict.qualify_id(target) })
+    }
+    .Err("nieznana pozycja „${s}”; użyj: początek, koniec, przed:<kod> lub po:<kod>")
+}
+
+priv fn utf8_chars(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in std.text.chars(s) {
+        let one = ""
+        one.push_char(c)
+        out.push(move one)
+    }
+    out
+}
+
+/// Parses template text containing `{field}` placeholders (`{{` escapes `{`, `}}` escapes `}`).
+/// Rejects unclosed `{`, empty `{}`, and nested `{`.
+pub fn parse_template_parts(raw: str, dict: BatchDictionary) -> Result<Vec<TemplatePart>, str> {
+    let parts: Vec<TemplatePart> = []
+    let chars = utf8_chars(raw)
+    let cur = ""
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if c == "{" {
+            if i + 1 < chars.len() && chars[i + 1] == "{" {
+                cur.push("{")
+                i += 2
+                continue
+            }
+            let close: Option<u64> = .None
+            let j = i + 1
+            while j < chars.len() {
+                if chars[j] == "{" {
+                    return .Err("zagnieżdżony znak „{” wewnątrz szablonu „${raw}”")
+                }
+                if chars[j] == "}" {
+                    close = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            let .Some(end_idx) = close else {
+                return .Err("niedomknięty nawias „{” w szablonie „${raw}”")
+            }
+            let ref_name = ""
+            for k in (i + 1)..end_idx {
+                ref_name.push(chars[k])
+            }
+            let ref_trim = ref_name.trim()
+            if ref_trim.is_empty() {
+                return .Err("puste odwołanie „{}” w szablonie")
+            }
+            if !cur.is_empty() {
+                parts.push(TemplatePart.Text(cur.clone()))
+                cur = ""
+            }
+            let resolved = dict.resolve_field(ref_trim)
+            parts.push(TemplatePart.FieldRef(move resolved))
+            i = end_idx + 1
+            continue
+        }
+        if c == "}" && i + 1 < chars.len() && chars[i + 1] == "}" {
+            cur.push("}")
+            i += 2
+            continue
+        }
+        cur.push(c)
+        i += 1
+    }
+    if !cur.is_empty() {
+        parts.push(TemplatePart.Text(move cur))
+    }
+    .Ok(move parts)
+}
+
+priv fn parse_calc_term(raw: str, dict: BatchDictionary, fallback_field: Option<str>) -> Result<CalcTerm, str> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .Err("puste wyrażenie arytmetyczne")
+    }
+    if s.ends_with("%") {
+        let num_s = s[0..(s.len() - 1)].trim()
+        match (parse_pl_decimal(num_s)) {
+            .Some(d) => return .Ok(CalcTerm.Pct(d)),
+            .None => return .Err("„${s}” to nie poprawny procent; wpisz np. 10%"),
+        }
+    }
+    if s.starts_with("@") {
+        let body = s[1..s.len()].trim()
+        if body.is_empty() {
+            return .Err("puste odwołanie „@”")
+        }
+        let dot = body.find(".") catch { NotFound { .. } => body.len() }
+        if dot < body.len() {
+            let ent_raw = body[0..dot].trim()
+            let fld_raw = body[(dot + 1)..body.len()].trim()
+            if ent_raw.is_empty() || fld_raw.is_empty() {
+                return .Err("niekompletne odwołanie „${s}”; wpisz np. @love-24.cena")
+            }
+            let ent = dict.qualify_id(ent_raw)
+            let fld = dict.resolve_field(fld_raw)
+            return .Ok(CalcTerm.OtherField { entity_id: move ent, field: move fld })
+        } else if fallback_field is .Some(fb) {
+            // Shorthand in TSV cell: `= @love-24 - 10%` means `@love-24.<current_column>`!
+            return .Ok(CalcTerm.OtherField { entity_id: dict.qualify_id(body), field: fb.clone() })
+        } else {
+            return .Err("odwołanie „${s}” wymaga nazwy pola po kropce, np. @love-24.cena")
+        }
+    }
+    if parse_pl_decimal(s) is .Some(d) {
+        return .Ok(CalcTerm.Num(d))
+    }
+    .Ok(CalcTerm.OwnField(dict.resolve_field(s)))
+}
+
+/// Options controlling expression parsing in TSV cells vs script formulas.
+@derive(Copy)
+pub struct CalcParseOpts {
+    pub allow_shorthand: bool,
+    pub as_int: bool,
+}
+
+/// Parses left-to-right `+` / `-` / `%` expressions like `cena + 20`, `@love-24.cena - 10%`,
+/// or shorthand TSV cell formulas (`opts.allow_shorthand: true`) like `-10%` / `+20`.
+/// Binary `+`/`-` require surrounding whitespace so `price:7+.amount`, `price:1-6.amount`,
+/// and `@plan+tv.cena` never split mid-identifier!
+pub fn parse_calc_expr(
+    raw: str,
+    dict: BatchDictionary,
+    fallback_field: Option<str>,
+    opts: CalcParseOpts,
+) -> Result<CalcExpr, str> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .Err("puste wyrażenie po „=”")
+    }
+    let chars = utf8_chars(s)
+
+    // Detect shorthand TSV/pipe cell formula starting with `+` or `-` (e.g. `= -10%`, `= +20`).
+    let implicit_first = opts.allow_shorthand && (chars[0] == "+" || chars[0] == "-") && fallback_field.is_some()
+    let tokens: Vec<str> = []
+    let ops: Vec<CalcOp> = []
+    let cur = ""
+    let idx: u64 = 0
+    if implicit_first {
+        ops.push(if chars[0] == "+" { CalcOp.Add } else { CalcOp.Sub })
+        idx = 1
+    }
+    while idx < chars.len() {
+        let ch = chars[idx]
+        let is_op_char = ch == "+" || ch == "-"
+        let prev_ws = idx > 0 && (chars[idx - 1] == " " || chars[idx - 1] == "\t")
+        let next_ws = idx + 1 < chars.len() && (chars[idx + 1] == " " || chars[idx + 1] == "\t")
+        if is_op_char && !cur.trim().is_empty() && prev_ws && next_ws {
+            tokens.push(cur.trim())
+            cur = ""
+            ops.push(if ch == "+" { CalcOp.Add } else { CalcOp.Sub })
+            idx += 1
+            continue
+        }
+        cur.push(ch)
+        idx += 1
+    }
+    if !cur.trim().is_empty() {
+        tokens.push(cur.trim())
+    }
+
+    if implicit_first {
+        let .Some(fb) = fallback_field else {
+            return .Err("skrócone wyrażenie wymaga nazwy pola")
+        }
+        if tokens.len() != ops.len() {
+            return .Err("niekompletne wyrażenie „${s}”")
+        }
+        let rest: Vec<(CalcOp, CalcTerm)> = []
+        for i in 0..tokens.len() {
+            let term = match (parse_calc_term(tokens[i], dict, fallback_field)) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(move e),
+            }
+            rest.push((ops[i], move term))
+        }
+        return .Ok(CalcExpr { first: CalcTerm.OwnField(fb.clone()), rest, as_int: opts.as_int })
+    }
+
+    if tokens.is_empty() || tokens.len() != ops.len() + 1 {
+        return .Err("niepoprawne wyrażenie „${s}”")
+    }
+    let first_term = match (parse_calc_term(tokens[0], dict, fallback_field)) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(move e),
+    }
+    if first_term is CalcTerm.Pct(_) {
+        return .Err("samodzielny procent „${tokens[0]}” wymaga wartości bazowej, np. cena - 10% lub = -10%")
+    }
+    let rest: Vec<(CalcOp, CalcTerm)> = []
+    for i in 0..ops.len() {
+        let term = match (parse_calc_term(tokens[i + 1], dict, fallback_field)) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(move e),
+        }
+        rest.push((ops[i], move term))
+    }
+    .Ok(CalcExpr { first: move first_term, rest, as_int: opts.as_int })
+}
+
+// ---------------------------------------------------------------------------
+// Excel / TSV Cell Splitter (handles tabs, quotes, embedded newlines, `""`)
+// ---------------------------------------------------------------------------
+
+/// Splits TSV rows and also returns the opening line of an unclosed quote if EOF is hit inside quotes.
+pub fn split_tsv_rows_checked(raw: str) -> (Vec<(u64, Vec<str>)>, Option<u64>) {
+    let out: Vec<(u64, Vec<str>)> = []
+    let normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let chars = utf8_chars(normalized)
+
+    let row: Vec<str> = []
+    let cur = ""
+    let quoted = false
+    let quote_start_line: u64 = 1
+    let row_start_line: u64 = 1
+    let line_no: u64 = 1
+    let fresh = true
+    let i: u64 = 0
+
+    while i < chars.len() {
+        let c = chars[i]
+        i += 1
+        if quoted {
+            if c == "\"" {
+                if i < chars.len() && chars[i] == "\"" {
+                    cur.push("\"")
+                    i += 1
+                } else {
+                    quoted = false
+                }
+            } else {
+                if c == "\n" { line_no += 1 }
+                cur.push(c)
+            }
+            continue
+        }
+        if fresh && c == "\"" {
+            quoted = true
+            quote_start_line = line_no
+            fresh = false
+            continue
+        }
+        if c == "\t" {
+            row.push(cur.clone())
+            cur = ""
+            fresh = true
+            continue
+        }
+        if c == "\n" {
+            row.push(cur.clone())
+            cur = ""
+            out.push((row_start_line, move row))
+            row = []
+            line_no += 1
+            row_start_line = line_no
+            fresh = true
+            continue
+        }
+        cur.push(c)
+        fresh = false
+    }
+    if !row.is_empty() || !cur.is_empty() {
+        row.push(move cur)
+        out.push((row_start_line, move row))
+    }
+    let unclosed: Option<u64> = if quoted { .Some(quote_start_line) } else { .None }
+    (out, unclosed)
+}
+
+pub fn split_tsv_rows(raw: str) -> Vec<(u64, Vec<str>)> {
+    let (rows, _) = split_tsv_rows_checked(raw)
+    rows
+}
+
+priv fn row_is_blank(cells: [str]) -> bool {
+    for i in 0..cells.len() {
+        if !cells[i].trim().is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Eq, Copy)
+priv enum TableMode {
+    Update,
+    Upsert,
+    Replace,
+    Remove,
+}
+
+priv fn parse_table_mode(raw: str) -> Option<TableMode> {
+    let s = std.text.lower(raw.trim())
+    if s == "zmień" || s == "zmien" || s == "update" {
+        .Some(TableMode.Update)
+    } else if s == "dodaj lub zmień" || s == "dodaj lub zmien" || s == "upsert" {
+        .Some(TableMode.Upsert)
+    } else if s == "zastąp" || s == "zastap" || s == "replace" {
+        .Some(TableMode.Replace)
+    } else if s == "usuń" || s == "usun" || s == "remove" {
+        .Some(TableMode.Remove)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_typed_cell(
+    raw: str,
+    col_def: BatchColumnDef,
+    dict: BatchDictionary,
+    loc: BatchLocation,
+    mut out_stmts: Vec<BatchStatement>,
+    mut problems: Vec<BatchProblem>,
+) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let low = std.text.lower(trimmed)
+    if low == "(wyczyść)" || low == "(wyczysc)" || low == "(clear)" {
+        if col_def.kind == BatchColumnKind.RangeSeries {
+            if dict.find_range_series_by_field(col_def.field) is .Some(rs) {
+                out_stmts.push(BatchStatement { loc, op: BatchWriteOp.ClearPrefix { prefix: rs.key_prefix } })
+            } else {
+                out_stmts.push(BatchStatement { loc, op: BatchWriteOp.Remove { field: col_def.field.clone() } })
+            }
+        } else {
+            out_stmts.push(BatchStatement { loc, op: BatchWriteOp.Remove { field: col_def.field.clone() } })
+        }
+        return
+    }
+
+    // Formula inside spreadsheet cell: `= -10%`, `= +20`, `= @item - 10%` — ONLY on Money/Int columns!
+    if trimmed.starts_with("=") {
+        if col_def.kind != BatchColumnKind.Money && col_def.kind != BatchColumnKind.Int {
+            problems.push(make_problem(loc, "formuła „=” jest dozwolona tylko w kolumnach liczbowych (nie w „${col_def.label}”)"))
+            return
+        }
+        let expr_s = trimmed[1..trimmed.len()].trim()
+        let as_int = col_def.kind == BatchColumnKind.Int
+        match (parse_calc_expr(expr_s, dict, .Some(col_def.field.clone()), CalcParseOpts { allow_shorthand: true, as_int })) {
+            .Ok(calc) => {
+                out_stmts.push(BatchStatement {
+                    loc,
+                    op: BatchWriteOp.Set { field: col_def.field.clone(), expr: BatchValueExpr.Calc(move calc) },
+                })
+            },
+            .Err(err) => problems.push(make_problem(loc, err)),
+        }
+        return
+    }
+
+    match (col_def.kind) {
+        BatchColumnKind.Text => {
+            if trimmed.contains("{") || trimmed.contains("}}") {
+                match (parse_template_parts(trimmed, dict)) {
+                    .Ok(parts) => out_stmts.push(BatchStatement {
+                        loc,
+                        op: BatchWriteOp.Set { field: col_def.field.clone(), expr: BatchValueExpr.Template(move parts) },
+                    }),
+                    .Err(err) => problems.push(make_problem(loc, err)),
+                }
+            } else {
+                out_stmts.push(BatchStatement {
+                    loc,
+                    op: BatchWriteOp.Set { field: col_def.field.clone(), expr: BatchValueExpr.Literal(Val.Text(trimmed)) },
+                })
+            }
+        },
+        BatchColumnKind.Money => {
+            match (parse_pl_decimal(trimmed)) {
+                .Some(d) => out_stmts.push(BatchStatement {
+                    loc,
+                    op: BatchWriteOp.Set { field: col_def.field.clone(), expr: BatchValueExpr.Literal(Val.Money(d)) },
+                }),
+                .None => problems.push(make_problem(loc, "„${trimmed}” nie jest poprawną wartością dziesiętną (np. 59,99)")),
+            }
+        },
+        BatchColumnKind.Int => {
+            let parsed = std.num.parse_i64(trimmed) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    problems.push(make_problem(loc, "„${trimmed}” to nie liczba całkowita"))
+                    return
+                },
+            }
+            out_stmts.push(BatchStatement {
+                loc,
+                op: BatchWriteOp.Set { field: col_def.field.clone(), expr: BatchValueExpr.Literal(Val.Int(parsed)) },
+            })
+        },
+        BatchColumnKind.Bool => {
+            match (parse_pl_bool(trimmed)) {
+                .Some(b) => out_stmts.push(BatchStatement {
+                    loc,
+                    op: BatchWriteOp.Set { field: col_def.field.clone(), expr: BatchValueExpr.Literal(Val.Bool(b)) },
+                }),
+                .None => problems.push(make_problem(loc, "„${trimmed}” to nie wartość logiczna; wpisz tak lub nie")),
+            }
+        },
+        BatchColumnKind.Ref => {
+            out_stmts.push(BatchStatement {
+                loc,
+                op: BatchWriteOp.Set { field: col_def.field.clone(), expr: BatchValueExpr.Literal(Val.Ref(trimmed)) },
+            })
+        },
+        BatchColumnKind.RangeSeries => {
+            let .Some(rs) = dict.find_range_series_by_field(col_def.field) else {
+                problems.push(make_problem(loc, "brak konfiguracji serii przedziałów dla kolumny „${col_def.label}”"))
+                return
+            }
+            match (parse_inline_ranges(trimmed, rs.value_kind)) {
+                .Ok(items) => {
+                    out_stmts.push(BatchStatement { loc, op: BatchWriteOp.ClearPrefix { prefix: rs.key_prefix.clone() } })
+                    for ti in 0..items.len() {
+                        if items.get_view(ti) is .Some(t) {
+                            let range_key = format_range_key(t.from_val, t.to_val)
+                            out_stmts.push(BatchStatement {
+                                loc,
+                                op: BatchWriteOp.Set {
+                                    field: "${rs.key_prefix}${range_key}.${rs.value_sub_field}",
+                                    expr: BatchValueExpr.Literal(t.value.clone()),
+                                },
+                            })
+                        }
+                    }
+                },
+                .Err(err) => problems.push(make_problem(loc, err)),
+            }
+        },
+        BatchColumnKind.OrderPos => {
+            match (parse_order_pos(trimmed, dict)) {
+                .Ok(pos) => out_stmts.push(BatchStatement { loc, op: BatchWriteOp.Reorder { pos } }),
+                .Err(err) => problems.push(make_problem(loc, err)),
+            }
+        },
+    }
+}
+
+priv fn all_column_labels(dict: BatchDictionary) -> Vec<str> {
+    let out: Vec<str> = [dict.id_column_label.clone()]
+    for i in 0..dict.columns.len() {
+        if dict.columns.get_view(i) is .Some(c) {
+            out.push(c.label.clone())
+        }
+    }
+    out
+}
+
+/// Parses a TSV paste (copied straight from Excel / Google Sheets) into a unified `BatchProgram`.
+pub fn parse_tsv_batch(raw: str, dict: BatchDictionary) -> BatchProgram {
+    let (rows, unclosed_quote) = split_tsv_rows_checked(raw)
+    let change_name = "batch-tsv"
+    let blocks: Vec<BatchBlock> = []
+    let problems: Vec<BatchProblem> = []
+
+    if unclosed_quote is .Some(qline) {
+        problems.push(make_problem(BatchLocation.script_line(qline), "niedomknięty cudzysłów w tabeli TSV"))
+    }
+
+    let idx: u64 = 0
+    while idx < rows.len() && row_is_blank(rows[idx].1.view_of()) {
+        idx += 1
+    }
+
+    // Optional top metadata line: `Zmiana\tZGL-1024 Ceny zimowe`
+    if idx < rows.len() {
+        let first_cells = rows[idx].1.view_of()
+        if first_cells.len() >= 2 && std.text.lower(first_cells[0].trim()) == "zmiana" {
+            let cname = first_cells[1].trim()
+            if !cname.is_empty() {
+                change_name = move cname
+            }
+            idx += 1
+        }
+    }
+
+    let table_idx: i64 = 0
+    while idx < rows.len() {
+        while idx < rows.len() && row_is_blank(rows[idx].1.view_of()) {
+            idx += 1
+        }
+        if idx >= rows.len() { break }
+
+        // Gather all contiguous non-blank rows belonging to this table.
+        let t_rows: Vec<(u64, Vec<str>)> = []
+        while idx < rows.len() && !row_is_blank(rows[idx].1.view_of()) {
+            t_rows.push(rows[idx].clone())
+            idx += 1
+        }
+
+        let title_line = t_rows[0].0
+        let title_cells = t_rows[0].1.view_of()
+        let title_loc = BatchLocation.cell(table_idx, -1, -1, title_line)
+
+        if t_rows.len() < 3 {
+            problems.push(make_problem(title_loc, "tabela musi mieć tytuł, nagłówek kolumn oraz co najmniej jeden wiersz danych"))
+            table_idx += 1
+            continue
+        }
+
+        // Title format: `<Set>\t<List>\t<Mode>` OR `<List>\t<Mode>`.
+        let list_label = ""
+        let mode_raw = ""
+        if title_cells.len() >= 3 && !title_cells[2].trim().is_empty() {
+            list_label = title_cells[1].trim()
+            mode_raw = title_cells[2].trim()
+        } else if title_cells.len() >= 2 {
+            list_label = title_cells[0].trim()
+            mode_raw = title_cells[1].trim()
+        } else {
+            problems.push(make_problem(title_loc, "brak trybu tabeli (wpisz np. zmień, dodaj lub zmień, zastąp lub usuń)"))
+            table_idx += 1
+            continue
+        }
+
+        let .Some(mode) = parse_table_mode(mode_raw) else {
+            let hint = suggest_closest(mode_raw, ["zmień", "dodaj lub zmień", "zastąp", "usuń"])
+            problems.push(make_problem(title_loc, "nieznany tryb tabeli „${mode_raw}”${hint}"))
+            table_idx += 1
+            continue
+        }
+
+        let hdr_line = t_rows[1].0
+        let hdr_cells = t_rows[1].1.view_of()
+        let list_low = std.text.lower(list_label)
+
+        if dict.find_range_series_by_subtable(list_label) is .Some(rs_spec) {
+            parse_range_series_subtable(table_idx, mode, t_rows.view_of(), dict, rs_spec, mut blocks, mut problems)
+            table_idx += 1
+            continue
+        }
+
+        // Validate standard entity table list label (when dictionary specifies a `list_label`).
+        if !dict.list_label.is_empty() && list_low != std.text.lower(dict.list_label) {
+            let candidates: Vec<str> = [dict.list_label.clone()]
+            for ri in 0..dict.range_series.len() {
+                if dict.range_series.get_view(ri) is .Some(rs) {
+                    candidates.push(rs.subtable_label.clone())
+                    if !rs.subtable_short_label.is_empty() {
+                        candidates.push(rs.subtable_short_label.clone())
+                    }
+                }
+            }
+            let hint = suggest_closest(list_label, candidates.view_of())
+            problems.push(make_problem(title_loc, "nieznana lista „${list_label}”${hint}"))
+            table_idx += 1
+            continue
+        }
+
+        if mode == TableMode.Replace {
+            problems.push(make_problem(
+                title_loc,
+                "tryb „zastąp” dotyczy wyłącznie podtabel przedziałów; dla głównej tabeli użyj „zmień” lub „dodaj lub zmień”",
+            ))
+            table_idx += 1
+            continue
+        }
+
+        // Standard entity table: map each column header to either ID or an allowed column from `dict`.
+        let id_col: Option<u64> = .None
+        let mapped_cols: Vec<Option<BatchColumnDef>> = []
+        let seen_fields: Set<str> = Set.new()
+        let known_labels = all_column_labels(dict)
+
+        for c in 0..hdr_cells.len() {
+            let h = hdr_cells[c].trim()
+            if h.is_empty() {
+                mapped_cols.push(.None)
+                continue
+            }
+            let h_low = std.text.lower(h)
+            if h_low == std.text.lower(dict.id_column_label) || h_low == "id" || h_low == "kod" {
+                if id_col.is_some() {
+                    problems.push(make_problem(
+                        BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line),
+                        "zduplikowana kolumna klucza „${h}”",
+                    ))
+                } else {
+                    id_col = .Some(c)
+                }
+                mapped_cols.push(.None)
+            } else {
+                match (dict.find_column(h)) {
+                    .Some(cdef) => {
+                        if seen_fields.contains(cdef.field) {
+                            problems.push(make_problem(
+                                BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line),
+                                "zduplikowana kolumna „${h}” (pole „${cdef.field}”)",
+                            ))
+                            mapped_cols.push(.None)
+                        } else {
+                            let _ = seen_fields.insert(cdef.field.clone())
+                            mapped_cols.push(.Some(move cdef))
+                        }
+                    },
+                    .None => {
+                        let hint = suggest_closest(h, known_labels.view_of())
+                        problems.push(make_problem(
+                            BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line),
+                            "nieznana kolumna „${h}”${hint}",
+                        ))
+                        mapped_cols.push(.None)
+                    },
+                }
+            }
+        }
+
+        let .Some(key_col) = id_col else {
+            problems.push(make_problem(
+                BatchLocation.cell(table_idx, 0, 0, hdr_line),
+                "brak kolumny klucza „${dict.id_column_label}”",
+            ))
+            table_idx += 1
+            continue
+        }
+
+        // Optional default row (`*`) fills empty cells for subsequent data rows in this table!
+        let default_cells: Vec<str> = []
+
+        for r in 2..t_rows.len() {
+            let r_line = t_rows[r].0
+            let cells = t_rows[r].1.view_of()
+
+            // Flag non-empty trailing cells beyond header count!
+            for extra_c in hdr_cells.len()..cells.len() {
+                if !cells[extra_c].trim().is_empty() {
+                    problems.push(make_problem(
+                        BatchLocation.cell(table_idx, (r - 1).to_i64(), extra_c.to_i64(), r_line),
+                        "nadmiarowa komórka „${cells[extra_c].trim()}” poza nagłówkiem tabeli",
+                    ))
+                }
+            }
+
+            let raw_id = if key_col < cells.len() { cells[key_col].trim() } else { "" }
+            if raw_id.is_empty() {
+                problems.push(make_problem(
+                    BatchLocation.cell(table_idx, (r - 1).to_i64(), key_col.to_i64(), r_line),
+                    "brak wartości w kolumnie „${dict.id_column_label}”",
+                ))
+                continue
+            }
+            if raw_id == "*" {
+                default_cells = []
+                for c in 0..hdr_cells.len() {
+                    let v = if c < cells.len() { cells[c].trim() } else { "" }
+                    default_cells.push(move v)
+                }
+                continue
+            }
+
+            let entity_id = dict.qualify_id(raw_id)
+            let row_loc = BatchLocation.cell(table_idx, (r - 1).to_i64(), key_col.to_i64(), r_line)
+
+            if mode == TableMode.Remove {
+                blocks.push(BatchBlock {
+                    loc: row_loc,
+                    who: [BatchWho.Delete { id: move entity_id }],
+                    statements: [],
+                    from_macro: false,
+                })
+                continue
+            }
+
+            let stmts: Vec<BatchStatement> = []
+            for c in 0..mapped_cols.len() {
+                if mapped_cols.get_view(c) is .Some(.Some(cdef)) {
+                    let direct_val = if c < cells.len() { cells[c].trim() } else { "" }
+                    let eff_val = if !direct_val.is_empty() {
+                        move direct_val
+                    } else if c < default_cells.len() {
+                        default_cells[c].clone()
+                    } else {
+                        ""
+                    }
+                    if !eff_val.is_empty() {
+                        let cloc = BatchLocation.cell(table_idx, (r - 1).to_i64(), c.to_i64(), r_line)
+                        parse_typed_cell(eff_val, cdef, dict, cloc, mut stmts, mut problems)
+                    }
+                }
+            }
+
+            let create_ok = mode == TableMode.Upsert
+            blocks.push(BatchBlock {
+                loc: row_loc,
+                who: [BatchWho.One { id: move entity_id, create_if_missing: create_ok, like_base: .None }],
+                statements: move stmts,
+                from_macro: false,
+            })
+        }
+
+        table_idx += 1
+    }
+
+    BatchProgram {
+        change_name,
+        collection_prefix: dict.id_prefix.clone(),
+        range_series: dict.range_series.clone(),
+        blocks,
+        problems,
+    }
+}
+
+/// Parses any configured `RangeSeriesSpec` subtable (e.g. price tiers, quantity discounts,
+/// distance shipping zones) using column labels and value types from `spec` — zero hardcoded domains!
+priv fn parse_range_series_subtable(
+    table_idx: i64,
+    mode: TableMode,
+    t_rows: [(u64, Vec<str>)],
+    dict: BatchDictionary,
+    spec: RangeSeriesSpec,
+    mut blocks: Vec<BatchBlock>,
+    mut problems: Vec<BatchProblem>,
+) {
+    let hdr_line = t_rows[1].0
+    let hdr = t_rows[1].1.view_of()
+
+    let col_id: Option<u64> = .None
+    let col_from: Option<u64> = .None
+    let col_to: Option<u64> = .None
+    let col_val: Option<u64> = .None
+    let col_meta: Option<u64> = .None
+
+    let from_low = std.text.lower(spec.from_col_label)
+    let to_low = std.text.lower(spec.to_col_label)
+    let val_low = std.text.lower(spec.value_col_label)
+    let meta_low = std.text.lower(spec.meta_col_label)
+    let has_meta_spec = !spec.meta_sub_field.is_empty() && !spec.meta_col_label.is_empty()
+
+    for c in 0..hdr.len() {
+        let h = std.text.lower(hdr[c].trim())
+        if h == std.text.lower(dict.id_column_label) || h == "id" || h == "kod" {
+            if col_id.is_some() {
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna klucza „${hdr[c].trim()}”"))
+            } else {
+                col_id = .Some(c)
+            }
+        } else if h == from_low || h == "od" || h == "from" {
+            if col_from.is_some() {
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „${spec.from_col_label}”"))
+            } else {
+                col_from = .Some(c)
+            }
+        } else if h == to_low || h == "do" || h == "to" {
+            if col_to.is_some() {
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „${spec.to_col_label}”"))
+            } else {
+                col_to = .Some(c)
+            }
+        } else if h == val_low || h == std.text.lower(spec.value_sub_field) {
+            if col_val.is_some() {
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „${spec.value_col_label}”"))
+            } else {
+                col_val = .Some(c)
+            }
+        } else if has_meta_spec && (h == meta_low || h == std.text.lower(spec.meta_sub_field)) {
+            if col_meta.is_some() {
+                problems.push(make_problem(BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line), "zduplikowana kolumna „${spec.meta_col_label}”"))
+            } else {
+                col_meta = .Some(c)
+            }
+        } else if !h.is_empty() {
+            let candidates: Vec<str> = [dict.id_column_label.clone(), spec.from_col_label.clone(), spec.to_col_label.clone(), spec.value_col_label.clone()]
+            if has_meta_spec { candidates.push(spec.meta_col_label.clone()) }
+            let hint = suggest_closest(hdr[c].trim(), candidates.view_of())
+            problems.push(make_problem(
+                BatchLocation.cell(table_idx, 0, c.to_i64(), hdr_line),
+                "nieznana kolumna podtabeli „${spec.subtable_label}”: „${hdr[c].trim()}”${hint}",
+            ))
+        }
+    }
+
+    let .Some(c_id) = col_id else {
+        problems.push(make_problem(BatchLocation.cell(table_idx, 0, 0, hdr_line), "brak kolumny „${dict.id_column_label}” w podtabeli „${spec.subtable_label}”"))
+        return
+    }
+    let .Some(c_from) = col_from else {
+        problems.push(make_problem(BatchLocation.cell(table_idx, 0, 0, hdr_line), "brak kolumny „${spec.from_col_label}” w podtabeli „${spec.subtable_label}”"))
+        return
+    }
+    if (mode == TableMode.Replace || mode == TableMode.Upsert) && col_val.is_none() {
+        problems.push(make_problem(BatchLocation.cell(table_idx, 0, 0, hdr_line), "podtabela „${spec.subtable_label}” w tym trybie wymaga kolumny „${spec.value_col_label}”"))
+        return
+    }
+
+    let entity_order: Vec<str> = []
+    let entity_ranges: Map<str, Vec<RangeItem>> = Map.new()
+    let entity_stmts: Map<str, Vec<BatchStatement>> = Map.new()
+    let entity_locs: Map<str, BatchLocation> = Map.new()
+    let default_cells: Vec<str> = []
+    let as_int = spec.value_kind == BatchColumnKind.Int
+    let rm_sub_fields: Vec<str> = if has_meta_spec {
+        [spec.value_sub_field.clone(), spec.meta_sub_field.clone()]
+    } else {
+        [spec.value_sub_field.clone()]
+    }
+
+    for r in 2..t_rows.len() {
+        let r_line = t_rows[r].0
+        let cells = t_rows[r].1.view_of()
+
+        for extra_c in hdr.len()..cells.len() {
+            if !cells[extra_c].trim().is_empty() {
+                problems.push(make_problem(
+                    BatchLocation.cell(table_idx, (r - 1).to_i64(), extra_c.to_i64(), r_line),
+                    "nadmiarowa komórka „${cells[extra_c].trim()}” poza nagłówkiem podtabeli",
+                ))
+            }
+        }
+
+        let raw_id = if c_id < cells.len() { cells[c_id].trim() } else { "" }
+        if raw_id == "*" {
+            default_cells = []
+            for c in 0..hdr.len() {
+                let v = if c < cells.len() { cells[c].trim() } else { "" }
+                default_cells.push(move v)
+            }
+            continue
+        }
+        if raw_id.is_empty() {
+            problems.push(make_problem(BatchLocation.cell(table_idx, (r - 1).to_i64(), c_id.to_i64(), r_line), "brak identyfikatora w kolumnie „${dict.id_column_label}”"))
+            continue
+        }
+        let eid = dict.qualify_id(raw_id)
+        let rloc = BatchLocation.cell(table_idx, (r - 1).to_i64(), c_id.to_i64(), r_line)
+
+        let from_direct = if c_from < cells.len() { cells[c_from].trim() } else { "" }
+        let from_raw = if !from_direct.is_empty() {
+            move from_direct
+        } else if c_from < default_cells.len() {
+            default_cells[c_from].clone()
+        } else {
+            ""
+        }
+        let from_v = std.num.parse_u64(from_raw) catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                problems.push(make_problem(
+                    BatchLocation.cell(table_idx, (r - 1).to_i64(), c_from.to_i64(), r_line),
+                    "„${from_raw}” nie jest poprawną wartością w kolumnie „${spec.from_col_label}”",
+                ))
+                continue
+            },
+        }
+        let to_v: Option<u64> = .None
+        let to_specified = false
+        if col_to is .Some(ct) {
+            let to_direct = if ct < cells.len() { cells[ct].trim() } else { "" }
+            let to_raw = if !to_direct.is_empty() {
+                move to_direct
+            } else if ct < default_cells.len() {
+                default_cells[ct].clone()
+            } else {
+                ""
+            }
+            if !to_raw.is_empty() {
+                to_specified = true
+                let parsed_to = std.num.parse_u64(to_raw) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        problems.push(make_problem(
+                            BatchLocation.cell(table_idx, (r - 1).to_i64(), ct.to_i64(), r_line),
+                            "„${to_raw}” nie jest poprawną wartością w kolumnie „${spec.to_col_label}”",
+                        ))
+                        continue
+                    },
+                }
+                if parsed_to < from_v {
+                    problems.push(make_problem(
+                        BatchLocation.cell(table_idx, (r - 1).to_i64(), ct.to_i64(), r_line),
+                        "koniec przedziału (${parsed_to}) jest mniejszy niż początek (${from_v})",
+                    ))
+                    continue
+                }
+                to_v = .Some(parsed_to)
+            }
+        }
+
+        let match_existing_by_from = !to_specified && (mode == TableMode.Update || mode == TableMode.Remove)
+        let range_key = format_range_key(from_v, to_v)
+        let full_val_field = "${spec.key_prefix}${range_key}.${spec.value_sub_field}"
+        if !entity_stmts.contains(eid) {
+            entity_order.push(eid.clone())
+            entity_ranges.insert(eid.clone(), [])
+            let init_s: Vec<BatchStatement> = []
+            if mode == TableMode.Replace {
+                init_s.push(BatchStatement { loc: rloc, op: BatchWriteOp.ClearPrefix { prefix: spec.key_prefix.clone() } })
+            }
+            entity_stmts.insert(eid.clone(), move init_s)
+            entity_locs.insert(eid.clone(), rloc)
+        }
+
+        if mode == TableMode.Remove {
+            let stmts = entity_stmts.lookup(eid) ?? []
+            if match_existing_by_from {
+                stmts.push(BatchStatement {
+                    loc: rloc,
+                    op: BatchWriteOp.RemoveRangeByStart {
+                        key_prefix: spec.key_prefix.clone(),
+                        value_sub_field: spec.value_sub_field.clone(),
+                        start: from_v,
+                        sub_fields: rm_sub_fields.clone(),
+                    },
+                })
+            } else {
+                stmts.push(BatchStatement { loc: rloc, op: BatchWriteOp.Remove { field: full_val_field } })
+                if has_meta_spec {
+                    stmts.push(BatchStatement { loc: rloc, op: BatchWriteOp.Remove { field: "${spec.key_prefix}${range_key}.${spec.meta_sub_field}" } })
+                }
+            }
+            entity_stmts.insert(eid.clone(), move stmts)
+            continue
+        }
+
+        let parsed_val: Val = Val.Int(0)
+        let has_val = false
+        if col_val is .Some(cv) {
+            let val_direct = if cv < cells.len() { cells[cv].trim() } else { "" }
+            let val_raw = if !val_direct.is_empty() {
+                move val_direct
+            } else if cv < default_cells.len() {
+                default_cells[cv].clone()
+            } else {
+                ""
+            }
+            let vloc = BatchLocation.cell(table_idx, (r - 1).to_i64(), cv.to_i64(), r_line)
+            if val_raw.is_empty() {
+                if mode == TableMode.Replace || mode == TableMode.Upsert {
+                    problems.push(make_problem(vloc, "brak wartości w kolumnie „${spec.value_col_label}”"))
+                }
+            } else if val_raw.starts_with("=") {
+                if spec.value_kind != BatchColumnKind.Money && spec.value_kind != BatchColumnKind.Int {
+                    problems.push(make_problem(vloc, "formuła „=” wymaga typu liczbowego w kolumnie „${spec.value_col_label}”"))
+                } else {
+                    match (parse_calc_expr(val_raw[1..val_raw.len()].trim(), dict, .Some(full_val_field.clone()), CalcParseOpts { allow_shorthand: true, as_int })) {
+                        .Ok(calc) => {
+                            let stmts = entity_stmts.lookup(eid) ?? []
+                            if match_existing_by_from {
+                                stmts.push(BatchStatement {
+                                    loc: vloc,
+                                    op: BatchWriteOp.SetRangeByStart {
+                                        key_prefix: spec.key_prefix.clone(),
+                                        value_sub_field: spec.value_sub_field.clone(),
+                                        start: from_v,
+                                        sub_field: spec.value_sub_field.clone(),
+                                        expr: BatchValueExpr.Calc(move calc),
+                                    },
+                                })
+                            } else {
+                                stmts.push(BatchStatement {
+                                    loc: vloc,
+                                    op: BatchWriteOp.Set { field: full_val_field.clone(), expr: BatchValueExpr.Calc(move calc) },
+                                })
+                            }
+                            entity_stmts.insert(eid.clone(), move stmts)
+                            has_val = true
+                        },
+                        .Err(err) => problems.push(make_problem(vloc, err)),
+                    }
+                }
+            } else {
+                match (parse_range_value(val_raw, spec.value_kind)) {
+                    .Ok(v) => {
+                        parsed_val = v.clone()
+                        has_val = true
+                        let stmts = entity_stmts.lookup(eid) ?? []
+                        if match_existing_by_from {
+                            stmts.push(BatchStatement {
+                                loc: vloc,
+                                op: BatchWriteOp.SetRangeByStart {
+                                    key_prefix: spec.key_prefix.clone(),
+                                    value_sub_field: spec.value_sub_field.clone(),
+                                    start: from_v,
+                                    sub_field: spec.value_sub_field.clone(),
+                                    expr: BatchValueExpr.Literal(move v),
+                                },
+                            })
+                        } else {
+                            stmts.push(BatchStatement {
+                                loc: vloc,
+                                op: BatchWriteOp.Set {
+                                    field: full_val_field.clone(),
+                                    expr: BatchValueExpr.Literal(move v),
+                                },
+                            })
+                        }
+                        entity_stmts.insert(eid.clone(), move stmts)
+                    },
+                    .Err(err) => problems.push(make_problem(vloc, err)),
+                }
+            }
+        }
+
+        if has_meta_spec {
+            let eff_m = if col_meta is .Some(cm) {
+                let direct_m = if cm < cells.len() { cells[cm].trim() } else { "" }
+                if !direct_m.is_empty() {
+                    move direct_m
+                } else if cm < default_cells.len() {
+                    default_cells[cm].clone()
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            if eff_m.is_empty() && !spec.default_meta.is_empty() && (mode == TableMode.Replace || mode == TableMode.Upsert) {
+                eff_m = spec.default_meta.clone()
+            }
+            if !eff_m.is_empty() {
+                let mcol = match (col_meta) { .Some(cm) => cm.to_i64(), .None => c_from.to_i64() }
+                let mloc = BatchLocation.cell(table_idx, (r - 1).to_i64(), mcol, r_line)
+                let m_low = std.text.lower(eff_m)
+                let stmts = entity_stmts.lookup(eid) ?? []
+                if m_low == "(wyczyść)" || m_low == "(wyczysc)" || m_low == "(clear)" {
+                    if match_existing_by_from {
+                        stmts.push(BatchStatement {
+                            loc: mloc,
+                            op: BatchWriteOp.SetRangeByStart {
+                                key_prefix: spec.key_prefix.clone(),
+                                value_sub_field: spec.value_sub_field.clone(),
+                                start: from_v,
+                                sub_field: spec.meta_sub_field.clone(),
+                                expr: BatchValueExpr.Tombstone,
+                            },
+                        })
+                    } else {
+                        stmts.push(BatchStatement { loc: mloc, op: BatchWriteOp.Remove { field: "${spec.key_prefix}${range_key}.${spec.meta_sub_field}" } })
+                    }
+                } else {
+                    if match_existing_by_from {
+                        stmts.push(BatchStatement {
+                            loc: mloc,
+                            op: BatchWriteOp.SetRangeByStart {
+                                key_prefix: spec.key_prefix.clone(),
+                                value_sub_field: spec.value_sub_field.clone(),
+                                start: from_v,
+                                sub_field: spec.meta_sub_field.clone(),
+                                expr: BatchValueExpr.Literal(Val.Text(move eff_m)),
+                            },
+                        })
+                    } else {
+                        stmts.push(BatchStatement {
+                            loc: mloc,
+                            op: BatchWriteOp.Set {
+                                field: "${spec.key_prefix}${range_key}.${spec.meta_sub_field}",
+                                expr: BatchValueExpr.Literal(Val.Text(move eff_m)),
+                            },
+                        })
+                    }
+                }
+                entity_stmts.insert(eid.clone(), move stmts)
+            }
+        }
+
+        if has_val && !match_existing_by_from {
+            let ranges = entity_ranges.lookup(eid) ?? []
+            ranges.push(RangeItem { from_val: from_v, to_val: to_v, value: move parsed_val })
+            entity_ranges.insert(eid.clone(), move ranges)
+        }
+    }
+
+    for i in 0..entity_order.len() {
+        let eid = entity_order[i]
+        let loc = entity_locs.lookup(eid) ?? BatchLocation.cell(table_idx, 0, 0, hdr_line)
+        let ranges = entity_ranges.lookup(eid) ?? []
+        if check_ranges_non_overlapping(ranges.view_of()) is .Some(err) {
+            problems.push(make_problem(loc, "rekord „${eid}”: ${err}"))
+        }
+        let stmts = entity_stmts.lookup(eid) ?? []
+        blocks.push(BatchBlock {
+            loc,
+            who: [BatchWho.One { id: eid.clone(), create_if_missing: false, like_base: .None }],
+            statements: move stmts,
+            from_macro: false,
+        })
+    }
+}
