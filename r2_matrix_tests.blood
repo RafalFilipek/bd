@@ -16,7 +16,7 @@ namespace cms_poc
 //      `PATCH /v1/entities/{id}/releases/{rid}` (in-place edit + epoch bump +
 //      approval invalidation + `"release.edit"` audit), and `changes` diff array.
 //   5. Unified nested JSON `QueryService` + `ReadCache` invalidation across
-//      `GET /entities`, `GET /rendered`, `POST /mget` (+ `?format=flat` fallback).
+//      `GET /entities` (also with `include=*`), `POST /mget` (+ `?format=flat` fallback).
 //   6. `IdentityMode.Strict` (`401`), RBAC (`403`), multi-role, & 4-eyes across
 //      all doors + cryptographic SHA-256 audit chain integrity.
 // ---------------------------------------------------------------------------
@@ -377,7 +377,7 @@ test "R2 Matrix 3: ETag + If-Match CAS across ALL read (MISS & HIT) and write do
         assert put_r.status == 201
         assert r2_hdr(put_r, "ETag") == .Some("\"v:1\"")
 
-        // 2. GET /entities & GET /rendered emit identical ETag on BOTH MISS and HIT!
+        // 2. GET /entities with and without include=* emits identical ETag on BOTH MISS and HIT!
         let g1 = http.call(http.Method.Get, "/v1/entities/offer:cas1?scope=PL", "", "")
         assert g1.status == 200
         assert r2_hdr(g1, "X-Materialized-Cache") == .Some("MISS")

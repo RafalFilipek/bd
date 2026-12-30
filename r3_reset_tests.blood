@@ -5,7 +5,7 @@ namespace cms_poc
 // ---------------------------------------------------------------------------
 // Covers EVERY R3 capability across both `Storage.Memory` and `Storage.Kv`:
 //   R3-1: `FieldType.DateTime` (strict ISO-8601 + chronological index sort),
-//         `FieldType.RefList`, and `FieldType.Json` typed AST (`/rendered` + 422)
+//         `FieldType.RefList`, and `FieldType.Json` typed AST (`include=*` + 422)
 //   R3-2: Hierarchical block keyed sublists (`carousel.slides`), readable Auto-ID
 //         (`banner_1`, `slide_1`) on `PUT` & sparse `PATCH`, multi-error `422`
 //   R3-3: Optional `UiFieldMeta` (`label`, `description`) + R3 types in
@@ -138,7 +138,7 @@ priv fn r3_api_cfg(now: u64, gov: GovernanceOptions) -> ApiConfig {
     cfg
 }
 
-test "R3-1: DateTime (validation + chronological index sort), RefList, and Json (/rendered + 422)" {
+test "R3-1: DateTime (validation + chronological index sort), RefList, and Json (include=* + 422)" {
     let cfg = r3_api_cfg(1000, GovernanceOptions.standard())
     let admin_h = "X-Roles: admin\r\nX-Actor-Sub: admin1\r\n"
     let ed_h = "X-Roles: editor\r\nX-Actor-Sub: ed1\r\n"
@@ -185,7 +185,7 @@ test "R3-1: DateTime (validation + chronological index sort), RefList, and Json 
         let pos_a2 = list_s.find("article:a2") catch { NotFound { .. } => 0 }
         assert pos_a1 < pos_a2
 
-        // `GET /v1/rendered/article:a2` resolves BOTH `RefList` (`offer:o1`) AND `Json` `ref_link` (`offer:o2`)!
+        // `GET /v1/entities/article:a2?include=*` resolves BOTH `RefList` (`offer:o1`) AND `Json` `ref_link` (`offer:o2`)!
         let r_ren = http.call(http.Method.Get, "/v1/entities/article:a2?scope=PL&include=*", vw_h, "")
         assert r_ren.status == 200
         let ren_s = r3_body(r_ren)?
