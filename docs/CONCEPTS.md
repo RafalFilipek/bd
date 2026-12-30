@@ -90,7 +90,9 @@ POST /v1/batch?scope=global&dry_run=true
 - `dry_run=true` niczego nie zapisuje i pokazuje zmiany pole po polu. `version_before` z odpowiedzi można odesłać jako `if_match`, żeby zapisać dokładnie to, co się widziało. Próba nie sprawdza powtórzonych wartości `unique`: te wychodzą dopiero przy zapisie jako `409`.
 - Paczka ma do 1000 zapisów, a encja może w niej być raz.
 
-Import z arkusza, własny język skryptów i synchronizacja z innym systemem to programy, które wysyłają takie żądanie.
+Bez `release_group` zmiany wchodzą od razu. Z `?release_group={cid}` to samo żądanie dodaje je do grupy wydań (sekcja 5) i nic nie zmienia się przed jej startem.
+
+Import z arkusza i skrypty obsługuje osobna paczka [`script/`](../script/README.md), która wysyła takie żądanie. Tak samo może działać synchronizacja z innym systemem.
 
 ## 4. Odczyt
 
@@ -128,7 +130,8 @@ Wydanie przechodzi `Pending → Armed → Entered → Ended`. Jeśli jego koniec
 | Potrzeba | Wywołanie | Zasada |
 | :--- | :--- | :--- |
 | Wiele zmian od–do | `POST /v1/release-groups` z `effective_at` i `effective_until` | po końcu wracają wartości sprzed grupy |
-| Dodanie zmiany do grupy | `POST /v1/entities/{id}/releases` z `release_group_id` | bez `effective_at` bierze start grupy; grupa musi być jeszcze otwarta |
+| Dodanie wielu zmian do grupy | `POST /v1/batch?release_group={cid}` | wszystkie albo żadna; każdy zapis staje się wydaniem w grupie, o nazwie z `release_id` (domyślnie identyfikator grupy); `delete` to wycofanie ze startem grupy; grupa musi istnieć i być jeszcze otwarta |
+| Dodanie jednej zmiany do grupy | `POST /v1/entities/{id}/releases` z `release_group_id` | bez `effective_at` bierze start grupy; grupa musi być jeszcze otwarta |
 | Przesunięcie całości | `PATCH /v1/release-groups/{cid}` z nowym `effective_at` | czekające wydania przesuwają się o tyle samo, akceptacje zostają; gdy grupa już działa: `409 release_group_started` |
 | Zmiana lub usunięcie końca | `PATCH /v1/release-groups/{cid}` z `effective_until` (`null` usuwa) | działa także, gdy grupa już weszła |
 | Podgląd przed akceptacją | `?release_group={cid}` w `GET` encji i liście kolekcji, `release_group` w `mget` | wymaga prawa do podglądu, odpowiedź nie trafia do cache |
@@ -249,4 +252,4 @@ Rdzeń zna bazę tylko przez `service Storage`. Są dwa adaptery: `Storage.Memor
 
 ## 10. Czego tu nie ma
 
-Silnik daje mechanizmy, a system buduje aplikacja przez API: strony, adresy i przekierowania, pliki i obrazki (encja trzyma adres pliku), import z arkusza, typy dla konkretnego języka programowania, teksty i układ panelu, wysyłkę powiadomień (źródłem jest `GET /v1/outbox`).
+Silnik daje mechanizmy, a system buduje aplikacja przez API: strony, adresy i przekierowania, pliki i obrazki (encja trzyma adres pliku), typy dla konkretnego języka programowania, teksty i układ panelu, wysyłkę powiadomień (źródłem jest `GET /v1/outbox`).

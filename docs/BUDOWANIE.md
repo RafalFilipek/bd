@@ -8,7 +8,7 @@ Każda część odpowiada na jedno pytanie i można czytać je osobno. Zakładam
 - [Lista z filtrem i sortowaniem](#lista-z-filtrem-i-sortowaniem)
 - [Własna reguła](#własna-reguła)
 - [Zgoda na zmianę](#zgoda-na-zmianę)
-- [Wiele zmian od–do](#wiele-zmian-oddo)
+- [Kampania](#kampania)
 - [Uprawnienia i logowanie](#uprawnienia-i-logowanie)
 - [Import i masowe zmiany](#import-i-masowe-zmiany)
 - [Dwie osoby edytują to samo](#dwie-osoby-edytują-to-samo)
@@ -141,21 +141,47 @@ api_cfg.add_rules("product", [
 
 Token pilnuje, żeby podpis dotyczył dokładnie tego, co ktoś widział. Jeśli `cfo` ogląda obniżkę do 199 zł, a redaktor zmieni ją w tym czasie na 99 zł, zgoda ze starym tokenem dostanie `409` i trzeba obejrzeć zmianę jeszcze raz. Redaktor znajdzie to samo w `GET /v1/entities/{id}/releases/{rid}/preview`, ale sama rola `cfo` tego adresu nie otworzy.
 
-## Wiele zmian od–do
+## Kampania
 
-Kampania to grupa wydań: wspólny początek, wspólny koniec i dowolnie wiele encji.
+W kampanii wiele zmian ma wejść w tej samej chwili, a po jej końcu mają wrócić poprzednie wartości. W bd kampania nazywa się **grupą wydań** (`release group`). Tu kampania „lato” zmienia nazwy dwóch rzeczy na jedną godzinę.
+
+**1. Utwórz grupę.** Podajesz jej identyfikator, start i koniec w sekundach od 1970 roku. Bez `effective_until` zmiany zostają na stałe.
 
 ```bash
+START=$(( $(date +%s) + 3600 ))
+KONIEC=$(( START + 3600 ))
+
 curl -X POST "$H/v1/release-groups" -H 'X-Roles: editor' \
-  -d "{\"release_group_id\":\"lato\",\"name\":\"Lato\",\"effective_at\":$START,\"effective_until\":$KONIEC,\"policy\":\"atomic\"}"
-
-curl -X POST "$H/v1/entities/product:runner/releases" -H 'X-Roles: editor' \
-  -d '{"release_group_id":"lato","release_id":"lato_runner","patch":{"name":"Runner na lato"}}'
-
-curl -H 'X-Roles: editor' "$H/v1/entities/product:runner?release_group=lato"
+  -d "{\"release_group_id\":\"lato\",\"name\":\"Lato\",\"effective_at\":$START,\"effective_until\":$KONIEC}"
 ```
 
-Ostatnie zapytanie pokazuje produkt tak, jak będzie wyglądał w kampanii. Po końcu wracają poprzednie wartości. Polityka `atomic` znaczy, że zmiany wchodzą tylko wszystkie razem: jeśli kampania ma dziesięć zmian, a jedna czeka na zgodę, nie wejdzie żadna. Cały przebieg uruchomisz przez `blood run -- example 12`.
+**2. Dodaj zmiany, wszystkie jednym żądaniem.**
+
+```bash
+curl -X POST "$H/v1/batch?release_group=lato" -H 'X-Roles: editor' -d '{"writes":[
+  {"op":"patch","entity_id":"product:runner","data":{"name":"Runner na lato"}},
+  {"op":"patch","entity_id":"category:buty","data":{"name":"Buty na lato"}}
+]}'
+```
+
+To zwykły zapis wielu zmian. Parametr `release_group` mówi tylko, kiedy mają wejść: bez niego wchodzą od razu, a z nim razem ze startem kampanii. Możesz dodawać kolejne zmiany, dopóki kampania się nie zaczęła. Jeśli drugi raz zmieniasz tę samą rzecz, podaj obok `writes` inną nazwę, na przykład `"release_id":"lato-2"`.
+
+**3. Obejrzyj kampanię przed startem.**
+
+```bash
+curl "$H/v1/entities/product:runner"                                          # klient nadal widzi „Runner”
+curl -H 'X-Roles: editor' "$H/v1/entities/product:runner?release_group=lato"  # „Runner na lato”
+curl -H 'X-Roles: editor' "$H/v1/release-groups/lato"                         # co jest w kampanii
+```
+
+**4. Start i koniec dzieją się same.** Nic nie trzeba uruchamiać. Zmiany wchodzą tylko wszystkie razem: jeśli jest ich dziesięć, a jedna czeka na zgodę, nie wejdzie żadna. Po końcu wracają poprzednie wartości.
+
+| Potrzeba | Żądanie |
+| :--- | :--- |
+| Inna data startu lub końca | `PATCH /v1/release-groups/lato` z nowym `effective_at` lub `effective_until` |
+| Odwołanie całej kampanii, przed startem lub w trakcie | `POST /v1/release-groups/lato/revoke`; gdy kampania już trwa, trzeba roli `reviewer` albo `admin` |
+
+Kampanię ze zgodą na cenę, przesunięciem i odwołaniem zobaczysz po uruchomieniu `blood run -- example 12`.
 
 ## Uprawnienia i logowanie
 
@@ -182,7 +208,11 @@ Gdy to za mało, dodaj `AccessPolicy`: reguły według roli, kolekcji, zakresu i
 
 ## Import i masowe zmiany
 
-Program importu czyta arkusz i wysyła zapisy jednym żądaniem. Najpierw na sucho, żeby zobaczyć skutki i błędy:
+Masz dwie drogi.
+
+**Gotowe narzędzie.** Paczka [`script/`](../script/README.md) czyta tabelę skopiowaną z arkusza albo krótki skrypt, na przykład `cena = cena - 15%` dla wielu produktów. Pokazuje plan, a potem zapisuje wszystko albo nic. Zacznij od niej, jeśli zmiany robi człowiek.
+
+**Własny program.** Wysyła wiele zapisów jednym żądaniem. Najpierw na sucho, żeby zobaczyć skutki i błędy:
 
 ```bash
 curl -X POST "$H/v1/batch?dry_run=true" -H 'X-Roles: editor' -d '{"writes":[
@@ -191,7 +221,7 @@ curl -X POST "$H/v1/batch?dry_run=true" -H 'X-Roles: editor' -d '{"writes":[
 ]}'
 ```
 
-To samo żądanie bez `dry_run` zapisuje wszystko albo nic. Limit to 1000 zapisów w jednym zakresie. Dodaj nagłówek `X-Idempotency-Key`, a powtórzone żądanie niczego nie zapisze drugi raz.
+To samo żądanie bez `dry_run` zapisuje wszystko albo nic. Limit to 1000 zapisów w jednym zakresie. Dodaj nagłówek `X-Idempotency-Key`, a powtórzone żądanie niczego nie zapisze drugi raz. Żeby zmiany weszły później, razem, zobacz [Kampania](#kampania).
 
 ## Dwie osoby edytują to samo
 
