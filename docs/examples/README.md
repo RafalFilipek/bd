@@ -7,7 +7,7 @@ blood run -- example 09    # jeden
 blood run -- examples      # wszystkie po kolei
 ```
 
-Dane w przykładach (oferty, strony, zgody) są zmyślone i silnik nic o nich nie wie. Własny system zaczyna się od schematu, więc najlepiej zacząć od `05` i `12`.
+Dane w przykładach (oferty, strony, zgody) są zmyślone i silnik nic o nich nie wie. Własny system krok po kroku budujesz w [`START.md`](../START.md), a z przykładów najbliżej tego są `05` i `12`.
 
 | # | Co pokazuje | Kod |
 | :--- | :--- | :--- |

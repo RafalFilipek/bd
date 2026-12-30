@@ -1,0 +1,64 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// The first system from `docs/START.md`, step by step. Change both together.
+// ---------------------------------------------------------------------------
+
+priv fn start_field(name: str, field_type: FieldType) -> FieldSpec {
+    FieldSpec {
+        pattern: name.clone(),
+        field_type: field_type.clone(),
+        required: true,
+        allow_tombstone: false,
+        indexed: false,
+        unique: false,
+        unique_per_scope: false,
+    }
+}
+
+/// `catalog_schema` of `docs/START.md` under another name, so a reader can add theirs next to this test.
+priv fn start_schema() -> SchemaRegistry {
+    let text = FieldType.Text { min_len: 1, max_len: 120 }
+
+    let category = CollectionSchema.new("category", "category:", CollectionMode.Versioned)
+    category.fields.push(start_field("name", text))
+
+    let product = CollectionSchema.new("product", "product:", CollectionMode.Versioned)
+    product.fields.push(start_field("name", text))
+    product.fields.push(start_field("price", FieldType.Money { allow_negative: false }))
+    product.fields.push(start_field("category", FieldType.Ref { target_collection: "category" }))
+
+    let schema = SchemaRegistry.new()
+    schema.register(move category)
+    schema.register(move product)
+    schema
+}
+
+test "START.md: write, read, a refused price and a planned one" {
+    let cfg = ApiConfig.dev()
+    cfg.server_now = 1000
+    cfg.schema = .Some(start_schema())
+    let admin = "X-Roles: admin\r\n"
+    let runner = "/v1/entities/product:runner"
+
+    provide { Storage.Memory, ReadCache.Memory(64), BdApi(cfg) } {
+        assert http.call(http.Method.Put, "/v1/entities/category:buty", admin, "{\"name\":\"Buty\"}").status == 201
+        assert http.call(http.Method.Put, runner, admin, "{\"name\":\"Runner\",\"price\":\"299.00\",\"category\":{\"kind\":\"ref\",\"ref_id\":\"category:buty\"}}").status == 201
+
+        let read = http.call(http.Method.Get, "${runner}?include=category", "", "")
+        assert read.status == 200
+        let page = ex_body_str(read)?
+        assert page.contains("\"refs\":{\"category:buty\":")
+        assert page.contains("299.00")
+
+        let refused = http.call(http.Method.Patch, runner, admin, "{\"price\":\"-5.00\"}")
+        assert refused.status == 422
+        assert ex_body_str(refused)?.contains("\"path\":\"price\"")
+
+        let planned = "{\"release_id\":\"obnizka\",\"effective_at\":4600,\"patch\":{\"price\":\"199.00\"}}"
+        assert http.call(http.Method.Post, "${runner}/releases", admin, planned).status == 201
+        assert ex_body_str(http.call(http.Method.Get, runner, "", ""))?.contains("299.00")
+        assert ex_body_str(http.call(http.Method.Get, "${runner}?as_of=4600", admin, ""))?.contains("199.00")
+        assert http.call(http.Method.Get, "${runner}?as_of=4600", "", "").status == 403
+    }
+}
