@@ -43,6 +43,10 @@ priv const ROUTE_POST_CAMPAIGN_RELEASE: u32 = 41
 priv const ROUTE_POST_CAMPAIGN_PROMOTE: u32 = 42
 priv const ROUTE_POST_CAMPAIGN_REVOKE: u32 = 43
 priv const ROUTE_GET_OPENAPI: u32 = 44
+priv const ROUTE_POST_MEDIA_UPLOAD: u32 = 45
+priv const ROUTE_POST_MEDIA_PRESIGN: u32 = 46
+priv const ROUTE_GET_MEDIA: u32 = 47
+priv const ROUTE_DELETE_MEDIA: u32 = 48
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -2586,7 +2590,7 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         .with_added_header("Cache-Control", cc)
 }
 
-priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> http.Response needs { Storage, ReadCache } {
+priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> http.Response needs { Storage, ReadCache, BlobStore } {
     match (req.route_id()) {
         ROUTE_HEALTH => http.Response.json(200, HealthDto { status: "ok" }),
         ROUTE_GET_ENTITY => handle_get_entity(req, cfg, now),
@@ -2631,6 +2635,10 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_POST_CAMPAIGN_RELEASE => handle_post_campaign_release(req, cfg, now),
         ROUTE_POST_CAMPAIGN_PROMOTE => handle_post_campaign_promote(req, cfg, now),
         ROUTE_POST_CAMPAIGN_REVOKE => handle_post_campaign_revoke(req, cfg, now),
+        ROUTE_POST_MEDIA_UPLOAD => handle_post_media_upload(req, cfg, now),
+        ROUTE_POST_MEDIA_PRESIGN => handle_post_media_presign(req, cfg, now),
+        ROUTE_GET_MEDIA => handle_get_media(req, cfg, now),
+        ROUTE_DELETE_MEDIA => handle_delete_media(req, cfg, now),
         _ => http.Response.json(404, ApiErrorDto { error: "not_found", message: "route not found" }),
     }
 }
@@ -2679,10 +2687,32 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Patch, "/v1/fast/{id}", ROUTE_PATCH_FAST)?
     b.add(http.Method.Get, "/v1/schema", ROUTE_GET_SCHEMA)?
     b.add(http.Method.Get, "/v1/openapi.json", ROUTE_GET_OPENAPI)?
+    b.add(http.Method.Post, "/v1/media/uploads", ROUTE_POST_MEDIA_UPLOAD)?
+    b.add(http.Method.Post, "/v1/media/presign", ROUTE_POST_MEDIA_PRESIGN)?
+    b.add(http.Method.Get, "/v1/media/{id}", ROUTE_GET_MEDIA)?
+    b.add(http.Method.Delete, "/v1/media/{id}", ROUTE_DELETE_MEDIA)?
 }
 
-/// Deterministic domain-agnostic `http.App` layer for `bd` using `cfg.server_now` (`needs { Storage, ReadCache }`).
+/// Deterministic domain-agnostic `http.App` layer for `bd` using `cfg.server_now`
+/// with built-in in-memory `BlobStore` (`needs { Storage, ReadCache }`).
 pub layer BdApi(cfg: ApiConfig): http.App needs { Storage, ReadCache } {
+    let blobs: std.sync.Mutex<MemBlobState> = mem_blob_new()
+    defer drop_blob_mutex(move blobs)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_bd_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        provide { BlobStore.MemoryWith(blobs) } {
+            dispatch_bd_request_at(req, cfg, cfg.server_now)
+        }
+    }
+}
+
+/// Deterministic domain-agnostic `http.App` layer injecting an external `BlobStore`
+/// (`BlobStore.Memory`, `BlobStore.LocalFs`, or `BlobStore.PresignContract`).
+pub layer BdApiWithBlobs(cfg: ApiConfig): http.App needs { Storage, ReadCache, BlobStore } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_bd_routes(mut b)?
     }
@@ -2692,8 +2722,8 @@ pub layer BdApi(cfg: ApiConfig): http.App needs { Storage, ReadCache } {
     }
 }
 
-/// Live-clock domain-agnostic `http.App` layer for production servers (`needs { Storage, ReadCache, std.sys.Clock }`).
-pub layer BdApiLive(cfg: ApiConfig): http.App needs { Storage, ReadCache, std.sys.Clock } {
+/// Live-clock domain-agnostic `http.App` layer for production servers (`needs { Storage, ReadCache, BlobStore, std.sys.Clock }`).
+pub layer BdApiLive(cfg: ApiConfig): http.App needs { Storage, ReadCache, BlobStore, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_bd_routes(mut b)?
     }

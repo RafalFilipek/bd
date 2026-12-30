@@ -375,12 +375,16 @@ pub fn main() fails { std.sys.IoError, KernelError, http.RouteConflict, std.Malf
                 api_cfg.add_rules("offer", [])
             }
             let schema_for_promote = api_cfg.schema.clone()
-            provide { Storage.Kv(db_dir), ReadCache.Memory(4096), BdApiLive(api_cfg) } {
+            let blob_cfg = BlobLocalFsConfig {
+                root_dir: "${db_dir}/blobs",
+                public_base_url: "",
+            }
+            provide { Storage.Kv(db_dir), ReadCache.Memory(4096), BlobStore.LocalFs(blob_cfg), BdApiLive(api_cfg) } {
                 if seed_demo && Storage.get_head("offer:table", "global")?.is_none() {
                     let _ = seed_offer_table_scenario()?
                 }
                 let boot_promoted = promote_due_transitions(wall_unix_secs(), 1000, schema_for_promote)?
-                std.sys.Stdio.eprintln("Serving bd on http://127.0.0.1:${port} (kv=${db_dir}, seed_demo=${seed_demo}, strict=${strict_mode}, boot_promoted=${boot_promoted})")
+                std.sys.Stdio.eprintln("Serving bd on http://127.0.0.1:${port} (kv=${db_dir}, blobs=${db_dir}/blobs, seed_demo=${seed_demo}, strict=${strict_mode}, boot_promoted=${boot_promoted})")
                 http.serve(port)?
             }
         } else if args.len() > 0 && args[0] == "promote-due" {

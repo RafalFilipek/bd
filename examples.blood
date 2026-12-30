@@ -888,7 +888,80 @@ pub fn example_11_rbac_abac_and_openapi() -> str fails { std.Malformed } {
     }
 }
 
-/// Runs a single example by number (`"01"`..`"11"`) or `"all"` for the complete guided tour.
+/// Example 12: Media (`FieldType.Media`, `BlobStore.LocalFs`, `BlobStore.PresignContract`, `/v1/media/*`, `409` in-use protection).
+pub fn example_12_media_and_blob_store() -> str needs { std.sys.Fs } fails { KernelError } {
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "page",
+        id_prefix: "page:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec {
+                pattern: "hero_image",
+                field_type: FieldType.Media {
+                    allowed_mimes: ["image/*"],
+                    max_bytes: 1_048_576,
+                },
+                required: false,
+                allow_tombstone: true,
+                indexed: false,
+                unique: false,
+                unique_per_scope: false,
+            },
+        ],
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+    })
+
+    let cfg = ApiConfig.dev()
+    cfg.schema = .Some(reg)
+    let hdr = "X-Actor-Sub: editor1\r\nX-Roles: editor\r\n"
+    let json_hdr = "X-Actor-Sub: editor1\r\nX-Roles: editor\r\nContent-Type: application/json\r\n"
+
+    let local_cfg = BlobLocalFsConfig {
+        root_dir: "/sim/ex12_blobs",
+        public_base_url: "https://cdn.example.test",
+    }
+    let s3_cfg = S3PresignConfig {
+        endpoint: "https://s3.eu-central-1.amazonaws.com",
+        bucket: "bd-assets",
+        bucket_region: "eu-central-1",
+        access_key_id: "AKIAEXAMPLE",
+        secret_key: "demo-secret",
+    }
+
+    let presign_url = provide { BlobStore.PresignContract(s3_cfg) } {
+        let p = BlobStore.presign_upload(PresignUploadRequest {
+            storage_key: "2026/hero.webp",
+            content_type: "image/webp",
+            max_bytes: 524_288,
+            ttl_secs: 600,
+        })?
+        p.url
+    }
+
+    provide { Storage.Memory, ReadCache.Memory(64), BlobStore.LocalFs(local_cfg), BdApiWithBlobs(cfg) } {
+        let up_body = "{\"media_id\":\"hero_banner\",\"mime\":\"image/png\",\"data_base64\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\",\"filename\":\"hero.png\",\"width\":1,\"height\":1,\"alt\":\"Hero Banner\"}"
+        let r_up = http.call(http.Method.Post, "/v1/media/uploads", json_hdr, up_body)
+        let r_page = http.call(http.Method.Put, "/v1/entities/page:home", hdr, "{\"title\":\"Home\",\"hero_image\":{\"kind\":\"media\",\"media_id\":\"media:hero_banner\"}}")
+        let r_del_busy = http.call(http.Method.Delete, "/v1/media/hero_banner", hdr, "")
+        let r_del_force = http.call(http.Method.Delete, "/v1/media/hero_banner?force=true", hdr, "")
+
+        let out = "=== Example 12: Media (`FieldType.Media` + `BlobStore` + `/v1/media/*`) ===\n"
+        out.push("POST /v1/media/uploads (LocalFs): status=${r_up.status}\n")
+        out.push("PUT /v1/entities/page:home (validated MediaRef): status=${r_page.status}\n")
+        out.push("DELETE /v1/media/hero_banner while referenced: status=${r_del_busy.status} (409 media_in_use)\n")
+        out.push("DELETE /v1/media/hero_banner?force=true: status=${r_del_force.status}\n")
+        out.push("S3/GCS PresignContract URL starts with https://s3.: ${presign_url.starts_with("https://s3.")}\n")
+        out
+    }
+}
+
+/// Runs a single example by number (`"01"`..`"12"`) or `"all"` for the complete guided tour.
 pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } fails { KernelError, std.Malformed } {
     if name == "01" || name == "layers" {
         example_01_layered_offer_table()?
@@ -912,6 +985,8 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         example_10_enterprise_audit_and_delegated_identity()?
     } else if name == "11" || name == "access" || name == "openapi" {
         example_11_rbac_abac_and_openapi()?
+    } else if name == "12" || name == "media" || name == "blobs" {
+        example_12_media_and_blob_store()?
     } else {
         let out = ""
         out.push(example_01_layered_offer_table()?)
@@ -935,6 +1010,8 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         out.push(example_10_enterprise_audit_and_delegated_identity()?)
         out.push("\n")
         out.push(example_11_rbac_abac_and_openapi()?)
+        out.push("\n")
+        out.push(example_12_media_and_blob_store()?)
         out
     }
 }

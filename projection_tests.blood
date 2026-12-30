@@ -416,7 +416,7 @@ test "M1 MutableFast (/v1/fast GET/PUT/PATCH + OnlyFields audit), AppendOnly (/v
     // 3. Live wall-clock `BdApiLive(ApiConfig.production())` reads real Unix timestamp from `std.sys.Clock.Live`!
     let prod_cfg = ApiConfig.production()
     prod_cfg.schema = .Some(build_m1_schema())
-    provide { std.sys.Clock.Live, Storage.Memory, ReadCache.Memory(1024), BdApiLive(prod_cfg) } {
+    provide { std.sys.Clock.Live, Storage.Memory, ReadCache.Memory(1024), BlobStore.Memory, BdApiLive(prod_cfg) } {
         let r_live = http.call(http.Method.Post, "/v1/ledger/consent:live1", ed_hdrs, "{\"data\":{\"channel\":\"mobile\",\"granted\":true}}")
         assert r_live.status == 201
         let live_s = m1_body(r_live)?

@@ -192,7 +192,7 @@ priv fn idx_push_unique_ref(mut refs: Vec<str>, target: str) {
 
 priv fn idx_collect_refs_by_spec(spec: FieldSpec, v: Val, mut refs: Vec<str>) {
     match (spec.field_type) {
-        FieldType.Ref { .. } => {
+        FieldType.Ref { .. } | FieldType.Media { .. } => {
             if v is Val.Ref(rid) {
                 idx_push_unique_ref(mut refs, rid)
             }
@@ -424,7 +424,7 @@ pub fn parse_filter_sort_val(ft: FieldType, raw: str) -> str fails { KernelError
                 fail KernelError.ChainRejected { reason: "invalid bool filter value '${raw}'" }
             }
         },
-        FieldType.Ref { .. } => "r:${raw}",
+        FieldType.Ref { .. } | FieldType.Media { .. } => "r:${raw}",
     }
 }
 

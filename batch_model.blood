@@ -414,7 +414,7 @@ priv fn field_type_to_batch_kind(ft: FieldType) -> BatchColumnKind {
         FieldType.Int { .. } => BatchColumnKind.Int,
         FieldType.Money { .. } => BatchColumnKind.Money,
         FieldType.Bool => BatchColumnKind.Bool,
-        FieldType.Ref { .. } => BatchColumnKind.Ref,
+        FieldType.Ref { .. } | FieldType.Media { .. } => BatchColumnKind.Ref,
     }
 }
 

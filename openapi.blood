@@ -718,6 +718,70 @@ pub fn bd_route_specs() -> Vec<RouteSpec> {
             response_schema: "PlainText",
             requires_auth: true,
         },
+        RouteSpec {
+            method: "post",
+            path: "/v1/media/uploads",
+            operation_id: "uploadMedia",
+            tag: "Media",
+            summary: "Upload binary or base64 JSON media asset into BlobStore and commit media:* metadata head",
+            params: [
+                scope_q.clone(),
+                idem_h.clone(),
+                oa_header_param("X-Media-Id", "Optional custom media asset id (media:<slug> or <slug>)"),
+                oa_header_param("X-Media-Mime", "Optional MIME override when uploading octet-stream"),
+                oa_header_param("X-Media-Filename", "Optional original filename"),
+                oa_header_param("X-Media-Alt", "Optional alt text (global or scoped via ?scope=...)"),
+            ],
+            request_schema: .Some("BinaryPayload"),
+            response_status: 201,
+            response_schema: "MediaUploadResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/media/presign",
+            operation_id: "presignMediaUpload",
+            tag: "Media",
+            summary: "Generate a presigned upload URL for direct client-to-object-store media upload",
+            params: [],
+            request_schema: .Some("MediaPresignRequest"),
+            response_status: 200,
+            response_schema: "MediaPresignResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/media/{id}",
+            operation_id: "getMedia",
+            tag: "Media",
+            summary: "Retrieve media metadata JSON, optional presigned URL (?presign=1), or raw immutable bytes (?download=1)",
+            params: [
+                oa_path_param("id", "Media asset slug or full media:<slug> id"),
+                scope_q,
+                oa_query_param("download", "Set to 1/true to return raw binary bytes with Content-Type and ETag"),
+                oa_query_param("presign", "Set to 1/true to include presigned download URL in metadata JSON"),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "MediaMetadataResponse",
+            requires_auth: false,
+        },
+        RouteSpec {
+            method: "delete",
+            path: "/v1/media/{id}",
+            operation_id: "deleteMedia",
+            tag: "Media",
+            summary: "Delete a media asset (returns 409 Conflict if referenced by live entities unless ?force=true)",
+            params: [
+                oa_path_param("id", "Media asset slug or full media:<slug> id"),
+                oa_query_param("force", "Set to true to delete even when referenced by live entities"),
+                idem_h,
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "MediaDeleteResponse",
+            requires_auth: true,
+        },
     ]
 }
 
@@ -848,6 +912,25 @@ priv fn oa_push_field_schema(
                     oa_push_str(mut out, allowed_ref_collections[ci])
                 }
                 out.push_byte(93u8)
+            }
+        },
+        FieldType.Media { allowed_mimes, max_bytes } => {
+            if nullable {
+                out.push_str("\"oneOf\":[{\"$$ref\":\"#/components/schemas/MediaRef\"},{\"type\":\"null\"}]")
+            } else {
+                out.push_str("\"$$ref\":\"#/components/schemas/MediaRef\"")
+            }
+            if !allowed_mimes.is_empty() {
+                out.push_str(",\"x-bd-allowed-mimes\":[")
+                for mi in 0..allowed_mimes.len() {
+                    if mi > 0 { out.push_byte(44u8) }
+                    oa_push_str(mut out, allowed_mimes[mi])
+                }
+                out.push_byte(93u8)
+            }
+            if max_bytes > 0 {
+                out.push_str(",\"x-bd-max-bytes\":")
+                out.push_u64(max_bytes)
             }
         },
         FieldType.Enum { values } => {
@@ -1163,6 +1246,13 @@ priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
     out.push_str(",\"LedgerReadResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"next_cursor\":{\"type\":\"integer\"},\"entries\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"count\",\"entries\"]}")
     out.push_str(",\"AuditQueryResponse\":{\"type\":\"object\",\"properties\":{\"events\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"total\":{\"type\":\"integer\"},\"next_cursor_seq\":{\"type\":\"integer\"},\"verification\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"required\":[\"events\",\"total\"]}")
     out.push_str(",\"SchemaIntrospection\":{\"type\":\"object\",\"properties\":{\"schema_version\":{\"type\":\"string\"},\"collections\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"schema_version\",\"collections\"]}")
+    out.push_str(",\"BinaryPayload\":{\"type\":\"string\",\"format\":\"binary\"}")
+    out.push_str(",\"MediaRef\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"const\":\"media\"},\"media_id\":{\"type\":\"string\",\"pattern\":\"^media:\"},\"url\":{\"type\":\"string\"}},\"required\":[\"kind\",\"media_id\"]}")
+    out.push_str(",\"MediaUploadResponse\":{\"type\":\"object\",\"properties\":{\"media_id\":{\"type\":\"string\"},\"storage_key\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"mime\":{\"type\":\"string\"},\"bytes\":{\"type\":\"integer\"},\"url\":{\"type\":\"string\"},\"filename\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"alt\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"version\":{\"type\":\"integer\"}},\"required\":[\"media_id\",\"storage_key\",\"sha256\",\"mime\",\"bytes\",\"url\"]}")
+    out.push_str(",\"MediaMetadataResponse\":{\"type\":\"object\",\"properties\":{\"media_id\":{\"type\":\"string\"},\"storage_key\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"mime\":{\"type\":\"string\"},\"bytes\":{\"type\":\"integer\"},\"url\":{\"type\":\"string\"},\"filename\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"alt\":{\"type\":\"string\"},\"presigned_url\":{\"type\":\"string\"},\"presigned_expires_in_secs\":{\"type\":\"integer\"}},\"required\":[\"media_id\",\"storage_key\",\"sha256\",\"mime\",\"bytes\",\"url\"]}")
+    out.push_str(",\"MediaPresignRequest\":{\"type\":\"object\",\"properties\":{\"storage_key\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"max_bytes\":{\"type\":\"integer\"},\"ttl_secs\":{\"type\":\"integer\"}},\"required\":[\"storage_key\",\"content_type\"]}")
+    out.push_str(",\"MediaPresignResponse\":{\"type\":\"object\",\"properties\":{\"method\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"headers\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"expires_in_secs\":{\"type\":\"integer\"}},\"required\":[\"method\",\"url\",\"headers\",\"expires_in_secs\"]}")
+    out.push_str(",\"MediaDeleteResponse\":{\"type\":\"object\",\"properties\":{\"media_id\":{\"type\":\"string\"},\"storage_key\":{\"type\":\"string\"},\"blob_deleted\":{\"type\":\"boolean\"},\"forced\":{\"type\":\"boolean\"}},\"required\":[\"media_id\",\"storage_key\",\"blob_deleted\",\"forced\"]}")
 }
 
 priv fn oa_push_operation(mut out: std.bytes.Bytes, r: RouteSpec) {
@@ -1197,7 +1287,13 @@ priv fn oa_push_operation(mut out: std.bytes.Bytes, r: RouteSpec) {
     }
 
     if r.request_schema is .Some(req_s) {
-        let content_type = if req_s == "PlainText" { "text/plain" } else { "application/json" }
+        let content_type = if req_s == "PlainText" {
+            "text/plain"
+        } else if req_s == "BinaryPayload" {
+            "application/octet-stream"
+        } else {
+            "application/json"
+        }
         out.push_str(",\"requestBody\":{\"required\":true,\"content\":{")
         oa_push_str(mut out, content_type)
         out.push_str(":{\"schema\":{\"$$ref\":\"#/components/schemas/")

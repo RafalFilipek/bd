@@ -129,6 +129,21 @@ priv fn proj_push_val_typed(mut out: std.bytes.Bytes, ft: Option<FieldType>, val
             },
             _ => proj_push_val_untyped(mut out, val),
         },
+        .Some(FieldType.Media { .. }) => match (val) {
+            Val.Ref(rid) => {
+                let slug = if rid.starts_with("media:") && rid.len() > 6 {
+                    rid[6..rid.len()].clone()
+                } else {
+                    rid.clone()
+                }
+                out.push_str("{\"kind\":\"media\",\"media_id\":")
+                proj_push_json_str(mut out, rid)
+                out.push_str(",\"url\":")
+                proj_push_json_str(mut out, "/v1/media/${slug}?download=1")
+                out.push_byte(125u8)
+            },
+            _ => proj_push_val_untyped(mut out, val),
+        },
         _ => proj_push_val_untyped(mut out, val),
     }
 }
@@ -699,6 +714,40 @@ priv fn proj_json_to_val(col_name: str, field_path: str, ft: FieldType, jv: std.
                 collection: col_name.clone(),
                 field: field_path.clone(),
                 reason: "expected JSON array of RichText AST nodes",
+            },
+        },
+        FieldType.Media { .. } => match (jv) {
+            std.json.Value.Str { value } => {
+                if value.is_empty() {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field_path.clone(),
+                        reason: "media_id cannot be empty",
+                    }
+                }
+                Val.Ref(value.clone())
+            },
+            std.json.Value.Object { .. } => {
+                let mid = match (try jv.get("media_id")) {
+                    .Ok(v) => v.as_str() ?? "",
+                    .Err(_) => match (try jv.get("ref_id")) {
+                        .Ok(v) => v.as_str() ?? "",
+                        .Err(_) => "",
+                    },
+                }
+                if mid.is_empty() {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field_path.clone(),
+                        reason: "Media object must contain non-empty 'media_id'",
+                    }
+                }
+                Val.Ref(move mid)
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field_path.clone(),
+                reason: "expected Media object {\"kind\":\"media\",\"media_id\":\"media:...\"} or string",
             },
         },
     }

@@ -24,6 +24,10 @@ pub struct FieldTypeDto {
     pub max_nodes: Option<u64>,
     @std.Json(omit_empty: true)
     pub allowed_ref_collections: Option<Vec<str>>,
+    @std.Json(omit_empty: true)
+    pub allowed_mimes: Option<Vec<str>>,
+    @std.Json(omit_empty: true)
+    pub max_bytes: Option<u64>,
 }
 
 @derive(std.Json)
@@ -96,167 +100,92 @@ pub struct SchemaIntrospectionDto {
     pub collections: Vec<CollectionSchemaDto>,
 }
 
+priv fn field_type_dto_empty(kind: str) -> FieldTypeDto {
+    FieldTypeDto {
+        kind: kind.clone(),
+        min_len: .None,
+        max_len: .None,
+        min: .None,
+        max: .None,
+        allow_negative: .None,
+        target_collection: .None,
+        values: .None,
+        delimiter: .None,
+        min_items: .None,
+        max_items: .None,
+        max_nodes: .None,
+        allowed_ref_collections: .None,
+        allowed_mimes: .None,
+        max_bytes: .None,
+    }
+}
+
 priv fn field_type_to_dto(ft: FieldType) -> FieldTypeDto {
     match (ft) {
-        FieldType.Text { min_len, max_len } => FieldTypeDto {
-            kind: "text",
-            min_len: .Some(min_len),
-            max_len: .Some(max_len),
-            min: .None,
-            max: .None,
-            allow_negative: .None,
-            target_collection: .None,
-            values: .None,
-            delimiter: .None,
-            min_items: .None,
-            max_items: .None,
-            max_nodes: .None,
-            allowed_ref_collections: .None,
+        FieldType.Text { min_len, max_len } => {
+            let d = field_type_dto_empty("text")
+            d.min_len = .Some(min_len)
+            d.max_len = .Some(max_len)
+            d
         },
-        FieldType.Int { min, max } => FieldTypeDto {
-            kind: "int",
-            min_len: .None,
-            max_len: .None,
-            min: .Some(min),
-            max: .Some(max),
-            allow_negative: .None,
-            target_collection: .None,
-            values: .None,
-            delimiter: .None,
-            min_items: .None,
-            max_items: .None,
-            max_nodes: .None,
-            allowed_ref_collections: .None,
+        FieldType.Int { min, max } => {
+            let d = field_type_dto_empty("int")
+            d.min = .Some(min)
+            d.max = .Some(max)
+            d
         },
-        FieldType.Money { allow_negative } => FieldTypeDto {
-            kind: "money",
-            min_len: .None,
-            max_len: .None,
-            min: .None,
-            max: .None,
-            allow_negative: .Some(allow_negative),
-            target_collection: .None,
-            values: .None,
-            delimiter: .None,
-            min_items: .None,
-            max_items: .None,
-            max_nodes: .None,
-            allowed_ref_collections: .None,
+        FieldType.Money { allow_negative } => {
+            let d = field_type_dto_empty("money")
+            d.allow_negative = .Some(allow_negative)
+            d
         },
-        FieldType.Bool => FieldTypeDto {
-            kind: "bool",
-            min_len: .None,
-            max_len: .None,
-            min: .None,
-            max: .None,
-            allow_negative: .None,
-            target_collection: .None,
-            values: .None,
-            delimiter: .None,
-            min_items: .None,
-            max_items: .None,
-            max_nodes: .None,
-            allowed_ref_collections: .None,
+        FieldType.Bool => field_type_dto_empty("bool"),
+        FieldType.DateTime => field_type_dto_empty("datetime"),
+        FieldType.Ref { target_collection } => {
+            let d = field_type_dto_empty("ref")
+            d.target_collection = .Some(target_collection.clone())
+            d
         },
-        FieldType.DateTime => FieldTypeDto {
-            kind: "datetime",
-            min_len: .None,
-            max_len: .None,
-            min: .None,
-            max: .None,
-            allow_negative: .None,
-            target_collection: .None,
-            values: .None,
-            delimiter: .None,
-            min_items: .None,
-            max_items: .None,
-            max_nodes: .None,
-            allowed_ref_collections: .None,
-        },
-        FieldType.Ref { target_collection } => FieldTypeDto {
-            kind: "ref",
-            min_len: .None,
-            max_len: .None,
-            min: .None,
-            max: .None,
-            allow_negative: .None,
-            target_collection: .Some(target_collection.clone()),
-            values: .None,
-            delimiter: .None,
-            min_items: .None,
-            max_items: .None,
-            max_nodes: .None,
-            allowed_ref_collections: .None,
-        },
-        FieldType.RefList { target_collection, min_items, max_items } => FieldTypeDto {
-            kind: "ref_list",
-            min_len: .None,
-            max_len: .None,
-            min: .None,
-            max: .None,
-            allow_negative: .None,
-            target_collection: .Some(target_collection.clone()),
-            values: .None,
-            delimiter: .None,
-            min_items: .Some(min_items),
-            max_items: .Some(max_items),
-            max_nodes: .None,
-            allowed_ref_collections: .None,
+        FieldType.RefList { target_collection, min_items, max_items } => {
+            let d = field_type_dto_empty("ref_list")
+            d.target_collection = .Some(target_collection.clone())
+            d.min_items = .Some(min_items)
+            d.max_items = .Some(max_items)
+            d
         },
         FieldType.RichText { max_nodes, allowed_ref_collections } => {
             let cols: Vec<str> = []
             for i in 0..allowed_ref_collections.len() {
                 cols.push(allowed_ref_collections[i].clone())
             }
-            FieldTypeDto {
-                kind: "richtext",
-                min_len: .None,
-                max_len: .None,
-                min: .None,
-                max: .None,
-                allow_negative: .None,
-                target_collection: .None,
-                values: .None,
-                delimiter: .None,
-                min_items: .None,
-                max_items: .None,
-                max_nodes: .Some(max_nodes),
-                allowed_ref_collections: .Some(move cols),
+            let d = field_type_dto_empty("richtext")
+            d.max_nodes = .Some(max_nodes)
+            d.allowed_ref_collections = .Some(move cols)
+            d
+        },
+        FieldType.Media { allowed_mimes, max_bytes } => {
+            let mimes: Vec<str> = []
+            for i in 0..allowed_mimes.len() {
+                mimes.push(allowed_mimes[i].clone())
             }
+            let d = field_type_dto_empty("media")
+            d.allowed_mimes = .Some(move mimes)
+            d.max_bytes = .Some(max_bytes)
+            d
         },
         FieldType.Enum { values } => {
             let vals: Vec<str> = []
             for i in 0..values.len() { vals.push(values[i].clone()) }
-            FieldTypeDto {
-                kind: "enum",
-                min_len: .None,
-                max_len: .None,
-                min: .None,
-                max: .None,
-                allow_negative: .None,
-                target_collection: .None,
-                values: .Some(move vals),
-                delimiter: .None,
-                min_items: .None,
-                max_items: .None,
-                max_nodes: .None,
-                allowed_ref_collections: .None,
-            }
+            let d = field_type_dto_empty("enum")
+            d.values = .Some(move vals)
+            d
         },
-        FieldType.StringList { delimiter, min_items, max_items } => FieldTypeDto {
-            kind: "string_list",
-            min_len: .None,
-            max_len: .None,
-            min: .None,
-            max: .None,
-            allow_negative: .None,
-            target_collection: .None,
-            values: .None,
-            delimiter: .Some(delimiter.clone()),
-            min_items: .Some(min_items),
-            max_items: .Some(max_items),
-            max_nodes: .None,
-            allowed_ref_collections: .None,
+        FieldType.StringList { delimiter, min_items, max_items } => {
+            let d = field_type_dto_empty("string_list")
+            d.delimiter = .Some(delimiter.clone())
+            d.min_items = .Some(min_items)
+            d.max_items = .Some(max_items)
+            d
         },
     }
 }
@@ -498,6 +427,7 @@ priv fn ts_type_for_field(ft: FieldType) -> str {
         FieldType.Ref { target_collection } => "EntityRef<${escape_ts_str(target_collection)}>",
         FieldType.RefList { target_collection, .. } => "EntityRef<${escape_ts_str(target_collection)}>[]",
         FieldType.RichText { .. } => "RichTextDocument",
+        FieldType.Media { .. } => "MediaRef",
         FieldType.Enum { values } => {
             if values.is_empty() {
                 "never"
@@ -515,7 +445,7 @@ priv fn ts_type_for_field(ft: FieldType) -> str {
 
 /// Generates a complete, strict TypeScript type definitions file (`bd-types.ts`)
 /// from a `SchemaRegistry` — including `DateTime`, `RefList`, `RichTextDocument` AST,
-/// `Enum` literal unions, `StringList` arrays, `GroupSchema`, `KeyedMapSchema`,
+/// `MediaRef`, `Enum` literal unions, `StringList` arrays, `GroupSchema`, `KeyedMapSchema`,
 /// discriminated `BlockGroupSchema` unions with hierarchical `sublists`, and JSDoc metadata.
 pub fn generate_typescript(reg: SchemaRegistry) -> str {
     let out = "// Auto-generated by bd SchemaRegistry — DO NOT EDIT MANUALLY\n\n"
@@ -525,6 +455,11 @@ pub fn generate_typescript(reg: SchemaRegistry) -> str {
     out.push("  readonly kind: \"ref\";\n")
     out.push("  readonly ref_id: string;\n")
     out.push("  readonly __target?: T;\n")
+    out.push("}\n")
+    out.push("export interface MediaRef {\n")
+    out.push("  readonly kind: \"media\";\n")
+    out.push("  readonly media_id: string;\n")
+    out.push("  readonly url?: string;\n")
     out.push("}\n")
     out.push("export type RichTextInlineNode =\n")
     out.push("  | { type: \"text\"; text: string; marks?: (\"bold\" | \"italic\" | \"underline\" | \"strike\" | \"code\")[] }\n")
@@ -760,6 +695,7 @@ priv fn zod_expr_for_field(ft: FieldType, reg: SchemaRegistry) -> str {
             "z.array(entityRefSchema(${escape_ts_str(pref)})).min(${min_items}).max(${max_items})"
         },
         FieldType.RichText { max_nodes, .. } => "richTextDocumentSchema(${max_nodes})",
+        FieldType.Media { .. } => "MediaRefSchema",
         FieldType.Enum { values } => {
             let parts: Vec<str> = []
             for i in 0..values.len() {
@@ -839,7 +775,7 @@ priv fn emit_zod_patch_fields_body(
 }
 
 /// Generates ready-to-use Zod runtime validators (`bd-schemas.ts`) mirroring every constraint
-/// of `SchemaRegistry` (`DateTime`, `RefList`, `RichTextDocument`, block `sublists`, `.describe(...)`,
+/// of `SchemaRegistry` (`DateTime`, `RefList`, `RichTextDocument`, `MediaRef`, block `sublists`, `.describe(...)`,
 /// plus sparse `${Collection}PatchSchema` and `BdPatchSchemas`).
 pub fn generate_zod(reg: SchemaRegistry) -> str {
     let out = "// Auto-generated by bd SchemaRegistry — DO NOT EDIT MANUALLY\n"
@@ -850,6 +786,11 @@ pub fn generate_zod(reg: SchemaRegistry) -> str {
     out.push("export const entityRefSchema = (prefix: string) => z.object({\n")
     out.push("  kind: z.literal(\"ref\"),\n")
     out.push("  ref_id: prefix ? z.string().startsWith(prefix) : z.string().min(1),\n")
+    out.push("});\n")
+    out.push("export const MediaRefSchema = z.object({\n")
+    out.push("  kind: z.literal(\"media\"),\n")
+    out.push("  media_id: z.string().startsWith(\"media:\"),\n")
+    out.push("  url: z.string().optional(),\n")
     out.push("});\n")
     out.push("export const RichTextInlineNodeSchema = z.discriminatedUnion(\"type\", [\n")
     out.push("  z.object({ type: z.literal(\"text\"), text: z.string(), marks: z.array(z.enum([\"bold\", \"italic\", \"underline\", \"strike\", \"code\"])).optional() }),\n")

@@ -470,7 +470,7 @@ test "M4-4: Automatic OpenAPI 3.1.0 spec (/v1/openapi.json & /v1/schema?format=o
         let r_alias = http.call(http.Method.Get, "/v1/schema?format=openapi", "", "")
         assert r_alias.status == 200
         assert (m4_body_str(r_alias)?) == oa_text
-        assert bd_route_specs().len() == 43
+        assert bd_route_specs().len() == 47
     }
 }
 

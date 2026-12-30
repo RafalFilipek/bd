@@ -39,6 +39,9 @@ pub enum FieldType {
     /// Typed portable RichText AST (`paragraph`, `heading`, `quote`, `list`, `code` with inline `text`/`link`/`ref_link`).
     /// Embedded `ref_link` targets are validated against `allowed_ref_collections`, included in `used-by`, and resolved in `/rendered`.
     RichText { max_nodes: u64, allowed_ref_collections: Vec<str> },
+    /// Typed reference to a binary media asset (`media:<id>`) managed via `/v1/media/*` and `service BlobStore`.
+    /// Stored as `Val.Ref("media:...")` — automatically inherits `merge3`, `used-by`, and `/rendered` resolution.
+    Media { allowed_mimes: Vec<str>, max_bytes: u64 },
 }
 
 /// Optional UI display metadata (`label`, `description`) attached to collections or fields in `SchemaRegistry`,
@@ -515,6 +518,62 @@ priv fn validate_val(
                 collection: col_name.clone(),
                 field: field.clone(),
                 reason: "expected RichText AST JSON value",
+            },
+        },
+        FieldType.Media { allowed_mimes, max_bytes } => match (val) {
+            Val.Ref(rid) => {
+                if !rid.starts_with("media:") || rid.len() <= 6 {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "Media ref '${rid}' must start with 'media:'",
+                    }
+                }
+                let .Some(mh) = Storage.get_head(rid, "global")? else {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "referenced media asset '${rid}' does not exist",
+                    }
+                }
+                if mh.state != HeadState.Visible {
+                    fail KernelError.SchemaViolation {
+                        collection: col_name.clone(),
+                        field: field.clone(),
+                        reason: "referenced media asset '${rid}' is withdrawn/not visible",
+                    }
+                }
+                if !allowed_mimes.is_empty() {
+                    let actual_mime = match (mh.fields.lookup("mime")) {
+                        .Some(Val.Text(m)) => m,
+                        _ => "",
+                    }
+                    if !mime_matches_any(allowed_mimes.view_of(), actual_mime) {
+                        fail KernelError.SchemaViolation {
+                            collection: col_name.clone(),
+                            field: field.clone(),
+                            reason: "media '${rid}' MIME '${actual_mime}' is not allowed",
+                        }
+                    }
+                }
+                if max_bytes > 0 {
+                    let actual_bytes: u64 = match (mh.fields.lookup("bytes")) {
+                        .Some(Val.Int(n)) => if n > 0 { n.to_u64() } else { 0 },
+                        _ => 0,
+                    }
+                    if actual_bytes > max_bytes {
+                        fail KernelError.SchemaViolation {
+                            collection: col_name.clone(),
+                            field: field.clone(),
+                            reason: "media '${rid}' size ${actual_bytes} exceeds max_bytes ${max_bytes}",
+                        }
+                    }
+                }
+            },
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "expected Media ref value ('media:...')",
             },
         },
     }

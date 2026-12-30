@@ -1,0 +1,752 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Media HTTP Endpoints (`/v1/media/*`) — Milestone M5
+// ---------------------------------------------------------------------------
+// - `POST /v1/media/uploads`  : raw binary OR JSON base64/text upload -> `BlobStore.put` + atomic `media:*` `EntityHead` + Outbox + SHA-256 Audit
+// - `POST /v1/media/presign`  : presigned upload URL via `BlobStore.presign_upload`
+// - `GET  /v1/media/{id}`     : metadata JSON (with localized `alt` + optional `?presign=1`) OR raw immutable bytes (`?download=1`)
+// - `DELETE /v1/media/{id}`   : reverse-ref in-use guard (`409 media_in_use` unless `?force=true`) + `BlobStore.delete` + `HeadState.Withdrawn`
+
+priv const MAX_MEDIA_BYTES: u64 = 16_777_216
+
+@derive(std.Json)
+pub struct MediaJsonUploadDto {
+    pub media_id: Option<str>,
+    pub storage_key: Option<str>,
+    pub mime: str,
+    pub data_base64: Option<str>,
+    pub data_text: Option<str>,
+    pub filename: Option<str>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub alt: Option<str>,
+}
+
+@derive(std.Json)
+pub struct MediaUploadResponseDto {
+    pub media_id: str,
+    pub storage_key: str,
+    pub sha256: str,
+    pub mime: str,
+    pub bytes: u64,
+    pub url: str,
+    @std.Json(omit_empty: true)
+    pub filename: Option<str>,
+    @std.Json(omit_empty: true)
+    pub width: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub height: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub alt: Option<str>,
+    pub scope_key: str,
+    pub version: u64,
+}
+
+@derive(std.Json)
+pub struct MediaMetadataResponseDto {
+    pub media_id: str,
+    pub storage_key: str,
+    pub sha256: str,
+    pub mime: str,
+    pub bytes: u64,
+    pub url: str,
+    @std.Json(omit_empty: true)
+    pub filename: Option<str>,
+    @std.Json(omit_empty: true)
+    pub width: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub height: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub alt: Option<str>,
+    @std.Json(omit_empty: true)
+    pub presigned_url: Option<str>,
+    @std.Json(omit_empty: true)
+    pub presigned_expires_in_secs: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct MediaPresignRequestDto {
+    pub storage_key: str,
+    pub content_type: str,
+    pub max_bytes: Option<u64>,
+    pub ttl_secs: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct MediaDeleteResponseDto {
+    pub media_id: str,
+    pub storage_key: str,
+    pub blob_deleted: bool,
+    pub forced: bool,
+}
+
+priv fn media_normalize_slug(raw: str) -> Result<(str, str), http.Response> {
+    let trimmed = raw.trim()
+    let slug = if trimmed.starts_with("media:") && trimmed.len() > 6 {
+        trimmed[6..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if slug.is_empty() || slug.contains("/") {
+        return .Err(http.Response.json(400, ApiErrorDto {
+            error: "bad_media_id",
+            message: "media id slug must be a single non-empty path segment without '/'",
+        }))
+    }
+    let clean = sanitize_blob_key(slug) catch {
+        err => return .Err(kernel_error_response(err)),
+    }
+    .Ok(("media:${clean}", move clean))
+}
+
+priv fn media_query_truthy(q: Map<str, str>, key: str) -> bool {
+    match (q.lookup(key)) {
+        .Some(v) => {
+            let low = std.text.lower(v.trim())
+            low == "1" || low == "true" || low == "yes"
+        },
+        .None => false,
+    }
+}
+
+priv fn media_parse_opt_u64(raw_opt: Option<str>) -> Option<u64> {
+    match (raw_opt) {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() {
+                .None
+            } else {
+                let parsed: Option<u64> = try std.num.parse_u64(t)
+                parsed
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn media_copy_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn media_opt_text(fields: Map<str, Val>, key: str) -> Option<str> {
+    match (fields.lookup(key)) {
+        .Some(Val.Text(s)) => if s.is_empty() { .None } else { .Some(s) },
+        _ => .None,
+    }
+}
+
+priv fn media_opt_u64_field(fields: Map<str, Val>, key: str) -> Option<u64> {
+    match (fields.lookup(key)) {
+        .Some(Val.Int(n)) => if n > 0 { .Some(n.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv struct ParsedMediaUpload {
+    pub data: Vec<u8>,
+    pub mime: str,
+    pub custom_id: Option<str>,
+    pub custom_storage_key: Option<str>,
+    pub filename: Option<str>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub alt: Option<str>,
+}
+
+priv fn media_parse_upload_request(req: http.Request, q: Map<str, str>) -> Result<ParsedMediaUpload, http.Response> {
+    let raw_bytes = req.body_bytes()
+    if raw_bytes.len() > MAX_MEDIA_BYTES {
+        return .Err(http.Response.json(413, ApiErrorDto {
+            error: "payload_too_large",
+            message: "media upload exceeds ${MAX_MEDIA_BYTES} bytes",
+        }))
+    }
+    let req_ct = normalize_mime(req.header("Content-Type") ?? "")
+    if req_ct == "application/json" {
+        let body_str = std.text.from_utf8_slice(raw_bytes) catch {
+            std.Malformed { .. } => return .Err(http.Response.json(400, ApiErrorDto {
+                error: "bad_utf8",
+                message: "invalid utf8 json media payload",
+            })),
+        }
+        let dto = std.json.decode<MediaJsonUploadDto>(body_str) catch {
+            std.json.Bad { .. } => return .Err(http.Response.json(400, ApiErrorDto {
+                error: "bad_json",
+                message: "invalid MediaJsonUploadDto JSON body",
+            })),
+        }
+        let data: Vec<u8> = if dto.data_base64 is .Some(b64) {
+            let b64_bytes = std.bytes.of_str(b64.trim())
+            std.enc.base64_decode_vec(b64_bytes.view_of(), std.enc.Base64.Standard) catch {
+                std.Malformed { .. } => return .Err(http.Response.json(400, ApiErrorDto {
+                    error: "bad_base64",
+                    message: "invalid base64 in data_base64",
+                })),
+            }
+        } else if dto.data_text is .Some(txt) {
+            std.bytes.of_str(txt)
+        } else {
+            return .Err(http.Response.json(400, ApiErrorDto {
+                error: "missing_media_data",
+                message: "JSON upload requires 'data_base64' or 'data_text'",
+            }))
+        }
+        return .Ok(ParsedMediaUpload {
+            data: move data,
+            mime: normalize_mime(dto.mime),
+            custom_id: dto.media_id,
+            custom_storage_key: dto.storage_key,
+            filename: dto.filename,
+            width: dto.width,
+            height: dto.height,
+            alt: dto.alt,
+        })
+    }
+
+    let mime_hdr = match (req.header("X-Media-Mime")) {
+        .Some(m) => normalize_mime(m),
+        .None => if req_ct.is_empty() { "application/octet-stream" } else { req_ct },
+    }
+    .Ok(ParsedMediaUpload {
+        data: media_copy_slice(raw_bytes),
+        mime: move mime_hdr,
+        custom_id: req.header("X-Media-Id"),
+        custom_storage_key: q.lookup("storage_key"),
+        filename: req.header("X-Media-Filename"),
+        width: media_parse_opt_u64(req.header("X-Media-Width")),
+        height: media_parse_opt_u64(req.header("X-Media-Height")),
+        alt: req.header("X-Media-Alt"),
+    })
+}
+
+/// `POST /v1/media/uploads` — uploads binary (or JSON base64/text) asset to `BlobStore`,
+/// commits `media:<slug>` `EntityHead` + `OutboxEvent("media.uploaded")` + SHA-256 `AuditEvent` atomically.
+pub fn handle_post_media_upload(
+    req: http.Request,
+    cfg: ApiConfig,
+    server_now: u64,
+) -> http.Response needs { Storage, ReadCache, BlobStore } {
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "media.upload", "media:*", "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.Publish,
+        collection: "media",
+        entity_id: "media:*",
+        scope_key: scope_key.clone(),
+        fields: [],
+    }) is .Some(denied) {
+        return denied
+    }
+
+    let raw_bytes = req.body_bytes()
+    if raw_bytes.len() > MAX_MEDIA_BYTES {
+        return http.Response.json(413, ApiErrorDto {
+            error: "payload_too_large",
+            message: "media upload exceeds ${MAX_MEDIA_BYTES} bytes",
+        })
+    }
+    let body_fp = "bin:${raw_bytes.len()}:${sha256_bytes_hex(raw_bytes)}"
+    let idem_opt: Option<HttpIdemContext> = match (gw_check_http_idempotency(req, "POST", "/v1/media/uploads", body_fp)) {
+        HttpIdemCheck.None => .None,
+        HttpIdemCheck.Fresh(ic) => .Some(move ic),
+        HttpIdemCheck.Replay(resp) => return resp,
+        HttpIdemCheck.Conflict(resp) => return resp,
+    }
+
+    let parsed = match (media_parse_upload_request(req, q)) {
+        .Ok(p) => p,
+        .Err(resp) => return resp,
+    }
+    if parsed.data.is_empty() {
+        return http.Response.json(400, ApiErrorDto {
+            error: "empty_media",
+            message: "media upload body cannot be empty",
+        })
+    }
+    if parsed.mime.is_empty() || !parsed.mime.contains("/") {
+        return http.Response.json(400, ApiErrorDto {
+            error: "invalid_mime",
+            message: "invalid MIME type '${parsed.mime}'",
+        })
+    }
+
+    let pre_sha = sha256_bytes_hex(parsed.data.view_of())
+    let raw_id_choice = match (parsed.custom_id) {
+        .Some(cid) => if cid.trim().is_empty() { pre_sha[0..16].clone() } else { cid },
+        .None => pre_sha[0..16].clone(),
+    }
+    let (media_id, slug) = match (media_normalize_slug(raw_id_choice)) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let storage_key_raw = match (parsed.custom_storage_key) {
+        .Some(sk) => if sk.trim().is_empty() { slug.clone() } else { sk },
+        .None => slug.clone(),
+    }
+    let storage_key = sanitize_blob_key(storage_key_raw) catch {
+        err => return kernel_error_response(err),
+    }
+
+    let blob_meta = BlobStore.put(BlobPutRequest {
+        storage_key: storage_key.clone(),
+        content_type: parsed.mime.clone(),
+        data: move parsed.data,
+    }) catch {
+        err => return kernel_error_response(err),
+    }
+
+    let existing_global = Storage.get_head(media_id, "global") catch {
+        err => return kernel_error_response(err),
+    }
+    let expected_ver: Option<u64> = match (existing_global) {
+        .Some(h) => .Some(h.version),
+        .None => .None,
+    }
+    let next_ver: u64 = match (existing_global) {
+        .Some(h) => h.version + 1,
+        .None => 1,
+    }
+
+    let fields: Map<str, Val> = Map.new()
+    fields.insert("sha256", Val.Text(blob_meta.sha256.clone()))
+    fields.insert("mime", Val.Text(blob_meta.content_type.clone()))
+    fields.insert("bytes", Val.Int(blob_meta.byte_len.to_i64()))
+    fields.insert("storage_key", Val.Text(blob_meta.storage_key.clone()))
+    if parsed.filename is .Some(fnm) {
+        if !fnm.is_empty() { fields.insert("filename", Val.Text(fnm.clone())) }
+    }
+    if parsed.width is .Some(w) {
+        fields.insert("width", Val.Int(w.to_i64()))
+    }
+    if parsed.height is .Some(h) {
+        fields.insert("height", Val.Int(h.to_i64()))
+    }
+    if scope_key == "global" {
+        if parsed.alt is .Some(a) {
+            fields.insert("alt", Val.Text(a.clone()))
+        }
+    }
+
+    let global_head = EntityHead {
+        entity_id: media_id.clone(),
+        scope_key: "global",
+        collection: "media",
+        mode: CollectionMode.Versioned,
+        version: next_ver,
+        state: HeadState.Visible,
+        withdrawal: .None,
+        live_rev_id: .None,
+        last_checkpoint_rev_id: .None,
+        delta_depth: 0,
+        fields: move fields,
+        next_transition_at: .None,
+        updated_at: server_now,
+        source_release_id: .None,
+    }
+
+    let resp_dto = MediaUploadResponseDto {
+        media_id: media_id.clone(),
+        storage_key: blob_meta.storage_key.clone(),
+        sha256: blob_meta.sha256.clone(),
+        mime: blob_meta.content_type.clone(),
+        bytes: blob_meta.byte_len,
+        url: "/v1/media/${slug}?download=1",
+        filename: parsed.filename.clone(),
+        width: parsed.width,
+        height: parsed.height,
+        alt: parsed.alt.clone(),
+        scope_key: scope_key.clone(),
+        version: next_ver,
+    }
+    let resp_json = std.json.encode(resp_dto)
+    let etag = "\"sha256:${blob_meta.sha256}\""
+
+    let tx = StorageCommit.empty()
+    tx.head_cas.push(HeadCasCheck {
+        entity_id: media_id.clone(),
+        scope_key: "global",
+        expected_version: expected_ver,
+    })
+    tx.head_puts.push(HeadPut {
+        head: move global_head,
+        live_rev_index: .None,
+        checkpoint_rev_index: .None,
+    })
+
+    // Optional localized `alt` overlay when `?scope=<non-global>` is supplied.
+    if scope_key != "global" {
+        if parsed.alt is .Some(loc_alt) {
+            let existing_loc = Storage.get_head(media_id, scope_key) catch {
+                err => return kernel_error_response(err),
+            }
+            let loc_exp: Option<u64> = match (existing_loc) {
+                .Some(lh) => .Some(lh.version),
+                .None => .None,
+            }
+            let loc_ver: u64 = match (existing_loc) {
+                .Some(lh) => lh.version + 1,
+                .None => 1,
+            }
+            let loc_fields: Map<str, Val> = Map.new()
+            loc_fields.insert("alt", Val.Text(loc_alt.clone()))
+            tx.head_cas.push(HeadCasCheck {
+                entity_id: media_id.clone(),
+                scope_key: scope_key.clone(),
+                expected_version: loc_exp,
+            })
+            tx.head_puts.push(HeadPut {
+                head: EntityHead {
+                    entity_id: media_id.clone(),
+                    scope_key: scope_key.clone(),
+                    collection: "media",
+                    mode: CollectionMode.Versioned,
+                    version: loc_ver,
+                    state: HeadState.Visible,
+                    withdrawal: .None,
+                    live_rev_id: .None,
+                    last_checkpoint_rev_id: .None,
+                    delta_depth: 0,
+                    fields: move loc_fields,
+                    next_transition_at: .None,
+                    updated_at: server_now,
+                    source_release_id: .None,
+                },
+                live_rev_index: .None,
+                checkpoint_rev_index: .None,
+            })
+        }
+    }
+
+    tx.outbox_events.push(OutboxEvent {
+        seq: 0,
+        event_type: "media.uploaded",
+        collection: "media",
+        entity_id: media_id.clone(),
+        scope_key: scope_key.clone(),
+        rev_id: .None,
+        occurred_at: server_now,
+    })
+    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+        action: "media.upload",
+        outcome: "ok",
+        target_id: media_id.clone(),
+        scope_key: scope_key.clone(),
+        before_ref: .None,
+        after_ref: .Some("sha256:${blob_meta.sha256}"),
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: "mime=${blob_meta.content_type};bytes=${blob_meta.byte_len};key=${blob_meta.storage_key}",
+    }))
+    gw_attach_idempotency_tx(mut tx, move idem_opt, 201, .Some(etag.clone()), resp_json)
+
+    let _ = Storage.commit(move tx) catch {
+        err => return kernel_error_response(err),
+    }
+    ReadCache.invalidate_entity(media_id)
+    gw_json_resp_with_etag(201, .Some(move etag), move resp_json)
+}
+
+/// `POST /v1/media/presign` — issues a presigned upload URL from `service BlobStore`.
+pub fn handle_post_media_presign(
+    req: http.Request,
+    cfg: ApiConfig,
+    server_now: u64,
+) -> http.Response needs { Storage, BlobStore } {
+    let (caller, _) = match (gw_authorize_write(req, cfg, server_now, "media.presign", "media:*", "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.Publish,
+        collection: "media",
+        entity_id: "media:*",
+        scope_key: "global",
+        fields: [],
+    }) is .Some(denied) {
+        return denied
+    }
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.json(400, ApiErrorDto {
+            error: "bad_utf8",
+            message: "invalid utf8 body",
+        }),
+    }
+    let dto = std.json.decode<MediaPresignRequestDto>(body_str) catch {
+        std.json.Bad { .. } => return http.Response.json(400, ApiErrorDto {
+            error: "bad_json",
+            message: "invalid MediaPresignRequestDto JSON body",
+        }),
+    }
+    let signed = BlobStore.presign_upload(PresignUploadRequest {
+        storage_key: dto.storage_key,
+        content_type: dto.content_type,
+        max_bytes: dto.max_bytes ?? MAX_MEDIA_BYTES,
+        ttl_secs: dto.ttl_secs ?? 900,
+    }) catch {
+        err => return kernel_error_response(err),
+    }
+    http.Response.json(200, signed)
+        .with_added_header("Cache-Control", "private, no-store")
+}
+
+/// `GET /v1/media/{id}` — returns metadata JSON (or raw binary bytes with `ETag` + `immutable` when `?download=1`).
+pub fn handle_get_media(
+    req: http.Request,
+    cfg: ApiConfig,
+    server_now: u64,
+) -> http.Response needs { Storage, BlobStore } {
+    let raw_id = req.param(0) ?? ""
+    let (media_id, slug) = match (media_normalize_slug(raw_id)) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let q = parse_query_map(req.query())
+    let scope_chain: Vec<str> = match (q.lookup("scope")) {
+        .Some(sc) => {
+            let parsed = parse_csv(sc)
+            if parsed.is_empty() { ["global"] } else { parsed }
+        },
+        .None => ["global"],
+    }
+    let leaf_scope = scope_chain[scope_chain.len() - 1]
+    let caller = extract_http_caller(req)
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.Read,
+        collection: "media",
+        entity_id: media_id.clone(),
+        scope_key: leaf_scope.clone(),
+        fields: [],
+    }) is .Some(denied) {
+        return denied
+    }
+
+    let head_opt = Storage.get_head(media_id, "global") catch {
+        err => return kernel_error_response(err),
+    }
+    let .Some(mh) = head_opt else {
+        return http.Response.json(404, ApiErrorDto {
+            error: "not_found",
+            message: "media asset '${media_id}' not found",
+        })
+    }
+    if mh.state != HeadState.Visible {
+        return http.Response.json(404, ApiErrorDto {
+            error: "not_found",
+            message: "media asset '${media_id}' has been deleted",
+        })
+    }
+
+    let storage_key = media_opt_text(mh.fields, "storage_key") ?? slug.clone()
+    let sha256 = media_opt_text(mh.fields, "sha256") ?? ""
+    let mime = media_opt_text(mh.fields, "mime") ?? "application/octet-stream"
+    let bytes_len = media_opt_u64_field(mh.fields, "bytes") ?? 0
+
+    let want_download = media_query_truthy(q, "download") || media_query_truthy(q, "raw")
+    if want_download {
+        let obj_opt = BlobStore.get(storage_key) catch {
+            err => return kernel_error_response(err),
+        }
+        let .Some(obj) = obj_opt else {
+            return http.Response.json(404, ApiErrorDto {
+                error: "blob_not_found",
+                message: "blob bytes for '${media_id}' not found in BlobStore",
+            })
+        }
+        return http.Response.bytes(200, move obj.data)
+            .with_content_type(mime)
+            .with_added_header("ETag", "\"sha256:${sha256}\"")
+            .with_added_header("Cache-Control", "public, max-age=31536000, immutable")
+    }
+
+    let alt_val = media_opt_text(mh.fields, "alt")
+    for si in 0..scope_chain.len() {
+        let sc = scope_chain[si]
+        if sc == "global" { continue }
+        let sh_opt = Storage.get_head(media_id, sc) catch {
+            err => return kernel_error_response(err),
+        }
+        if sh_opt is .Some(sh) {
+            if sh.state == HeadState.Visible {
+                if media_opt_text(sh.fields, "alt") is .Some(sa) {
+                    alt_val = .Some(sa)
+                }
+            }
+        }
+    }
+
+    let presigned_url: Option<str> = .None
+    let presigned_ttl: Option<u64> = .None
+    if media_query_truthy(q, "presign") {
+        let ttl = media_parse_opt_u64(q.lookup("ttl")) ?? 900
+        let signed = BlobStore.presign_download(storage_key, ttl) catch {
+            err => return kernel_error_response(err),
+        }
+        presigned_url = .Some(signed.url)
+        presigned_ttl = .Some(signed.expires_in_secs)
+    }
+
+    let dto = MediaMetadataResponseDto {
+        media_id: media_id.clone(),
+        storage_key: move storage_key,
+        sha256: sha256.clone(),
+        mime: move mime,
+        bytes: bytes_len,
+        url: "/v1/media/${slug}?download=1",
+        filename: media_opt_text(mh.fields, "filename"),
+        width: media_opt_u64_field(mh.fields, "width"),
+        height: media_opt_u64_field(mh.fields, "height"),
+        alt: move alt_val,
+        presigned_url: move presigned_url,
+        presigned_expires_in_secs: presigned_ttl,
+    }
+    http.Response.json(200, dto)
+        .with_added_header("ETag", "\"sha256:${sha256}\"")
+        .with_added_header("Cache-Control", "public, max-age=60")
+}
+
+/// `DELETE /v1/media/{id}` — blocks with `409 media_in_use` if any live entity still references
+/// `media:<slug>` (unless `?force=true`), deletes blob bytes, marks head `Withdrawn`, and emits
+/// `OutboxEvent("media.deleted")` + SHA-256 `AuditEvent("media.delete")`.
+pub fn handle_delete_media(
+    req: http.Request,
+    cfg: ApiConfig,
+    server_now: u64,
+) -> http.Response needs { Storage, ReadCache, BlobStore } {
+    let raw_id = req.param(0) ?? ""
+    let (media_id, slug) = match (media_normalize_slug(raw_id)) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "media.delete", media_id, "api")) {
+        .Ok(pair) => pair,
+        .Err(resp) => return resp,
+    }
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.Revoke,
+        collection: "media",
+        entity_id: media_id.clone(),
+        scope_key: "global",
+        fields: [],
+    }) is .Some(denied) {
+        return denied
+    }
+
+    let idem_opt: Option<HttpIdemContext> = match (gw_check_http_idempotency(req, "DELETE", "/v1/media/${slug}", "")) {
+        HttpIdemCheck.None => .None,
+        HttpIdemCheck.Fresh(ic) => .Some(move ic),
+        HttpIdemCheck.Replay(resp) => return resp,
+        HttpIdemCheck.Conflict(resp) => return resp,
+    }
+
+    let q = parse_query_map(req.query())
+    let force = media_query_truthy(q, "force")
+
+    let head_opt = Storage.get_head(media_id, "global") catch {
+        err => return kernel_error_response(err),
+    }
+    let .Some(mh) = head_opt else {
+        return http.Response.json(404, ApiErrorDto {
+            error: "not_found",
+            message: "media asset '${media_id}' not found",
+        })
+    }
+    if mh.state != HeadState.Visible {
+        return http.Response.json(404, ApiErrorDto {
+            error: "not_found",
+            message: "media asset '${media_id}' is already deleted",
+        })
+    }
+
+    let rev_refs = Storage.list_reverse_refs(media_id, 50) catch {
+        err => return kernel_error_response(err),
+    }
+    if !rev_refs.is_empty() && !force {
+        let first_owner = rev_refs[0].entity_id
+        return http.Response.json(409, ApiErrorDto {
+            error: "media_in_use",
+            message: "media '${media_id}' is referenced by ${rev_refs.len()} live entity(ies) (e.g. '${first_owner}'); remove references or pass ?force=true",
+        })
+    }
+
+    let storage_key = media_opt_text(mh.fields, "storage_key") ?? slug.clone()
+    let prev_sha = media_opt_text(mh.fields, "sha256") ?? ""
+    let blob_deleted = BlobStore.delete(storage_key) catch {
+        err => return kernel_error_response(err),
+    }
+
+    let withdrawn_head = EntityHead {
+        entity_id: media_id.clone(),
+        scope_key: "global",
+        collection: "media",
+        mode: CollectionMode.Versioned,
+        version: mh.version + 1,
+        state: HeadState.Withdrawn,
+        withdrawal: .Some(WithdrawalInfo {
+            kind: WithdrawalKind.Permanent,
+            redirect_hint: .None,
+        }),
+        live_rev_id: mh.live_rev_id,
+        last_checkpoint_rev_id: mh.last_checkpoint_rev_id,
+        delta_depth: mh.delta_depth,
+        fields: mh.fields.clone(),
+        next_transition_at: .None,
+        updated_at: server_now,
+        source_release_id: .None,
+    }
+
+    let resp_dto = MediaDeleteResponseDto {
+        media_id: media_id.clone(),
+        storage_key: storage_key.clone(),
+        blob_deleted,
+        forced: force,
+    }
+    let resp_json = std.json.encode(resp_dto)
+
+    let tx = StorageCommit.empty()
+    tx.head_cas.push(HeadCasCheck {
+        entity_id: media_id.clone(),
+        scope_key: "global",
+        expected_version: .Some(mh.version),
+    })
+    tx.head_puts.push(HeadPut {
+        head: move withdrawn_head,
+        live_rev_index: .None,
+        checkpoint_rev_index: .None,
+    })
+    tx.outbox_events.push(OutboxEvent {
+        seq: 0,
+        event_type: "media.deleted",
+        collection: "media",
+        entity_id: media_id.clone(),
+        scope_key: "global",
+        rev_id: .None,
+        occurred_at: server_now,
+    })
+    tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+        action: "media.delete",
+        outcome: "ok",
+        target_id: media_id.clone(),
+        scope_key: "global",
+        before_ref: if prev_sha.is_empty() { .None } else { .Some("sha256:${prev_sha}") },
+        after_ref: .Some("withdrawn"),
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: "key=${storage_key};blob_deleted=${blob_deleted};forced=${force}",
+    }))
+    gw_attach_idempotency_tx(mut tx, move idem_opt, 200, .None, resp_json)
+
+    let _ = Storage.commit(move tx) catch {
+        err => return kernel_error_response(err),
+    }
+    ReadCache.invalidate_entity(media_id)
+    gw_json_resp_with_etag(200, .None, move resp_json)
+}
