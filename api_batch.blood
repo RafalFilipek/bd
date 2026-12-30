@@ -290,6 +290,12 @@ priv fn schedule_batch(
 
     let results: Vec<BatchWriteResultDto> = Vec.with_capacity(writes.len())
     let written = PlannedWrites.of(tx)
+    let takes_away = for i in 0..writes.len() { if writes[i].op == BatchOp.Delete { break true } } else { false }
+    let planned: Map<str, Vec<ScopeEntityKey>> = if takes_away {
+        planned_users(cfg) catch { err => return kernel_error_response(err) }
+    } else {
+        Map.new()
+    }
     for i in 0..staged.len() {
         let head = staged[i].head.clone()
         let r = staged[i].release.clone()
@@ -302,7 +308,7 @@ priv fn schedule_batch(
             effective_at: r.effective_at,
             status: rel_status_label(r.status),
             missing_roles: missing_release_roles(head, r, rules.view_of(), validators.view_of()),
-            problems: problems_of_release(cfg, next, r, w.q, w.now, written) catch { err => return kernel_error_response(err) },
+            problems: problems_of_release(cfg, next, r, w.q, w.now, planned, written) catch { err => return kernel_error_response(err) },
         })
         results.push(move result)
     }

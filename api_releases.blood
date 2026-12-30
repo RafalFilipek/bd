@@ -542,7 +542,12 @@ priv fn save_release(
     tx.release_puts.push(r.clone())
     let next = stage_schedule_change(mut tx, head, w.col, w.now) catch { err => return kernel_error_response(err) }
     let audit = w.audit_of(head_version_ref(head), .Some(trace.after.clone()), head.live_rev_id, trace.detail)
-    let problems = problems_of_release(cfg, next, r, w.q, w.now, PlannedWrites.of(tx)) catch { err => return kernel_error_response(err) }
+    let planned: Map<str, Vec<ScopeEntityKey>> = if r.withdraw.is_some() {
+        planned_users(cfg) catch { err => return kernel_error_response(err) }
+    } else {
+        Map.new()
+    }
+    let problems = problems_of_release(cfg, next, r, w.q, w.now, planned, PlannedWrites.of(tx)) catch { err => return kernel_error_response(err) }
     w.commit(cfg, move tx, WriteDone {
         status: trace.status,
         etag: .Some(gw_etag_for_version(next.version)),
@@ -1048,7 +1053,12 @@ priv fn handle_get_release_preview(req: http.Request, cfg: ApiConfig, server_now
         return kernel_error_response(KernelError.NotFound { what: "release '${release_id}' on '${entity_id}@${scope_key}'" })
     }
     let (rules, validators) = resolve_col_rules_and_validators(cfg, head.collection)
-    let problems = problems_of_release(cfg, head, r, q, server_now, PlannedWrites.none()) catch { err => return kernel_error_response(err) }
+    let planned: Map<str, Vec<ScopeEntityKey>> = if r.withdraw.is_some() {
+        planned_users(cfg) catch { err => return kernel_error_response(err) }
+    } else {
+        Map.new()
+    }
+    let problems = problems_of_release(cfg, head, r, q, server_now, planned, PlannedWrites.none()) catch { err => return kernel_error_response(err) }
     let dto = build_release_preview_dto(head, r, rules.view_of(), validators.view_of(), problems.view_of())
     http.Response.json(200, dto)
         .with_added_header("ETag", gw_etag_for_version(head.version))

@@ -2361,7 +2361,7 @@ pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { KernelError
     fn list_due_transitions(now: u64, limit: u64) -> Vec<ScopeEntityKey> fails { KernelError } {
         let cap = if limit == 0 { 100 } else { limit }
         let from_b = std.bytes.of_str("due:")
-        let to_b = std.bytes.of_str("due:${pad_seq(now + 1)}")
+        let to_b = std.bytes.of_str("due:${pad_seq(now)}}")
         let out: Vec<ScopeEntityKey> = []
         std.sync.Mutex.with(m, { mut db =>
             let _ = db.scan_each_while(.Some(from_b.view_of()), .Some(to_b.view_of()), { k_bs, _v_bs =>

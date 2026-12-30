@@ -9,6 +9,12 @@ namespace cms_poc
 //   RF-5: a draft keeps the reference and says it cannot go live
 //   RF-6: a market may point at global content, global content not at one market
 //   RF-7: a reference broken by a forced delete is on the list of problems
+//   RF-8: a planned withdrawal of something live content points at is refused today
+//   RF-9: whoever accepts the broken reference sees it on the list of problems before it breaks
+//   RF-10: a new reference to something that is about to leave is refused as well
+//   RF-11: one atomic group may take an entity away and move the references to it
+//   RF-12: an atomic group that waits for an approval is judged as it will be once approved
+//   RF-13: a withdrawal that waits for an approval says what it would break, and cannot be approved
 // ---------------------------------------------------------------------------
 
 priv const RF_ARTICLE: str = "\"title\":\"News\",\"published_at\":\"2026-01-01T00:00:00Z\""
@@ -105,5 +111,137 @@ test "RF-7: a reference broken by a forced delete is on the list of problems" {
         assert !cl_get(1050, "/v1/problems?collection=article")?.contains("ref_not_found")
         cl_ok(cl_at(1100, http.Method.Delete, "/v1/entities/offer:x?force=true", CL_ADMIN, "")?, 200)?
         assert cl_get(1200, "/v1/problems?collection=article")?.contains("ref_not_found")
+    }
+}
+
+/// Takes `id` away at `at`; `more` are further fields of the release.
+priv fn rf_leave(now: u64, id: str, at: u64, more: str) -> (u16, str) needs { Storage, ReadCache } fails { KernelError } {
+    cl_at(now, http.Method.Post, "/v1/entities/${id}/releases", CL_ED, "{\"release_id\":\"leave\",\"effective_at\":${at},\"withdraw\":true${more}}")?
+}
+
+test "RF-8: a planned withdrawal of something live content points at is refused today" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_ok(rf_put(1000, "offer:x", "{\"name\":\"Offer X\"}")?, 201)?
+        cl_ok(rf_put(1000, "article:a", "{${RF_ARTICLE},\"featured_offer\":${rf_ref("offer:x")}}")?, 201)?
+        let no = rf_leave(1100, "offer:x", 2000, "")?
+        assert no.0 == 422 && no.1.contains("\"entity_id\":\"article:a\"") && no.1.contains("\"at\":2000") && no.1.contains("{\"kind\":\"reference_end\",\"id\":\"offer:x\"}")
+        assert cl_get(1100, "/v1/entities/offer:x/releases")?.contains("\"releases\":[]")
+        // The content that points there leaves first.
+        cl_ok(rf_leave(1100, "article:a", 1900, "")?, 201)?
+        cl_ok(rf_leave(1100, "offer:x", 2000, "")?, 201)?
+        assert !cl_get(1200, "/v1/problems?collection=article")?.contains("ref_not_found")
+    }
+}
+
+priv fn rf_accepted_break() needs { Storage, ReadCache } fails { KernelError } {
+    cl_ok(rf_put(1000, "offer:x", "{\"name\":\"Offer X\"}")?, 201)?
+    cl_ok(rf_put(1000, "article:a", "{${RF_ARTICLE},\"featured_offer\":${rf_ref("offer:x")}}")?, 201)?
+    // It comes back, so the problem has an end.
+    pr_release_group("away", 2000, 2500)?
+    let no = rf_leave(1100, "offer:x", 2000, ",\"release_group_id\":\"away\"")?
+    assert no.0 == 422 && no.1.contains("\"until\":2500")
+    let at = no.1.find("ap1:") catch { NotFound { .. } => 0 }
+    let code = no.1[at..(at + 20)].clone()
+    let body = "{\"release_id\":\"leave\",\"effective_at\":2000,\"withdraw\":true,\"release_group_id\":\"away\"}"
+    cl_ok(cl_at(1100, http.Method.Post, "/v1/entities/offer:x/releases", "${CL_ED}X-Accept-Problems: ${code}\r\n", body)?, 201)?
+    let list = cl_get(1200, "/v1/problems?collection=article")?
+    assert list.contains("ref_not_found") && list.contains("\"at\":2000") && list.contains("\"until\":2500")
+    cl_ok(cl_at(1300, http.Method.Patch, "/v1/entities/article:a", CL_ED, "{\"title\":\"Other\"}")?, 200)?
+}
+
+test "RF-9: whoever accepts the broken reference sees it on the list of problems before it breaks" {
+    provide { Storage.Memory, ReadCache.Memory(64) } { rf_accepted_break()? }
+    // The list of problems reads every plan there is, which is another query on disk.
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        provide { Storage.Kv("/rf9"), ReadCache.Memory(64) } { rf_accepted_break()? }
+    }
+}
+
+test "RF-10: a new reference to something that is about to leave is refused as well" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_ok(rf_put(1000, "offer:x", "{\"name\":\"Offer X\"}")?, 201)?
+        cl_ok(rf_put(1000, "article:a", "{${RF_ARTICLE}}")?, 201)?
+        cl_ok(rf_leave(1100, "offer:x", 2000, "")?, 201)?
+        let late = cl_at(1200, http.Method.Patch, "/v1/entities/article:a", CL_ED, "{\"featured_offer\":${rf_ref("offer:x")}}")?
+        assert late.0 == 422 && late.1.contains("reference_end") && late.1.contains("\"at\":2000")
+        // For as long as the offer is there it may be featured.
+        pr_release_group("promo", 1500, 2000)?
+        let until = "{\"release_id\":\"promo\",\"release_group_id\":\"promo\",\"patch\":{\"featured_offer\":${rf_ref("offer:x")}}}"
+        cl_ok(cl_at(1200, http.Method.Post, "/v1/entities/article:a/releases", CL_ED, until)?, 201)?
+    }
+}
+
+test "RF-11: one atomic group may take an entity away and move the references to it" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        wr_put(1000, "note:b", "{\"title\":\"B\"}")?
+        wr_put(1000, "note:a", "{\"title\":\"A\",${ba_link("b")}}")?
+        ba_group(1000, "g", 2000)?
+        let leave = "{\"op\":\"delete\",\"entity_id\":\"note:b\"}"
+        let (alone, why) = ba_post(1100, "k1", "?release_group=g", leave)?
+        assert alone == 422 && why.contains("reference_end")
+        let (both, _) = ba_post(1100, "k2", "?release_group=g", "${leave},{\"op\":\"patch\",\"entity_id\":\"note:a\",\"data\":{\"next\":null}}")?
+        assert both == 200
+        assert !wr_call(1200, http.Method.Get, "/v1/problems?collection=note", CL_ADMIN, "")?.1.contains("ref_not_found")
+        assert ba_get(2000, "note:b")?.0 == 404 && !ba_get(2000, "note:a")?.1.contains("note:b")
+    }
+}
+
+priv fn rf_lead_call(now: u64, method: http.Method, path: str, headers: str, body: str) -> (u16, str) needs { Storage, ReadCache } fails { KernelError } {
+    let cfg = wr_cfg(now)
+    cfg.add_rules("note", [ApprovalRule {
+        id: "lead",
+        version: 1,
+        actions: ["publish"],
+        selector: RuleSelector { types: ["note"], elements: ["note:a"], tags: [], paths: ["*"] },
+        condition: .None,
+        role: "lead",
+    }])
+    provide { BdApi(cfg) } {
+        let resp = http.call(method, path, headers, body)
+        (resp.status, r3_body(resp)?)
+    }
+}
+
+/// The lead approves `release_id` of `note:a`.
+priv fn rf_lead_signs(release_id: str) -> (u16, str) needs { Storage, ReadCache } fails { KernelError } {
+    let at = "/v1/entities/note:a/releases/${release_id}"
+    let (_, raw) = rf_lead_call(1200, http.Method.Get, "${at}/preview", CL_ED, "")?
+    let p = std.json.decode<ReleasePreviewResponseDto>(raw) catch { std.json.Bad { .. } => fail KernelError.StorageError { detail: raw } }
+    rf_lead_call(1200, http.Method.Post, "${at}/approve", LIFE_LEAD, "{\"role\":\"lead\",\"token\":\"${p.token}\"}")?
+}
+
+/// Plans in the atomic group `g` that `note:b` leaves and `note:a`, which needs a lead, gets `patch`; then the
+/// lead approves. Returns both answers.
+priv fn rf_lead_group(patch: str) -> ((u16, str), (u16, str)) fails { KernelError } {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        wr_put(1000, "note:b", "{\"title\":\"B\"}")?
+        wr_put(1000, "note:a", "{\"title\":\"A\",${ba_link("b")}}")?
+        ba_group(1000, "g", 2000)?
+        let writes = "{\"writes\":[{\"op\":\"delete\",\"entity_id\":\"note:b\"},{\"op\":\"patch\",\"entity_id\":\"note:a\",\"data\":${patch}}]}"
+        let stored = rf_lead_call(1100, http.Method.Post, "/v1/batch?release_group=g", "${CL_ADMIN}X-Idempotency-Key: k\r\n", writes)?
+        (move stored, rf_lead_signs("g")?)
+    }
+}
+
+test "RF-12: an atomic group that waits for an approval is judged as it will be once approved" {
+    // The pending change is what removes the reference: nothing to complain about, before or after.
+    let (stored, signed) = rf_lead_group("{\"next\":null}")?
+    assert stored.0 == 200 && stored.1.contains("\"missing_roles\":[\"lead\"]") && !stored.1.contains("ref_not_found")
+    assert signed.0 == 200
+    // It changes something else: the answer says so at once, and the approval that would set it off is refused.
+    let (other, late) = rf_lead_group("{\"title\":\"New\"}")?
+    assert other.0 == 200 && other.1.contains("ref_not_found")
+    assert late.0 == 422 && late.1.contains("ref_not_found")
+}
+
+test "RF-13: a withdrawal that waits for an approval says what it would break, and cannot be approved" {
+    provide { Storage.Memory, ReadCache.Memory(64) } {
+        wr_put(1000, "note:a", "{\"title\":\"A\"}")?
+        wr_put(1000, "note:b", "{\"title\":\"B\",${ba_link("a")}}")?
+        let plan = "{\"release_id\":\"leave\",\"effective_at\":2000,\"withdraw\":true}"
+        let asked = rf_lead_call(1100, http.Method.Post, "/v1/entities/note:a/releases", CL_ED, plan)?
+        assert asked.0 == 201 && asked.1.contains("\"entity_id\":\"note:b\"") && asked.1.contains("reference_end")
+        let signed = rf_lead_signs("leave")?
+        assert signed.0 == 422 && signed.1.contains("reference_end")
     }
 }
