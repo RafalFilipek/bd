@@ -189,14 +189,25 @@ priv fn handle_get_drafts(req: http.Request, cfg: ApiConfig, server_now: u64) ->
         return resp
     }
     let caller = extract_http_caller(req)
-    if !caller.can_preview() {
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    if cfg.access_policy.is_some() {
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_preview() {
         if record_http_security_denial(req, caller, server_now, "drafts.list", entity_id, "Viewer denied drafts list") is .Some(er) {
             return er
         }
         return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "listing drafts requires Editor or higher role" })
     }
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "global"
     validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
     validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
 
@@ -230,9 +241,21 @@ priv fn handle_delete_draft(req: http.Request, cfg: ApiConfig, server_now: u64) 
     validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
     validate_ident("draft_name", draft_name) catch { err => return kernel_error_response(err) }
 
-    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "draft.delete", entity_id, "api")) {
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "draft.delete", entity_id, "api")) {
         .Ok(pair) => pair,
         .Err(resp) => return resp,
+    }
+    if cfg.access_policy.is_some() {
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.WriteDraft,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
     }
     let (_, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "DELETE", "/v1/entities/${entity_id}/drafts/${draft_name}")) {
         .Ok(pair) => pair,
@@ -283,14 +306,25 @@ priv fn handle_get_history(req: http.Request, cfg: ApiConfig, server_now: u64) -
         return resp
     }
     let caller = extract_http_caller(req)
-    if !caller.can_preview() {
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    if cfg.access_policy.is_some() {
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_preview() {
         if record_http_security_denial(req, caller, server_now, "entity.history", entity_id, "Viewer denied entity history") is .Some(er) {
             return er
         }
         return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "reading history requires Editor or higher role" })
     }
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "global"
     validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
     validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
 
@@ -390,14 +424,25 @@ priv fn handle_get_diff(req: http.Request, cfg: ApiConfig, server_now: u64) -> h
         return resp
     }
     let caller = extract_http_caller(req)
-    if !caller.can_preview() {
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    if cfg.access_policy.is_some() {
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_preview() {
         if record_http_security_denial(req, caller, server_now, "entity.diff", entity_id, "Viewer denied entity diff") is .Some(er) {
             return er
         }
         return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "diffing revisions requires Editor or higher role" })
     }
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "global"
     let .Some(from_ref) = q.lookup("from") else {
         return http.Response.json(400, ApiErrorDto { error: "bad_query", message: "missing required query param 'from'" })
     }
@@ -495,6 +540,24 @@ priv fn handle_post_restore(req: http.Request, cfg: ApiConfig, server_now: u64) 
     }
 
     let (rules, validators) = resolve_col_rules_and_validators(cfg, head.collection)
+    let diffs = compute_delta(head.fields, target_fields)
+    if cfg.access_policy.is_some() {
+        let flds: Vec<str> = Vec.with_capacity(diffs.len())
+        for di in 0..diffs.len() {
+            if diffs.get_view(di) is .Some(d) {
+                flds.push(d.path.clone())
+            }
+        }
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Publish,
+            collection: head.collection.clone(),
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            fields: move flds,
+        }) is .Some(resp) {
+            return resp
+        }
+    }
     if cfg.schema is .Some(reg) {
         let col = reg.resolve_collection(entity_id) catch { err => return kernel_error_response(err) }
         if gw_validate_document(reg, col, target_fields, .None, validators.view_of(), ValidationMode.Strict, scope_key) is .Err(resp) {
@@ -503,7 +566,6 @@ priv fn handle_post_restore(req: http.Request, cfg: ApiConfig, server_now: u64) 
     }
 
     // Enforce LIVE `ApprovalRule`s on restore delta -> `409 RestoreNeedsApproval` if guarded!
-    let diffs = compute_delta(head.fields, target_fields)
     if !rules.is_empty() {
         let subj = RuleSubject { type_name: head.collection.clone(), element_id: entity_id.clone(), tags: [] }
         let reqs = evaluate_required_approvals(rules.view_of(), subj, "publish", diffs.view_of())
@@ -657,7 +719,18 @@ priv fn handle_get_used_by(req: http.Request, cfg: ApiConfig, server_now: u64) -
         return resp
     }
     let caller = extract_http_caller(req)
-    if !caller.can_preview() {
+    if cfg.access_policy.is_some() {
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Read,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_preview() {
         if record_http_security_denial(req, caller, server_now, "entity.used_by", entity_id, "Viewer denied reverse-ref lookup") is .Some(er) {
             return er
         }
@@ -690,7 +763,17 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
         return resp
     }
     let caller = extract_http_caller(req)
-    if caller.is_viewer_only() {
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: "*",
+            entity_id: "inbox",
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if caller.is_viewer_only() {
         if record_http_security_denial(req, caller, server_now, "approvals.inbox", "inbox", "Viewer denied approvals inbox") is .Some(er) {
             return er
         }
@@ -812,9 +895,20 @@ priv fn handle_get_approvals_inbox(req: http.Request, cfg: ApiConfig, server_now
 
 /// `POST /v1/campaigns` — creates a multi-entity Campaign (`Atomic` or `Partial`).
 priv fn handle_post_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
-    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "campaign.create", "campaign", "api")) {
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "campaign.create", "campaign", "api")) {
         .Ok(pair) => pair,
         .Err(resp) => return resp,
+    }
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Publish,
+            collection: "*",
+            entity_id: "campaign",
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
     }
     let (body, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/campaigns")) {
         .Ok(pair) => pair,
@@ -903,7 +997,17 @@ priv fn handle_list_campaigns(req: http.Request, cfg: ApiConfig, server_now: u64
         return resp
     }
     let caller = extract_http_caller(req)
-    if !caller.can_preview() {
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: "*",
+            entity_id: "campaigns",
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_preview() {
         if record_http_security_denial(req, caller, server_now, "campaigns.list", "campaigns", "Viewer denied campaigns list") is .Some(er) {
             return er
         }
@@ -938,7 +1042,17 @@ priv fn handle_get_campaign(req: http.Request, cfg: ApiConfig, server_now: u64) 
         return resp
     }
     let caller = extract_http_caller(req)
-    if !caller.can_preview() {
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: "*",
+            entity_id: "campaign:${cid}",
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_preview() {
         if record_http_security_denial(req, caller, server_now, "campaign.get", "campaign:${cid}", "Viewer denied campaign get") is .Some(er) {
             return er
         }
@@ -1013,7 +1127,7 @@ priv fn handle_post_campaign_release(req: http.Request, cfg: ApiConfig, server_n
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "POST /v1/campaigns/{cid}/releases requires ApiConfig.schema" })
     }
-    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "campaign.release_add", "campaign:${cid}", "api")) {
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "campaign.release_add", "campaign:${cid}", "api")) {
         .Ok(pair) => pair,
         .Err(resp) => return resp,
     }
@@ -1088,6 +1202,15 @@ priv fn handle_post_campaign_release(req: http.Request, cfg: ApiConfig, server_n
 
     let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
     let delta = dehydrate_patch_json(col, patch_jv, head.fields) catch { err => return kernel_error_response(err) }
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.Publish,
+        collection: col.name.clone(),
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        fields: gw_map_keys(delta),
+    }) is .Some(resp) {
+        return resp
+    }
     let next_mat = apply_patch_map(head.fields, delta)
     let touched: Set<str> = Set.new()
     let dks = delta.keys_view()
@@ -1201,9 +1324,20 @@ priv fn handle_post_campaign_promote(req: http.Request, cfg: ApiConfig, server_n
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing campaign id" }),
     }
-    let (_, _) = match (gw_authorize_write(req, cfg, server_now, "campaign.promote", "campaign:${cid}", "api")) {
+    let (caller, _) = match (gw_authorize_write(req, cfg, server_now, "campaign.promote", "campaign:${cid}", "api")) {
         .Ok(pair) => pair,
         .Err(resp) => return resp,
+    }
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Publish,
+            collection: "*",
+            entity_id: "campaign:${cid}",
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
     }
     let (_, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/campaigns/${cid}/promote")) {
         .Ok(pair) => pair,
@@ -1240,9 +1374,20 @@ priv fn handle_post_campaign_revoke(req: http.Request, cfg: ApiConfig, server_no
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing campaign id" }),
     }
-    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "campaign.revoke", "campaign:${cid}", "api")) {
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "campaign.revoke", "campaign:${cid}", "api")) {
         .Ok(pair) => pair,
         .Err(resp) => return resp,
+    }
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Revoke,
+            collection: "*",
+            entity_id: "campaign:${cid}",
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
     }
     let (_, idem_opt) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/campaigns/${cid}/revoke")) {
         .Ok(pair) => pair,

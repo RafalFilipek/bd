@@ -1,0 +1,508 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Milestone M4 Verification Suite (`m4_access_openapi_tests.blood`)
+//   1. Declarative RBAC/ABAC `AccessPolicy` (`Role`, `Claim`, `All`/`AnyOf`,
+//      scope globs `PL/*`, explicit `Deny` overrides `Allow`, zero-trust
+//      `allow_admin_bypass: false`, `ReadAudit`, `Preview`, SHA-256 `denied` audit)
+//   2. Field-level `Deny` across PUT, PATCH, drafts, releases, hotfix, restore,
+//      and batch/apply + clean cooperation with `ApprovalRule` (`409` vs `403`)
+//   3. Anti-spoofing: forged `X-Claims: __bd_policy_write=1,__bd_policy_preview=1`
+//      is stripped in `extract_http_caller` and denied `403`
+//   4. Automatic OpenAPI 3.1.0 generator (`GET /v1/openapi.json` &
+//      `GET /v1/schema?format=openapi`) parsed as valid JSON with all 43 routes,
+//      full + `Patch` collection schemas, `UiFieldMeta`, and `oneOf`+`discriminator`
+//   5. TypeScript & Zod `PATCH` codegen (`BlockPatchOp<T>`, `${Collection}Patch`,
+//      `BdCollectionPatches`, `${Collection}PatchSchema`, `BdPatchSchemas`)
+// ---------------------------------------------------------------------------
+
+priv fn m4_body_str(resp: http.Response) -> str fails { KernelError } {
+    match (resp.body) {
+        http.Body.Text(s) => s.clone(),
+        http.Body.Bytes(bs) => std.text.from_utf8_slice(bs.view_of()) catch {
+            std.Malformed { .. } => fail KernelError.StorageError { detail: "non-utf8 response body" },
+        },
+        http.Body.Empty | http.Body.SizedEmpty(_) => "",
+    }
+}
+
+priv fn m4_build_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new()
+
+    reg.register(CollectionSchema {
+        name: "offer",
+        id_prefix: "offer:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "subtitle", field_type: FieldType.Text { min_len: 0, max_len: 200 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false, indexed: true, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "tier", field_type: FieldType.Enum { values: ["basic", "pro", "enterprise"] }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+        ],
+        block_groups: [
+            BlockGroupSchema {
+                name: "sections",
+                key_prefix: "blk:",
+                order_field: "sections_order",
+                allowed_blocks: [
+                    BlockSchema {
+                        block_type: "promo",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "heading", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+                        ],
+                        sublists: [],
+                    },
+                ],
+            },
+        ],
+    })
+
+    reg.register(CollectionSchema {
+        name: "page",
+        id_prefix: "page:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "slug", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: true, unique: true, unique_per_scope: true },
+            FieldSpec { pattern: "subtitle", field_type: FieldType.Text { min_len: 0, max_len: 200 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "published_at", field_type: FieldType.DateTime, required: false, allow_tombstone: true, indexed: true, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "featured_offers", field_type: FieldType.RefList { target_collection: "offer", min_items: 0, max_items: 10 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "body", field_type: FieldType.RichText { max_nodes: 100, allowed_ref_collections: ["page", "offer"] }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+        ],
+        groups: [
+            GroupSchema {
+                name: "seo",
+                required: false,
+                strict_fields: true,
+                fields: [
+                    FieldSpec { pattern: "meta_title", field_type: FieldType.Text { min_len: 0, max_len: 80 }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+                    FieldSpec { pattern: "noindex", field_type: FieldType.Bool, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+                ],
+            },
+        ],
+        keyed_maps: [
+            KeyedMapSchema {
+                name: "labels",
+                key_prefix: "lbl:",
+                strict_fields: true,
+                fields: [
+                    FieldSpec { pattern: "text", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                ],
+            },
+        ],
+        block_groups: [
+            BlockGroupSchema {
+                name: "layout",
+                key_prefix: "blk:",
+                order_field: "layout_order",
+                allowed_blocks: [
+                    BlockSchema {
+                        block_type: "hero",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "heading", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                            FieldSpec { pattern: "offer_ref", field_type: FieldType.Ref { target_collection: "offer" }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+                        ],
+                        sublists: [],
+                    },
+                    BlockSchema {
+                        block_type: "carousel",
+                        strict_fields: true,
+                        fields: [
+                            FieldSpec { pattern: "heading", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                        ],
+                        sublists: [
+                            KeyedMapSchema {
+                                name: "slides",
+                                key_prefix: "slide:",
+                                strict_fields: true,
+                                fields: [
+                                    FieldSpec { pattern: "caption", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            },
+        ],
+    })
+
+    reg.set_collection_ui("page", UiFieldMeta { label: "Landing Page", description: "Versioned marketing landing page" })
+    reg.set_field_ui("page", "title", UiFieldMeta { label: "Page Title", description: "Primary H1 title shown in browser" })
+    reg.set_field_ui("page", "seo.meta_title", UiFieldMeta { label: "SEO Meta Title", description: "Search engine snippet title" })
+    reg
+}
+
+priv fn m4_offer_batch_dict() -> BatchDictionary {
+    let dict = BatchDictionary.new("offer:")
+    dict.add_column("Tytuł", "title", BatchColumnKind.Text)
+    dict.add_column("Cena", "price", BatchColumnKind.Money)
+    dict
+}
+
+priv fn m4_cfo_rules() -> Vec<ApprovalRule> {
+    [
+        ApprovalRule {
+            id: "r-price-cfo",
+            version: 1,
+            actions: ["publish"],
+            selector: RuleSelector { types: ["offer"], elements: [], tags: [], paths: ["price"] },
+            condition: .Some(RuleCondition.Changed { path: "price" }),
+            role: "cfo",
+        },
+    ]
+}
+
+test "M4-1: AccessPolicy RBAC/ABAC, scope globs, Deny-wins, zero-trust admin, ReadAudit & SHA-256 audit" {
+    let reg = m4_build_schema()
+
+    let pol = AccessPolicy.strict_zero_trust()
+    pol.add_rule(AccessRule {
+        id: "public-read-pl",
+        effect: AccessEffect.Allow,
+        principal: PrincipalMatch.Any,
+        actions: [AccessAction.Read],
+        collections: ["offer", "page"],
+        scope_patterns: ["global", "PL/*"],
+        field_patterns: [],
+    })
+    pol.add_rule(AccessRule {
+        id: "marketing-pl-preview-write",
+        effect: AccessEffect.Allow,
+        principal: PrincipalMatch.All([
+            PrincipalMatch.Claim { key: "dept", value: "marketing" },
+            PrincipalMatch.Claim { key: "region", value: "PL" },
+        ]),
+        actions: [AccessAction.Preview, AccessAction.WriteDraft, AccessAction.Publish],
+        collections: ["offer", "page"],
+        scope_patterns: ["PL/*"],
+        field_patterns: [],
+    })
+    pol.add_rule(AccessRule {
+        id: "deny-marketing-vip",
+        effect: AccessEffect.Deny,
+        principal: PrincipalMatch.Claim { key: "dept", value: "marketing" },
+        actions: [AccessAction.Publish],
+        collections: ["*"],
+        scope_patterns: ["PL/vip"],
+        field_patterns: ["*"],
+    })
+    pol.add_rule(AccessRule {
+        id: "compliance-audit",
+        effect: AccessEffect.Allow,
+        principal: PrincipalMatch.AnyOf([
+            PrincipalMatch.Claim { key: "dept", value: "compliance" },
+            PrincipalMatch.Subject("sec-bot"),
+        ]),
+        actions: [AccessAction.ReadAudit],
+        collections: ["*"],
+        scope_patterns: ["*"],
+        field_patterns: [],
+    })
+
+    let cfg = ApiConfig.strict(1000)
+    cfg.schema = .Some(reg)
+    cfg.with_access_policy(move pol)
+
+    let adm_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: super-admin\r\nX-Roles: admin\r\n"
+    let mkt_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: anna\r\nX-Roles: viewer\r\nX-Claims: dept=marketing,region=PL\r\n"
+    let ed_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ed1\r\nX-Roles: editor\r\n"
+    let aud_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: auditor1\r\nX-Roles: viewer\r\nX-Claims: dept=compliance\r\n"
+
+    provide { Storage.Memory, ReadCache.Memory(128), BdApi(cfg) } {
+        // Zero-trust (`allow_admin_bypass == false`): even `admin` is DENIED write if no rule grants it!
+        let r_adm = http.call(http.Method.Put, "/v1/entities/offer:1?scope=PL", adm_h, "{\"title\":\"Fiber\",\"price\":\"99.00\"}")
+        assert r_adm.status == 403
+        assert (m4_body_str(r_adm)?).contains("access_denied")
+
+        // ABAC claim-only caller (`X-Roles: viewer`, `X-Claims: dept=marketing,region=PL`) CAN publish in `PL/web`!
+        let r_ok = http.call(http.Method.Put, "/v1/entities/offer:1?scope=PL/web", mkt_h, "{\"title\":\"Fiber PL Web\",\"price\":\"99.00\"}")
+        assert r_ok.status == 201
+
+        // Same marketing caller CANNOT publish to `DE` (outside `PL/*`) -> 403!
+        let r_de = http.call(http.Method.Put, "/v1/entities/offer:1?scope=DE", mkt_h, "{\"title\":\"Fiber DE\",\"price\":\"99.00\"}")
+        assert r_de.status == 403
+
+        // Explicit Deny on `PL/vip` overrides `PL/*` Allow -> 403!
+        let r_vip = http.call(http.Method.Put, "/v1/entities/offer:1?scope=PL/vip", mkt_h, "{\"title\":\"Fiber VIP\",\"price\":\"99.00\"}")
+        assert r_vip.status == 403
+        assert (m4_body_str(r_vip)?).contains("deny-marketing-vip")
+
+        // Claim-only marketing caller CAN run temporal preview `as_of=5000` on `PL/web`!
+        let r_prev = http.call(http.Method.Get, "/v1/entities/offer:1?scope=PL/web&as_of=5000", mkt_h, "")
+        assert r_prev.status == 200
+
+        // Public anonymous read on `PL/web` allowed by `public-read-pl`, denied on `DE`!
+        assert http.call(http.Method.Get, "/v1/entities/offer:1?scope=PL/web", "", "").status == 200
+        assert http.call(http.Method.Get, "/v1/entities/offer:1?scope=DE", "", "").status == 403
+
+        // `GET /v1/audit`: `editor` denied (403), claim `dept=compliance` allowed (200) & verifies SHA-256 chain!
+        assert http.call(http.Method.Get, "/v1/audit", ed_h, "").status == 403
+        let r_aud = http.call(http.Method.Get, "/v1/audit?outcome=denied&verify=true", aud_h, "")
+        assert r_aud.status == 200
+        let aud_body = m4_body_str(r_aud)?
+        assert aud_body.contains("access.publish")
+        assert aud_body.contains("deny-marketing-vip")
+        assert aud_body.contains("\"valid\":true")
+    }
+}
+
+test "M4-2: Field-level Deny across all write doors + cooperation with ApprovalRule (403 vs 409)" {
+    let reg = m4_build_schema()
+    let pol = AccessPolicy.new()
+    pol.add_rule(AccessRule {
+        id: "read-all",
+        effect: AccessEffect.Allow,
+        principal: PrincipalMatch.Any,
+        actions: [AccessAction.Read, AccessAction.Preview],
+        collections: ["offer"],
+        scope_patterns: ["*"],
+        field_patterns: [],
+    })
+    pol.add_rule(AccessRule {
+        id: "mkt-offer-ops",
+        effect: AccessEffect.Allow,
+        principal: PrincipalMatch.Claim { key: "dept", value: "marketing" },
+        actions: [AccessAction.WriteDraft, AccessAction.Publish, AccessAction.Hotfix],
+        collections: ["offer"],
+        scope_patterns: ["PL", "PL/*"],
+        field_patterns: [],
+    })
+    pol.add_rule(AccessRule {
+        id: "mkt-no-price",
+        effect: AccessEffect.Deny,
+        principal: PrincipalMatch.Claim { key: "dept", value: "marketing" },
+        actions: [AccessAction.WriteDraft, AccessAction.Publish, AccessAction.Hotfix],
+        collections: ["offer"],
+        scope_patterns: ["PL", "PL/*"],
+        field_patterns: ["price", "blk:*.price"],
+    })
+    pol.add_rule(AccessRule {
+        id: "pricing-editor-pub",
+        effect: AccessEffect.Allow,
+        principal: PrincipalMatch.Role("editor"),
+        actions: [AccessAction.WriteDraft, AccessAction.Publish],
+        collections: ["offer"],
+        scope_patterns: ["PL", "PL/*"],
+        field_patterns: [],
+    })
+    pol.add_rule(AccessRule {
+        id: "cfo-approve",
+        effect: AccessEffect.Allow,
+        principal: PrincipalMatch.Role("cfo"),
+        actions: [AccessAction.Approve],
+        collections: ["offer"],
+        scope_patterns: ["PL", "PL/*"],
+        field_patterns: [],
+    })
+
+    let breg = BatchRegistry.new()
+    breg.register(BatchProfile {
+        name: "offer",
+        entity_type: "offer",
+        dict: m4_offer_batch_dict(),
+        rules: m4_cfo_rules(),
+        validators: [],
+        schema: .Some(reg.clone()),
+    })
+
+    let cfg = ApiConfig.strict(1000)
+    cfg.schema = .Some(reg)
+    cfg.batch_registry = breg
+    cfg.collection_rules.insert("offer", m4_cfo_rules())
+    cfg.with_access_policy(move pol)
+
+    let adm_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: admin1\r\nX-Roles: admin\r\n"
+    let mkt_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: mkt1\r\nX-Roles: viewer\r\nX-Claims: dept=marketing\r\n"
+    let ed_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: ed1\r\nX-Roles: editor\r\n"
+    let cfo_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: cfo1\r\nX-Roles: cfo\r\n"
+
+    provide { Storage.Memory, ReadCache.Memory(128), BdApi(cfg) } {
+        // Admin (allowed via `allow_admin_bypass: true`) seeds offer:1 v1 & v2
+        let r_seed = http.call(http.Method.Put, "/v1/entities/offer:1?scope=PL", adm_h, "{\"title\":\"Fiber 300\",\"price\":\"79.99\"}")
+        assert r_seed.status == 201
+        let seed_s = m4_body_str(r_seed)?
+        let ack1 = std.json.decode<EntityWriteAckDto>(seed_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad ack1" },
+        }
+        let rev1 = ack1.rev_id
+
+        assert http.call(http.Method.Patch, "/v1/entities/offer:1?scope=PL", adm_h, "{\"price\":\"89.99\"}").status == 200
+
+        // 1. Marketing PATCH `title` ONLY -> 200 OK!
+        assert http.call(http.Method.Patch, "/v1/entities/offer:1?scope=PL", mkt_h, "{\"title\":\"Fiber 300 Super\"}").status == 200
+
+        // 2. Marketing PATCH `price` -> 403 access_denied (`mkt-no-price`)!
+        let r_price_deny = http.call(http.Method.Patch, "/v1/entities/offer:1?scope=PL", mkt_h, "{\"price\":\"10.00\"}")
+        assert r_price_deny.status == 403
+        assert (m4_body_str(r_price_deny)?).contains("mkt-no-price")
+
+        // 3. Marketing POST /drafts touching `price` -> 403; touching `title` -> 201!
+        assert http.call(http.Method.Post, "/v1/entities/offer:1/drafts?scope=PL", mkt_h, "{\"name\":\"d1\",\"patch\":{\"price\":\"1.00\"}}").status == 403
+        assert http.call(http.Method.Post, "/v1/entities/offer:1/drafts?scope=PL", mkt_h, "{\"name\":\"d1\",\"patch\":{\"title\":\"Draft Title\"}}").status == 201
+
+        // 4. Marketing POST /releases touching `blk:*.price` -> 403!
+        let blk_rel = "{\"release_id\":\"rel_blk\",\"effective_at\":2000,\"patch\":{\"sections\":{\"upsert\":[{\"id\":\"p1\",\"type\":\"promo\",\"heading\":\"Deal\",\"price\":\"19.00\"}]}}}"
+        assert http.call(http.Method.Post, "/v1/entities/offer:1/releases?scope=PL", mkt_h, blk_rel).status == 403
+
+        // 5. Marketing POST /hotfix touching `price` -> 403!
+        assert http.call(http.Method.Post, "/v1/entities/offer:1/hotfix?scope=PL", mkt_h, "{\"seen_head\":\"v:3\",\"patch\":{\"price\":\"5.00\"}}").status == 403
+
+        // 6. Marketing POST /restore to rev1 (where `price` differs!) -> 403!
+        assert http.call(http.Method.Post, "/v1/entities/offer:1/restore?scope=PL", mkt_h, "{\"rev_id\":${rev1}}").status == 403
+
+        // 7. Marketing POST /batch/apply changing `Cena` (price) -> 403; changing `Tytuł` -> 200!
+        let mkt_b1 = "${mkt_h}X-Idempotency-Key: m4-b-deny\r\n"
+        let tsv_deny = "Zmiana\tM4 Price Test\nRekordy\tdodaj lub zmień\nID\tTytuł\tCena\n1\tFiber 300 Super\t12,00\n"
+        assert http.call(http.Method.Post, "/v1/batch/apply?scope=PL&collection=offer", mkt_b1, tsv_deny).status == 403
+
+        let mkt_b2 = "${mkt_h}X-Idempotency-Key: m4-b-ok\r\n"
+        let tsv_ok = "Zmiana\tM4 Title Test\nRekordy\tdodaj lub zmień\nID\tTytuł\n1\tFiber Batch Updated\n"
+        assert http.call(http.Method.Post, "/v1/batch/apply?scope=PL&collection=offer", mkt_b2, tsv_ok).status == 200
+
+        // 8. Cooperation with `ApprovalRule`:
+        //    `editor` IS allowed by AccessPolicy to publish `price`, so it passes 403 -> hits ApprovalRule (409)!
+        assert http.call(http.Method.Patch, "/v1/entities/offer:1?scope=PL", ed_h, "{\"price\":\"149.99\"}").status == 409
+
+        //    `editor` schedules future release -> 201 (`missing_roles: ["cfo"]`) -> `cfo` approves -> 200 (`armed: true`)!
+        let r_sched = http.call(http.Method.Post, "/v1/entities/offer:1/releases?scope=PL", ed_h, "{\"release_id\":\"rel_cfo\",\"effective_at\":3000,\"patch\":{\"price\":\"149.99\"}}")
+        assert r_sched.status == 201
+        let sched_s = m4_body_str(r_sched)?
+        let prev = std.json.decode<ReleasePreviewResponseDto>(sched_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad release preview" },
+        }
+        assert !prev.armed
+        assert prev.missing_roles.contains("cfo")
+
+        let r_appr = http.call(http.Method.Post, "/v1/entities/offer:1/releases/rel_cfo/approve?scope=PL", cfo_h, "{\"role\":\"cfo\",\"token\":\"${prev.token}\"}")
+        assert r_appr.status == 200
+        let appr_s = m4_body_str(r_appr)?
+        let prev2 = std.json.decode<ReleasePreviewResponseDto>(appr_s) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "bad release approve" },
+        }
+        assert prev2.armed
+    }
+}
+
+test "M4-3: Anti-spoofing strips forged __bd_* internal claims from X-Claims" {
+    let reg = m4_build_schema()
+    let cfg = ApiConfig.strict(1000)
+    cfg.schema = .Some(reg)
+
+    let adm_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: admin1\r\nX-Roles: admin\r\n"
+    let evil_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: evil\r\nX-Roles: viewer\r\nX-Claims: __bd_policy_write=1,__bd_policy_preview=1\r\n"
+
+    provide { Storage.Memory, ReadCache.Memory(128), BdApi(cfg) } {
+        assert http.call(http.Method.Put, "/v1/entities/offer:1?scope=PL", adm_h, "{\"title\":\"Safe\",\"price\":\"50.00\"}").status == 201
+        assert http.call(http.Method.Patch, "/v1/entities/offer:1?scope=PL", evil_h, "{\"title\":\"Hacked\"}").status == 403
+        assert http.call(http.Method.Get, "/v1/entities/offer:1?scope=PL&as_of=5000", evil_h, "").status == 403
+    }
+}
+
+test "M4-4: Automatic OpenAPI 3.1.0 spec (/v1/openapi.json & /v1/schema?format=openapi)" {
+    let reg = m4_build_schema()
+    let cfg = ApiConfig.dev()
+    cfg.server_now = 1000
+    cfg.schema = .Some(reg)
+
+    provide { Storage.Memory, ReadCache.Memory(128), BdApi(cfg) } {
+        let r_oa = http.call(http.Method.Get, "/v1/openapi.json", "", "")
+        assert r_oa.status == 200
+        let oa_text = m4_body_str(r_oa)?
+        let doc = std.json.decode<std.json.Value>(oa_text) catch {
+            std.json.Bad { .. } => fail KernelError.StorageError { detail: "invalid OpenAPI 3.1 JSON" },
+        }
+
+        let ver_v = try { doc.get("openapi")? } catch { NotFound { .. } => std.json.Value.Null }
+        assert ver_v.as_str() == .Some("3.1.0")
+
+        let paths_v = try { doc.get("paths")? } catch { NotFound { .. } => std.json.Value.Null }
+        assert (try paths_v.get("/health")).is_ok()
+        assert (try paths_v.get("/v1/openapi.json")).is_ok()
+        assert (try paths_v.get("/v1/schema")).is_ok()
+        assert (try paths_v.get("/v1/collections/{col}/entities")).is_ok()
+        assert (try paths_v.get("/v1/entities/{id}")).is_ok()
+        assert (try paths_v.get("/v1/entities/{id}/drafts")).is_ok()
+        assert (try paths_v.get("/v1/entities/{id}/history")).is_ok()
+        assert (try paths_v.get("/v1/entities/{id}/diff")).is_ok()
+        assert (try paths_v.get("/v1/entities/{id}/restore")).is_ok()
+        assert (try paths_v.get("/v1/entities/{id}/used-by")).is_ok()
+        assert (try paths_v.get("/v1/entities/{id}/releases")).is_ok()
+        assert (try paths_v.get("/v1/entities/{id}/hotfix")).is_ok()
+        assert (try paths_v.get("/v1/entities/{id}/overlays")).is_ok()
+        assert (try paths_v.get("/v1/approvals/inbox")).is_ok()
+        assert (try paths_v.get("/v1/campaigns")).is_ok()
+        assert (try paths_v.get("/v1/batch/apply")).is_ok()
+        assert (try paths_v.get("/v1/fast/{id}")).is_ok()
+        assert (try paths_v.get("/v1/ledger/{id}")).is_ok()
+        assert (try paths_v.get("/v1/audit")).is_ok()
+
+        let comp_v = try { doc.get("components")? } catch { NotFound { .. } => std.json.Value.Null }
+        let sec_v = try { comp_v.get("securitySchemes")? } catch { NotFound { .. } => std.json.Value.Null }
+        assert (try sec_v.get("ActorHeaders")).is_ok()
+        assert (try sec_v.get("BearerAuth")).is_ok()
+
+        let schemas_v = try { comp_v.get("schemas")? } catch { NotFound { .. } => std.json.Value.Null }
+        assert (try schemas_v.get("Page")).is_ok()
+        assert (try schemas_v.get("PagePatch")).is_ok()
+        assert (try schemas_v.get("Offer")).is_ok()
+        assert (try schemas_v.get("OfferPatch")).is_ok()
+        assert (try schemas_v.get("PageLayoutBlock")).is_ok()
+        assert (try schemas_v.get("PageLayoutHeroBlock")).is_ok()
+        assert (try schemas_v.get("PageLayoutCarouselBlock")).is_ok()
+        assert (try schemas_v.get("BlockPatchOp")).is_ok()
+
+        assert oa_text.contains("\"title\":\"Landing Page\"")
+        assert oa_text.contains("\"title\":\"Page Title\"")
+        assert oa_text.contains("\"title\":\"SEO Meta Title\"")
+        assert oa_text.contains("\"discriminator\":{\"propertyName\":\"type\"")
+        assert oa_text.contains("\"slides\":")
+        assert oa_text.contains("\"type\":[\"string\",\"null\"]")
+
+        let r_alias = http.call(http.Method.Get, "/v1/schema?format=openapi", "", "")
+        assert r_alias.status == 200
+        assert (m4_body_str(r_alias)?) == oa_text
+        assert bd_route_specs().len() == 43
+    }
+}
+
+test "M4-5: TypeScript & Zod PATCH codegen (BlockPatchOp, Patch schemas, tombstones)" {
+    let reg = m4_build_schema()
+    let cfg = ApiConfig.dev()
+    cfg.server_now = 1000
+    cfg.schema = .Some(reg)
+
+    provide { Storage.Memory, ReadCache.Memory(128), BdApi(cfg) } {
+        let r_ts = http.call(http.Method.Get, "/v1/schema?format=ts", "", "")
+        assert r_ts.status == 200
+        let ts = m4_body_str(r_ts)?
+        assert ts.contains("export interface BlockPatchOp<T>")
+        assert ts.contains("export interface PagePatch")
+        assert ts.contains("export interface OfferPatch")
+        assert ts.contains("subtitle?: string | null;")
+        assert ts.contains("layout?: PageLayoutBlock[] | BlockPatchOp<PageLayoutBlock>;")
+        assert ts.contains("export interface BdCollectionPatches")
+        assert ts.contains("page: PagePatch;")
+        assert ts.contains("offer: OfferPatch;")
+
+        let r_zod = http.call(http.Method.Get, "/v1/schema?format=zod", "", "")
+        assert r_zod.status == 200
+        let zod = m4_body_str(r_zod)?
+        assert zod.contains("export const blockPatchOpSchema =")
+        assert zod.contains("export const PagePatchSchema = z.object(")
+        assert zod.contains("export const OfferPatchSchema = z.object(")
+        assert zod.contains("subtitle: z.string().min(0).max(200).nullable().optional(),")
+        assert zod.contains("layout: z.union([z.array(PageLayoutBlockSchema), blockPatchOpSchema(PageLayoutBlockSchema)]).optional(),")
+        assert zod.contains("export type PagePatchInput = z.infer<typeof PagePatchSchema>;")
+        assert zod.contains("export const BdPatchSchemas = {")
+        assert zod.contains("page: PagePatchSchema,")
+    }
+}

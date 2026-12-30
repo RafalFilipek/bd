@@ -251,8 +251,108 @@ pub fn gw_json_resp_with_etag(status: u16, etag: Option<str>, move body: str) ->
     resp
 }
 
+/// Structured RBAC/ABAC access check passed to `gw_check_access`.
+pub struct GwAccessCheck {
+    pub action: AccessAction,
+    pub collection: str,
+    pub entity_id: str,
+    pub scope_key: str,
+    pub fields: Vec<str>,
+}
+
+/// Resolves a collection name for `entity_id` via `cfg.schema` (or prefix before `:`, or `"*"`).
+pub fn gw_resolve_collection_name(cfg: ApiConfig, entity_id: str) -> str {
+    if cfg.schema is .Some(reg) {
+        if (try reg.resolve_collection(entity_id)) is .Ok(col) {
+            return col.name
+        }
+    }
+    let colon = entity_id.find(":") catch { NotFound { .. } => return "*" }
+    if colon > 0 {
+        entity_id[0..colon].clone()
+    } else {
+        "*"
+    }
+}
+
+/// Returns deterministically sorted keys of a field delta map for field-level `AccessPolicy` checks.
+pub fn gw_map_keys(m: Map<str, Val>) -> Vec<str> {
+    let ks = m.keys_view()
+    let out: Vec<str> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        out.push(ks[i].clone())
+    }
+    out.sort()
+    out
+}
+
+/// Returns a local `CallerIdentity` copy with internal policy-approved preview capability (never mutates roles).
+pub fn gw_grant_policy_preview(caller: CallerIdentity) -> CallerIdentity {
+    let claims = caller.claims.clone()
+    claims.insert("__bd_policy_preview", "1")
+    CallerIdentity {
+        actor: caller.actor.clone(),
+        on_behalf_of: caller.on_behalf_of.clone(),
+        roles: caller.roles.clone(),
+        claims: move claims,
+    }
+}
+
+/// Returns a local `CallerIdentity` copy with internal policy-approved write capability (never mutates roles).
+pub fn gw_grant_policy_write(caller: CallerIdentity) -> CallerIdentity {
+    let claims = caller.claims.clone()
+    claims.insert("__bd_policy_write", "1")
+    claims.insert("__bd_policy_preview", "1")
+    CallerIdentity {
+        actor: caller.actor.clone(),
+        on_behalf_of: caller.on_behalf_of.clone(),
+        roles: caller.roles.clone(),
+        claims: move claims,
+    }
+}
+
+/// Evaluates `cfg.access_policy` (when configured). On `Deny`, records a tamper-evident SHA-256
+/// `outcome: "denied"` audit event and returns `403 Forbidden` (`error: "access_denied"`).
+pub fn gw_check_access(
+    req: http.Request,
+    cfg: ApiConfig,
+    caller: CallerIdentity,
+    server_now: u64,
+    check: GwAccessCheck,
+) -> Option<http.Response> needs { Storage } {
+    let .Some(policy) = cfg.access_policy else {
+        return .None
+    }
+    let decision = policy.evaluate(AccessRequest {
+        caller: caller.clone(),
+        action: check.action,
+        collection: check.collection.clone(),
+        scope_key: check.scope_key.clone(),
+        fields: check.fields.clone(),
+    })
+    match (decision) {
+        AccessDecision.Allowed { .. } => .None,
+        AccessDecision.Denied { rule_id, reason } => {
+            let act_lbl = "access.${access_action_label(check.action)}"
+            let detail = match (rule_id) {
+                .Some(rid) => "rule=${rid}: ${reason}",
+                .None => reason.clone(),
+            }
+            if record_http_security_denial(req, caller, server_now, act_lbl, check.entity_id, detail) is .Some(er) {
+                return .Some(er)
+            }
+            .Some(http.Response.json(403, ApiErrorDto {
+                error: "access_denied",
+                message: reason,
+            }))
+        },
+    }
+}
+
 /// Single write authorization gate used across ALL HTTP mutation endpoints:
-/// enforces `IdentityMode.Strict` (`401`), checks `caller.can_write()` (`403`), and logs SHA-256 denials.
+/// enforces `IdentityMode.Strict` (`401`), checks `caller.can_write()` (`403`) when no `AccessPolicy`
+/// is attached (when `AccessPolicy` IS attached, `gw_check_access` evaluates exact RBAC/ABAC rules),
+/// and logs SHA-256 denials.
 pub fn gw_authorize_write(
     req: http.Request,
     cfg: ApiConfig,
@@ -274,7 +374,7 @@ pub fn gw_authorize_write(
             return .Err(resp)
         },
     }
-    if !caller.can_write() {
+    if cfg.access_policy.is_none() && !caller.can_write() {
         if record_http_security_denial(req, caller, server_now, action, target_id, "caller lacks write role") is .Some(er) {
             return .Err(er)
         }
@@ -286,7 +386,7 @@ pub fn gw_authorize_write(
     .Ok((move caller, move audit_ctx))
 }
 
-/// Single hotfix authorization gate (`IdentityMode.Strict` `401` + `caller.can_hotfix()` `403` + SHA-256 denial audit).
+/// Single hotfix authorization gate (`IdentityMode.Strict` `401` + `caller.can_hotfix()` `403` when no `AccessPolicy` + SHA-256 denial audit).
 pub fn gw_authorize_hotfix(
     req: http.Request,
     cfg: ApiConfig,
@@ -306,7 +406,7 @@ pub fn gw_authorize_hotfix(
             return .Err(resp)
         },
     }
-    if !caller.can_hotfix() {
+    if cfg.access_policy.is_none() && !caller.can_hotfix() {
         if record_http_security_denial(req, caller, server_now, "release.hotfix", target_id, "hotfix requires HotfixPublisher or Admin") is .Some(er) {
             return .Err(er)
         }

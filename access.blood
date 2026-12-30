@@ -1,0 +1,327 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Declarative Optional RBAC / ABAC AccessPolicy (`access.blood`) — M4
+// ---------------------------------------------------------------------------
+// Completely domain-agnostic access control decoupled from any specific model
+// (CMS, CRM, PIM, GDPR Consents). Works alongside `ApprovalRule`:
+//   - `AccessPolicy` decides IF a caller is allowed to execute an action on
+//     `(collection, scope_key, fields)` -> `403 Forbidden` + SHA-256 `denied` audit.
+//   - `ApprovalRule` decides WHOSE signatures are required before publishing
+//     -> `409 Conflict` / pending approval queue (`GET /v1/approvals/inbox`).
+//
+// Invariants:
+//   - Explicit `AccessEffect.Deny` ALWAYS overrides `AccessEffect.Allow`.
+//   - Default-deny whenever `AccessPolicy` is attached to `ApiConfig`.
+//   - Field-level writes check EVERY touched field path against Deny & Allow rules.
+//   - Multi-role + ABAC claim combinators (`Role`, `Claim`, `Subject`, `All`, `AnyOf`).
+// ---------------------------------------------------------------------------
+
+/// Effect of a matching `AccessRule` (`Deny` always wins over `Allow`).
+@derive(Eq, Copy, std.Json)
+pub enum AccessEffect {
+    Allow,
+    Deny,
+}
+
+/// Canonical actions controlled by `AccessPolicy`.
+@derive(Eq, Copy, std.Json)
+pub enum AccessAction {
+    Read,
+    Preview,
+    WriteDraft,
+    Publish,
+    Approve,
+    Revoke,
+    Hotfix,
+    ReadAudit,
+    Admin,
+}
+
+pub fn access_action_label(a: AccessAction) -> str {
+    match (a) {
+        AccessAction.Read => "read",
+        AccessAction.Preview => "preview",
+        AccessAction.WriteDraft => "write_draft",
+        AccessAction.Publish => "publish",
+        AccessAction.Approve => "approve",
+        AccessAction.Revoke => "revoke",
+        AccessAction.Hotfix => "hotfix",
+        AccessAction.ReadAudit => "read_audit",
+        AccessAction.Admin => "admin",
+    }
+}
+
+/// Declarative principal matcher supporting RBAC roles, ABAC IdP/JWT claims, and combinators.
+@derive(Eq)
+pub enum PrincipalMatch {
+    Any,
+    Role(str),
+    Claim { key: str, value: str },
+    Subject(str),
+    All(Vec<PrincipalMatch>),
+    AnyOf(Vec<PrincipalMatch>),
+}
+
+/// One declarative RBAC/ABAC access rule.
+pub struct AccessRule {
+    pub id: str,
+    pub effect: AccessEffect,
+    pub principal: PrincipalMatch,
+    /// Actions covered by this rule (`AccessAction.Admin` matches every action).
+    pub actions: Vec<AccessAction>,
+    /// Collection name patterns (e.g. `["page", "article"]`, `["*"]`). Empty matches all collections.
+    pub collections: Vec<str>,
+    /// Scope patterns (e.g. `["PL", "PL/*"]`, `["*"]`). Empty matches all scopes.
+    pub scope_patterns: Vec<str>,
+    /// Field path patterns (e.g. `["*"]`, `["price", "blk:*.price", "seo.*"]`). Empty matches all fields.
+    pub field_patterns: Vec<str>,
+}
+
+/// Top-level optional RBAC/ABAC policy attached to `ApiConfig.access_policy`.
+pub struct AccessPolicy {
+    pub rules: Vec<AccessRule>,
+    /// When true, callers holding `"admin"` role bypass policy evaluation (set `false` for strict zero-trust).
+    pub allow_admin_bypass: bool,
+}
+
+pub fn AccessPolicy.new() -> AccessPolicy {
+    AccessPolicy {
+        rules: [],
+        allow_admin_bypass: true,
+    }
+}
+
+pub fn AccessPolicy.strict_zero_trust() -> AccessPolicy {
+    AccessPolicy {
+        rules: [],
+        allow_admin_bypass: false,
+    }
+}
+
+pub fn AccessPolicy.add_rule(mut policy: AccessPolicy, move rule: AccessRule) {
+    policy.rules.push(move rule)
+}
+
+/// Authorization request evaluated against `AccessPolicy`.
+pub struct AccessRequest {
+    pub caller: CallerIdentity,
+    pub action: AccessAction,
+    pub collection: str,
+    pub scope_key: str,
+    /// Touched field paths for field-level checks (empty for entity/endpoint-level checks).
+    pub fields: Vec<str>,
+}
+
+/// Deterministic authorization outcome returned by `AccessPolicy.evaluate`.
+@derive(Eq)
+pub enum AccessDecision {
+    Allowed { rule_id: str },
+    Denied { rule_id: Option<str>, reason: str },
+}
+
+pub fn AccessDecision.is_allowed(d: AccessDecision) -> bool {
+    match (d) {
+        AccessDecision.Allowed { .. } => true,
+        AccessDecision.Denied { .. } => false,
+    }
+}
+
+priv fn principal_matches(m: PrincipalMatch, caller: CallerIdentity) -> bool {
+    match (m) {
+        PrincipalMatch.Any => true,
+        PrincipalMatch.Role(role) => caller.has_role(role),
+        PrincipalMatch.Claim { key, value } => match (caller.claims.lookup(key)) {
+            .Some(v) => v == value,
+            .None => false,
+        },
+        PrincipalMatch.Subject(sub) => {
+            caller.actor.subject == sub || PrincipalRef.canonical_id(caller.actor) == sub
+        },
+        PrincipalMatch.All(items) => {
+            if items.is_empty() {
+                return false
+            }
+            for i in 0..items.len() {
+                if items.get_view(i) is .Some(sub_m) {
+                    if !principal_matches(sub_m.to_owned(), caller) {
+                        return false
+                    }
+                }
+            }
+            true
+        },
+        PrincipalMatch.AnyOf(items) => {
+            for i in 0..items.len() {
+                if items.get_view(i) is .Some(sub_m) {
+                    if principal_matches(sub_m.to_owned(), caller) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn action_matches(rule_actions: [AccessAction], target: AccessAction) -> bool {
+    for i in 0..rule_actions.len() {
+        if rule_actions[i] == target || rule_actions[i] == AccessAction.Admin {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collection_matches(patterns: [str], collection: str) -> bool {
+    if patterns.is_empty() {
+        return true
+    }
+    for i in 0..patterns.len() {
+        let p = patterns[i]
+        if p == "*" || p == collection || path_matches_rule(p, collection) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scope_matches(patterns: [str], scope_key: str) -> bool {
+    if patterns.is_empty() {
+        return true
+    }
+    for i in 0..patterns.len() {
+        let p = patterns[i]
+        if p == "*" || p == scope_key {
+            return true
+        }
+        if p.ends_with("/*") {
+            let prefix = p[0..(p.len() - 1)] // includes trailing '/'
+            if scope_key.starts_with(prefix) && scope_key.len() > prefix.len() {
+                return true
+            }
+        } else if p.contains("*") && path_matches_rule(p, scope_key) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn field_patterns_match_all(patterns: [str]) -> bool {
+    if patterns.is_empty() {
+        return true
+    }
+    for i in 0..patterns.len() {
+        if patterns[i] == "*" || patterns[i] == "$" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn field_matches(patterns: [str], field: str) -> bool {
+    if patterns.is_empty() {
+        return true
+    }
+    for i in 0..patterns.len() {
+        if path_matches_rule(patterns[i], field) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rule_matches_envelope(r: AccessRule, req: AccessRequest) -> bool {
+    principal_matches(r.principal, req.caller)
+        && action_matches(r.actions.view_of(), req.action)
+        && collection_matches(r.collections.view_of(), req.collection)
+        && scope_matches(r.scope_patterns.view_of(), req.scope_key)
+}
+
+/// Evaluates `req` against `policy`:
+/// - `allow_admin_bypass && caller.is_admin()` -> `Allowed("admin_bypass")`
+/// - Explicit `Deny` ALWAYS overrides `Allow`
+/// - When `req.fields` is empty: checks entity/endpoint-level Deny (`*`/empty field_patterns) then Allow
+/// - When `req.fields` is non-empty: EVERY field must be NOT denied and matched by at least one Allow rule
+pub fn AccessPolicy.evaluate(policy: AccessPolicy, req: AccessRequest) -> AccessDecision {
+    if policy.allow_admin_bypass && req.caller.is_admin() {
+        return AccessDecision.Allowed { rule_id: "admin_bypass" }
+    }
+
+    let act_lbl = access_action_label(req.action)
+
+    if req.fields.is_empty() {
+        // 1. Explicit entity-level Deny always wins!
+        for i in 0..policy.rules.len() {
+            if policy.rules.get_view(i) is .Some(r) {
+                if r.effect == AccessEffect.Deny
+                    && rule_matches_envelope(r.to_owned(), req)
+                    && field_patterns_match_all(r.field_patterns.view_of())
+                {
+                    return AccessDecision.Denied {
+                        rule_id: .Some(r.id.clone()),
+                        reason: "action '${act_lbl}' on '${req.collection}@${req.scope_key}' denied by rule '${r.id}'",
+                    }
+                }
+            }
+        }
+        // 2. Any matching Allow rule grants access.
+        for i in 0..policy.rules.len() {
+            if policy.rules.get_view(i) is .Some(r) {
+                if r.effect == AccessEffect.Allow && rule_matches_envelope(r.to_owned(), req) {
+                    return AccessDecision.Allowed { rule_id: r.id.clone() }
+                }
+            }
+        }
+        return AccessDecision.Denied {
+            rule_id: .None,
+            reason: "no access rule allows action '${act_lbl}' on '${req.collection}@${req.scope_key}'",
+        }
+    }
+
+    // Field-level evaluation: EVERY touched field must pass (no Deny + at least one Allow).
+    let first_allow_id: Option<str> = .None
+    for fi in 0..req.fields.len() {
+        let f = req.fields[fi]
+        // Pass A: check explicit Deny on this field first!
+        for ri in 0..policy.rules.len() {
+            if policy.rules.get_view(ri) is .Some(r) {
+                if r.effect == AccessEffect.Deny
+                    && rule_matches_envelope(r.to_owned(), req)
+                    && field_matches(r.field_patterns.view_of(), f)
+                {
+                    return AccessDecision.Denied {
+                        rule_id: .Some(r.id.clone()),
+                        reason: "action '${act_lbl}' on field '${f}' in '${req.collection}@${req.scope_key}' denied by rule '${r.id}'",
+                    }
+                }
+            }
+        }
+        // Pass B: require at least one matching Allow rule covering this field!
+        let allow_id_opt: Option<str> = for ri in 0..policy.rules.len() {
+            if policy.rules.get_view(ri) is .Some(r) {
+                if r.effect == AccessEffect.Allow
+                    && rule_matches_envelope(r.to_owned(), req)
+                    && field_matches(r.field_patterns.view_of(), f)
+                {
+                    break .Some(r.id.clone())
+                }
+            }
+        } else {
+            .None
+        }
+        match (allow_id_opt) {
+            .Some(aid) => {
+                if first_allow_id.is_none() {
+                    first_allow_id = .Some(move aid)
+                }
+            },
+            .None => return AccessDecision.Denied {
+                rule_id: .None,
+                reason: "no access rule allows action '${act_lbl}' on field '${f}' in '${req.collection}@${req.scope_key}'",
+            },
+        }
+    }
+
+    AccessDecision.Allowed { rule_id: first_allow_id ?? "allow" }
+}

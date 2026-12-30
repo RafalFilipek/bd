@@ -371,14 +371,25 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
         return resp
     }
     let caller = extract_http_caller(req)
-    if !caller.can_preview() {
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    if cfg.access_policy.is_some() {
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_preview() {
         if record_http_security_denial(req, caller, server_now, "releases.list", entity_id, "Viewer denied releases list") is .Some(er) {
             return er
         }
         return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "listing releases requires Editor or higher role" })
     }
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "global"
     validate_ident("entity_id", entity_id) catch { err => return kernel_error_response(err) }
     validate_ident("scope_key", scope_key) catch { err => return kernel_error_response(err) }
 
@@ -481,7 +492,7 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "POST /v1/entities/{id}/releases requires ApiConfig.schema" })
     }
-    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "release.add", entity_id, "api")) {
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "release.add", entity_id, "api")) {
         .Ok(pair) => pair,
         .Err(resp) => return resp,
     }
@@ -592,6 +603,15 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
     }
     let delta = dehydrate_patch_json(col, patch_jv, base_state) catch {
         err => return kernel_error_response(err),
+    }
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.Publish,
+        collection: col.name.clone(),
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        fields: gw_map_keys(delta),
+    }) is .Some(resp) {
+        return resp
     }
     let next_mat = apply_patch_map(base_state, delta)
     let touched: Set<str> = Set.new()
@@ -737,7 +757,7 @@ priv fn handle_patch_release(req: http.Request, cfg: ApiConfig, server_now: u64)
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "PATCH /v1/entities/{id}/releases/{rid} requires ApiConfig.schema" })
     }
-    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "release.edit", entity_id, "api")) {
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "release.edit", entity_id, "api")) {
         .Ok(pair) => pair,
         .Err(resp) => return resp,
     }
@@ -806,14 +826,25 @@ priv fn handle_patch_release(req: http.Request, cfg: ApiConfig, server_now: u64)
     )
 
     let prev_target = apply_patch_map(head.fields, r.candidate_patch)
+    let edited_fields: Vec<str> = []
     let next_target = match (rel_jget(jv, "patch")) {
         .Some(patch_jv) => {
             let edit_delta = dehydrate_patch_json(col, patch_jv, prev_target) catch {
                 err => return kernel_error_response(err),
             }
+            edited_fields = gw_map_keys(edit_delta)
             apply_patch_map(prev_target, edit_delta)
         },
         .None => prev_target,
+    }
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.Publish,
+        collection: col.name.clone(),
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        fields: move edited_fields,
+    }) is .Some(resp) {
+        return resp
     }
     if gw_validate_document(reg, col, next_target, .None, validators.view_of(), ValidationMode.Strict, scope_key) is .Err(resp) {
         return resp
@@ -934,14 +965,25 @@ priv fn handle_get_release_preview(req: http.Request, cfg: ApiConfig, server_now
         return resp
     }
     let caller = extract_http_caller(req)
-    if !caller.can_preview() {
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
+    if cfg.access_policy.is_some() {
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_preview() {
         if record_http_security_denial(req, caller, server_now, "release.preview", entity_id, "Viewer denied release preview") is .Some(er) {
             return er
         }
         return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "release preview requires Editor or higher role" })
     }
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "global"
     let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
     let .Some(head) = head_opt else {
         return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in '${scope_key}'" })
@@ -1000,6 +1042,18 @@ priv fn handle_post_release_approve(req: http.Request, cfg: ApiConfig, server_no
 
     let q = parse_query_map(req.query())
     let scope_key = q.lookup("scope") ?? "global"
+    if cfg.access_policy.is_some() {
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Approve,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    }
     let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
     let .Some(head) = head_opt else {
         return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in '${scope_key}'" })
@@ -1162,12 +1216,8 @@ priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig, server_now
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing release id" }),
     }
     let caller = extract_http_caller(req)
-    if !caller.can_audit() {
-        if record_http_security_denial(req, caller, server_now, "release.revoke", entity_id, "revoke requires Reviewer or Admin") is .Some(er) {
-            return er
-        }
-        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "revoking releases requires Reviewer or Admin role" })
-    }
+    let q = parse_query_map(req.query())
+    let scope_key = q.lookup("scope") ?? "global"
     let audit_ctx = match (extract_http_audit_context(req, caller, cfg, server_now, HttpAuditDefaults {
         channel: "api",
         reason: "release.revoke",
@@ -1180,12 +1230,27 @@ priv fn handle_post_release_revoke(req: http.Request, cfg: ApiConfig, server_now
             return resp
         },
     }
+    if cfg.access_policy.is_some() {
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Revoke,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_audit() {
+        if record_http_security_denial(req, caller, server_now, "release.revoke", entity_id, "revoke requires Reviewer or Admin") is .Some(er) {
+            return er
+        }
+        return http.Response.json(403, ApiErrorDto { error: "forbidden", message: "revoking releases requires Reviewer or Admin role" })
+    }
     let (_, idem_ctx) = match (gw_extract_body_and_idem(req, MAX_WRITE_BYTES, "POST", "/v1/entities/${entity_id}/releases/${release_id}/revoke")) {
         .Ok(pair) => pair,
         .Err(resp) => return resp,
     }
-    let q = parse_query_map(req.query())
-    let scope_key = q.lookup("scope") ?? "global"
     let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
     let .Some(head) = head_opt else {
         return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in '${scope_key}'" })
@@ -1439,7 +1504,7 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto { error: "no_schema", message: "resolve-conflict requires ApiConfig.schema" })
     }
-    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "release.resolve_conflict", entity_id, "api")) {
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "release.resolve_conflict", entity_id, "api")) {
         .Ok(pair) => pair,
         .Err(resp) => return resp,
     }
@@ -1488,6 +1553,15 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
     let prev_candidate = apply_patch_map(head.fields, r.candidate_patch)
     let res_delta = dehydrate_patch_json(col, patch_jv, prev_candidate) catch {
         err => return kernel_error_response(err),
+    }
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.Publish,
+        collection: col.name.clone(),
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        fields: gw_map_keys(res_delta),
+    }) is .Some(resp) {
+        return resp
     }
     let resolved_target = apply_patch_map(prev_candidate, res_delta)
 
@@ -1649,6 +1723,15 @@ priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -
     let delta = dehydrate_patch_json(col, patch_jv, base_map) catch {
         err => return kernel_error_response(err),
     }
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.Hotfix,
+        collection: col.name.clone(),
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        fields: gw_map_keys(delta),
+    }) is .Some(resp) {
+        return resp
+    }
     let next_mat = apply_patch_map(base_map, delta)
     let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
     let _ = match (gw_validate_document(reg, col, next_mat, .None, validators.view_of(), ValidationMode.Strict, scope_key)) {
@@ -1680,6 +1763,11 @@ priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -
         }
     }
 
+    let eff_caller = if cfg.access_policy.is_some() {
+        gw_grant_policy_write(caller)
+    } else {
+        caller
+    }
     let idx_upd = extract_entity_index_update(col, entity_id, scope_key, next_mat)
     let (_, new_ver, conflicted) = publish_entity_live_audited(LivePublishInput {
         entity_id: entity_id.clone(),
@@ -1691,7 +1779,7 @@ priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -
         idx_update: .Some(move idx_upd),
         rules,
         validators,
-        caller,
+        caller: move eff_caller,
         ctx: audit_ctx,
         action_label,
         entry_kind: EntryKind.Hotfix,
@@ -1786,6 +1874,15 @@ priv fn handle_post_overlay(req: http.Request, cfg: ApiConfig, server_now: u64) 
 
     let delta = dehydrate_patch_json(col, patch_jv, head.fields) catch {
         err => return kernel_error_response(err),
+    }
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.Publish,
+        collection: col.name.clone(),
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        fields: gw_map_keys(delta),
+    }) is .Some(resp) {
+        return resp
     }
     let next_mat = apply_patch_map(head.fields, delta)
     let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
@@ -1955,6 +2052,18 @@ priv fn handle_post_overlay_approve(req: http.Request, cfg: ApiConfig, server_no
 
     let q = parse_query_map(req.query())
     let scope_key = q.lookup("scope") ?? "global"
+    if cfg.access_policy.is_some() {
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Approve,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    }
     let head_opt = Storage.get_head(entity_id, scope_key) catch { err => return kernel_error_response(err) }
     let .Some(head) = head_opt else {
         return kernel_error_response(KernelError.NotFound { what: "entity '${entity_id}' in '${scope_key}'" })

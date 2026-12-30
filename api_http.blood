@@ -42,6 +42,7 @@ priv const ROUTE_GET_CAMPAIGN: u32 = 40
 priv const ROUTE_POST_CAMPAIGN_RELEASE: u32 = 41
 priv const ROUTE_POST_CAMPAIGN_PROMOTE: u32 = 42
 priv const ROUTE_POST_CAMPAIGN_REVOKE: u32 = 43
+priv const ROUTE_GET_OPENAPI: u32 = 44
 
 /// Server-side DoS resource caps on HTTP inputs.
 priv const MAX_MGET_IDS: u64 = 500
@@ -326,6 +327,7 @@ pub struct ApiConfig {
     pub use_system_clock: bool,
     pub identity_mode: IdentityMode,
     pub governance: GovernanceOptions,
+    pub access_policy: Option<AccessPolicy>,
     pub batch_registry: BatchRegistry,
     pub schema: Option<SchemaRegistry>,
     pub collection_validators: Map<str, Vec<ContentValidator>>,
@@ -339,6 +341,7 @@ pub fn ApiConfig.dev() -> ApiConfig {
         use_system_clock: false,
         identity_mode: IdentityMode.Dev,
         governance: GovernanceOptions.standard(),
+        access_policy: .None,
         batch_registry: BatchRegistry.new(),
         schema: .None,
         collection_validators: Map.new(),
@@ -353,6 +356,7 @@ pub fn ApiConfig.strict(server_now: u64) -> ApiConfig {
         use_system_clock: false,
         identity_mode: IdentityMode.Strict,
         governance: GovernanceOptions.standard(),
+        access_policy: .None,
         batch_registry: BatchRegistry.new(),
         schema: .None,
         collection_validators: Map.new(),
@@ -367,6 +371,7 @@ pub fn ApiConfig.production() -> ApiConfig {
         use_system_clock: true,
         identity_mode: IdentityMode.Strict,
         governance: GovernanceOptions.standard(),
+        access_policy: .None,
         batch_registry: BatchRegistry.new(),
         schema: .None,
         collection_validators: Map.new(),
@@ -380,6 +385,10 @@ pub fn ApiConfig.add_validators(mut cfg: ApiConfig, collection: str, move valida
 
 pub fn ApiConfig.add_rules(mut cfg: ApiConfig, collection: str, move rules: Vec<ApprovalRule>) {
     cfg.collection_rules.insert(collection.clone(), move rules)
+}
+
+pub fn ApiConfig.with_access_policy(mut cfg: ApiConfig, move policy: AccessPolicy) {
+    cfg.access_policy = .Some(move policy)
 }
 
 priv fn resolve_server_now(cfg: ApiConfig) -> u64 needs { std.sys.Clock } {
@@ -466,7 +475,10 @@ priv fn extract_http_caller(req: http.Request) -> CallerIdentity {
             let p = cpairs[i]
             let eq = p.find("=") catch { NotFound { .. } => p.len() }
             if eq > 0 && eq + 1 < p.len() {
-                claims.insert(p[0..eq].trim(), p[(eq + 1)..p.len()].trim())
+                let ck = p[0..eq].trim()
+                if !ck.starts_with("__bd_") {
+                    claims.insert(move ck, p[(eq + 1)..p.len()].trim())
+                }
             }
         }
     }
@@ -721,15 +733,32 @@ priv fn handle_get_entity(req: http.Request, cfg: ApiConfig, server_now: u64) ->
     }
 
     let caller = extract_http_caller(req)
+    let target_scope = scope_chain[scope_chain.len() - 1].clone()
     let ctx = ReadContext.live(server_now, move scope_chain)
     ctx.as_of = as_of_ts
     ctx.overlays = move overlays
     ctx.pins = move pins
-    ctx.caller = caller
+    ctx.caller = caller.clone()
 
     if ctx.is_preview() {
         if require_strict_identity(req, cfg) is .Err(resp) {
             return resp
+        }
+    }
+    if cfg.access_policy.is_some() {
+        let act = if ctx.is_preview() { AccessAction.Preview } else { AccessAction.Read }
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: act,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: move target_scope,
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+        if ctx.is_preview() {
+            ctx.caller = gw_grant_policy_preview(caller)
         }
     }
 
@@ -778,17 +807,49 @@ priv fn handle_post_mget(req: http.Request, cfg: ApiConfig, server_now: u64) -> 
 
     let as_of_ts = payload.as_of ?? server_now
     let caller = extract_http_caller(req)
+    let target_scope = scope_chain[scope_chain.len() - 1].clone()
     let ctx = ReadContext {
         now: server_now,
         as_of: as_of_ts,
         scope_chain,
         overlays,
         pins,
-        caller,
+        caller: caller.clone(),
     }
     if ctx.is_preview() {
         if require_strict_identity(req, cfg) is .Err(resp) {
             return resp
+        }
+    }
+    if cfg.access_policy.is_some() {
+        let act = if ctx.is_preview() { AccessAction.Preview } else { AccessAction.Read }
+        if payload.ids.is_empty() {
+            if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+                action: act,
+                collection: "*",
+                entity_id: "mget",
+                scope_key: target_scope.clone(),
+                fields: [],
+            }) is .Some(resp) {
+                return resp
+            }
+        } else {
+            for i in 0..payload.ids.len() {
+                let eid = payload.ids[i]
+                let col_name = gw_resolve_collection_name(cfg, eid)
+                if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+                    action: act,
+                    collection: move col_name,
+                    entity_id: eid.clone(),
+                    scope_key: target_scope.clone(),
+                    fields: [],
+                }) is .Some(resp) {
+                    return resp
+                }
+            }
+        }
+        if ctx.is_preview() {
+            ctx.caller = gw_grant_policy_preview(caller)
         }
     }
 
@@ -838,14 +899,31 @@ priv fn handle_get_rendered(req: http.Request, cfg: ApiConfig, server_now: u64) 
     }
 
     let caller = extract_http_caller(req)
+    let target_scope = scope_chain[scope_chain.len() - 1].clone()
     let ctx = ReadContext.live(server_now, move scope_chain)
     ctx.as_of = as_of_ts
     ctx.overlays = move overlays
     ctx.pins = move pins
-    ctx.caller = caller
+    ctx.caller = caller.clone()
     if ctx.is_preview() {
         if require_strict_identity(req, cfg) is .Err(resp) {
             return resp
+        }
+    }
+    if cfg.access_policy.is_some() {
+        let act = if ctx.is_preview() { AccessAction.Preview } else { AccessAction.Read }
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: act,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: move target_scope,
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+        if ctx.is_preview() {
+            ctx.caller = gw_grant_policy_preview(caller)
         }
     }
 
@@ -875,7 +953,7 @@ priv fn parse_batch_http_inputs(
         return .Err(resp)
     }
     let caller = extract_http_caller(req)
-    if !caller.can_write() {
+    if cfg.access_policy.is_none() && !caller.can_write() {
         if record_http_security_denial(req, caller, server_now, "batch.access", "batch", "caller lacks write role") is .Some(er) {
             return .Err(er)
         }
@@ -945,6 +1023,18 @@ priv fn handle_post_batch_plan(req: http.Request, cfg: ApiConfig, server_now: u6
     let parsed = match (parse_batch_http_inputs(req, cfg, server_now)) {
         .Ok(p) => p,
         .Err(resp) => return resp,
+    }
+    if cfg.access_policy.is_some() {
+        let col_name = if parsed.ctx.entity_type.is_empty() { "*" } else { parsed.ctx.entity_type.clone() }
+        if gw_check_access(req, cfg, parsed.caller, server_now, GwAccessCheck {
+            action: AccessAction.Preview,
+            collection: move col_name,
+            entity_id: "batch",
+            scope_key: parsed.ctx.scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
     }
     let plan = plan_batch_program(parsed.prog, parsed.ctx) catch {
         err => return kernel_error_response(err),
@@ -1029,15 +1119,50 @@ priv fn handle_post_batch_apply(req: http.Request, cfg: ApiConfig, server_now: u
     let touched_ids: Vec<str> = []
     for i in 0..plan.dto.entities.len() {
         if plan.dto.entities.get_view(i) is .Some(ep) {
+            if cfg.access_policy.is_some() {
+                let flds: Vec<str> = []
+                for di in 0..ep.changes.len() {
+                    if ep.changes.get_view(di) is .Some(d) {
+                        flds.push(d.field.clone())
+                    }
+                }
+                let col_name = gw_resolve_collection_name(cfg, ep.entity_id)
+                if gw_check_access(req, cfg, parsed.caller, server_now, GwAccessCheck {
+                    action: AccessAction.Publish,
+                    collection: move col_name,
+                    entity_id: ep.entity_id.clone(),
+                    scope_key: parsed.ctx.scope_key.clone(),
+                    fields: move flds,
+                }) is .Some(resp) {
+                    return resp
+                }
+            }
             touched_ids.push(ep.entity_id.clone())
+        }
+    }
+    if cfg.access_policy.is_some() && plan.dto.entities.is_empty() {
+        let col_name = if parsed.ctx.entity_type.is_empty() { "*" } else { parsed.ctx.entity_type.clone() }
+        if gw_check_access(req, cfg, parsed.caller, server_now, GwAccessCheck {
+            action: AccessAction.Publish,
+            collection: move col_name,
+            entity_id: "batch",
+            scope_key: parsed.ctx.scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
         }
     }
 
     // 3. Apply atomically in ONE `Storage.commit` (either live or staged into `target_campaign_id`)!
+    let eff_caller = if cfg.access_policy.is_some() {
+        gw_grant_policy_write(parsed.caller)
+    } else {
+        parsed.caller
+    }
     let apply_req = BatchApplyRequest {
         idempotency_key: idem_key,
         expected_plan_hash: move expected_hash,
-        caller: parsed.caller,
+        caller: move eff_caller,
         now: server_now,
         target_campaign_id: move target_campaign_id,
     }
@@ -1063,7 +1188,7 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
     }
-    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "ledger.append", entity_id, "api")) {
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "ledger.append", entity_id, "api")) {
         .Ok(pair) => pair,
         .Err(resp) => return resp,
     }
@@ -1116,6 +1241,19 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -
                 }
                 payload.insert(pe.field.clone(), move v)
             }
+        }
+    }
+
+    if cfg.access_policy.is_some() {
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Publish,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: "global",
+            fields: gw_map_keys(payload),
+        }) is .Some(resp) {
+            return resp
         }
     }
 
@@ -1197,13 +1335,23 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -
     gw_json_resp_with_etag(201, .None, move resp_body)
 }
 
-/// Security & Compliance Audit Query endpoint (`GET /v1/audit`, Reviewer/Admin only, cursor-paginated).
+/// Security & Compliance Audit Query endpoint (`GET /v1/audit`, Reviewer/Admin or `AccessAction.ReadAudit`, cursor-paginated).
 priv fn handle_get_audit(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
     if require_strict_identity(req, cfg) is .Err(resp) {
         return resp
     }
     let caller = extract_http_caller(req)
-    if !caller.can_audit() {
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.ReadAudit,
+            collection: "*",
+            entity_id: "audit",
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_audit() {
         if record_http_security_denial(req, caller, server_now, "audit.read", "audit", "audit log requires Reviewer or Admin role") is .Some(er) {
             return er
         }
@@ -1275,7 +1423,7 @@ priv fn handle_get_audit(req: http.Request, cfg: ApiConfig, server_now: u64) -> 
     .with_added_header("Cache-Control", "private, no-store")
 }
 
-/// Retrieves an archived immutable Batch TSV/script source payload (`GET /v1/audit/payload/{id}`, Reviewer/Admin only).
+/// Retrieves an archived immutable Batch TSV/script source payload (`GET /v1/audit/payload/{id}`, Reviewer/Admin or `AccessAction.ReadAudit`).
 priv fn handle_get_audit_payload(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
     let pid = match (req.param(0)) {
         .Some(id) => id,
@@ -1285,7 +1433,17 @@ priv fn handle_get_audit_payload(req: http.Request, cfg: ApiConfig, server_now: 
         return resp
     }
     let caller = extract_http_caller(req)
-    if !caller.can_audit() {
+    if cfg.access_policy.is_some() {
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.ReadAudit,
+            collection: "*",
+            entity_id: pid.clone(),
+            scope_key: "*",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_audit() {
         if record_http_security_denial(req, caller, server_now, "audit.payload", pid, "audit payload requires Reviewer or Admin role") is .Some(er) {
             return er
         }
@@ -1305,7 +1463,7 @@ priv fn handle_get_audit_payload(req: http.Request, cfg: ApiConfig, server_now: 
     }
 }
 
-/// Schema Introspection & Codegen endpoint (`GET /v1/schema?format=json|ts|zod`).
+/// Schema Introspection & Codegen endpoint (`GET /v1/schema?format=json|ts|zod|openapi`).
 priv fn handle_get_schema(req: http.Request, cfg: ApiConfig) -> http.Response {
     let .Some(reg) = cfg.schema else {
         return http.Response.json(404, ApiErrorDto {
@@ -1324,12 +1482,21 @@ priv fn handle_get_schema(req: http.Request, cfg: ApiConfig) -> http.Response {
     } else if fmt == "zod" {
         http.Response.text(200, generate_zod(reg))
             .with_content_type("text/typescript; charset=utf-8")
+    } else if fmt == "openapi" || fmt == "openapi31" {
+        http.Response.text(200, generate_openapi_31(cfg.schema, "bd Data Management API", "1.0.0"))
+            .with_content_type("application/json; charset=utf-8")
     } else {
         http.Response.json(400, ApiErrorDto {
             error: "bad_query",
-            message: "unsupported schema format '${fmt}'; use 'json', 'ts', or 'zod'",
+            message: "unsupported schema format '${fmt}'; use 'json', 'ts', 'zod', or 'openapi'",
         })
     }
+}
+
+/// Automatic OpenAPI 3.1.0 specification endpoint (`GET /v1/openapi.json`).
+priv fn handle_get_openapi(cfg: ApiConfig) -> http.Response {
+    http.Response.text(200, generate_openapi_31(cfg.schema, "bd Data Management API", "1.0.0"))
+        .with_content_type("application/json; charset=utf-8")
 }
 
 @derive(Eq, Copy)
@@ -1520,7 +1687,7 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
                 let read_ctx = ReadContext.live(server_now, move scs)
                 if overlay_opt is .Some(ov) {
                     read_ctx.overlays = [ov.clone()]
-                    read_ctx.caller = caller.clone()
+                    read_ctx.caller = if cfg.access_policy.is_some() { gw_grant_policy_preview(caller) } else { caller.clone() }
                 }
                 match (try resolve_entity(entity_id, read_ctx)) {
                     .Ok(res) => res.fields,
@@ -1544,7 +1711,7 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
                 let read_ctx = ReadContext.live(server_now, move scs)
                 if overlay_opt is .Some(ov) {
                     read_ctx.overlays = [ov.clone()]
-                    read_ctx.caller = caller.clone()
+                    read_ctx.caller = if cfg.access_policy.is_some() { gw_grant_policy_preview(caller) } else { caller.clone() }
                 }
                 match (try resolve_entity(entity_id, read_ctx)) {
                     .Ok(res) => res.fields,
@@ -1584,6 +1751,23 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
         materialized = move inherited_base
     }
 
+    if cfg.access_policy.is_some() {
+        let access_act = if val_mode == ValidationMode.Draft || overlay_opt.is_some() || !do_publish {
+            AccessAction.WriteDraft
+        } else {
+            AccessAction.Publish
+        }
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: access_act,
+            collection: col.name.clone(),
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            fields: gw_map_keys(delta),
+        }) is .Some(resp) {
+            return resp
+        }
+    }
+
     // Multi-error server-side schema & cross-field validation (delta-optimized for PATCH on 600 KB+ docs!).
     let only_touched: Option<Set<str>> = if kind == WriteKind.Patch && base_rev_opt.is_some() {
         let tset: Set<str> = Set.new()
@@ -1617,6 +1801,11 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
     if do_publish && overlay_opt.is_none() {
         let idx_upd = extract_entity_index_update(col, entity_id, scope_key, materialized)
         let scope_next = apply_scope_patch(scope_base, delta)
+        let eff_caller = if cfg.access_policy.is_some() {
+            gw_grant_policy_write(caller)
+        } else {
+            caller
+        }
         let (rid, new_ver, _) = publish_entity_live_audited(LivePublishInput {
             entity_id: entity_id.clone(),
             scope_key: scope_key.clone(),
@@ -1627,7 +1816,7 @@ priv fn handle_write_entity(req: http.Request, cfg: ApiConfig, server_now: u64, 
             idx_update: .Some(move idx_upd),
             rules: col_rules,
             validators: col_validators,
-            caller,
+            caller: move eff_caller,
             ctx: audit_ctx,
             action_label: action_name,
             entry_kind: EntryKind.Hotfix,
@@ -1695,7 +1884,7 @@ priv fn handle_post_draft(req: http.Request, cfg: ApiConfig, server_now: u64) ->
             message: "POST /v1/entities/{id}/drafts requires ApiConfig.schema",
         })
     }
-    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "draft.save", entity_id, "api")) {
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, "draft.save", entity_id, "api")) {
         .Ok(pair) => pair,
         .Err(resp) => return resp,
     }
@@ -1792,6 +1981,16 @@ priv fn handle_post_draft(req: http.Request, cfg: ApiConfig, server_now: u64) ->
         })
     }
 
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.WriteDraft,
+        collection: col.name.clone(),
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        fields: gw_map_keys(delta),
+    }) is .Some(resp) {
+        return resp
+    }
+
     let materialized = apply_patch_map(base_fields, delta)
     let col_validators = cfg.collection_validators.lookup(col.name) ?? []
     let blockers = match (gw_validate_document(reg, col, materialized, .None, col_validators.view_of(), ValidationMode.Draft, scope_key)) {
@@ -1828,13 +2027,26 @@ priv fn handle_post_draft(req: http.Request, cfg: ApiConfig, server_now: u64) ->
 }
 
 /// `GET /v1/fast/{id}?scope=PL` — reads a `MutableFast` `EntityHead` as clean nested JSON 1:1 with TS/Zod + `ETag`.
-priv fn handle_get_fast(req: http.Request, cfg: ApiConfig) -> http.Response needs { Storage } {
+priv fn handle_get_fast(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
         .None => return http.Response.json(400, ApiErrorDto { error: "bad_request", message: "missing entity id" }),
     }
     let q = parse_query_map(req.query())
     let scope_key = q.lookup("scope") ?? "global"
+    if cfg.access_policy.is_some() {
+        let caller = extract_http_caller(req)
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Read,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: scope_key.clone(),
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    }
     let head_opt = Storage.get_head(entity_id, scope_key) catch {
         err => return kernel_error_response(err),
     }
@@ -1890,7 +2102,7 @@ priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, server_now: u64, ki
     }
     let action_name = if kind == WriteKind.Patch { "fast.patch" } else { "fast.put" }
     let method_tag = if kind == WriteKind.Patch { "PATCH" } else { "PUT" }
-    let (_, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, action_name, entity_id, "api")) {
+    let (caller, audit_ctx) = match (gw_authorize_write(req, cfg, server_now, action_name, entity_id, "api")) {
         .Ok(pair) => pair,
         .Err(resp) => return resp,
     }
@@ -1943,18 +2155,32 @@ priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, server_now: u64, ki
     }
 
     let next_doc: Map<str, Val> = Map.new()
+    let changed_fields: Vec<str> = []
     let changed_count: u64 = 0
     if kind == WriteKind.Put {
         next_doc = dehydrate_put_json(col, jv) catch {
             err => return kernel_error_response(err),
         }
-        changed_count = compute_put_delta(existing, next_doc).len()
+        let dmap = compute_put_delta(existing, next_doc)
+        changed_count = dmap.len()
+        changed_fields = gw_map_keys(dmap)
     } else {
         let delta = dehydrate_patch_json(col, jv, existing) catch {
             err => return kernel_error_response(err),
         }
         changed_count = delta.len()
+        changed_fields = gw_map_keys(delta)
         next_doc = apply_patch_map(existing, delta)
+    }
+
+    if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+        action: AccessAction.Publish,
+        collection: col.name.clone(),
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        fields: move changed_fields,
+    }) is .Some(resp) {
+        return resp
     }
 
     let col_validators = cfg.collection_validators.lookup(col.name) ?? []
@@ -1986,7 +2212,7 @@ priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, server_now: u64, ki
 }
 
 /// `GET /v1/ledger/{id}?latest=true|false&cursor=<seq>&limit=<n>` — reads `AppendOnly` history.
-/// P0 Security Fix: requires authenticated `Editor`/`Reviewer`/`Admin` (blocks anonymous `Viewer` with `403`!).
+/// P0 Security Fix: requires authenticated `Editor`/`Reviewer`/`Admin` or `AccessPolicy` `Read` grant.
 priv fn handle_get_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -> http.Response needs { Storage } {
     let entity_id = match (req.param(0)) {
         .Some(id) => id,
@@ -1996,7 +2222,18 @@ priv fn handle_get_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) ->
         return resp
     }
     let caller = extract_http_caller(req)
-    if !caller.can_write() && !caller.can_audit() {
+    if cfg.access_policy.is_some() {
+        let col_name = gw_resolve_collection_name(cfg, entity_id)
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: AccessAction.Read,
+            collection: move col_name,
+            entity_id: entity_id.clone(),
+            scope_key: "global",
+            fields: [],
+        }) is .Some(resp) {
+            return resp
+        }
+    } else if !caller.can_write() && !caller.can_audit() {
         if record_http_security_denial(req, caller, server_now, "ledger.read", entity_id, "Viewer denied ledger read") is .Some(er) {
             return er
         }
@@ -2145,12 +2382,28 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         if require_strict_identity(req, cfg) is .Err(resp) {
             return resp
         }
-        if !caller.can_preview() {
-            return http.Response.json(403, ApiErrorDto {
-                error: "forbidden",
-                message: "preview with as_of requires Editor or higher role",
-            })
+    }
+    let eff_caller = caller.clone()
+    if cfg.access_policy.is_some() {
+        let act = if is_preview { AccessAction.Preview } else { AccessAction.Read }
+        let target_scope = scope_chain[scope_chain.len() - 1].clone()
+        if gw_check_access(req, cfg, caller, server_now, GwAccessCheck {
+            action: act,
+            collection: col.name.clone(),
+            entity_id: "${col.name}:*",
+            scope_key: move target_scope,
+            fields: [],
+        }) is .Some(resp) {
+            return resp
         }
+        if is_preview {
+            eff_caller = gw_grant_policy_preview(caller)
+        }
+    } else if is_preview && !caller.can_preview() {
+        return http.Response.json(403, ApiErrorDto {
+            error: "forbidden",
+            message: "preview with as_of requires Editor or higher role",
+        })
     }
 
     let limit: u64 = match (q.lookup("limit")) {
@@ -2273,7 +2526,7 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
             let eid = page.entity_ids[i]
             let ctx = ReadContext.live(server_now, scope_chain.clone())
             ctx.as_of = as_of_ts
-            ctx.caller = caller.clone()
+            ctx.caller = eff_caller.clone()
             if (try resolve_entity(eid, ctx)) is .Ok(resolved) {
                 if returned_count > 0 { items_buf.push_byte(44u8) }
                 items_buf.push_str("{\"entity_id\":")
@@ -2348,10 +2601,11 @@ priv fn dispatch_bd_request_at(req: http.Request, cfg: ApiConfig, now: u64) -> h
         ROUTE_GET_AUDIT_PAYLOAD => handle_get_audit_payload(req, cfg, now),
         ROUTE_POST_LEDGER => handle_post_ledger(req, cfg, now),
         ROUTE_GET_LEDGER => handle_get_ledger(req, cfg, now),
-        ROUTE_GET_FAST => handle_get_fast(req, cfg),
+        ROUTE_GET_FAST => handle_get_fast(req, cfg, now),
         ROUTE_PUT_FAST => handle_write_fast(req, cfg, now, WriteKind.Put),
         ROUTE_PATCH_FAST => handle_write_fast(req, cfg, now, WriteKind.Patch),
         ROUTE_GET_SCHEMA => handle_get_schema(req, cfg),
+        ROUTE_GET_OPENAPI => handle_get_openapi(cfg),
         ROUTE_GET_RELEASES => handle_get_releases(req, cfg, now),
         ROUTE_POST_RELEASE => handle_post_release(req, cfg, now),
         ROUTE_PATCH_RELEASE => handle_patch_release(req, cfg, now),
@@ -2424,6 +2678,7 @@ priv fn register_bd_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add(http.Method.Put, "/v1/fast/{id}", ROUTE_PUT_FAST)?
     b.add(http.Method.Patch, "/v1/fast/{id}", ROUTE_PATCH_FAST)?
     b.add(http.Method.Get, "/v1/schema", ROUTE_GET_SCHEMA)?
+    b.add(http.Method.Get, "/v1/openapi.json", ROUTE_GET_OPENAPI)?
 }
 
 /// Deterministic domain-agnostic `http.App` layer for `bd` using `cfg.server_now` (`needs { Storage, ReadCache }`).

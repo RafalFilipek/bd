@@ -814,7 +814,81 @@ pub fn example_10_enterprise_audit_and_delegated_identity() -> str fails { Kerne
     }
 }
 
-/// Runs a single example by number (`"01"`..`"10"`) or `"all"` for the complete guided tour.
+/// Example 11: Declarative RBAC/ABAC `AccessPolicy` (`Claim`, scope globs, field-level `Deny`,
+/// zero-trust `strict_zero_trust`) and automatic OpenAPI 3.1.0 (`GET /v1/openapi.json`).
+pub fn example_11_rbac_abac_and_openapi() -> str fails { std.Malformed } {
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "offer",
+        id_prefix: "offer:",
+        mode: CollectionMode.Versioned,
+        strict_fields: true,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "title", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false, indexed: true, unique: false, unique_per_scope: false },
+        ],
+    })
+
+    // Strict zero-trust check (even Admin denied if no rule matches)
+    let zt = AccessPolicy.strict_zero_trust()
+    let zt_check = zt.evaluate(AccessRequest {
+        caller: CallerIdentity.admin("ops"),
+        action: AccessAction.Publish,
+        collection: "offer",
+        scope_key: "PL",
+        fields: ["price"],
+    })
+
+    // Production RBAC/ABAC policy: marketing can edit `offer` in `PL/*` except `price`
+    let pol = AccessPolicy.new()
+    pol.add_rule(AccessRule {
+        id: "mkt-pl-edit",
+        effect: AccessEffect.Allow,
+        principal: PrincipalMatch.Claim { key: "dept", value: "marketing" },
+        actions: [AccessAction.Read, AccessAction.WriteDraft, AccessAction.Publish],
+        collections: ["offer"],
+        scope_patterns: ["PL", "PL/*"],
+        field_patterns: [],
+    })
+    pol.add_rule(AccessRule {
+        id: "mkt-no-price",
+        effect: AccessEffect.Deny,
+        principal: PrincipalMatch.Claim { key: "dept", value: "marketing" },
+        actions: [AccessAction.WriteDraft, AccessAction.Publish],
+        collections: ["offer"],
+        scope_patterns: ["PL", "PL/*"],
+        field_patterns: ["price"],
+    })
+
+    let cfg = ApiConfig.strict(1000)
+    cfg.schema = .Some(reg)
+    cfg.with_access_policy(move pol)
+
+    let adm_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: admin1\r\nX-Roles: admin\r\n"
+    let mkt_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: anna\r\nX-Roles: viewer\r\nX-Claims: dept=marketing\r\n"
+
+    provide { Storage.Memory, ReadCache.Memory(64), BdApi(cfg) } {
+        let r_seed = http.call(http.Method.Put, "/v1/entities/offer:fiber?scope=PL", adm_h, "{\"title\":\"Fiber 1Gb\",\"price\":\"89.99\"}")
+        let r_ok = http.call(http.Method.Patch, "/v1/entities/offer:fiber?scope=PL", mkt_h, "{\"title\":\"Fiber 1Gb Promo\"}")
+        let r_deny = http.call(http.Method.Patch, "/v1/entities/offer:fiber?scope=PL", mkt_h, "{\"price\":\"1.00\"}")
+        let r_oa = http.call(http.Method.Get, "/v1/openapi.json", "", "")
+        let oa_len = (ex_body_str(r_oa)?).len()
+
+        let out = "=== Example 11: Declarative RBAC/ABAC AccessPolicy & Automatic OpenAPI 3.1 ===\n"
+        out.push("Zero-trust admin allowed without rule: ${zt_check.is_allowed()}\n")
+        out.push("Admin seed PUT /v1/entities/offer:fiber: status=${r_seed.status}\n")
+        out.push("Marketing (claim dept=marketing) PATCH title: status=${r_ok.status}\n")
+        out.push("Marketing (claim dept=marketing) PATCH price (denied by 'mkt-no-price'): status=${r_deny.status}\n")
+        out.push("GET /v1/openapi.json: status=${r_oa.status}, bytes=${oa_len}, routes=${bd_route_specs().len()}\n")
+        out
+    }
+}
+
+/// Runs a single example by number (`"01"`..`"11"`) or `"all"` for the complete guided tour.
 pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } fails { KernelError, std.Malformed } {
     if name == "01" || name == "layers" {
         example_01_layered_offer_table()?
@@ -836,6 +910,8 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         example_09_batch_tsv_and_script()?
     } else if name == "10" || name == "audit" {
         example_10_enterprise_audit_and_delegated_identity()?
+    } else if name == "11" || name == "access" || name == "openapi" {
+        example_11_rbac_abac_and_openapi()?
     } else {
         let out = ""
         out.push(example_01_layered_offer_table()?)
@@ -857,6 +933,8 @@ pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } 
         out.push(example_09_batch_tsv_and_script()?)
         out.push("\n")
         out.push(example_10_enterprise_audit_and_delegated_identity()?)
+        out.push("\n")
+        out.push(example_11_rbac_abac_and_openapi()?)
         out
     }
 }

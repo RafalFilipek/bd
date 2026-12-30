@@ -1,0 +1,1286 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Automatic OpenAPI 3.1.0 Specification Generator (`openapi.blood`) — M4
+// ---------------------------------------------------------------------------
+// Single Source of Truth:
+//   - Declarative `bd_route_specs()` covers ALL 44 `bd` HTTP endpoints.
+//   - Auto-generates OpenAPI 3.1 JSON Schema definitions directly from
+//     `SchemaRegistry` (full `${PascalName}` + sparse `${PascalName}Patch`,
+//     `UiFieldMeta` title/description, `enum`, numeric/length bounds,
+//     `BlockGroupSchema` `oneOf` + `discriminator`, and block `sublists`).
+//   - Exposed at `GET /v1/openapi.json` and `GET /v1/schema?format=openapi`.
+// ---------------------------------------------------------------------------
+
+/// Parameter specification for an OpenAPI 3.1 route operation.
+pub struct RouteParamSpec {
+    pub name: str,
+    pub location: str,
+    pub required: bool,
+    pub description: str,
+}
+
+/// Declarative OpenAPI 3.1 specification for a single HTTP route.
+pub struct RouteSpec {
+    pub method: str,
+    pub path: str,
+    pub operation_id: str,
+    pub tag: str,
+    pub summary: str,
+    pub params: Vec<RouteParamSpec>,
+    pub request_schema: Option<str>,
+    pub response_status: u16,
+    pub response_schema: str,
+    pub requires_auth: bool,
+}
+
+priv fn oa_path_param(name: str, description: str) -> RouteParamSpec {
+    RouteParamSpec { name: name.clone(), location: "path", required: true, description: description.clone() }
+}
+
+priv fn oa_query_param(name: str, description: str) -> RouteParamSpec {
+    RouteParamSpec { name: name.clone(), location: "query", required: false, description: description.clone() }
+}
+
+priv fn oa_query_required(name: str, description: str) -> RouteParamSpec {
+    RouteParamSpec { name: name.clone(), location: "query", required: true, description: description.clone() }
+}
+
+priv fn oa_header_param(name: str, description: str) -> RouteParamSpec {
+    RouteParamSpec { name: name.clone(), location: "header", required: false, description: description.clone() }
+}
+
+/// Returns the complete declarative route catalog for all 44 `bd` HTTP endpoints.
+pub fn bd_route_specs() -> Vec<RouteSpec> {
+    let scope_q = oa_query_param("scope", "Target scope key (e.g. global, PL, PL/web)")
+    let idem_h = oa_header_param("X-Idempotency-Key", "Optional idempotency key for safe retries (409 on mismatched replay)")
+    let if_match_h = oa_header_param("If-Match", "Optimistic concurrency CAS version token (e.g. \"v:3\")")
+    let limit_q = oa_query_param("limit", "Maximum number of items to return")
+    let cursor_q = oa_query_param("cursor", "Opaque pagination cursor from previous response")
+
+    [
+        RouteSpec {
+            method: "get",
+            path: "/health",
+            operation_id: "getHealth",
+            tag: "System",
+            summary: "Liveness & readiness probe",
+            params: [],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "Health",
+            requires_auth: false,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/schema",
+            operation_id: "getSchema",
+            tag: "Schema",
+            summary: "Schema introspection and codegen (json, ts, zod, openapi)",
+            params: [oa_query_param("format", "Output format: json, ts, zod, or openapi")],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "SchemaIntrospection",
+            requires_auth: false,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/openapi.json",
+            operation_id: "getOpenApiSpec",
+            tag: "Schema",
+            summary: "OpenAPI 3.1.0 specification generated from SchemaRegistry",
+            params: [],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "OpenApiDocument",
+            requires_auth: false,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/collections/{col}/entities",
+            operation_id: "listCollectionEntities",
+            tag: "Entities",
+            summary: "Indexed collection query with filter[field], sort, cursor pagination, and optional as_of preview",
+            params: [
+                oa_path_param("col", "Collection name"),
+                scope_q.clone(),
+                oa_query_param("scope_chain", "Comma-separated scope inheritance chain"),
+                oa_query_param("as_of", "Preview timestamp (requires Preview permission)"),
+                oa_query_param("sort", "Indexed sort field and direction (e.g. updated_at:desc)"),
+                limit_q.clone(),
+                cursor_q.clone(),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "CollectionListResponse",
+            requires_auth: false,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/entities/{id}",
+            operation_id: "getEntity",
+            tag: "Entities",
+            summary: "Resolve a versioned entity with scope inheritance, includes, pins, overlays, and temporal as_of",
+            params: [
+                oa_path_param("id", "Entity identifier (e.g. page:home)"),
+                oa_query_param("scope", "Comma-separated scope inheritance chain"),
+                oa_query_param("include", "Comma-separated relation fields or '*' to embed"),
+                oa_query_param("overlay", "Comma-separated draft overlay names (preview)"),
+                oa_query_param("as_of", "Unix timestamp for temporal preview"),
+                oa_query_param("pin", "Comma-separated entity:rev pins (preview)"),
+                oa_query_param("format", "Output format: nested (default) or flat"),
+                oa_query_param("meta", "Optional metadata flags (e.g. origins)"),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "EntityResponse",
+            requires_auth: false,
+        },
+        RouteSpec {
+            method: "put",
+            path: "/v1/entities/{id}",
+            operation_id: "putEntity",
+            tag: "Entities",
+            summary: "Full nested document write (publish or draft) through CommandGateway",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                scope_q.clone(),
+                oa_query_param("mode", "Validation mode: strict (default) or draft"),
+                oa_query_param("publish", "Publish live immediately (true/false)"),
+                oa_query_param("overlay", "Optional named draft overlay target"),
+                oa_query_param("return", "Optional 'data' to return materialized document"),
+                idem_h.clone(),
+                if_match_h.clone(),
+            ],
+            request_schema: .Some("JsonObject"),
+            response_status: 200,
+            response_schema: "EntityWriteAck",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "patch",
+            path: "/v1/entities/{id}",
+            operation_id: "patchEntity",
+            tag: "Entities",
+            summary: "Sparse field & block-op patch write optimized for large documents",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                scope_q.clone(),
+                oa_query_param("mode", "Validation mode: strict (default) or draft"),
+                oa_query_param("publish", "Publish live immediately (true/false)"),
+                oa_query_param("overlay", "Optional named draft overlay target"),
+                oa_query_param("return", "Optional 'data' to return materialized document"),
+                idem_h.clone(),
+                if_match_h.clone(),
+            ],
+            request_schema: .Some("JsonObject"),
+            response_status: 200,
+            response_schema: "EntityWriteAck",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/rendered/{id}",
+            operation_id: "getRenderedEntity",
+            tag: "Entities",
+            summary: "Resolve root entity and full referenced dependency graph in one request",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                oa_query_param("scope", "Comma-separated scope chain"),
+                oa_query_param("as_of", "Optional temporal preview timestamp"),
+                oa_query_param("overlay", "Optional comma-separated draft overlays"),
+                oa_query_param("pin", "Optional comma-separated entity:rev pins"),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "EntityResponse",
+            requires_auth: false,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/mget",
+            operation_id: "mgetEntities",
+            tag: "Entities",
+            summary: "Batch read up to 200 entities in a single request",
+            params: [oa_query_param("format", "Output format: nested (default) or flat")],
+            request_schema: .Some("MgetRequest"),
+            response_status: 200,
+            response_schema: "MgetResponse",
+            requires_auth: false,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/entities/{id}/drafts",
+            operation_id: "listEntityDrafts",
+            tag: "Drafts",
+            summary: "List named draft overlays for an entity scope",
+            params: [oa_path_param("id", "Entity identifier"), scope_q.clone()],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "DraftListResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/entities/{id}/drafts",
+            operation_id: "saveEntityDraft",
+            tag: "Drafts",
+            summary: "Create or update a named draft with ValidationMode.Draft and publish_blockers",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                scope_q.clone(),
+                idem_h.clone(),
+                if_match_h.clone(),
+            ],
+            request_schema: .Some("DraftSaveRequest"),
+            response_status: 201,
+            response_schema: "EntityWriteAck",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "delete",
+            path: "/v1/entities/{id}/drafts",
+            operation_id: "deleteEntityDraftByQuery",
+            tag: "Drafts",
+            summary: "Delete a named draft specified via query parameter",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                oa_query_required("name", "Draft overlay name to delete"),
+                scope_q.clone(),
+                idem_h.clone(),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "DraftDeleteResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "delete",
+            path: "/v1/entities/{id}/drafts/{name}",
+            operation_id: "deleteEntityDraft",
+            tag: "Drafts",
+            summary: "Delete a named draft by path parameter",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                oa_path_param("name", "Draft overlay name"),
+                scope_q.clone(),
+                idem_h.clone(),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "DraftDeleteResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/entities/{id}/history",
+            operation_id: "getEntityHistory",
+            tag: "History",
+            summary: "Get chronological timeline and revision metadata for an entity scope",
+            params: [oa_path_param("id", "Entity identifier"), scope_q.clone(), limit_q.clone()],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "HistoryResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/entities/{id}/diff",
+            operation_id: "getEntityDiff",
+            tag: "History",
+            summary: "Compute exact field-level diff between two revisions or 'live'",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                oa_query_required("from", "Base revision id or 'live'"),
+                oa_query_param("to", "Target revision id or 'live' (default: live)"),
+                scope_q.clone(),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "EntityDiffResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/entities/{id}/restore",
+            operation_id: "restoreEntityRevision",
+            tag: "History",
+            summary: "Restore entity to an earlier revision with live ApprovalRule and AccessPolicy enforcement",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                scope_q.clone(),
+                idem_h.clone(),
+                if_match_h.clone(),
+            ],
+            request_schema: .Some("RestoreRequest"),
+            response_status: 200,
+            response_schema: "RestoreResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/entities/{id}/used-by",
+            operation_id: "getEntityUsedBy",
+            tag: "History",
+            summary: "O(log N + K) reverse-reference lookup across Ref, RefList, and RichText ref_link",
+            params: [oa_path_param("id", "Target entity identifier"), limit_q.clone()],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "UsedByResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/entities/{id}/releases",
+            operation_id: "listEntityReleases",
+            tag: "Releases",
+            summary: "List scheduled releases, time overlays, and next transition timestamp",
+            params: [oa_path_param("id", "Entity identifier"), scope_q.clone()],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "ReleaseListResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/entities/{id}/releases",
+            operation_id: "createEntityRelease",
+            tag: "Releases",
+            summary: "Schedule a future sparse-delta release (optionally linked to a campaign)",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                scope_q.clone(),
+                idem_h.clone(),
+                if_match_h.clone(),
+            ],
+            request_schema: .Some("ReleaseCreateRequest"),
+            response_status: 201,
+            response_schema: "ReleasePreview",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "patch",
+            path: "/v1/entities/{id}/releases/{rid}",
+            operation_id: "patchEntityRelease",
+            tag: "Releases",
+            summary: "Edit a Pending/Armed scheduled release in place, re-evaluating approvals",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                oa_path_param("rid", "Release identifier"),
+                scope_q.clone(),
+                idem_h.clone(),
+                if_match_h.clone(),
+            ],
+            request_schema: .Some("ReleasePatchRequest"),
+            response_status: 200,
+            response_schema: "ReleasePreview",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/entities/{id}/releases/{rid}/preview",
+            operation_id: "previewEntityRelease",
+            tag: "Releases",
+            summary: "Get canonical PreviewToken, missing approval roles, field changes, and conflicts",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                oa_path_param("rid", "Release identifier"),
+                scope_q.clone(),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "ReleasePreview",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/entities/{id}/releases/{rid}/approve",
+            operation_id: "approveEntityRelease",
+            tag: "Releases",
+            summary: "Sign approval for a scheduled release with PreviewToken and 4-eyes checks",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                oa_path_param("rid", "Release identifier"),
+                scope_q.clone(),
+                idem_h.clone(),
+            ],
+            request_schema: .Some("ReleaseApproveRequest"),
+            response_status: 200,
+            response_schema: "ReleasePreview",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/entities/{id}/releases/{rid}/revoke",
+            operation_id: "revokeEntityRelease",
+            tag: "Releases",
+            summary: "Disarm a scheduled release pre-entry or perform surgical 3-way rollback post-entry",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                oa_path_param("rid", "Release identifier"),
+                scope_q.clone(),
+                idem_h.clone(),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "ReleaseRevokeResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/entities/{id}/releases/{rid}/resolve-conflict",
+            operation_id: "resolveReleaseConflict",
+            tag: "Releases",
+            summary: "Resolve 3-way hotfix conflict on a scheduled release",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                oa_path_param("rid", "Release identifier"),
+                scope_q.clone(),
+                idem_h.clone(),
+            ],
+            request_schema: .Some("JsonObject"),
+            response_status: 200,
+            response_schema: "ReleasePreview",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/entities/{id}/hotfix",
+            operation_id: "applyEntityHotfix",
+            tag: "Releases",
+            summary: "Apply emergency live hotfix with mandatory seen_head CAS and K2-2 forward propagation",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                scope_q.clone(),
+                idem_h.clone(),
+                if_match_h.clone(),
+            ],
+            request_schema: .Some("HotfixRequest"),
+            response_status: 200,
+            response_schema: "HotfixResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/entities/{id}/overlays",
+            operation_id: "createTimeOverlay",
+            tag: "Releases",
+            summary: "Register a time-bounded sparse TimeOverlayRecord [from_ts, to_ts)",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                scope_q.clone(),
+                idem_h.clone(),
+            ],
+            request_schema: .Some("OverlayCreateRequest"),
+            response_status: 201,
+            response_schema: "OverlayCreateResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/entities/{id}/overlays/{oid}/approve",
+            operation_id: "approveTimeOverlay",
+            tag: "Releases",
+            summary: "Approve a pending TimeOverlayRecord",
+            params: [
+                oa_path_param("id", "Entity identifier"),
+                oa_path_param("oid", "Overlay identifier"),
+                scope_q.clone(),
+                idem_h.clone(),
+            ],
+            request_schema: .Some("OverlayApproveRequest"),
+            response_status: 200,
+            response_schema: "OverlayCreateResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/approvals/inbox",
+            operation_id: "getApprovalsInbox",
+            tag: "Approvals",
+            summary: "Live queue of pending releases and overlays awaiting signature",
+            params: [
+                oa_query_param("all", "Include all pending items regardless of caller roles (true/false)"),
+                limit_q.clone(),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "ApprovalsInboxResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/campaigns",
+            operation_id: "createCampaign",
+            tag: "Campaigns",
+            summary: "Create a multi-entity release campaign (atomic or partial policy)",
+            params: [idem_h.clone()],
+            request_schema: .Some("CampaignCreateRequest"),
+            response_status: 201,
+            response_schema: "CampaignDetail",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/campaigns",
+            operation_id: "listCampaigns",
+            tag: "Campaigns",
+            summary: "List multi-entity release campaigns",
+            params: [limit_q.clone()],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "CampaignListResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/campaigns/{cid}",
+            operation_id: "getCampaign",
+            tag: "Campaigns",
+            summary: "Get campaign details and live per-member approval/conflict readiness",
+            params: [oa_path_param("cid", "Campaign identifier")],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "CampaignDetail",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/campaigns/{cid}/releases",
+            operation_id: "addCampaignRelease",
+            tag: "Campaigns",
+            summary: "Schedule a member release directly into a campaign",
+            params: [oa_path_param("cid", "Campaign identifier"), idem_h.clone()],
+            request_schema: .Some("CampaignReleaseRequest"),
+            response_status: 201,
+            response_schema: "ReleasePreview",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/campaigns/{cid}/promote",
+            operation_id: "promoteCampaign",
+            tag: "Campaigns",
+            summary: "Promote due campaign members atomically or partially according to campaign policy",
+            params: [oa_path_param("cid", "Campaign identifier"), idem_h.clone()],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "CampaignPromoteResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/campaigns/{cid}/revoke",
+            operation_id: "revokeCampaign",
+            tag: "Campaigns",
+            summary: "Revoke a campaign and all its non-entered member releases atomically",
+            params: [oa_path_param("cid", "Campaign identifier"), idem_h.clone()],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "CampaignRevokeResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/batch/plan",
+            operation_id: "planBatch",
+            tag: "Batch",
+            summary: "Dry-run order-independent TSV or script batch program and compute plan_hash",
+            params: [
+                scope_q.clone(),
+                oa_query_param("format", "Input format: tsv (default) or script"),
+                oa_query_param("collection", "Registered batch profile collection name"),
+            ],
+            request_schema: .Some("PlainText"),
+            response_status: 200,
+            response_schema: "BatchPlanResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/batch/apply",
+            operation_id: "applyBatch",
+            tag: "Batch",
+            summary: "Atomically apply a TSV/script batch live or stage into a target campaign_id",
+            params: [
+                scope_q.clone(),
+                oa_query_param("format", "Input format: tsv (default) or script"),
+                oa_query_param("collection", "Registered batch profile collection name"),
+                oa_query_param("campaign_id", "Optional campaign id to stage batch changes as scheduled releases"),
+                oa_header_param("X-Idempotency-Key", "Required idempotency key"),
+                oa_header_param("X-Expected-Plan-Hash", "Optional plan_hash lock from /v1/batch/plan"),
+            ],
+            request_schema: .Some("PlainText"),
+            response_status: 200,
+            response_schema: "BatchApplyResult",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/fast/{id}",
+            operation_id: "getFastEntity",
+            tag: "MutableFast",
+            summary: "Read a MutableFast high-churn document (e.g. inventory, live prices)",
+            params: [oa_path_param("id", "Entity identifier"), scope_q.clone()],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "JsonObject",
+            requires_auth: false,
+        },
+        RouteSpec {
+            method: "put",
+            path: "/v1/fast/{id}",
+            operation_id: "putFastEntity",
+            tag: "MutableFast",
+            summary: "Overwrite a MutableFast document with schema validation and ETag CAS",
+            params: [oa_path_param("id", "Entity identifier"), scope_q.clone(), idem_h.clone(), if_match_h.clone()],
+            request_schema: .Some("JsonObject"),
+            response_status: 200,
+            response_schema: "FastWriteAck",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "patch",
+            path: "/v1/fast/{id}",
+            operation_id: "patchFastEntity",
+            tag: "MutableFast",
+            summary: "Patch a MutableFast document with schema validation and ETag CAS",
+            params: [oa_path_param("id", "Entity identifier"), scope_q.clone(), idem_h.clone(), if_match_h.clone()],
+            request_schema: .Some("JsonObject"),
+            response_status: 200,
+            response_schema: "FastWriteAck",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "post",
+            path: "/v1/ledger/{id}",
+            operation_id: "appendLedgerEntry",
+            tag: "AppendOnly",
+            summary: "Append an immutable ledger entry (e.g. GDPR consent, CRM audit event)",
+            params: [oa_path_param("id", "Ledger stream identifier"), idem_h.clone()],
+            request_schema: .Some("LedgerAppendRequest"),
+            response_status: 201,
+            response_schema: "LedgerAppendResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/ledger/{id}",
+            operation_id: "getLedgerHistory",
+            tag: "AppendOnly",
+            summary: "Read immutable AppendOnly ledger stream with cursor pagination",
+            params: [
+                oa_path_param("id", "Ledger stream identifier"),
+                oa_query_param("latest", "Return only the latest entry (true/false)"),
+                oa_query_param("desc", "Sort descending (true/false)"),
+                limit_q.clone(),
+                cursor_q.clone(),
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "LedgerReadResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/audit",
+            operation_id: "queryAuditLog",
+            tag: "Audit",
+            summary: "Query tamper-evident SHA-256 hash-chained audit trail with optional chain verification",
+            params: [
+                oa_query_param("target_id", "Filter by target entity id"),
+                oa_query_param("actor_sub", "Filter by actor subject"),
+                oa_query_param("on_behalf_sub", "Filter by on-behalf-of subject"),
+                oa_query_param("principal_sub", "Filter by either actor or on-behalf-of subject"),
+                oa_query_param("correlation_id", "Filter by correlation id"),
+                oa_query_param("action", "Filter by action label"),
+                oa_query_param("outcome", "Filter by outcome (ok/denied/error)"),
+                oa_query_param("from_ts", "Minimum timestamp"),
+                oa_query_param("to_ts", "Maximum timestamp"),
+                oa_query_param("verify", "Verify full SHA-256 hash chain (true/false)"),
+                limit_q,
+                cursor_q,
+            ],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "AuditQueryResponse",
+            requires_auth: true,
+        },
+        RouteSpec {
+            method: "get",
+            path: "/v1/audit/payload/{id}",
+            operation_id: "getAuditPayload",
+            tag: "Audit",
+            summary: "Retrieve archived immutable batch TSV/script source payload",
+            params: [oa_path_param("id", "Archived audit payload identifier")],
+            request_schema: .None,
+            response_status: 200,
+            response_schema: "PlainText",
+            requires_auth: true,
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// JSON Schema (OpenAPI 3.1) Emitters for SchemaRegistry Types
+// ---------------------------------------------------------------------------
+
+priv fn oa_push_str(mut out: std.bytes.Bytes, s: str) {
+    push_json_str_val(mut out, s)
+}
+
+priv fn oa_push_i64(mut out: std.bytes.Bytes, v: i64) {
+    out.push_str("${v}")
+}
+
+priv fn oa_push_ui_meta(mut out: std.bytes.Bytes, reg: SchemaRegistry, col_name: str, field_path: str) {
+    if lookup_ui_meta(reg, col_name, field_path) is .Some(u) {
+        if !u.label.is_empty() {
+            out.push_str(",\"title\":")
+            oa_push_str(mut out, u.label)
+        }
+        if !u.description.is_empty() {
+            out.push_str(",\"description\":")
+            oa_push_str(mut out, u.description)
+        }
+    }
+}
+
+priv fn oa_push_field_schema(
+    mut out: std.bytes.Bytes,
+    reg: SchemaRegistry,
+    col_name: str,
+    field_path: str,
+    f: FieldSpec,
+    patch_mode: bool,
+) {
+    let nullable = patch_mode && f.allow_tombstone
+    out.push_byte(123u8)
+    match (f.field_type) {
+        FieldType.Text { min_len, max_len } => {
+            if nullable {
+                out.push_str("\"type\":[\"string\",\"null\"]")
+            } else {
+                out.push_str("\"type\":\"string\"")
+            }
+            if min_len > 0 {
+                out.push_str(",\"minLength\":")
+                out.push_u64(min_len)
+            }
+            if max_len > 0 {
+                out.push_str(",\"maxLength\":")
+                out.push_u64(max_len)
+            }
+        },
+        FieldType.Int { min, max } => {
+            if nullable {
+                out.push_str("\"type\":[\"integer\",\"null\"]")
+            } else {
+                out.push_str("\"type\":\"integer\"")
+            }
+            out.push_str(",\"minimum\":")
+            oa_push_i64(mut out, min)
+            out.push_str(",\"maximum\":")
+            oa_push_i64(mut out, max)
+        },
+        FieldType.Money { .. } => {
+            if nullable {
+                out.push_str("\"oneOf\":[{\"$$ref\":\"#/components/schemas/MoneyString\"},{\"type\":\"null\"}]")
+            } else {
+                out.push_str("\"$$ref\":\"#/components/schemas/MoneyString\"")
+            }
+        },
+        FieldType.Bool => {
+            if nullable {
+                out.push_str("\"type\":[\"boolean\",\"null\"]")
+            } else {
+                out.push_str("\"type\":\"boolean\"")
+            }
+        },
+        FieldType.DateTime => {
+            if nullable {
+                out.push_str("\"oneOf\":[{\"$$ref\":\"#/components/schemas/IsoDateTime\"},{\"type\":\"null\"}]")
+            } else {
+                out.push_str("\"$$ref\":\"#/components/schemas/IsoDateTime\"")
+            }
+        },
+        FieldType.Ref { target_collection } => {
+            if nullable {
+                out.push_str("\"type\":[\"string\",\"null\"]")
+            } else {
+                out.push_str("\"type\":\"string\"")
+            }
+            out.push_str(",\"x-bd-ref-collection\":")
+            oa_push_str(mut out, target_collection)
+        },
+        FieldType.RefList { target_collection, min_items, max_items } => {
+            if nullable {
+                out.push_str("\"type\":[\"array\",\"null\"]")
+            } else {
+                out.push_str("\"type\":\"array\"")
+            }
+            out.push_str(",\"items\":{\"type\":\"string\",\"x-bd-ref-collection\":")
+            oa_push_str(mut out, target_collection)
+            out.push_byte(125u8)
+            if min_items > 0 {
+                out.push_str(",\"minItems\":")
+                out.push_u64(min_items)
+            }
+            if max_items > 0 {
+                out.push_str(",\"maxItems\":")
+                out.push_u64(max_items)
+            }
+        },
+        FieldType.RichText { max_nodes, allowed_ref_collections } => {
+            if nullable {
+                out.push_str("\"oneOf\":[{\"$$ref\":\"#/components/schemas/RichTextDocument\"},{\"type\":\"null\"}]")
+            } else {
+                out.push_str("\"$$ref\":\"#/components/schemas/RichTextDocument\"")
+            }
+            if max_nodes > 0 {
+                out.push_str(",\"x-bd-max-nodes\":")
+                out.push_u64(max_nodes)
+            }
+            if !allowed_ref_collections.is_empty() {
+                out.push_str(",\"x-bd-allowed-ref-collections\":[")
+                for ci in 0..allowed_ref_collections.len() {
+                    if ci > 0 { out.push_byte(44u8) }
+                    oa_push_str(mut out, allowed_ref_collections[ci])
+                }
+                out.push_byte(93u8)
+            }
+        },
+        FieldType.Enum { values } => {
+            if nullable {
+                out.push_str("\"type\":[\"string\",\"null\"],\"enum\":[")
+            } else {
+                out.push_str("\"type\":\"string\",\"enum\":[")
+            }
+            for vi in 0..values.len() {
+                if vi > 0 { out.push_byte(44u8) }
+                oa_push_str(mut out, values[vi])
+            }
+            if nullable {
+                if !values.is_empty() { out.push_byte(44u8) }
+                out.push_str("null")
+            }
+            out.push_byte(93u8)
+        },
+        FieldType.StringList { min_items, max_items, .. } => {
+            if nullable {
+                out.push_str("\"type\":[\"array\",\"null\"]")
+            } else {
+                out.push_str("\"type\":\"array\"")
+            }
+            out.push_str(",\"items\":{\"type\":\"string\"}")
+            if min_items > 0 {
+                out.push_str(",\"minItems\":")
+                out.push_u64(min_items)
+            }
+            if max_items > 0 {
+                out.push_str(",\"maxItems\":")
+                out.push_u64(max_items)
+            }
+        },
+    }
+    oa_push_ui_meta(mut out, reg, col_name, field_path)
+    out.push_byte(125u8)
+}
+
+priv fn oa_push_keyed_map_schema(
+    mut out: std.bytes.Bytes,
+    reg: SchemaRegistry,
+    col_name: str,
+    ui_prefix: str,
+    km: KeyedMapSchema,
+    patch_mode: bool,
+) {
+    out.push_str("{\"type\":\"object\",\"additionalProperties\":{\"type\":\"object\",\"properties\":{")
+    let reqs: Vec<str> = []
+    let first = true
+    for fi in 0..km.fields.len() {
+        let f = km.fields[fi]
+        if f.pattern.contains("*") { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
+        oa_push_str(mut out, f.pattern)
+        out.push_byte(58u8)
+        let fpath = if ui_prefix.is_empty() { f.pattern.clone() } else { "${ui_prefix}.${f.pattern}" }
+        oa_push_field_schema(mut out, reg, col_name, fpath, f, patch_mode)
+        if !patch_mode && f.required {
+            reqs.push(f.pattern.clone())
+        }
+    }
+    out.push_byte(125u8)
+    if !reqs.is_empty() {
+        out.push_str(",\"required\":[")
+        for ri in 0..reqs.len() {
+            if ri > 0 { out.push_byte(44u8) }
+            oa_push_str(mut out, reqs[ri])
+        }
+        out.push_byte(93u8)
+    }
+    if km.strict_fields {
+        out.push_str(",\"additionalProperties\":false")
+    }
+    out.push_str("}}")
+}
+
+priv fn oa_push_block_schemas_for_collection(mut out: std.bytes.Bytes, reg: SchemaRegistry, col: CollectionSchema) {
+    let cname = pascal_case(col.name)
+    for bi in 0..col.block_groups.len() {
+        let .Some(bg) = col.block_groups.get_view(bi) else { continue }
+        let bg_pascal = pascal_case(bg.name)
+        let union_name = "${cname}${bg_pascal}Block"
+        let member_names: Vec<str> = []
+        let member_types: Vec<str> = []
+
+        for ai in 0..bg.allowed_blocks.len() {
+            let .Some(bs) = bg.allowed_blocks.get_view(ai) else { continue }
+            let b_schema_name = "${cname}${bg_pascal}${pascal_case(bs.block_type)}Block"
+            member_names.push(b_schema_name.clone())
+            member_types.push(bs.block_type.clone())
+            let bpath = "${bg.name}.${bs.block_type}"
+
+            out.push_byte(44u8)
+            oa_push_str(mut out, b_schema_name)
+            out.push_str(":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"type\":{\"const\":")
+            oa_push_str(mut out, bs.block_type)
+            out.push_byte(125u8)
+            let reqs: Vec<str> = ["id", "type"]
+            for fi in 0..bs.fields.len() {
+                let f = bs.fields[fi]
+                if f.pattern.contains("*") { continue }
+                out.push_byte(44u8)
+                oa_push_str(mut out, f.pattern)
+                out.push_byte(58u8)
+                oa_push_field_schema(mut out, reg, col.name, "${bpath}.${f.pattern}", f, false)
+                if f.required {
+                    reqs.push(f.pattern.clone())
+                }
+            }
+            for si in 0..bs.sublists.len() {
+                if bs.sublists.get_view(si) is .Some(sl) {
+                    out.push_byte(44u8)
+                    oa_push_str(mut out, sl.name)
+                    out.push_byte(58u8)
+                    oa_push_keyed_map_schema(mut out, reg, col.name, "${bpath}.${sl.name}", sl.to_owned(), false)
+                }
+            }
+            out.push_str("},\"required\":[")
+            for ri in 0..reqs.len() {
+                if ri > 0 { out.push_byte(44u8) }
+                oa_push_str(mut out, reqs[ri])
+            }
+            out.push_byte(93u8)
+            if bs.strict_fields {
+                out.push_str(",\"additionalProperties\":false")
+            }
+            out.push_byte(125u8)
+        }
+
+        // Discriminated union schema for the BlockGroup
+        out.push_byte(44u8)
+        oa_push_str(mut out, union_name)
+        out.push_str(":{\"oneOf\":[")
+        for mi in 0..member_names.len() {
+            if mi > 0 { out.push_byte(44u8) }
+            out.push_str("{\"$$ref\":\"#/components/schemas/")
+            out.push_str(member_names[mi])
+            out.push_str("\"}")
+        }
+        out.push_str("],\"discriminator\":{\"propertyName\":\"type\",\"mapping\":{")
+        for mi in 0..member_names.len() {
+            if mi > 0 { out.push_byte(44u8) }
+            oa_push_str(mut out, member_types[mi])
+            out.push_str(":\"#/components/schemas/")
+            out.push_str(member_names[mi])
+            out.push_byte(34u8)
+        }
+        out.push_str("}}}")
+    }
+}
+
+priv fn oa_push_collection_doc_schema(
+    mut out: std.bytes.Bytes,
+    reg: SchemaRegistry,
+    col: CollectionSchema,
+    patch_mode: bool,
+) {
+    let cname = pascal_case(col.name)
+    let schema_name = if patch_mode { "${cname}Patch" } else { cname.clone() }
+    out.push_byte(44u8)
+    oa_push_str(mut out, schema_name)
+    out.push_str(":{\"type\":\"object\"")
+    if !patch_mode {
+        oa_push_ui_meta(mut out, reg, col.name, "")
+    }
+    out.push_str(",\"properties\":{")
+    let reqs: Vec<str> = []
+    let first = true
+
+    for fi in 0..col.fields.len() {
+        let f = col.fields[fi]
+        if f.pattern.contains("*") { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
+        oa_push_str(mut out, f.pattern)
+        out.push_byte(58u8)
+        oa_push_field_schema(mut out, reg, col.name, f.pattern, f, patch_mode)
+        if !patch_mode && f.required {
+            reqs.push(f.pattern.clone())
+        }
+    }
+
+    for gi in 0..col.groups.len() {
+        let .Some(g) = col.groups.get_view(gi) else { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
+        oa_push_str(mut out, g.name)
+        out.push_str(":{\"type\":\"object\",\"properties\":{")
+        let greqs: Vec<str> = []
+        let gfirst = true
+        for fi in 0..g.fields.len() {
+            let f = g.fields[fi]
+            if f.pattern.contains("*") { continue }
+            if !gfirst { out.push_byte(44u8) }
+            gfirst = false
+            oa_push_str(mut out, f.pattern)
+            out.push_byte(58u8)
+            oa_push_field_schema(mut out, reg, col.name, "${g.name}.${f.pattern}", f, patch_mode)
+            if !patch_mode && f.required {
+                greqs.push(f.pattern.clone())
+            }
+        }
+        out.push_byte(125u8)
+        if !greqs.is_empty() {
+            out.push_str(",\"required\":[")
+            for ri in 0..greqs.len() {
+                if ri > 0 { out.push_byte(44u8) }
+                oa_push_str(mut out, greqs[ri])
+            }
+            out.push_byte(93u8)
+        }
+        if g.strict_fields {
+            out.push_str(",\"additionalProperties\":false")
+        }
+        out.push_byte(125u8)
+        if !patch_mode && g.required {
+            reqs.push(g.name.clone())
+        }
+    }
+
+    for ki in 0..col.keyed_maps.len() {
+        let .Some(km) = col.keyed_maps.get_view(ki) else { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
+        oa_push_str(mut out, km.name)
+        out.push_byte(58u8)
+        oa_push_keyed_map_schema(mut out, reg, col.name, km.name, km.to_owned(), patch_mode)
+    }
+
+    for bi in 0..col.block_groups.len() {
+        let .Some(bg) = col.block_groups.get_view(bi) else { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
+        let union_ref = "#/components/schemas/${cname}${pascal_case(bg.name)}Block"
+        oa_push_str(mut out, bg.name)
+        if patch_mode {
+            out.push_str(":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"$$ref\":\"")
+            out.push_str(union_ref)
+            out.push_str("\"}},{\"$$ref\":\"#/components/schemas/BlockPatchOp\"}]}")
+        } else {
+            out.push_str(":{\"type\":\"array\",\"items\":{\"$$ref\":\"")
+            out.push_str(union_ref)
+            out.push_str("\"}}")
+        }
+    }
+
+    out.push_byte(125u8)
+    if !reqs.is_empty() {
+        out.push_str(",\"required\":[")
+        for ri in 0..reqs.len() {
+            if ri > 0 { out.push_byte(44u8) }
+            oa_push_str(mut out, reqs[ri])
+        }
+        out.push_byte(93u8)
+    }
+    if col.strict_fields {
+        out.push_str(",\"additionalProperties\":false")
+    }
+    out.push_byte(125u8)
+}
+
+priv fn oa_push_core_schemas(mut out: std.bytes.Bytes) {
+    out.push_str("\"JsonObject\":{\"type\":\"object\",\"additionalProperties\":true}")
+    out.push_str(",\"PlainText\":{\"type\":\"string\"}")
+    out.push_str(",\"OpenApiDocument\":{\"type\":\"object\",\"additionalProperties\":true}")
+    out.push_str(",\"Health\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"}},\"required\":[\"status\"]}")
+    out.push_str(",\"ApiError\":{\"type\":\"object\",\"properties\":{\"error\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"error\",\"message\"]}")
+    out.push_str(",\"FieldError\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"params\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}}},\"required\":[\"path\",\"code\",\"message\"]}")
+    out.push_str(",\"ApiValidationError\":{\"type\":\"object\",\"properties\":{\"error\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"errors\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/FieldError\"}}},\"required\":[\"error\",\"message\",\"errors\"]}")
+    out.push_str(",\"MoneyString\":{\"type\":\"string\",\"pattern\":\"^-?[0-9]+(\\\\.[0-9]{1,2})? [A-Z]{3}$\",\"examples\":[\"199.99 PLN\"]}")
+    out.push_str(",\"IsoDateTime\":{\"type\":\"string\",\"format\":\"date-time\",\"examples\":[\"2026-12-31T23:59:59Z\"]}")
+    out.push_str(",\"RichTextNode\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"level\":{\"type\":\"integer\"},\"target\":{\"type\":\"string\"},\"href\":{\"type\":\"string\"},\"marks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"children\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/RichTextNode\"}}},\"required\":[\"type\"]}")
+    out.push_str(",\"RichTextDocument\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/RichTextNode\"}}")
+    out.push_str(",\"BlockPatchOp\":{\"type\":\"object\",\"properties\":{\"upsert\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":true}},\"remove\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"order\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}")
+    out.push_str(",\"EntityResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_chain\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"as_of\":{\"type\":\"integer\"},\"data\":{\"$$ref\":\"#/components/schemas/JsonObject\"},\"included\":{\"type\":\"object\",\"additionalProperties\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"active_revs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"required\":[\"entity_id\",\"scope_chain\",\"data\"]}")
+    out.push_str(",\"EntityWriteAck\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"rev_id\":{\"type\":\"integer\"},\"version\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"published\":{\"type\":\"boolean\"},\"overlay\":{\"type\":[\"string\",\"null\"]},\"changed_fields_count\":{\"type\":\"integer\"},\"publish_blockers\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"collection\",\"scope_key\",\"rev_id\",\"version\",\"published\"]}")
+    out.push_str(",\"MgetRequest\":{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"scope\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"as_of\":{\"type\":\"integer\"},\"overlays\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"ids\"]}")
+    out.push_str(",\"MgetResponse\":{\"type\":\"object\",\"properties\":{\"entities\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/EntityResponse\"}}},\"required\":[\"entities\"]}")
+    out.push_str(",\"CollectionListResponse\":{\"type\":\"object\",\"properties\":{\"collection\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"next_cursor\":{\"type\":\"string\"},\"items\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/EntityResponse\"}}},\"required\":[\"collection\",\"scope_key\",\"count\",\"items\"]}")
+    out.push_str(",\"DraftSaveRequest\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"},\"data\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}}")
+    out.push_str(",\"DraftListResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"drafts\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"count\",\"drafts\"]}")
+    out.push_str(",\"DraftDeleteResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"draft_name\":{\"type\":\"string\"},\"deleted\":{\"type\":\"boolean\"}},\"required\":[\"entity_id\",\"scope_key\",\"draft_name\",\"deleted\"]}")
+    out.push_str(",\"HistoryResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"version\":{\"type\":\"integer\"},\"count\":{\"type\":\"integer\"},\"entries\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"version\",\"count\",\"entries\"]}")
+    out.push_str(",\"EntityDiffResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"from_ref\":{\"type\":\"string\"},\"to_ref\":{\"type\":\"string\"},\"changed_count\":{\"type\":\"integer\"},\"changes\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"from_ref\",\"to_ref\",\"changed_count\",\"changes\"]}")
+    out.push_str(",\"RestoreRequest\":{\"type\":\"object\",\"properties\":{\"rev_id\":{\"type\":\"integer\"},\"note\":{\"type\":\"string\"}},\"required\":[\"rev_id\"]}")
+    out.push_str(",\"RestoreResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"restored_from_rev_id\":{\"type\":\"integer\"},\"new_rev_id\":{\"type\":\"integer\"},\"version\":{\"type\":\"integer\"},\"changed_fields_count\":{\"type\":\"integer\"}},\"required\":[\"entity_id\",\"scope_key\",\"restored_from_rev_id\",\"new_rev_id\",\"version\"]}")
+    out.push_str(",\"UsedByResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"referenced_by\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"count\",\"referenced_by\"]}")
+    out.push_str(",\"ReleaseCreateRequest\":{\"type\":\"object\",\"properties\":{\"release_id\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"campaign_id\":{\"type\":\"string\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"required\":[\"release_id\",\"patch\"]}")
+    out.push_str(",\"ReleasePatchRequest\":{\"type\":\"object\",\"properties\":{\"effective_at\":{\"type\":\"integer\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}}")
+    out.push_str(",\"ReleasePreview\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"release_id\":{\"type\":\"string\"},\"token\":{\"type\":\"string\"},\"delta_hash\":{\"type\":\"string\"},\"armed\":{\"type\":\"boolean\"},\"has_conflict\":{\"type\":\"boolean\"},\"missing_roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"conflicts\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"changes\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"release_id\",\"token\",\"armed\"]}")
+    out.push_str(",\"ReleaseListResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"epoch\":{\"type\":\"integer\"},\"state\":{\"type\":\"string\"},\"seen_head\":{\"type\":\"string\"},\"next_transition\":{\"type\":\"integer\"},\"releases\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"overlays\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"scope_key\",\"releases\",\"overlays\"]}")
+    out.push_str(",\"ReleaseApproveRequest\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"token\":{\"type\":\"string\"}},\"required\":[\"role\",\"token\"]}")
+    out.push_str(",\"ReleaseRevokeResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"release_id\":{\"type\":\"string\"},\"outcome\":{\"type\":\"string\"},\"collisions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"entity_id\",\"scope_key\",\"release_id\",\"outcome\"]}")
+    out.push_str(",\"HotfixRequest\":{\"type\":\"object\",\"properties\":{\"seen_head\":{\"type\":\"string\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"required\":[\"patch\"]}")
+    out.push_str(",\"HotfixResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"at\":{\"type\":\"integer\"},\"seen_head\":{\"type\":\"string\"},\"conflicted_releases\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"entity_id\",\"scope_key\",\"seen_head\"]}")
+    out.push_str(",\"OverlayCreateRequest\":{\"type\":\"object\",\"properties\":{\"overlay_id\":{\"type\":\"string\"},\"from_ts\":{\"type\":\"integer\"},\"to_ts\":{\"type\":\"integer\"},\"priority\":{\"type\":\"integer\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"required\":[\"overlay_id\",\"from_ts\",\"to_ts\",\"patch\"]}")
+    out.push_str(",\"OverlayCreateResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"overlay_id\":{\"type\":\"string\"},\"from_ts\":{\"type\":\"integer\"},\"to_ts\":{\"type\":\"integer\"},\"priority\":{\"type\":\"integer\"},\"approved\":{\"type\":\"boolean\"},\"token\":{\"type\":\"string\"},\"missing_roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"entity_id\",\"scope_key\",\"overlay_id\",\"approved\",\"token\"]}")
+    out.push_str(",\"OverlayApproveRequest\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"token\":{\"type\":\"string\"}},\"required\":[\"role\"]}")
+    out.push_str(",\"ApprovalsInboxResponse\":{\"type\":\"object\",\"properties\":{\"actor\":{\"type\":\"string\"},\"roles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"count\":{\"type\":\"integer\"},\"items\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"actor\",\"roles\",\"count\",\"items\"]}")
+    out.push_str(",\"CampaignCreateRequest\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"policy\":{\"type\":\"string\",\"enum\":[\"atomic\",\"partial\"]}},\"required\":[\"campaign_id\",\"effective_at\"]}")
+    out.push_str(",\"CampaignDetail\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"policy\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"ready_to_promote\":{\"type\":\"boolean\"},\"members\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"campaign_id\",\"status\",\"members\"]}")
+    out.push_str(",\"CampaignListResponse\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"},\"campaigns\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"count\",\"campaigns\"]}")
+    out.push_str(",\"CampaignReleaseRequest\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"release_id\":{\"type\":\"string\"},\"effective_at\":{\"type\":\"integer\"},\"patch\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"required\":[\"entity_id\",\"release_id\",\"patch\"]}")
+    out.push_str(",\"CampaignPromoteResponse\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"policy\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"promoted\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"held\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"campaign_id\",\"status\",\"promoted\",\"held\"]}")
+    out.push_str(",\"CampaignRevokeResponse\":{\"type\":\"object\",\"properties\":{\"campaign_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"revoked_releases\":{\"type\":\"integer\"}},\"required\":[\"campaign_id\",\"status\",\"revoked_releases\"]}")
+    out.push_str(",\"BatchPlanResponse\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"plan_hash\":{\"type\":\"string\"},\"entities\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"diagnostics\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"ok\",\"plan_hash\"]}")
+    out.push_str(",\"BatchApplyResult\":{\"type\":\"object\",\"properties\":{\"change_name\":{\"type\":\"string\"},\"idempotency_key\":{\"type\":\"string\"},\"plan_hash\":{\"type\":\"string\"},\"applied_count\":{\"type\":\"integer\"},\"replayed\":{\"type\":\"boolean\"},\"rev_ids\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"required\":[\"idempotency_key\",\"plan_hash\",\"applied_count\",\"replayed\"]}")
+    out.push_str(",\"FastWriteAck\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"collection\":{\"type\":\"string\"},\"scope_key\":{\"type\":\"string\"},\"changed_fields_count\":{\"type\":\"integer\"}},\"required\":[\"entity_id\",\"collection\",\"scope_key\"]}")
+    out.push_str(",\"LedgerAppendRequest\":{\"type\":\"object\",\"properties\":{\"content_rev_ref\":{\"type\":[\"integer\",\"null\"]},\"data\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}}")
+    out.push_str(",\"LedgerAppendResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"seq\":{\"type\":\"integer\"},\"actor\":{\"type\":\"string\"},\"on_behalf_of\":{\"type\":[\"string\",\"null\"]},\"at\":{\"type\":\"integer\"}},\"required\":[\"entity_id\",\"seq\",\"actor\",\"at\"]}")
+    out.push_str(",\"LedgerReadResponse\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"next_cursor\":{\"type\":\"integer\"},\"entries\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"entity_id\",\"count\",\"entries\"]}")
+    out.push_str(",\"AuditQueryResponse\":{\"type\":\"object\",\"properties\":{\"events\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"total\":{\"type\":\"integer\"},\"next_cursor_seq\":{\"type\":\"integer\"},\"verification\":{\"$$ref\":\"#/components/schemas/JsonObject\"}},\"required\":[\"events\",\"total\"]}")
+    out.push_str(",\"SchemaIntrospection\":{\"type\":\"object\",\"properties\":{\"schema_version\":{\"type\":\"string\"},\"collections\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/JsonObject\"}}},\"required\":[\"schema_version\",\"collections\"]}")
+}
+
+priv fn oa_push_operation(mut out: std.bytes.Bytes, r: RouteSpec) {
+    out.push_str("{\"operationId\":")
+    oa_push_str(mut out, r.operation_id)
+    out.push_str(",\"tags\":[")
+    oa_push_str(mut out, r.tag)
+    out.push_str("],\"summary\":")
+    oa_push_str(mut out, r.summary)
+
+    if !r.params.is_empty() {
+        out.push_str(",\"parameters\":[")
+        for pi in 0..r.params.len() {
+            if r.params.get_view(pi) is .Some(p) {
+                if pi > 0 { out.push_byte(44u8) }
+                out.push_str("{\"name\":")
+                oa_push_str(mut out, p.name)
+                out.push_str(",\"in\":")
+                oa_push_str(mut out, p.location)
+                out.push_str(",\"required\":")
+                out.push_str(if p.required { "true" } else { "false" })
+                out.push_str(",\"description\":")
+                oa_push_str(mut out, p.description)
+                out.push_str(",\"schema\":{\"type\":\"string\"}}")
+            }
+        }
+        out.push_byte(93u8)
+    }
+
+    if r.requires_auth {
+        out.push_str(",\"security\":[{\"ActorHeaders\":[]},{\"BearerAuth\":[]}]")
+    }
+
+    if r.request_schema is .Some(req_s) {
+        let content_type = if req_s == "PlainText" { "text/plain" } else { "application/json" }
+        out.push_str(",\"requestBody\":{\"required\":true,\"content\":{")
+        oa_push_str(mut out, content_type)
+        out.push_str(":{\"schema\":{\"$$ref\":\"#/components/schemas/")
+        out.push_str(req_s)
+        out.push_str("\"}}}}")
+    }
+
+    let resp_ct = if r.response_schema == "PlainText" { "text/plain" } else { "application/json" }
+    out.push_str(",\"responses\":{\"")
+    out.push_u64(r.response_status.to_u64())
+    out.push_str("\":{\"description\":\"Success\",\"content\":{")
+    oa_push_str(mut out, resp_ct)
+    out.push_str(":{\"schema\":{\"$$ref\":\"#/components/schemas/")
+    out.push_str(r.response_schema)
+    out.push_str("\"}}}}")
+    out.push_str(",\"400\":{\"description\":\"Bad Request\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ApiError\"}}}}")
+    if r.requires_auth {
+        out.push_str(",\"401\":{\"description\":\"Unauthorized\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ApiError\"}}}}")
+        out.push_str(",\"403\":{\"description\":\"Forbidden / Access Denied\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ApiError\"}}}}")
+    }
+    if r.method == "put" || r.method == "patch" || r.method == "post" {
+        out.push_str(",\"409\":{\"description\":\"Conflict (CAS, Idempotency, or Approval Required)\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ApiError\"}}}}")
+        out.push_str(",\"422\":{\"description\":\"Schema Validation Error\",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ApiValidationError\"}}}}")
+    }
+    out.push_str("}}")
+}
+
+/// Generates a complete, valid OpenAPI 3.1.0 JSON document from the canonical `bd` route catalog
+/// and optional `SchemaRegistry` (emitting full `${Collection}` + `${Collection}Patch` + block schemas).
+pub fn generate_openapi_31(reg_opt: Option<SchemaRegistry>, title: str, version: str) -> str {
+    let routes = bd_route_specs()
+    let unique_paths: Vec<str> = []
+    for i in 0..routes.len() {
+        if routes.get_view(i) is .Some(r) {
+            if !unique_paths.contains(r.path) {
+                unique_paths.push(r.path.clone())
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":")
+    oa_push_str(mut out, title)
+    out.push_str(",\"version\":")
+    oa_push_str(mut out, version)
+    out.push_str(",\"description\":\"Auto-generated OpenAPI 3.1 specification for bd headless data management engine.\"},\"paths\":{")
+
+    for pi in 0..unique_paths.len() {
+        let path_str = unique_paths[pi]
+        if pi > 0 { out.push_byte(44u8) }
+        oa_push_str(mut out, path_str)
+        out.push_str(":{")
+        let first_op = true
+        for ri in 0..routes.len() {
+            if routes.get_view(ri) is .Some(r) {
+                if r.path == path_str {
+                    if !first_op { out.push_byte(44u8) }
+                    first_op = false
+                    oa_push_str(mut out, r.method)
+                    out.push_byte(58u8)
+                    oa_push_operation(mut out, r.to_owned())
+                }
+            }
+        }
+        out.push_byte(125u8)
+    }
+
+    out.push_str("},\"components\":{\"securitySchemes\":{\"ActorHeaders\":{\"type\":\"apiKey\",\"in\":\"header\",\"name\":\"X-Actor-Sub\",\"description\":\"Gateway-verified actor subject (paired with X-Roles and optional X-Claims).\"},\"BearerAuth\":{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"JWT\"}},\"schemas\":{")
+    oa_push_core_schemas(mut out)
+
+    if reg_opt is .Some(reg) {
+        for ci in 0..reg.collections.len() {
+            if reg.collections.get_view(ci) is .Some(col_view) {
+                let col = col_view.to_owned()
+                oa_push_block_schemas_for_collection(mut out, reg, col)
+                oa_push_collection_doc_schema(mut out, reg, col, false)
+                oa_push_collection_doc_schema(mut out, reg, col, true)
+            }
+        }
+    }
+
+    out.push_str("}}}")
+    out.to_str() catch {
+        std.Malformed { .. } => "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"bd\",\"version\":\"1.0.0\"},\"paths\":{}}",
+    }
+}
