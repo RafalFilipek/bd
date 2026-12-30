@@ -47,7 +47,7 @@ priv fn du_note(i: u64) -> str { "{\"title\":\"t${i}\",\"price\":${i}}" }
 priv const DU_WRITES: u64 = 6
 
 /// Six new notes, one after another, each with its own idempotency key; the status of each.
-priv fn du_six_writes() -> Vec<u16> needs { Storage, ReadCache } fails { KernelError } {
+priv fn du_six_writes() -> Vec<u16> needs { Storage, ReadCache } {
     let out: Vec<u16> = []
     for i in 0..DU_WRITES { out.push(du_keyed_write(i)) }
     out
@@ -108,7 +108,7 @@ test "DU-1: a disk that fails once, anywhere, loses no confirmed write and stops
                 let statuses: Vec<u16> = []
                 let started = try {
                     provide { Storage.Kv("/du1"), ReadCache.Memory(64) } {
-                        statuses = du_six_writes()?
+                        statuses = du_six_writes()
                         assert du_call(false, 199, .Get, "/health", "")?.0 == 200
                         let _ = du_whole_or_absent(statuses.view_of())?
                         // Whoever got no confirmation repeats the request: it counts once, saved before or not.
