@@ -688,12 +688,13 @@ priv fn life_conform(atomic: bool) -> verify.Proof<LifeAct> needs { std.test.Ass
     sp.try_conform(space, mut engine, .{ name: "lifecycle_engine" })
 }
 
-// Every path of the model on a fresh store takes about half a minute.
+// Every path of the model on a fresh store takes about half a minute, which is the default limit of a test.
 @timeout(ms: 120000)
 test "LV-3: the engine answers like the model after every action in every state" {
     life_conform(false).assert_proved()
 }
 
+@timeout(ms: 120000)
 test "LV-4: the engine answers like the model for an atomic release group" {
     life_conform(true).assert_proved()
 }
@@ -792,12 +793,14 @@ priv fn life_inspect(cfg: ApiConfig, clock: u8) -> LifeFinding needs { Storage, 
 
 priv fn life_first_broken(found: LifeSearch) -> str { if found.broken.is_empty() { "" } else { found.broken[0].clone() } }
 
+@timeout(ms: 120000)
 test "LV-6: no order of events shows content that breaks a rule, and a held release says why" {
     let got = life_search(false, ProblemPolicy.Refuse)?
     assert life_first_broken(got) == ""
     assert got.states > 1000 && got.held > 50
 }
 
+@timeout(ms: 120000)
 test "LV-7: the same for an atomic release group" {
     let got = life_search(true, ProblemPolicy.Refuse)?
     assert life_first_broken(got) == ""
