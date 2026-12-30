@@ -1,43 +1,60 @@
 # bd
 
-A generic data engine with an HTTP API, written in [Blood](https://blood-lang.org) `0.0.28`. It keeps data consistent, versioned and planned in time, and gives you the mechanisms to build a system on top: a CMS, a product catalogue, a consent register. It does not know what your data means and has no UI.
+bd to serwer danych, na którym budujesz własne systemy: CMS, katalog produktów, rejestr zgód, CRM. Ty opisujesz, jakie masz dane i jakie obowiązują reguły. bd je przechowuje, pilnuje reguł, pamięta historię i wystawia wszystko przez HTTP.
 
-**What it does**
-
-- **Schema in code.** Collections, fields, references, unique values and rules about the whole document. A write that breaks them is refused with every error at once.
-- **History.** Every change is an immutable revision with who, when and why. Any past moment can be read again.
-- **Layers.** One entity for many markets or languages, where each layer holds only what differs.
-- **Time.** A change can start and end on a date, alone or in a group with others. Any future moment can be read before it comes, and a write that would break a rule later is refused today, with the reason.
-- **Atomic writes.** One entity or a batch of a thousand: all or nothing, safe to repeat, with conflicts detected.
-- **Approvals, access and audit.** Rules on fields say who may change what and whose signature a change needs.
-- **Feeds.** What changed, what will change, and what is or will be inconsistent.
-
-**What it leaves to you:** pages and addresses, files, spreadsheet import, generated client types, panel texts and layout. The line is simple: the engine holds what cannot be built outside without losing consistency.
-
-## Start
-
-```bash
-blood check && blood test && blood lint   # the quality gates
-blood run -- examples                     # a tour, in memory
-blood run -- serve 8080 ./cms_data        # the API; add --strict behind a login gateway
+```
+Twoje aplikacje        panel CMS, sklep, CRM, skrypt importu
+        |  HTTP + JSON
+        v
+bd                     Twój schemat i reguły + silnik
+        |
+        v
+Dane na dysku
 ```
 
-`serve` has no schema, so it refuses writes. Your system is a small Blood program that fills `ApiConfig` (schema, validators, approval rules, access policy) and passes it to `BdApiLive`. [`example_release_group.blood`](example_release_group.blood) is the shortest complete one, and `serve` in [`main.blood`](main.blood) shows the server around it. The running API describes itself in `GET /v1/openapi.json`.
+**Co dostajesz od razu**
 
-## Docs
+- Zapis, który łamie reguły, jest odrzucany z listą błędów i nazwami pól.
+- Zmiana w danych z historią ma autora i datę, a starszą wersję można przywrócić.
+- Zmianę można zaplanować na datę i obejrzeć, zanim wejdzie.
+- Wybrane zmiany mogą wymagać czyjejś zgody.
+- Jedna rzecz może mieć wersje na wiele rynków i języków, a każda trzyma tylko różnice.
+- Wiele zapisów naraz wchodzi w całości albo wcale.
 
-- [`docs/CONCEPTS.md`](docs/CONCEPTS.md): how it works (Polish)
-- [`docs/DECISIONS.md`](docs/DECISIONS.md): what was chosen, why and at what cost (Polish)
-- [`docs/examples/README.md`](docs/examples/README.md): the runnable examples (Polish)
+**Co budujesz sam:** ekrany, strony i adresy, przechowywanie plików, wysyłkę powiadomień. Silnik robi tylko to, czego nie da się dorobić z zewnątrz bez utraty spójności.
 
-## Code
+## Od czego zacząć
 
-| Part | Files |
+| Chcę | Czytam |
 | :--- | :--- |
-| Data and schema | [`model`](model.blood), [`schema`](schema.blood), [`schema_export`](schema_export.blood), [`time_rule`](time_rule.blood), [`time_zones`](time_zones.blood), [`patches`](patches.blood), [`projection`](projection.blood) (nested JSON to flat fields and back) |
-| Storage | [`storage`](storage.blood) (memory and disk), [`index`](index.blood), [`read_cache`](read_cache.blood) |
-| Time | [`engine`](engine.blood), [`temporal`](temporal.blood), [`lifecycle`](lifecycle.blood) (the only place that starts and ends a release), [`consistency`](consistency.blood), [`references`](references.blood) |
-| Rules | [`validators`](validators.blood), [`rules`](rules.blood) (approvals), [`access`](access.blood), [`audit`](audit.blood) |
-| HTTP | [`writes`](writes.blood) (the only way to write), [`gateway`](gateway.blood), [`api_http`](api_http.blood) (routes), [`api_batch`](api_batch.blood), [`api_releases`](api_releases.blood), [`api_release_groups`](api_release_groups.blood), [`api_withdraw`](api_withdraw.blood), [`api_history`](api_history.blood), [`api_feeds`](api_feeds.blood), [`openapi`](openapi.blood) |
+| postawić pierwszy system | [`docs/START.md`](docs/START.md) |
+| zrobić konkretną rzecz: relacje, rynki, zgody, import | [`docs/BUDOWANIE.md`](docs/BUDOWANIE.md) |
+| zmienić wiele rzeczy naraz z arkusza albo skryptem | [`script/README.md`](script/README.md) |
+| zobaczyć działający kod | [`docs/examples/README.md`](docs/examples/README.md) |
+| sprawdzić, jak dokładnie coś działa | [`docs/CONCEPTS.md`](docs/CONCEPTS.md) |
+| wiedzieć, dlaczego tak, a nie inaczej | [`docs/DECISIONS.md`](docs/DECISIONS.md) |
 
-Tests sit next to the code in `*_tests.blood`. [`lifecycle_verify_tests.blood`](lifecycle_verify_tests.blood) and [`presence_verify_tests.blood`](presence_verify_tests.blood) are formal models compared with the real API after every action. `blood bench` runs [`bench.blood`](bench.blood).
+Potrzebujesz [Blood](https://blood-lang.org) `0.0.28` ([instalacja](docs/START.md#instalacja-blood)).
+
+```bash
+blood run -- examples                      # pokaz możliwości, w pamięci
+blood run -- serve 8080 ./dane             # serwer; bez schematu odmawia zapisu, patrz START
+blood check && blood test && blood lint    # sprawdzenie po zmianach w kodzie
+```
+
+Działający serwer opisuje swoje API pod `GET /v1/openapi.json`.
+
+## Kod
+
+| Część | Pliki |
+| :--- | :--- |
+| Uruchomienie | [`main`](main.blood) |
+| Dane i schemat | [`model`](model.blood), [`schema`](schema.blood), [`schema_export`](schema_export.blood), [`time_rule`](time_rule.blood), [`time_zones`](time_zones.blood), [`patches`](patches.blood), [`projection`](projection.blood) (zagnieżdżony JSON na płaskie pola i z powrotem) |
+| Baza | [`storage`](storage.blood) (pamięć i dysk), [`index`](index.blood), [`read_cache`](read_cache.blood) |
+| Czas | [`engine`](engine.blood), [`temporal`](temporal.blood), [`lifecycle`](lifecycle.blood) (jedyne miejsce, które zaczyna i kończy wydanie), [`consistency`](consistency.blood), [`references`](references.blood) |
+| Reguły | [`validators`](validators.blood), [`rules`](rules.blood) (zgody), [`access`](access.blood), [`audit`](audit.blood) |
+| HTTP | [`writes`](writes.blood) (jedyna droga zapisu), [`gateway`](gateway.blood), [`api_http`](api_http.blood) (adresy), [`api_batch`](api_batch.blood), [`api_releases`](api_releases.blood), [`api_release_groups`](api_release_groups.blood), [`api_withdraw`](api_withdraw.blood), [`api_history`](api_history.blood), [`api_feeds`](api_feeds.blood), [`openapi`](openapi.blood) |
+
+Paczka [`script/`](script/README.md) to osobne narzędzie do masowych zmian. Korzysta z silnika tylko przez HTTP.
+
+Testy leżą obok kodu w plikach `*_tests.blood`. [`lifecycle_verify_tests.blood`](lifecycle_verify_tests.blood) i [`presence_verify_tests.blood`](presence_verify_tests.blood) to modele formalne porównywane z prawdziwym API po każdej akcji. `blood bench` uruchamia pomiary z [`bench.blood`](bench.blood).

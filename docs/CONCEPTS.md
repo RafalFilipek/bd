@@ -1,6 +1,24 @@
 # Jak działa `bd`
 
+Tu sprawdza się szczegóły działania. Jeśli dopiero poznajesz `bd`, zacznij od [`START.md`](START.md), a po gotowe sposoby na konkretne zadania zajrzyj do [`BUDOWANIE.md`](BUDOWANIE.md).
+
 Silnik przechowuje dane, pilnuje ich spójności i mówi, jak wyglądają w dowolnej chwili. Nie wie, czym są te dane. Dokładny kształt żądań i odpowiedzi daje działający serwer: `GET /v1/openapi.json`. Uzasadnienia wyborów są w [`DECISIONS.md`](DECISIONS.md), a przykłady do uruchomienia w [`examples/README.md`](examples/README.md).
+
+## Słowniczek
+
+| Słowo | Znaczenie | W API |
+| :--- | :--- | :--- |
+| Kolekcja | rodzaj danych opisany w schemacie | `/v1/collections/{col}/entities` |
+| Encja | jedna rzecz w kolekcji, na przykład `product:runner` | `/v1/entities/{id}` |
+| Zakres | warstwa dla rynku lub języka, trzyma tylko różnice | `?scope=` |
+| Rewizja | zapisana zmiana, której nie da się już poprawić | `.../history` |
+| Szkic | zmiana odłożona na bok, nie widać jej na żywo | `.../drafts`, a w odczycie `?overlay=` |
+| Wydanie | zmiana zaplanowana na datę | `.../releases` |
+| Grupa wydań | wydania wielu encji ze wspólnym początkiem i końcem | `/v1/release-groups` |
+| Nakładka | wartości widoczne tylko od–do, na przykład cena na weekend | `.../overlays` |
+| Odnośnik | pole, które wskazuje inną encję | `{"kind":"ref","ref_id":"..."}` |
+
+Uwaga na słowo `overlay`: w parametrze `?overlay=` oznacza **szkic**, a w adresie `.../overlays` **nakładkę** czasową.
 
 ## 1. Encje, zakresy i wersje
 
@@ -18,11 +36,13 @@ Pliki: [`schema.blood`](../schema.blood), [`index.blood`](../index.blood), [`sch
 
 Aplikacja opisuje kolekcje w `SchemaRegistry` i podaje je w `ApiConfig`. Bez schematu serwer odmawia zapisu.
 
-| Tryb kolekcji | Zapis | Co daje |
-| :--- | :--- | :--- |
-| `Versioned` | nowa rewizja | warstwy, szkice, wydania w czasie, zgody, historia |
-| `MutableFast` | nadpisanie | szybko zmienne dane bez historii, dalej sprawdzane schematem |
-| `AppendOnly` | dopisanie | dziennik zdarzeń, którego nie da się zmienić |
+| Tryb kolekcji | Adres | Zapis | Co daje |
+| :--- | :--- | :--- | :--- |
+| `Versioned` | `/v1/entities/{id}` | nowa rewizja | warstwy, szkice, wydania w czasie, zgody, historia |
+| `MutableFast` | `/v1/fast/{id}` | nadpisanie | szybko zmienne dane bez historii, dalej sprawdzane schematem |
+| `AppendOnly` | `/v1/ledger/{id}` | dopisanie | dziennik zdarzeń, którego nie da się zmienić |
+
+Zapis pod adresem innego trybu kończy się odmową `400 mode_mismatch`.
 
 Typy pól: `Text`, `Int`, `Money`, `Bool`, `Enum`, `StringList`, `DateTime`, `Ref`, `RefList`, `Json` i `TimeRule` (sekcja 8).
 
@@ -45,7 +65,10 @@ Każdy zapis przechodzi tę samą drogę: tożsamość, uprawnienia, powtórzone
 | `DELETE /v1/entities/{id}` | wycofanie; historia zostaje |
 | `POST /v1/entities/{id}/drafts` | szkic; braki wracają w `publish_blockers` i nie blokują zapisu |
 | `POST /v1/entities/{id}/hotfix` | pilna poprawka obok czekających wydań |
+| `POST /v1/entities/{id}/overlays` | nakładka: `overlay_id`, `from_ts`, `to_ts`, `patch` i opcjonalny `priority`; gdy dwie ustawiają to samo pole, wygrywa wyższy |
 | `POST /v1/batch` | wiele encji jednego zakresu: wszystkie albo żadna |
+| `PUT`, `PATCH /v1/fast/{id}` | treść encji w kolekcji `MutableFast` |
+| `POST /v1/ledger/{id}` | nowy wpis w kolekcji `AppendOnly`: `{ "data": {...}, "content_rev_ref": 12 }`, gdzie nieobowiązkowe `content_rev_ref` wskazuje rewizję treści, której wpis dotyczy |
 
 - **Równoległe zapisy:** `If-Match: "v:3"` odrzuca zapis (`409`), gdy ktoś zmienił encję w międzyczasie.
 - **Powtórzenia:** `X-Idempotency-Key` sprawia, że to samo żądanie wysłane drugi raz dostaje tę samą odpowiedź i niczego nie zmienia. Inna treść pod tym samym kluczem to `409`.
@@ -67,7 +90,9 @@ POST /v1/batch?scope=global&dry_run=true
 - `dry_run=true` niczego nie zapisuje i pokazuje zmiany pole po polu. `version_before` z odpowiedzi można odesłać jako `if_match`, żeby zapisać dokładnie to, co się widziało. Próba nie sprawdza powtórzonych wartości `unique`: te wychodzą dopiero przy zapisie jako `409`.
 - Paczka ma do 1000 zapisów, a encja może w niej być raz.
 
-Import z arkusza, własny język skryptów i synchronizacja z innym systemem to programy, które wysyłają takie żądanie.
+Bez `release_group` zmiany wchodzą od razu. Z `?release_group={cid}` to samo żądanie dodaje je do grupy wydań (sekcja 5) i nic nie zmienia się przed jej startem.
+
+Import z arkusza i skrypty obsługuje osobna paczka [`script/`](../script/README.md), która wysyła takie żądanie. Tak samo może działać synchronizacja z innym systemem.
 
 ## 4. Odczyt
 
@@ -75,6 +100,8 @@ Pliki: [`gateway.blood`](../gateway.blood), [`temporal.blood`](../temporal.blood
 
 - **`GET /v1/entities/{id}`** oddaje treść i same ID odnośników. `include=pole1,pole2` dokłada wskazane encje raz, w mapie `refs`, a `include=*` wszystkie po kolei w głąb.
 - **`POST /v1/mget`** pobiera do 500 encji naraz i wymienia brakujące w `missing`.
+- **`GET /v1/fast/{id}`** oddaje bieżącą wartość z kolekcji `MutableFast`.
+- **`GET /v1/ledger/{id}`** oddaje wpisy z kolekcji `AppendOnly`, a z `?latest=true` tylko ostatni. Wymaga roli, która może pisać, albo `Reviewer`, `Admin` lub `Auditor`.
 - **Dowolna chwila:** `as_of` pokazuje przeszłość i przyszłość, a `overlay`, `pin` i `release_group` dokładają szkic, konkretną rewizję albo grupę wydań przed zgodą. Ten sam wybór obejmuje dołączone encje. Taki podgląd wymaga uprawnienia i nie trafia do cache.
 - **Skąd pochodzi pole:** `?meta=origins` podaje zakres, źródło i rewizję każdego pola.
 - **Kto na to wskazuje:** `GET /v1/entities/{id}/used-by`.
@@ -103,7 +130,8 @@ Wydanie przechodzi `Pending → Armed → Entered → Ended`. Jeśli jego koniec
 | Potrzeba | Wywołanie | Zasada |
 | :--- | :--- | :--- |
 | Wiele zmian od–do | `POST /v1/release-groups` z `effective_at` i `effective_until` | po końcu wracają wartości sprzed grupy |
-| Dodanie zmiany do grupy | `POST /v1/entities/{id}/releases` z `release_group_id` | bez `effective_at` bierze start grupy; grupa musi być jeszcze otwarta |
+| Dodanie wielu zmian do grupy | `POST /v1/batch?release_group={cid}` | wszystkie albo żadna; każdy zapis staje się wydaniem w grupie, o nazwie z `release_id` (domyślnie identyfikator grupy); `delete` to wycofanie ze startem grupy; grupa musi istnieć i być jeszcze otwarta |
+| Dodanie jednej zmiany do grupy | `POST /v1/entities/{id}/releases` z `release_group_id` | bez `effective_at` bierze start grupy; grupa musi być jeszcze otwarta |
 | Przesunięcie całości | `PATCH /v1/release-groups/{cid}` z nowym `effective_at` | czekające wydania przesuwają się o tyle samo, akceptacje zostają; gdy grupa już działa: `409 release_group_started` |
 | Zmiana lub usunięcie końca | `PATCH /v1/release-groups/{cid}` z `effective_until` (`null` usuwa) | działa także, gdy grupa już weszła |
 | Podgląd przed akceptacją | `?release_group={cid}` w `GET` encji i liście kolekcji, `release_group` w `mget` | wymaga prawa do podglądu, odpowiedź nie trafia do cache |
@@ -225,4 +253,4 @@ Rdzeń zna bazę tylko przez `service Storage`. Są dwa adaptery: `Storage.Memor
 
 ## 10. Czego tu nie ma
 
-Silnik daje mechanizmy, a system buduje aplikacja przez API: strony, adresy i przekierowania, pliki i obrazki (encja trzyma adres pliku), import z arkusza, typy dla konkretnego języka programowania, teksty i układ panelu, wysyłkę powiadomień (źródłem jest `GET /v1/outbox`).
+Silnik daje mechanizmy, a system buduje aplikacja przez API: strony, adresy i przekierowania, pliki i obrazki (encja trzyma adres pliku), typy dla konkretnego języka programowania, teksty i układ panelu, wysyłkę powiadomień (źródłem jest `GET /v1/outbox`).
