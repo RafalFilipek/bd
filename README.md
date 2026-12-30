@@ -1,6 +1,6 @@
 # bd
 
-A generic data engine with an HTTP API, written in [Blood](https://blood-lang.org) `0.0.26`. It keeps data consistent, versioned and planned in time, and gives you the mechanisms to build a system on top: a CMS, a product catalogue, a consent register. It does not know what your data means and has no UI.
+A generic data engine with an HTTP API, written in [Blood](https://blood-lang.org) `0.0.28`. It keeps data consistent, versioned and planned in time, and gives you the mechanisms to build a system on top: a CMS, a product catalogue, a consent register. It does not know what your data means and has no UI.
 
 **What it does**
 
