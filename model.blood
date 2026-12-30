@@ -624,6 +624,8 @@ pub enum KernelError {
     ChainRejected { reason: str },
     /// The write would break a content rule at a planned moment; `body` is an `InconsistentPlanDto`.
     InconsistentPlan { body: str },
+    /// The write breaks a content rule right now; `body` is an `ApiValidationErrorDto`.
+    InvalidContent { body: str },
     UniqueViolation { collection: str, field: str, value: str, owner_entity_id: str },
     StorageError { detail: str },
 }

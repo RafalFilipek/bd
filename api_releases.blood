@@ -703,7 +703,7 @@ priv fn handle_get_releases(req: http.Request, cfg: ApiConfig, server_now: u64) 
         next_transition: head.next_transition_at,
         releases: move rels,
         overlays: move ovs,
-        problems: plan_problems(plan, plan_rule, []) catch { err => return kernel_error_response(err) },
+        problems: plan_problems(plan, plan_rule, PlannedWrites.none()) catch { err => return kernel_error_response(err) },
     })
     .with_added_header("ETag", gw_etag_for_version(head.version))
     .with_added_header("Cache-Control", "private, no-store")
@@ -803,7 +803,7 @@ priv fn handle_post_release(req: http.Request, cfg: ApiConfig, server_now: u64) 
         let dks = delta.keys_view()
         for di in 0..dks.len() { let _ = touched.insert(dks[di].clone()) }
         let only_touched: Option<Set<str>> = if live_then { .Some(move touched) } else { .None }
-        if gw_validate_document(reg, col, next_mat, only_touched, validators.view_of(), ValidationMode.Strict, w.scope_key) is .Err(resp) {
+        if gw_validate_document(reg, col, next_mat, only_touched, validators.view_of(), ValidationMode.Strict) is .Err(resp) {
             return resp
         }
     }
@@ -927,7 +927,7 @@ priv fn handle_patch_release(req: http.Request, cfg: ApiConfig, server_now: u64)
     let needed = if r.withdraw.is_some() { AccessAction.Revoke } else { AccessAction.Publish }
     if w.allow(req, cfg, needed, move edited_fields) is .Some(resp) { return resp }
     if r.withdraw.is_none() {
-        if gw_validate_document(reg, col, next_target, .None, validators.view_of(), ValidationMode.Strict, w.scope_key) is .Err(resp) {
+        if gw_validate_document(reg, col, next_target, .None, validators.view_of(), ValidationMode.Strict) is .Err(resp) {
             return resp
         }
     }
@@ -1179,7 +1179,7 @@ priv fn handle_post_release_resolve_conflict(req: http.Request, cfg: ApiConfig, 
     let resolved_target = apply_patch_map(prev_candidate, res_delta)
 
     let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
-    let _ = match (gw_validate_document(reg, col, resolved_target, .None, validators.view_of(), ValidationMode.Strict, w.scope_key)) {
+    let _ = match (gw_validate_document(reg, col, resolved_target, .None, validators.view_of(), ValidationMode.Strict)) {
         .Ok(b) => b,
         .Err(resp) => return resp,
     }
@@ -1252,7 +1252,7 @@ priv fn handle_post_hotfix(req: http.Request, cfg: ApiConfig, server_now: u64) -
     if w.allow(req, cfg, AccessAction.Hotfix, gw_map_keys(delta)) is .Some(resp) { return resp }
     let next_doc = apply_patch_map(base.fields, delta)
     let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
-    if gw_validate_document(reg, col, next_doc, .None, validators.view_of(), ValidationMode.Strict, w.scope_key) is .Err(resp) {
+    if gw_validate_document(reg, col, next_doc, .None, validators.view_of(), ValidationMode.Strict) is .Err(resp) {
         return resp
     }
     let diff = compute_delta(base.fields, next_doc)
@@ -1365,7 +1365,7 @@ priv fn handle_post_overlay(req: http.Request, cfg: ApiConfig, server_now: u64) 
     if w.allow(req, cfg, AccessAction.Publish, gw_map_keys(delta)) is .Some(resp) { return resp }
     let next_mat = apply_patch_map(fields_then, delta)
     let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
-    let _ = match (gw_validate_document(reg, col, next_mat, .None, validators.view_of(), ValidationMode.Strict, w.scope_key)) {
+    let _ = match (gw_validate_document(reg, col, next_mat, .None, validators.view_of(), ValidationMode.Strict)) {
         .Ok(b) => b,
         .Err(resp) => return resp,
     }

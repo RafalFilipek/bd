@@ -36,7 +36,7 @@ blood run -- serve 8080 ./cms_data        # the API; add --strict behind a login
 | :--- | :--- |
 | Data and schema | [`model`](model.blood), [`schema`](schema.blood), [`schema_export`](schema_export.blood), [`time_rule`](time_rule.blood), [`time_zones`](time_zones.blood), [`patches`](patches.blood), [`projection`](projection.blood) (nested JSON to flat fields and back) |
 | Storage | [`storage`](storage.blood) (memory and disk), [`index`](index.blood), [`read_cache`](read_cache.blood) |
-| Time | [`engine`](engine.blood), [`temporal`](temporal.blood), [`lifecycle`](lifecycle.blood) (the only place that starts and ends a release), [`consistency`](consistency.blood) |
+| Time | [`engine`](engine.blood), [`temporal`](temporal.blood), [`lifecycle`](lifecycle.blood) (the only place that starts and ends a release), [`consistency`](consistency.blood), [`references`](references.blood) |
 | Rules | [`validators`](validators.blood), [`rules`](rules.blood) (approvals), [`access`](access.blood), [`audit`](audit.blood) |
 | HTTP | [`writes`](writes.blood) (the only way to write), [`gateway`](gateway.blood), [`api_http`](api_http.blood) (routes), [`api_batch`](api_batch.blood), [`api_releases`](api_releases.blood), [`api_release_groups`](api_release_groups.blood), [`api_withdraw`](api_withdraw.blood), [`api_history`](api_history.blood), [`api_feeds`](api_feeds.blood), [`openapi`](openapi.blood) |
 

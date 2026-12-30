@@ -178,6 +178,7 @@ test "PR-4: overlapping withdrawals hand over instead of showing the entity too 
 test "PR-5: DELETE takes an entity off live, unless others still point at it" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
         cl_seed_offers()?
+        cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/offer:new", CL_ED, "{\"name\":\"Before\"}")?, 201)?
         cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/article:n", CL_ED, "{\"title\":\"News\",\"published_at\":\"2026-01-01T00:00:00Z\",\"featured_offer\":{\"kind\":\"ref\",\"ref_id\":\"offer:a\"}}")?, 201)?
 
         cl_ok(cl_at(1100, http.Method.Delete, "/v1/entities/offer:none", CL_ED, "")?, 404)?
@@ -225,7 +226,9 @@ test "PR-6: a child scope can plan its own version, or hide what it inherits" {
 
 test "PR-7: a page cached without its target shows the target once it goes live" {
     provide { Storage.Memory, ReadCache.Memory(64) } {
+        cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/offer:new", CL_ED, "{\"name\":\"Before\"}")?, 201)?
         cl_ok(cl_at(1000, http.Method.Put, "/v1/entities/article:n", CL_ED, "{\"title\":\"News\",\"published_at\":\"2026-01-01T00:00:00Z\",\"featured_offer\":{\"kind\":\"ref\",\"ref_id\":\"offer:new\"}}")?, 201)?
+        cl_ok(cl_at(1050, http.Method.Delete, "/v1/entities/offer:new?force=true", CL_ADMIN, "")?, 200)?
         let page = "/v1/entities/article:n?include=*"
         assert !pr_seen(1100, false, page)?.1.contains("Soon")
         let _ = pr_post(1200, "/v1/entities/offer:new/releases", "{\"release_id\":\"r\",\"effective_at\":2000,\"patch\":{\"name\":\"Soon here\"}}", 201)?

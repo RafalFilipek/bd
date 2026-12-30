@@ -1,0 +1,195 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// References point at something (`references.blood`), ADR-022
+// ---------------------------------------------------------------------------
+// `Ref`, `RefList` and a `ref_id` inside `Json` name another entity. The schema says which collections a field
+// may name; this module says whether the entity is there. It looks at the whole commit, so a batch can store two
+// entities that point at each other, and at a moment, so content planned for a day may point at content that
+// appears with it.
+//
+// - A save is refused when it adds a reference to an entity that is not live in the scopes the content is read
+//   in. References that were broken before do not stand in the way of fixing something else.
+// - At planned moments a missing entity is one more rule the content can break (`consistency.blood`).
+// - The other direction, taking away an entity somebody points at, is `api_withdraw.blood`.
+// ---------------------------------------------------------------------------
+
+/// What a commit is about to store, for questions about other entities.
+pub struct PlannedWrites {
+    pub release_groups: Vec<ReleaseGroupRecord>,
+    pub heads: Map<str, EntityHead>,
+    pub releases: Vec<ReleaseRecord>,
+}
+
+pub fn PlannedWrites.none() -> PlannedWrites {
+    PlannedWrites { release_groups: [], heads: Map.new(), releases: [] }
+}
+
+pub fn PlannedWrites.of(tx: StorageCommit) -> PlannedWrites {
+    let heads: Map<str, EntityHead> = Map.new()
+    for i in 0..tx.head_puts.len() {
+        let h = tx.head_puts[i].head.clone()
+        heads.insert("${h.entity_id}@${h.scope_key}", h)
+    }
+    PlannedWrites { release_groups: tx.release_group_puts.clone(), heads: move heads, releases: tx.release_puts.clone() }
+}
+
+/// A reference to an entity that is not there.
+pub struct MissingReference {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub error: FieldErrorDto,
+}
+
+/// When and for whom a reference has to hold.
+priv struct RefView {
+    /// Scopes the content is read in; the entity has to be live in one of them.
+    pub scopes: Vec<str>,
+    pub at: u64,
+    pub now: u64,
+    /// Release groups that go ahead by then: their members count as approved.
+    pub going: Vec<str>,
+}
+
+/// The scopes a reader of `scope_key` sees: itself, `global` and what the caller named in `?scope_chain=`.
+priv fn read_scopes(scope_key: str, scope_chain: Option<str>) -> Vec<str> {
+    let out: Vec<str> = [scope_key.clone()]
+    if !out.contains("global") { out.push("global") }
+    if scope_chain is .Some(csv) {
+        let chain = parse_csv(csv)
+        for i in 0..chain.len() { if !out.contains(chain[i]) { out.push(chain[i].clone()) } }
+    }
+    out
+}
+
+priv fn is_live_at(col: CollectionSchema, entity_id: str, view: RefView, written: PlannedWrites) -> bool needs { Storage } fails { KernelError } {
+    if col.mode == CollectionMode.AppendOnly {
+        return !Storage.query_ledger(entity_id, .None, true, 1)?.entries.is_empty()
+    }
+    for i in 0..view.scopes.len() {
+        let scope_key = view.scopes[i].clone()
+        let planned = written.heads.lookup("${entity_id}@${scope_key}")
+        let head_opt: Option<EntityHead> = match (planned) { .Some(h) => .Some(move h), .None => Storage.get_head(entity_id, scope_key)? }
+        let .Some(head) = head_opt else { continue }
+        if col.mode == CollectionMode.MutableFast || shows_at(head, view, written)? { return true }
+    }
+    false
+}
+
+/// Whether `head` is live at `view.at`, after everything planned on it until then.
+priv fn shows_at(head: EntityHead, view: RefView, written: PlannedWrites) -> bool needs { Storage } fails { KernelError } {
+    let plan = EntityPlan { head: head.clone(), releases: Storage.list_releases(head.entity_id, head.scope_key)?, overlays: [] }
+    for i in 0..written.releases.len() {
+        let r = written.releases[i].clone()
+        if r.entity_id == head.entity_id && r.scope_key == head.scope_key {
+            plan.releases = replace_release_in_list(plan.releases.view_of(), r)
+        }
+    }
+    if plan.is_empty() { return head.state == HeadState.Visible }
+    for i in 0..plan.releases.len() {
+        let r = plan.releases[i].clone()
+        let going = match (r.release_group_id) { .Some(id) => view.going.contains(id), .None => false }
+        if going && r.status == ReleaseStatus.Pending && r.conflicts.is_empty() {
+            arm_release(mut r, view.now)
+            plan.releases[i] = move r
+        }
+    }
+    let groups = release_group_guess(plan.releases.view_of(), written.release_groups.view_of(), true)?
+    let moments = play_plan(plan, view.now, mut groups)?
+    let live = false
+    for i in 0..moments.len() { if moments[i].at <= view.at { live = moments[i].doc.is_some() } }
+    live
+}
+
+/// Which of `refs` lead nowhere.
+priv fn broken_references(
+    reg: SchemaRegistry,
+    refs: [FieldRef],
+    view: RefView,
+    written: PlannedWrites,
+) -> Vec<FieldErrorDto> needs { Storage } fails { KernelError } {
+    let out: Vec<FieldErrorDto> = []
+    let known: Map<str, bool> = Map.new()
+    for i in 0..refs.len() {
+        let one = refs[i].clone()
+        let live = match (known.lookup(one.ref_id)) {
+            .Some(b) => b,
+            .None => {
+                let target = reg.resolve_collection(one.ref_id)?
+                let b = is_live_at(target, one.ref_id, view, written)?
+                known.insert(one.ref_id.clone(), b)
+                b
+            },
+        }
+        if live { continue }
+        out.push(FieldErrorDto {
+            path: one.field,
+            code: "ref_not_found",
+            message: "'${one.ref_id}' is not live in ${std.text.join(view.scopes, " or ")}",
+            params: [ErrorParamDto { key: "ref_id", value: one.ref_id.clone() }],
+        })
+    }
+    out
+}
+
+/// References this commit adds to live content although nothing is there. Releases and overlays are not asked
+/// about here: those are checked at the moment they show.
+pub fn missing_references(tx: StorageCommit, cfg: ApiConfig, scope_chain: Option<str>, now: u64) -> Vec<MissingReference> needs { Storage } fails { KernelError } {
+    let out: Vec<MissingReference> = []
+    let .Some(reg) = cfg.schema else { return out }
+    // Most saves add no reference, and the answer is then known without looking at anything else.
+    let written: Option<PlannedWrites> = .None
+    for i in 0..tx.head_puts.len() {
+        if !saves_content(tx, i) { continue }
+        let head = tx.head_puts[i].head.clone()
+        let .Some(col) = resolve_col_opt(cfg.schema, head.entity_id) else { continue }
+        let refs = references_by_field(col, head.fields)
+        if refs.is_empty() { continue }
+        let old: Vec<FieldRef> = match (Storage.get_head(head.entity_id, head.scope_key)?) {
+            .Some(h) => if h.state == HeadState.Visible { references_by_field(col, h.fields) } else { [] },
+            .None => [],
+        }
+        let view = RefView { scopes: read_scopes(head.scope_key, scope_chain), at: now, now, going: [] }
+        let added: Vec<FieldRef> = []
+        for j in 0..refs.len() { if !old.contains(refs[j]) { added.push(refs[j].clone()) } }
+        if added.is_empty() { continue }
+        let all = written ?? PlannedWrites.of(tx)
+        let errors = broken_references(reg, added.view_of(), view, all)?
+        written = .Some(move all)
+        for j in 0..errors.len() {
+            out.push(MissingReference { entity_id: head.entity_id.clone(), scope_key: head.scope_key.clone(), error: errors[j].clone() })
+        }
+    }
+    for i in 0..tx.ledger_puts.len() {
+        let entry = tx.ledger_puts[i].clone()
+        let .Some(col) = resolve_col_opt(cfg.schema, entry.entity_id) else { continue }
+        let view = RefView { scopes: read_scopes("global", scope_chain), at: now, now, going: [] }
+        let errors = broken_references(reg, references_by_field(col, entry.payload).view_of(), view, PlannedWrites.of(tx))?
+        for j in 0..errors.len() {
+            out.push(MissingReference { entity_id: entry.entity_id.clone(), scope_key: "global", error: errors[j].clone() })
+        }
+    }
+    out
+}
+
+/// What keeps a draft from going live because of its references.
+priv fn reference_blockers(w: OpenWrite, cfg: ApiConfig, col: CollectionSchema, doc: Map<str, Val>) -> Vec<ValidationBlocker> needs { Storage } fails { KernelError } {
+    let out: Vec<ValidationBlocker> = []
+    let .Some(reg) = cfg.schema else { return out }
+    let view = RefView { scopes: read_scopes(w.scope_key, w.q.lookup("scope_chain")), at: w.now, now: w.now, going: [] }
+    let errors = broken_references(reg, references_by_field(col, doc).view_of(), view, PlannedWrites.none())?
+    for i in 0..errors.len() { out.push(ValidationBlocker { field: errors[i].path.clone(), reason: errors[i].message.clone() }) }
+    out
+}
+
+/// Whether the head at `i` is stored because somebody saved content, not because a release changed.
+priv fn saves_content(tx: StorageCommit, i: u64) -> bool {
+    let head = tx.head_puts[i].head.clone()
+    if head.mode == CollectionMode.MutableFast { return true }
+    if head.state != HeadState.Visible || tx.head_puts[i].live_rev_index.is_none() || head.source_release_id.is_some() { return false }
+    for j in 0..tx.release_puts.len() {
+        let r = tx.release_puts[j].clone()
+        if r.entity_id == head.entity_id && r.scope_key == head.scope_key && r.status == ReleaseStatus.Revoked { return false }
+    }
+    true
+}

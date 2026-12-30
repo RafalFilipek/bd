@@ -92,3 +92,9 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 - **Decyzja:** Zapis odtwarza plan encji i sprawdza reguły w każdej przyszłej chwili ([`consistency.blood`](../consistency.blood)). O problemie dowiaduje się osoba, która zapisuje, zatwierdza albo cofa. Zegar niczego nie blokuje. Reguły i to, czy wolno zapisać mimo problemu, ustawia kolekcja, a paczka nie może ich pominąć.
 - **Dlaczego:** Koniec wydania mógł pokazać dokument, którego nikt by nie zapisał. O północy nie ma kogo zapytać, a zatrzymanie końca zostawiłoby na żywo starą treść.
 - **Koszt:** Klient obsługuje `422 inconsistent_plan` także przy zgodzie i cofnięciu, a zapis encji z planem czyta jej wydania i nakładki. Zmiana w scopie nadrzędnym nie sprawdza podrzędnych.
+
+## ADR-022: Odnośnik zawsze prowadzi do istniejącej encji
+
+- **Decyzja:** Zapis, który dodaje odnośnik do nieistniejącej encji, jest odrzucany. Sprawdza to jeden moduł na całym zatwierdzeniu, tuż przed zapisem. Dla wydań i nakładek brak encji jest kolejnym problemem planu (ADR-021).
+- **Dlaczego:** Usuwanie już pilnowało odnośników, a zapis nie, więc literówka w ID trafiała na żywo. Sprawdzanie pojedynczych pól przy zapisie nie pozwoliłoby utworzyć naraz encji, które wskazują na siebie.
+- **Koszt:** Dane trzeba tworzyć od wskazywanych encji albo w jednej paczce. Dwa równoległe żądania, z których jedno usuwa encję, a drugie dodaje do niej odnośnik, mogą się minąć; pokaże to `GET /v1/problems`.

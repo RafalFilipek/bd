@@ -309,7 +309,7 @@ priv fn handle_get_problems(req: http.Request, cfg: ApiConfig, server_now: u64) 
         let .Some(head) = head_opt else { continue }
         let plan = load_plan(head) catch { err => return kernel_error_response(err) }
         let rules = plan_rules(cfg, head, q.lookup("scope_chain"), server_now) catch { err => return kernel_error_response(err) }
-        let found = plan_problems(plan, rules, []) catch { err => return kernel_error_response(err) }
+        let found = plan_problems(plan, rules, PlannedWrites.none()) catch { err => return kernel_error_response(err) }
         for j in 0..found.len() { problems.push(found[j].clone()) }
     }
     http.Response.json(200, ProblemsResponseDto {

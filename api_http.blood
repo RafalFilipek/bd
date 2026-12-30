@@ -231,7 +231,7 @@ priv fn kernel_error_response(err: KernelError) -> http.Response {
             http.Response.json(409, ApiErrorDto { error: "restore_needs_approval", message: reason.clone() }),
         KernelError.ChainRejected { reason } =>
             http.Response.json(400, ApiErrorDto { error: "chain_rejected", message: reason.clone() }),
-        KernelError.InconsistentPlan { body } =>
+        KernelError.InconsistentPlan { body } | KernelError.InvalidContent { body } =>
             http.Response.text(422, body.clone()).with_content_type("application/json; charset=utf-8"),
         KernelError.UniqueViolation { collection, field, value, owner_entity_id } =>
             http.Response.json(409, ApiErrorDto {
@@ -947,7 +947,7 @@ priv fn handle_post_ledger(req: http.Request, cfg: ApiConfig, server_now: u64) -
 
     if cfg.schema is .Some(reg) && w.col is .Some(col) {
         let col_validators = cfg.collection_validators.lookup(col.name) ?? []
-        if gw_validate_document(reg, col, payload, .None, col_validators.view_of(), ValidationMode.Strict, "global") is .Err(resp) {
+        if gw_validate_document(reg, col, payload, .None, col_validators.view_of(), ValidationMode.Strict) is .Err(resp) {
             return resp
         }
     }
@@ -1230,9 +1230,13 @@ priv fn stage_entity_write(
     let (rules, validators) = resolve_col_rules_and_validators(cfg, col.name)
     // A `PATCH` checks only what it touched, so it stays cheap on documents of hundreds of kilobytes.
     let only_touched: Option<Set<str>> = if patching && base.rev_id.is_some() { .Some(touched_paths(delta)) } else { .None }
-    let blockers = match (gw_validate_document(reg, col, next_shown, only_touched, validators.view_of(), want.validation, w.scope_key)) {
+    let blockers = match (gw_validate_document(reg, col, next_shown, only_touched, validators.view_of(), want.validation)) {
         .Ok(b) => b,
         .Err(resp) => return .Err(resp),
+    }
+    if !want.publish {
+        let nowhere = reference_blockers(w, cfg, col, next_shown) catch { err => return .Err(kernel_error_response(err)) }
+        for i in 0..nowhere.len() { blockers.push(nowhere[i].clone()) }
     }
     if want.publish && !rules.is_empty() {
         let diff = compute_delta(shown, next_shown)
@@ -1418,10 +1422,12 @@ priv fn handle_post_draft(req: http.Request, cfg: ApiConfig, server_now: u64) ->
 
     let next_doc = apply_patch_map(base.fields, delta)
     let (_, validators) = resolve_col_rules_and_validators(cfg, col.name)
-    let blockers = match (gw_validate_document(reg, col, next_doc, .None, validators.view_of(), ValidationMode.Draft, w.scope_key)) {
+    let blockers = match (gw_validate_document(reg, col, next_doc, .None, validators.view_of(), ValidationMode.Draft)) {
         .Ok(b) => b,
         .Err(resp) => return resp,
     }
+    let nowhere = reference_blockers(w, cfg, col, next_doc) catch { err => return kernel_error_response(err) }
+    for i in 0..nowhere.len() { blockers.push(nowhere[i].clone()) }
 
     let tx = StorageCommit.empty()
     let audit = w.stage_side_revision(mut tx, base, .Some(draft_name.clone()), delta) catch { err => return kernel_error_response(err) }
@@ -1549,7 +1555,7 @@ priv fn handle_write_fast(req: http.Request, cfg: ApiConfig, server_now: u64, ki
     }
     if w.allow(req, cfg, AccessAction.Publish, gw_map_keys(delta)) is .Some(resp) { return resp }
     let (_, validators) = resolve_col_rules_and_validators(cfg, col.name)
-    if gw_validate_document(reg, col, next_doc, .None, validators.view_of(), ValidationMode.Strict, w.scope_key) is .Err(resp) {
+    if gw_validate_document(reg, col, next_doc, .None, validators.view_of(), ValidationMode.Strict) is .Err(resp) {
         return resp
     }
 
