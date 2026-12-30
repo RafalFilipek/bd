@@ -129,6 +129,10 @@ priv fn proj_push_val_typed(mut out: std.bytes.Bytes, ft: Option<FieldType>, val
             },
             _ => proj_push_val_untyped(mut out, val),
         },
+        .Some(FieldType.TimeRule) => match (val) {
+            Val.Text(raw) => out.push_str(raw),
+            _ => proj_push_val_untyped(mut out, val),
+        },
         .Some(FieldType.Media { .. }) => match (val) {
             Val.Ref(rid) => {
                 let slug = if rid.starts_with("media:") && rid.len() > 6 {
@@ -706,6 +710,14 @@ priv fn proj_json_to_val(col_name: str, field_path: str, ft: FieldType, jv: std.
                 collection: col_name.clone(),
                 field: field_path.clone(),
                 reason: "expected JSON array of EntityRef objects for RefList",
+            },
+        },
+        FieldType.TimeRule => match (jv) {
+            std.json.Value.Object { .. } => Val.Text(std.json.encode(jv)),
+            _ => fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field_path.clone(),
+                reason: "expected a time rule object",
             },
         },
         FieldType.RichText { .. } => match (jv) {

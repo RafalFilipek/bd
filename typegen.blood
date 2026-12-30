@@ -141,6 +141,7 @@ priv fn field_type_to_dto(ft: FieldType) -> FieldTypeDto {
         },
         FieldType.Bool => field_type_dto_empty("bool"),
         FieldType.DateTime => field_type_dto_empty("datetime"),
+        FieldType.TimeRule => field_type_dto_empty("time_rule"),
         FieldType.Ref { target_collection } => {
             let d = field_type_dto_empty("ref")
             d.target_collection = .Some(target_collection.clone())
@@ -424,6 +425,7 @@ priv fn ts_type_for_field(ft: FieldType) -> str {
         FieldType.Money { .. } => "MoneyString",
         FieldType.Bool => "boolean",
         FieldType.DateTime => "IsoDateTime",
+        FieldType.TimeRule => "TimeRule",
         FieldType.Ref { target_collection } => "EntityRef<${escape_ts_str(target_collection)}>",
         FieldType.RefList { target_collection, .. } => "EntityRef<${escape_ts_str(target_collection)}>[]",
         FieldType.RichText { .. } => "RichTextDocument",
@@ -456,6 +458,17 @@ pub fn generate_typescript(reg: SchemaRegistry) -> str {
     out.push("  readonly ref_id: string;\n")
     out.push("  readonly __target?: T;\n")
     out.push("}\n")
+    out.push("export type Weekday = \"mon\" | \"tue\" | \"wed\" | \"thu\" | \"fri\" | \"sat\" | \"sun\";\n")
+    out.push("export interface TimeRule {\n")
+    out.push("  from?: IsoDateTime;\n")
+    out.push("  until?: IsoDateTime;\n")
+    out.push("  weekly?: { days: Weekday[]; from: string; to: string }[];\n")
+    out.push("  time_zone?: string;\n")
+    out.push("}\n")
+    out.push("export interface TimeRuleState {\n")
+    out.push("  readonly active: boolean;\n")
+    out.push("  readonly changes_at?: number;\n")
+    out.push("}\n")
     out.push("export interface MediaRef {\n")
     out.push("  readonly kind: \"media\";\n")
     out.push("  readonly media_id: string;\n")
@@ -464,7 +477,8 @@ pub fn generate_typescript(reg: SchemaRegistry) -> str {
     out.push("export type RichTextInlineNode =\n")
     out.push("  | { type: \"text\"; text: string; marks?: (\"bold\" | \"italic\" | \"underline\" | \"strike\" | \"code\")[] }\n")
     out.push("  | { type: \"link\"; text: string; href: string }\n")
-    out.push("  | { type: \"ref_link\"; text?: string; ref_id: string };\n")
+    out.push("  | { type: \"ref_link\"; text?: string; ref_id: string }\n")
+    out.push("  | { type: \"ref_value\"; ref_id: string; field: string };\n")
     out.push("export type RichTextNode =\n")
     out.push("  | { type: \"paragraph\"; children: RichTextInlineNode[] }\n")
     out.push("  | { type: \"heading\"; level: 1 | 2 | 3 | 4 | 5 | 6; children: RichTextInlineNode[] }\n")
@@ -680,6 +694,7 @@ priv fn zod_expr_for_field(ft: FieldType, reg: SchemaRegistry) -> str {
         FieldType.Money { allow_negative } => if allow_negative { "MoneyStringSchema" } else { "NonNegativeMoneyStringSchema" },
         FieldType.Bool => "z.boolean()",
         FieldType.DateTime => "IsoDateTimeSchema",
+        FieldType.TimeRule => "TimeRuleSchema",
         FieldType.Ref { target_collection } => {
             let pref = match (reg.find_by_name(target_collection)) {
                 .Some(tc) => tc.id_prefix,
@@ -783,6 +798,18 @@ pub fn generate_zod(reg: SchemaRegistry) -> str {
     out.push("export const MoneyStringSchema = z.string().regex(/^-?\\d+(\\.\\d+)?$/, \"Invalid decimal money\");\n")
     out.push("export const NonNegativeMoneyStringSchema = z.string().regex(/^\\d+(\\.\\d+)?$/, \"Negative money not allowed\");\n")
     out.push("export const IsoDateTimeSchema = z.string().datetime({ offset: true });\n")
+    out.push("export const TimeRuleSchema = z.object({\n")
+    out.push("  from: IsoDateTimeSchema.optional(),\n")
+    out.push("  until: IsoDateTimeSchema.optional(),\n")
+    out.push("  weekly: z.array(z.object({\n")
+    out.push("    days: z.array(z.enum([\"mon\", \"tue\", \"wed\", \"thu\", \"fri\", \"sat\", \"sun\"])).min(1),\n")
+    out.push("    from: z.string().regex(/^([01]\\d|2[0-3]):[0-5]\\d$/),\n")
+    out.push("    to: z.string().regex(/^(([01]\\d|2[0-3]):[0-5]\\d|24:00)$/),\n")
+    out.push("  }).strict()).max(32).optional(),\n")
+    out.push("  time_zone: z.string().min(1).optional(),\n")
+    out.push("}).strict()\n")
+    out.push("  .refine((r) => r.from || r.until || r.weekly?.length, \"Needs from, until or weekly\")\n")
+    out.push("  .refine((r) => !r.weekly?.length || r.time_zone, \"weekly needs a time_zone\");\n")
     out.push("export const entityRefSchema = (prefix: string) => z.object({\n")
     out.push("  kind: z.literal(\"ref\"),\n")
     out.push("  ref_id: prefix ? z.string().startsWith(prefix) : z.string().min(1),\n")
@@ -796,6 +823,7 @@ pub fn generate_zod(reg: SchemaRegistry) -> str {
     out.push("  z.object({ type: z.literal(\"text\"), text: z.string(), marks: z.array(z.enum([\"bold\", \"italic\", \"underline\", \"strike\", \"code\"])).optional() }),\n")
     out.push("  z.object({ type: z.literal(\"link\"), text: z.string(), href: z.string().min(1) }),\n")
     out.push("  z.object({ type: z.literal(\"ref_link\"), text: z.string().optional(), ref_id: z.string().min(1) }),\n")
+    out.push("  z.object({ type: z.literal(\"ref_value\"), ref_id: z.string().min(1), field: z.string().min(1) }),\n")
     out.push("]);\n")
     out.push("export const RichTextNodeSchema = z.discriminatedUnion(\"type\", [\n")
     out.push("  z.object({ type: z.literal(\"paragraph\"), children: z.array(RichTextInlineNodeSchema) }),\n")

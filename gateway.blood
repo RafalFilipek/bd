@@ -636,6 +636,7 @@ priv fn qs_render_mget(
         match (r_ent) {
             .Ok(ent) => {
                 let item_buf = std.bytes.Bytes.new()
+                let answers = TimeRuleAnswers.new(ctx.as_of)
                 let col_res = try reg.resolve_collection(id)
                 match (col_res) {
                     .Ok(col) => {
@@ -647,6 +648,8 @@ priv fn qs_render_mget(
                         item_buf.push_u64(ent.version)
                         item_buf.push_str(",\"data\":")
                         push_projected_fields_json(mut item_buf, col, ent.fields)
+                        answers.add(col, id, ent.fields)
+                        answers.push_member(mut item_buf)
                         item_buf.push_str(",\"active_revs\":[")
                         for ri in 0..ent.active_revs.len() {
                             if ri > 0 { item_buf.push_byte(44u8) }
@@ -670,7 +673,7 @@ priv fn qs_render_mget(
                     ReadCache.put(ckey, dep_ids.view_of(), CachedResponse {
                         json_body: item_s.clone(),
                         cache_tags_csv: "entity:${id}",
-                        valid_until: vu,
+                        valid_until: earlier_of(vu, answers.next_change),
                         version: ent.version,
                     })
                 }

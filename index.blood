@@ -219,83 +219,57 @@ priv fn idx_collect_refs_by_spec(spec: FieldSpec, v: Val, mut refs: Vec<str>) {
     }
 }
 
-/// Extracts all unique outbound referenced entity IDs from `fields` (`Val.Ref`, `FieldType.RefList`, `FieldType.RichText` `ref_link`s)
-/// across flat fields, groups, keyed maps, blocks, and block sublists (used for O(log N + K) `used-by` & graph resolution).
+/// The spec behind a flat key of `fields`: a plain field, a group, a keyed map, a block or a block sublist.
+pub fn field_spec_of(col: CollectionSchema, fields: Map<str, Val>, key: str) -> Option<FieldSpec> {
+    if find_field_spec_in(col.fields.view_of(), key) is .Some(fs) { return .Some(fs.clone()) }
+    // Groups (`group.sub`).
+    for gi in 0..col.groups.len() {
+        if col.groups.get_view(gi) is .Some(g) {
+            let pref = "${g.name}."
+            if key.starts_with(pref) && key.len() > pref.len() {
+                return find_field_spec_in(g.fields.view_of(), key[pref.len()..key.len()])
+            }
+        }
+    }
+    // Keyed maps (`prefix<id>.<sub>`).
+    for ki in 0..col.keyed_maps.len() {
+        if col.keyed_maps.get_view(ki) is .Some(km) {
+            if split_prefixed_entry(key, km.key_prefix) is .Some((_, sub)) {
+                return find_field_spec_in(km.fields.view_of(), sub)
+            }
+        }
+    }
+    // Block groups (`prefix<bid>.<sub>` and block sublists `prefix<bid>.<sl_prefix><iid>.<field>`).
+    for bi in 0..col.block_groups.len() {
+        let .Some(bg) = col.block_groups.get_view(bi) else { continue }
+        let .Some((bid, sub)) = split_prefixed_entry(key, bg.key_prefix) else { continue }
+        let .Some(Val.Text(btype)) = fields.lookup("${bg.key_prefix}${bid}.type") else { return .None }
+        let .Some(bs) = find_block_schema(bg.allowed_blocks.view_of(), btype) else { return .None }
+        for sli in 0..bs.sublists.len() {
+            if bs.sublists.get_view(sli) is .Some(sl) {
+                if split_prefixed_entry(sub, sl.key_prefix) is .Some((_, ifld)) {
+                    return find_field_spec_in(sl.fields.view_of(), ifld)
+                }
+            }
+        }
+        return find_field_spec_in(bs.fields.view_of(), sub)
+    }
+    .None
+}
+
+/// Extracts all unique outbound referenced entity IDs from `fields` (`Val.Ref`, `FieldType.RefList`, `FieldType.RichText`
+/// `ref_link` and `ref_value`), used for O(log N + K) `used-by` & graph resolution.
 pub fn extract_outbound_refs(col: CollectionSchema, fields: Map<str, Val>) -> Vec<str> {
     let refs: Vec<str> = []
     let ks = fields.keys_view()
     for i in 0..ks.len() {
-        let k = ks[i]
-        let .Some(v) = fields.lookup(k) else { continue }
+        let .Some(v) = fields.lookup(ks[i]) else { continue }
         if v == Val.Tombstone { continue }
-        // Direct `Val.Ref` anywhere (flat, group, keyed map, block, sublist, or untyped).
+        // `Val.Ref` counts anywhere, also in a field without a spec.
         if v is Val.Ref(rid) {
             idx_push_unique_ref(mut refs, rid)
-            continue
-        }
-        // Check flat field specs (`RefList` / `RichText`).
-        if find_field_spec_in(col.fields.view_of(), k) is .Some(fs) {
+        } else if field_spec_of(col, fields, ks[i]) is .Some(fs) {
             idx_collect_refs_by_spec(fs, v, mut refs)
-            continue
-        }
-        // Check groups (`group.sub`).
-        let matched_g = for gi in 0..col.groups.len() {
-            if col.groups.get_view(gi) is .Some(g) {
-                let pref = "${g.name}."
-                if k.starts_with(pref) && k.len() > pref.len() {
-                    let sub = k[pref.len()..k.len()]
-                    if find_field_spec_in(g.fields.view_of(), sub) is .Some(fs) {
-                        idx_collect_refs_by_spec(fs, v, mut refs)
-                    }
-                    break true
-                }
-            }
-        } else {
-            false
-        }
-        if matched_g { continue }
-        // Check keyed maps (`prefix<id>.<sub>`).
-        let matched_km = for ki in 0..col.keyed_maps.len() {
-            if col.keyed_maps.get_view(ki) is .Some(km) {
-                if split_prefixed_entry(k, km.key_prefix) is .Some((_, sub)) {
-                    if find_field_spec_in(km.fields.view_of(), sub) is .Some(fs) {
-                        idx_collect_refs_by_spec(fs, v, mut refs)
-                    }
-                    break true
-                }
-            }
-        } else {
-            false
-        }
-        if matched_km { continue }
-        // Check block groups (`prefix<bid>.<sub>` and block sublists `prefix<bid>.<sl_prefix><iid>.<field>`).
-        for bi in 0..col.block_groups.len() {
-            if col.block_groups.get_view(bi) is .Some(bg) {
-                if split_prefixed_entry(k, bg.key_prefix) is .Some((bid, sub)) {
-                    if fields.lookup("${bg.key_prefix}${bid}.type") is .Some(Val.Text(btype)) {
-                        if find_block_schema(bg.allowed_blocks.view_of(), btype) is .Some(bs) {
-                            let sl_hit = for sli in 0..bs.sublists.len() {
-                                if bs.sublists.get_view(sli) is .Some(sl) {
-                                    if split_prefixed_entry(sub, sl.key_prefix) is .Some((_, ifld)) {
-                                        if find_field_spec_in(sl.fields.view_of(), ifld) is .Some(fs) {
-                                            idx_collect_refs_by_spec(fs, v, mut refs)
-                                        }
-                                        break true
-                                    }
-                                }
-                            } else {
-                                false
-                            }
-                            if !sl_hit {
-                                if find_field_spec_in(bs.fields.view_of(), sub) is .Some(fs) {
-                                    idx_collect_refs_by_spec(fs, v, mut refs)
-                                }
-                            }
-                        }
-                    }
-                    break
-                }
-            }
         }
     }
     refs.sort()
@@ -393,7 +367,7 @@ pub fn find_indexed_field_type(col: CollectionSchema, field_path: str) -> Option
 /// into the exact canonical `sort_val` stored in the secondary index.
 pub fn parse_filter_sort_val(ft: FieldType, raw: str) -> str fails { KernelError } {
     match (ft) {
-        FieldType.Text { .. } | FieldType.Enum { .. } | FieldType.StringList { .. } | FieldType.RefList { .. } | FieldType.RichText { .. } => "s:${raw}",
+        FieldType.Text { .. } | FieldType.Enum { .. } | FieldType.StringList { .. } | FieldType.RefList { .. } | FieldType.RichText { .. } | FieldType.TimeRule => "s:${raw}",
         FieldType.DateTime => {
             if !is_valid_iso_datetime(raw.trim()) {
                 fail KernelError.ChainRejected { reason: "invalid ISO-8601 UTC DateTime filter value '${raw}'" }

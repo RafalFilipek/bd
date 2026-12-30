@@ -261,6 +261,7 @@ pub fn render_nested_graph_json(
     graph: GraphResponse,
     scope_chain: [str],
     include_origins: bool,
+    mut answers: TimeRuleAnswers,
 ) -> str fails { KernelError } {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"entity_id\":")
@@ -274,6 +275,7 @@ pub fn render_nested_graph_json(
     }
     out.push_str("],\"data\":")
     push_projected_fields_json(mut out, col, graph.data.fields)
+    answers.add(col, graph.data.entity_id, graph.data.fields)
 
     if !graph.refs.is_empty() {
         out.push_str(",\"refs\":{")
@@ -290,13 +292,18 @@ pub fn render_nested_graph_json(
                 push_json_str_val(mut out, rk)
                 out.push_byte(58u8)
                 match (try reg.resolve_collection(re.entity_id)) {
-                    .Ok(rcol) => push_projected_fields_json(mut out, rcol, re.fields),
+                    .Ok(rcol) => {
+                        push_projected_fields_json(mut out, rcol, re.fields)
+                        answers.add(rcol, re.entity_id, re.fields)
+                    },
                     .Err(_) => out.push_str(std.json.encode(ResolvedEntity.to_dto(re))),
                 }
             }
         }
         out.push_byte(125u8)
     }
+
+    answers.push_member(mut out)
 
     if include_origins {
         out.push_str(",\"origins\":")
@@ -2511,6 +2518,7 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
     let items_buf = std.bytes.Bytes.new()
     let returned_count: u64 = 0
     let returned_ids: Vec<str> = []
+    let next_change: Option<u64> = .None
     if col.mode == CollectionMode.MutableFast {
         let req_keys: Vec<ScopeEntityKey> = Vec.with_capacity(page.entity_ids.len())
         for i in 0..page.entity_ids.len() {
@@ -2535,6 +2543,9 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
                 push_json_str_val(mut items_buf, scope_key)
                 items_buf.push_str("],\"data\":")
                 push_projected_fields_json(mut items_buf, col, h.fields)
+                let answers = TimeRuleAnswers.new(list_ctx.as_of)
+                answers.add(col, eid, h.fields)
+                answers.push_member(mut items_buf)
                 items_buf.push_str(",\"active_revs\":[]}")
                 returned_count += 1
                 returned_ids.push(eid.clone())
@@ -2556,6 +2567,10 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
                 }
                 items_buf.push_str("],\"data\":")
                 push_projected_fields_json(mut items_buf, col, resolved.fields)
+                let answers = TimeRuleAnswers.new(list_ctx.as_of)
+                answers.add(col, eid, resolved.fields)
+                answers.push_member(mut items_buf)
+                next_change = earlier_of(next_change, answers.next_change)
                 items_buf.push_str(",\"active_revs\":[")
                 for ri in 0..resolved.active_revs.len() {
                     if ri > 0 { items_buf.push_byte(44u8) }
@@ -2597,7 +2612,7 @@ priv fn handle_get_collection_entities(req: http.Request, cfg: ApiConfig, server
         let valid_until = next_scheduled_transition(returned_ids.view_of(), scope_chain.view_of(), server_now) catch {
             err => return kernel_error_response(err),
         }
-        cache_control_header(true, server_now, valid_until)
+        cache_control_header(true, server_now, earlier_of(valid_until, next_change))
     }
     http.Response.text(200, move body)
         .with_content_type("application/json; charset=utf-8")

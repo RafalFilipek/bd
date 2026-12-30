@@ -887,22 +887,23 @@ priv fn resolve_graph_cached(
         let tag = graph.cache_tags[ti]
         dep_ids.push(tag["entity:".len()..tag.len()].clone())
     }
-    let valid_until: Option<u64> = if graph.cacheable {
-        next_scheduled_transition(dep_ids.view_of(), scope_copy.view_of(), ctx.now)?
-    } else {
-        .None
-    }
-
+    let answers = TimeRuleAnswers.new(ctx.as_of)
     let body = if !want_flat {
         match (schema_opt) {
             .Some(reg) => match (try reg.resolve_collection(entity_id)) {
-                .Ok(col) => render_nested_graph_json(reg, col, graph, scope_copy.view_of(), include_origins)?,
+                .Ok(col) => render_nested_graph_json(reg, col, graph, scope_copy.view_of(), include_origins, mut answers)?,
                 .Err(_) => std.json.encode(GraphResponse.to_dto(graph)),
             },
             .None => std.json.encode(GraphResponse.to_dto(graph)),
         }
     } else {
         std.json.encode(GraphResponse.to_dto(graph))
+    }
+
+    let valid_until: Option<u64> = if graph.cacheable {
+        earlier_of(next_scheduled_transition(dep_ids.view_of(), scope_copy.view_of(), ctx.now)?, answers.next_change)
+    } else {
+        .None
     }
 
     if graph.cacheable {

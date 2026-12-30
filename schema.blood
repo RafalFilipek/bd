@@ -36,12 +36,16 @@ pub enum FieldType {
     /// Ordered list of typed entity references (`EntityRef[]`), stored as comma-delimited IDs in `Val.Text`,
     /// resolved in `GET /v1/rendered/{id}` and indexed for O(log N + K) `GET /v1/entities/{id}/used-by`.
     RefList { target_collection: str, min_items: u64, max_items: u64 },
-    /// Typed portable RichText AST (`paragraph`, `heading`, `quote`, `list`, `code` with inline `text`/`link`/`ref_link`).
-    /// Embedded `ref_link` targets are validated against `allowed_ref_collections`, included in `used-by`, and resolved in `/rendered`.
+    /// Typed portable RichText AST (`paragraph`, `heading`, `quote`, `list`, `code` with inline `text`/`link`/`ref_link`/`ref_value`).
+    /// `ref_value` stands for one field of another entity (`{ref_id, field}`): readers put the value from `refs` there.
+    /// Embedded targets are validated against `allowed_ref_collections`, included in `used-by`, and resolved in `/rendered`.
     RichText { max_nodes: u64, allowed_ref_collections: Vec<str> },
     /// Typed reference to a binary media asset (`media:<id>`) managed via `/v1/media/*` and `service BlobStore`.
     /// Stored as `Val.Ref("media:...")` — automatically inherits `merge3`, `used-by`, and `/rendered` resolution.
     Media { allowed_mimes: Vec<str>, max_bytes: u64 },
+    /// When something is on: from, until, and hours of the week in a time zone. Stored as JSON in `Val.Text`;
+    /// reads answer `active` and `changes_at` for it (`time_rule.blood`).
+    TimeRule,
 }
 
 /// Optional UI display metadata (`label`, `description`) attached to collections or fields in `SchemaRegistry`,
@@ -220,6 +224,45 @@ priv fn find_field_spec_in(fields: [FieldSpec], field: str) -> Option<FieldSpec>
         }
     }
     .None
+}
+
+priv fn any_time_rule(fields: [FieldSpec]) -> bool {
+    for i in 0..fields.len() {
+        if fields[i].field_type == FieldType.TimeRule { return true }
+    }
+    false
+}
+
+/// Whether any field of the collection, at any depth, is a `TimeRule`.
+pub fn CollectionSchema.has_time_rules(col: CollectionSchema) -> bool {
+    if any_time_rule(col.fields.view_of()) { return true }
+    for i in 0..col.groups.len() {
+        if any_time_rule(col.groups[i].fields.view_of()) { return true }
+    }
+    for i in 0..col.keyed_maps.len() {
+        if any_time_rule(col.keyed_maps[i].fields.view_of()) { return true }
+    }
+    for i in 0..col.block_groups.len() {
+        for j in 0..col.block_groups[i].allowed_blocks.len() {
+            let b = col.block_groups[i].allowed_blocks[j]
+            if any_time_rule(b.fields.view_of()) { return true }
+            for k in 0..b.sublists.len() {
+                if any_time_rule(b.sublists[k].fields.view_of()) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `key` is a declared field holding one plain value, the only kind that can stand inside a sentence.
+/// Fields of blocks do not count: they belong to a block that can be removed.
+priv fn CollectionSchema.has_single_value_field(col: CollectionSchema, key: str) -> bool {
+    let .Some(fs) = field_spec_of(col, Map.new(), key) else { return false }
+    match (fs.field_type) {
+        FieldType.Text { .. } | FieldType.Int { .. } | FieldType.Money { .. } | FieldType.Bool | FieldType.Enum { .. }
+        | FieldType.DateTime => true,
+        _ => false,
+    }
 }
 
 priv fn split_prefixed_entry(field: str, prefix: str) -> Option<(str, str)> {
@@ -420,6 +463,19 @@ priv fn validate_val(
                 field: field.clone(),
                 reason: "expected StringList (Text) value",
             },
+        },
+        FieldType.TimeRule => {
+            let why: Option<str> = match (val) {
+                Val.Text(raw) => match (TimeRule.parse(raw)) { .Ok(_) => .None, .Err(w) => .Some(w) },
+                _ => .Some("expected a time rule object"),
+            }
+            if why is .Some(w) {
+                fail KernelError.SchemaViolation {
+                    collection: col_name.clone(),
+                    field: field.clone(),
+                    reason: "TimeRule: ${w}",
+                }
+            }
         },
         FieldType.DateTime => match (val) {
             Val.Text(s) => {
@@ -639,7 +695,7 @@ priv fn rt_collect_refs_from_val(jv: std.json.Value, mut out: Vec<str>) {
         },
         std.json.Value.Object { .. } => {
             if rt_jget(jv, "type") is .Some(tv) {
-                if tv.as_str() == .Some("ref_link") {
+                if tv.as_str() == .Some("ref_link") || tv.as_str() == .Some("ref_value") {
                     if rt_jget(jv, "ref_id") is .Some(rv) {
                         if rv.as_str() is .Some(rid) {
                             if !rid.is_empty() && !out.contains(rid) {
@@ -657,7 +713,7 @@ priv fn rt_collect_refs_from_val(jv: std.json.Value, mut out: Vec<str>) {
     }
 }
 
-/// Extracts all unique `ref_link.ref_id` entity targets embedded in a canonical `RichText` AST JSON string.
+/// Extracts all unique `ref_link` and `ref_value` entity targets embedded in a canonical `RichText` AST JSON string.
 pub fn extract_richtext_ref_ids(raw_json: str) -> Vec<str> {
     let out: Vec<str> = []
     let jv = std.json.decode<std.json.Value>(raw_json) catch {
@@ -665,6 +721,90 @@ pub fn extract_richtext_ref_ids(raw_json: str) -> Vec<str> {
     }
     rt_collect_refs_from_val(jv, mut out)
     out
+}
+
+/// Checks the target of an inline `ref_link` or `ref_value` node.
+priv fn validate_richtext_ref(
+    reg: SchemaRegistry,
+    col_name: str,
+    field: str,
+    ntype: str,
+    node: std.json.Value,
+    allowed_ref_collections: [str],
+    verify_refs_exist: bool,
+    ref_scope: str,
+) needs { Storage } fails { KernelError } {
+    let .Some(rv) = rt_jget(node, "ref_id") else {
+        fail KernelError.SchemaViolation {
+            collection: col_name.clone(),
+            field: field.clone(),
+            reason: "RichText '${ntype}' node missing 'ref_id'",
+        }
+    }
+    let .Some(rid) = rv.as_str() else {
+        fail KernelError.SchemaViolation {
+            collection: col_name.clone(),
+            field: field.clone(),
+            reason: "RichText '${ntype}' 'ref_id' must be string",
+        }
+    }
+    if rid.is_empty() {
+        fail KernelError.SchemaViolation {
+            collection: col_name.clone(),
+            field: field.clone(),
+            reason: "RichText '${ntype}' 'ref_id' cannot be empty",
+        }
+    }
+    let target_col = reg.resolve_collection(rid) catch {
+        _ => fail KernelError.SchemaViolation {
+            collection: col_name.clone(),
+            field: field.clone(),
+            reason: "RichText '${ntype}' targets unknown collection for '${rid}'",
+        },
+    }
+    if !allowed_ref_collections.is_empty() {
+        let ok_col = for ci in 0..allowed_ref_collections.len() {
+            if allowed_ref_collections[ci] == target_col.name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok_col {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "RichText '${ntype}' target '${rid}' (collection '${target_col.name}') not in allowed_ref_collections",
+            }
+        }
+    }
+    if verify_refs_exist {
+        let exists = match (target_col.mode) {
+            CollectionMode.Versioned => match (Storage.get_head(rid, ref_scope)?) {
+                .Some(h) => h.state == HeadState.Visible,
+                .None => false,
+            },
+            CollectionMode.MutableFast => Storage.get_head(rid, ref_scope)?.is_some(),
+            CollectionMode.AppendOnly => !Storage.query_ledger(rid, .None, true, 1)?.entries.is_empty(),
+        }
+        if !exists {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "dangling RichText ${ntype} '${rid}' not found in scope '${ref_scope}'",
+            }
+        }
+    }
+    if ntype == "ref_value" {
+        let target = match (rt_jget(node, "field")) { .Some(v) => v.as_str() ?? "", .None => "" }
+        if !target_col.has_single_value_field(target) {
+            fail KernelError.SchemaViolation {
+                collection: col_name.clone(),
+                field: field.clone(),
+                reason: "RichText 'ref_value' needs 'field' naming a text, number, money, bool, enum or date field of '${target_col.name}', got '${target}'",
+            }
+        }
+    }
 }
 
 priv fn validate_richtext_inline_list(
@@ -746,73 +886,13 @@ priv fn validate_richtext_inline_list(
                     reason: "RichText 'link' requires string 'href' and 'text'",
                 }
             }
-        } else if ntype == "ref_link" {
-            let .Some(rv) = rt_jget(item, "ref_id") else {
-                fail KernelError.SchemaViolation {
-                    collection: col_name.clone(),
-                    field: field.clone(),
-                    reason: "RichText 'ref_link' node missing 'ref_id'",
-                }
-            }
-            let .Some(rid) = rv.as_str() else {
-                fail KernelError.SchemaViolation {
-                    collection: col_name.clone(),
-                    field: field.clone(),
-                    reason: "RichText 'ref_link' 'ref_id' must be string",
-                }
-            }
-            if rid.is_empty() {
-                fail KernelError.SchemaViolation {
-                    collection: col_name.clone(),
-                    field: field.clone(),
-                    reason: "RichText 'ref_link' 'ref_id' cannot be empty",
-                }
-            }
-            let target_col = reg.resolve_collection(rid) catch {
-                _ => fail KernelError.SchemaViolation {
-                    collection: col_name.clone(),
-                    field: field.clone(),
-                    reason: "RichText 'ref_link' targets unknown collection for '${rid}'",
-                },
-            }
-            if !allowed_ref_collections.is_empty() {
-                let ok_col = for ci in 0..allowed_ref_collections.len() {
-                    if allowed_ref_collections[ci] == target_col.name {
-                        break true
-                    }
-                } else {
-                    false
-                }
-                if !ok_col {
-                    fail KernelError.SchemaViolation {
-                        collection: col_name.clone(),
-                        field: field.clone(),
-                        reason: "RichText 'ref_link' target '${rid}' (collection '${target_col.name}') not in allowed_ref_collections",
-                    }
-                }
-            }
-            if verify_refs_exist {
-                let exists = match (target_col.mode) {
-                    CollectionMode.Versioned => match (Storage.get_head(rid, ref_scope)?) {
-                        .Some(h) => h.state == HeadState.Visible,
-                        .None => false,
-                    },
-                    CollectionMode.MutableFast => Storage.get_head(rid, ref_scope)?.is_some(),
-                    CollectionMode.AppendOnly => !Storage.query_ledger(rid, .None, true, 1)?.entries.is_empty(),
-                }
-                if !exists {
-                    fail KernelError.SchemaViolation {
-                        collection: col_name.clone(),
-                        field: field.clone(),
-                        reason: "dangling RichText ref_link '${rid}' not found in scope '${ref_scope}'",
-                    }
-                }
-            }
+        } else if ntype == "ref_link" || ntype == "ref_value" {
+            validate_richtext_ref(reg, col_name, field, ntype, item, allowed_ref_collections, verify_refs_exist, ref_scope)?
         } else {
             fail KernelError.SchemaViolation {
                 collection: col_name.clone(),
                 field: field.clone(),
-                reason: "unknown RichText inline node type '${ntype}' (allowed: text, link, ref_link)",
+                reason: "unknown RichText inline node type '${ntype}' (allowed: text, link, ref_link, ref_value)",
             }
         }
     }

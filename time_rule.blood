@@ -1,0 +1,473 @@
+namespace cms_poc
+
+// ---------------------------------------------------------------------------
+// Time rule (`time_rule.blood`): the value of a `FieldType.TimeRule` field
+// ---------------------------------------------------------------------------
+// A rule says when something is on: from/until a moment, and inside that every week in given hours of a time
+// zone. The core answers two questions, "is it on at T?" and "when does that change next?", and nothing more.
+// What being on means (a visible block, an open shop) is up to the application that reads the entity.
+//
+// The answer is computed on every read and never stored, so a rule needs no scheduler. Reads carry it in
+// `time_rules`, and a cached response lives no longer than until the next change.
+//
+//   {"from": "2026-12-01T00:00:00Z", "until": "2027-01-01T00:00:00Z", "time_zone": "Europe/Warsaw",
+//    "weekly": [{"days": ["mon", "fri"], "from": "08:00", "to": "18:00"}]}
+//
+// Every key is optional, but one of `from`, `until`, `weekly` has to be there. A window whose `to` is not after
+// its `from` ends on the next day. Hours are wall-clock hours: they stay the same when the clocks change.
+// ---------------------------------------------------------------------------
+
+/// Start of a daylight-saving period: weekday `dow` (0 = Sunday) of week `week` (5 = last) of `month`.
+@derive(Eq, Copy)
+priv struct ZoneSwitch {
+    pub month: i64,
+    pub week: i64,
+    pub dow: i64,
+    pub secs: i64,
+}
+
+/// Offsets are seconds to add to UTC.
+@derive(Eq)
+pub struct ZoneRule {
+    std_offset: i64,
+    dst_offset: i64,
+    has_dst: bool,
+    dst_start: ZoneSwitch,
+    dst_end: ZoneSwitch,
+}
+
+@derive(Eq)
+priv struct WeeklyWindow {
+    /// 0 = Sunday.
+    pub days: Vec<i64>,
+    pub from_secs: i64,
+    pub to_secs: i64,
+}
+
+pub struct TimeRule {
+    pub from: Option<u64>,
+    pub until: Option<u64>,
+    weekly: Vec<WeeklyWindow>,
+    zone: ZoneRule,
+}
+
+/// The answer for one moment.
+@derive(Eq, Copy, std.Json)
+pub struct TimeRuleState {
+    pub active: bool,
+    @std.Json(omit_empty: true)
+    pub changes_at: Option<u64>,
+}
+
+priv const DAY_SECS: i64 = 86_400
+/// The last second of the year 9999; reads further ahead answer for this moment.
+priv const LAST_MOMENT: u64 = 253_402_300_799
+priv const MAX_WEEKLY_WINDOWS: u64 = 32
+
+// ---------------------------------------------------------------------------
+// Calendar
+// ---------------------------------------------------------------------------
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+/// Days since 1970-01-01 (proleptic Gregorian calendar).
+priv fn days_from_date(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = (month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+priv fn year_of_day(days: i64) -> i64 {
+    let z = days + 719_468
+    let era = floor_div(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let y = yoe + era * 400
+    // The computed year starts in March.
+    if doy >= 306 { y + 1 } else { y }
+}
+
+/// 0 = Sunday; 1970-01-01 was a Thursday.
+priv fn weekday_of_day(days: i64) -> i64 {
+    let r = (days + 4) % 7
+    if r < 0 { r + 7 } else { r }
+}
+
+// ---------------------------------------------------------------------------
+// Time zones
+// ---------------------------------------------------------------------------
+
+/// Local seconds (as if the zone were UTC) of a switch in `year`.
+priv fn ZoneSwitch.local_secs(s: ZoneSwitch, year: i64) -> i64 {
+    let first = days_from_date(year, s.month, 1)
+    let day = first + (s.dow - weekday_of_day(first) + 7) % 7 + (s.week - 1) * 7
+    let next_month = if s.month == 12 { days_from_date(year + 1, 1, 1) } else { days_from_date(year, s.month + 1, 1) }
+    // Week 5 is the last one, also when the month has only four.
+    if day >= next_month { day -= 7 }
+    day * DAY_SECS + s.secs
+}
+
+priv fn ZoneRule.offset_at(z: ZoneRule, utc: i64) -> i64 {
+    if !z.has_dst { return z.std_offset }
+    let year = year_of_day(floor_div(utc + z.std_offset, DAY_SECS))
+    let start = z.dst_start.local_secs(year) - z.std_offset
+    let end = z.dst_end.local_secs(year) - z.dst_offset
+    let dst = if start < end { utc >= start && utc < end } else { utc >= start || utc < end }
+    if dst { z.dst_offset } else { z.std_offset }
+}
+
+/// The moment a wall clock shows `local`. An hour that happens twice counts the first time; one that is
+/// skipped counts as the moment of the jump plus what was left of it.
+priv fn ZoneRule.to_utc(z: ZoneRule, local: i64) -> i64 {
+    let a = local - z.std_offset
+    let b = local - z.dst_offset
+    let a_ok = z.offset_at(a) == z.std_offset
+    let b_ok = z.offset_at(b) == z.dst_offset
+    let earlier = if a < b { a } else { b }
+    if a_ok && b_ok { earlier } else if a_ok { a } else if b_ok { b } else { a + b - earlier }
+}
+
+/// Reads POSIX rules such as `EST5EDT,M3.2.0,M11.1.0` and `<+0330>-3:30`.
+priv struct ZoneText {
+    text: str,
+    pos: u64,
+}
+
+priv fn ZoneText.peek(z: ZoneText) -> u8 {
+    if z.pos < z.text.len() { z.text.byte(z.pos) } else { 0u8 }
+}
+
+priv fn ZoneText.eat(mut z: ZoneText, b: u8) -> bool {
+    if z.peek() != b || z.pos >= z.text.len() { return false }
+    z.pos += 1
+    true
+}
+
+priv fn ZoneText.skip_name(mut z: ZoneText) -> bool {
+    let start = z.pos
+    if z.eat('<') {
+        while z.pos < z.text.len() && z.peek() != '>' { z.pos += 1 }
+        return z.eat('>')
+    }
+    while (z.peek() >= 'A' && z.peek() <= 'Z') || (z.peek() >= 'a' && z.peek() <= 'z') { z.pos += 1 }
+    z.pos >= start + 3
+}
+
+priv fn ZoneText.number(mut z: ZoneText) -> Option<i64> {
+    let start = z.pos
+    let n: i64 = 0
+    while is_ascii_digit(z.peek()) && z.pos < start + 4 {
+        n = n * 10 + (z.peek() - '0').to_i64()
+        z.pos += 1
+    }
+    if z.pos == start { .None } else { .Some(n) }
+}
+
+/// `[+-]h[:mm[:ss]]` in seconds.
+priv fn ZoneText.time(mut z: ZoneText) -> Option<i64> {
+    let negative = z.eat('-')
+    if !negative { let _ = z.eat('+') }
+    let .Some(h) = z.number() else { return .None }
+    let total = h * 3600
+    if z.eat(':') {
+        let .Some(m) = z.number() else { return .None }
+        total += m * 60
+        if z.eat(':') {
+            let .Some(s) = z.number() else { return .None }
+            total += s
+        }
+    }
+    .Some(if negative { 0 - total } else { total })
+}
+
+/// `,Mm.w.d[/time]`
+priv fn ZoneText.switch_rule(mut z: ZoneText) -> Option<ZoneSwitch> {
+    if !z.eat(',') || !z.eat('M') { return .None }
+    let .Some(month) = z.number() else { return .None }
+    if !z.eat('.') { return .None }
+    let .Some(week) = z.number() else { return .None }
+    if !z.eat('.') { return .None }
+    let .Some(dow) = z.number() else { return .None }
+    let secs: i64 = 7200
+    if z.eat('/') {
+        let .Some(t) = z.time() else { return .None }
+        secs = t
+    }
+    if month < 1 || month > 12 || week < 1 || week > 5 || dow > 6 { return .None }
+    .Some(ZoneSwitch { month, week, dow, secs })
+}
+
+/// An IANA name (`Europe/Warsaw`) or a POSIX rule.
+pub fn ZoneRule.parse(name: str) -> Option<ZoneRule> {
+    let z = ZoneText { text: zone_posix_rule(name) ?? name.clone(), pos: 0 }
+    let never = ZoneSwitch { month: 1, week: 1, dow: 0, secs: 0 }
+    if !z.skip_name() { return .None }
+    let .Some(west) = z.time() else { return .None }
+    // POSIX counts hours west of Greenwich.
+    let std_offset = 0 - west
+    if z.pos == z.text.len() {
+        return .Some(ZoneRule { std_offset, dst_offset: std_offset, has_dst: false, dst_start: never, dst_end: never })
+    }
+    if !z.skip_name() { return .None }
+    let dst_offset = std_offset + 3600
+    if z.peek() != ',' {
+        let .Some(w) = z.time() else { return .None }
+        dst_offset = 0 - w
+    }
+    let .Some(dst_start) = z.switch_rule() else { return .None }
+    let .Some(dst_end) = z.switch_rule() else { return .None }
+    if z.pos != z.text.len() { return .None }
+    .Some(ZoneRule { std_offset, dst_offset, has_dst: true, dst_start, dst_end })
+}
+
+// ---------------------------------------------------------------------------
+// Reading a rule
+// ---------------------------------------------------------------------------
+
+priv fn iso_to_unix(s: str) -> Option<u64> {
+    if !is_valid_iso_datetime(s) { return .None }
+    let year = std.num.parse_i64(s[0..4]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let .Some(mo) = parse_2d(s, 5) else { return .None }
+    let .Some(dy) = parse_2d(s, 8) else { return .None }
+    let .Some(hr) = parse_2d(s, 11) else { return .None }
+    let .Some(mn) = parse_2d(s, 14) else { return .None }
+    let .Some(sc) = parse_2d(s, 17) else { return .None }
+    let days = days_from_date(year, mo.to_i64(), dy.to_i64())
+    if days < 0 { return .None }
+    .Some(days.to_u64() * 86_400 + hr * 3600 + mn * 60 + sc)
+}
+
+/// `HH:MM`, `24:00` included, in seconds.
+priv fn hours_to_secs(s: str) -> Option<i64> {
+    if s.len() != 5 || s.byte(2) != ':' { return .None }
+    let .Some(h) = parse_2d(s, 0) else { return .None }
+    let .Some(m) = parse_2d(s, 3) else { return .None }
+    if m > 59 || h * 60 + m > 1440 { return .None }
+    .Some((h * 3600 + m * 60).to_i64())
+}
+
+priv fn weekday_number(s: str) -> Option<i64> {
+    let names = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+    for i in 0..names.len() {
+        if names[i] == s { return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+/// Fails on a key outside `allowed`, so a misspelled condition is not silently ignored.
+priv fn refuse_other_keys(jv: std.json.Value, allowed: [str]) -> Option<str> {
+    let std.json.Value.Object { keys, .. } = jv else { return .Some("expected a JSON object") }
+    for i in 0..keys.len() {
+        let known = for j in 0..allowed.len() {
+            if allowed[j] == keys[i] { break true }
+        } else {
+            false
+        }
+        if !known { return .Some("unknown key '${keys[i]}'") }
+    }
+    .None
+}
+
+priv fn moment_field(jv: std.json.Value, key: str) -> Result<Option<u64>, str> {
+    let .Some(v) = rt_jget(jv, key) else { return .Ok(.None) }
+    match (iso_to_unix(v.as_str() ?? "")) {
+        .Some(t) => .Ok(.Some(t)),
+        .None => .Err("'${key}' must be a UTC moment like 2026-12-01T08:00:00Z"),
+    }
+}
+
+priv fn hour_field(jv: std.json.Value, key: str) -> Option<i64> {
+    match (rt_jget(jv, key)) { .Some(v) => hours_to_secs(v.as_str() ?? ""), .None => .None }
+}
+
+priv fn parse_window(jv: std.json.Value) -> Result<WeeklyWindow, str> {
+    if refuse_other_keys(jv, ["days", "from", "to"]) is .Some(why) { return .Err(move why) }
+    let days: Vec<i64> = []
+    if rt_jget(jv, "days") is .Some(std.json.Value.List { items }) {
+        for i in 0..items.len() {
+            let raw = items.get(i).as_str() ?? ""
+            let .Some(d) = weekday_number(raw) else { return .Err("unknown day '${raw}' (expected mon, tue, wed, thu, fri, sat, sun)") }
+            if !days.contains(d) { days.push(d) }
+        }
+    }
+    if days.is_empty() { return .Err("a weekly window needs 'days'") }
+    let .Some(from_secs) = hour_field(jv, "from") else { return .Err("a weekly window needs 'from' as HH:MM") }
+    let .Some(to_secs) = hour_field(jv, "to") else { return .Err("a weekly window needs 'to' as HH:MM") }
+    if from_secs == DAY_SECS { return .Err("'from' must be before 24:00") }
+    .Ok(WeeklyWindow { days: move days, from_secs, to_secs: if to_secs <= from_secs { to_secs + DAY_SECS } else { to_secs } })
+}
+
+/// The rule in `raw`, or what is wrong with it.
+pub fn TimeRule.parse(raw: str) -> Result<TimeRule, str> {
+    let jv = std.json.decode<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => return .Err("expected a JSON object"),
+    }
+    if refuse_other_keys(jv, ["from", "until", "time_zone", "weekly"]) is .Some(why) { return .Err(move why) }
+    let from = match (moment_field(jv, "from")) { .Ok(t) => t, .Err(why) => return .Err(move why) }
+    let until = match (moment_field(jv, "until")) { .Ok(t) => t, .Err(why) => return .Err(move why) }
+    if from is .Some(f) && until is .Some(u) {
+        if u <= f { return .Err("'until' must be after 'from'") }
+    }
+    let weekly: Vec<WeeklyWindow> = []
+    if rt_jget(jv, "weekly") is .Some(wv) {
+        let std.json.Value.List { items } = wv else { return .Err("'weekly' must be a list") }
+        if items.len() > MAX_WEEKLY_WINDOWS { return .Err("'weekly' holds more than ${MAX_WEEKLY_WINDOWS} windows") }
+        for i in 0..items.len() {
+            match (parse_window(items.get(i))) {
+                .Ok(w) => weekly.push(move w),
+                .Err(why) => return .Err(move why),
+            }
+        }
+    }
+    if from.is_none() && until.is_none() && weekly.is_empty() {
+        return .Err("needs 'from', 'until' or 'weekly'")
+    }
+    let zone_name: Option<str> = match (rt_jget(jv, "time_zone")) { .Some(z) => .Some(z.as_str() ?? ""), .None => .None }
+    if !weekly.is_empty() && zone_name.is_none() {
+        return .Err("'weekly' needs a 'time_zone' such as Europe/Warsaw")
+    }
+    let .Some(zone) = ZoneRule.parse(zone_name ?? "UTC") else {
+        return .Err("unknown time_zone '${zone_name ?? ""}'")
+    }
+    .Ok(TimeRule { from, until, weekly: move weekly, zone })
+}
+
+// ---------------------------------------------------------------------------
+// Answering
+// ---------------------------------------------------------------------------
+
+/// Starts and ends of the weekly windows that begin on local day `day`.
+priv fn TimeRule.windows_of_day(r: TimeRule, day: i64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let dow = weekday_of_day(day)
+    for i in 0..r.weekly.len() {
+        let w = r.weekly[i]
+        if w.days.contains(dow) {
+            out.push((r.zone.to_utc(day * DAY_SECS + w.from_secs), r.zone.to_utc(day * DAY_SECS + w.to_secs)))
+        }
+    }
+    out
+}
+
+/// Every window around `at`, and the moment up to which that list is complete (more than a week ahead).
+priv fn TimeRule.windows_near(r: TimeRule, at: i64) -> (Vec<(i64, i64)>, i64) {
+    let today = floor_div(at + r.zone.std_offset, DAY_SECS)
+    let out: Vec<(i64, i64)> = []
+    // From two days back: a window may cross midnight, and the clocks may have moved.
+    for i in 0..12 {
+        let ws = r.windows_of_day(today - 2 + i.to_i64())
+        for j in 0..ws.len() { out.push(ws[j]) }
+    }
+    (move out, r.zone.to_utc((today + 10) * DAY_SECS))
+}
+
+priv fn in_windows(windows: [(i64, i64)], at: i64) -> bool {
+    for i in 0..windows.len() {
+        if windows[i].0 <= at && at < windows[i].1 { return true }
+    }
+    false
+}
+
+/// The first moment after `at` when the weekly windows switch, or `.None` when they never do. Edges from
+/// `known_until` on do not count: the window that opens there is not on the list.
+priv fn next_switch(windows: [(i64, i64)], at: i64, known_until: i64) -> Option<i64> {
+    let now_on = in_windows(windows, at)
+    let best: Option<i64> = .None
+    for i in 0..windows.len() {
+        let edge = if now_on { windows[i].1 } else { windows[i].0 }
+        if edge <= at || edge >= known_until || in_windows(windows, edge) == now_on { continue }
+        let earlier = match (best) { .Some(b) => edge < b, .None => true }
+        if earlier { best = .Some(edge) }
+    }
+    best
+}
+
+/// Whether the rule is on at `at`, and when that changes.
+pub fn TimeRule.state_at(r: TimeRule, at: u64) -> TimeRuleState {
+    let t = if at > LAST_MOMENT { LAST_MOMENT } else { at }
+    let over = match (r.until) { .Some(u) => t >= u, .None => false }
+    if over { return TimeRuleState { active: false, changes_at: .None } }
+    let from = r.from ?? 0
+    let started = t >= from
+    // Before the start nothing can happen until the start itself.
+    let look = if started { t } else { from }
+    let on = true
+    let switch: Option<u64> = .None
+    if !r.weekly.is_empty() {
+        let (windows, known_until) = r.windows_near(look.to_i64())
+        on = in_windows(windows.view_of(), look.to_i64())
+        if next_switch(windows.view_of(), look.to_i64(), known_until) is .Some(s) { switch = .Some(s.to_u64()) }
+    }
+    if !started && on { return TimeRuleState { active: false, changes_at: .Some(from) } }
+    let next = switch
+    if on {
+        next = match (r.until) { .Some(u) => earliest_ts(switch, u), .None => switch }
+    } else if switch is .Some(s) && r.until is .Some(u) {
+        // The next window would open after the rule is over.
+        if s >= u { next = .None }
+    }
+    TimeRuleState { active: started && on, changes_at: next }
+}
+
+// ---------------------------------------------------------------------------
+// Rules of an entity
+// ---------------------------------------------------------------------------
+
+/// Answers for the entities of one response, all for the same moment.
+pub struct TimeRuleAnswers {
+    at: u64,
+    json: std.bytes.Bytes,
+    pub next_change: Option<u64>,
+}
+
+pub fn TimeRuleAnswers.new(at: u64) -> TimeRuleAnswers {
+    TimeRuleAnswers { at, json: std.bytes.Bytes.new(), next_change: .None }
+}
+
+pub fn TimeRuleAnswers.add(mut a: TimeRuleAnswers, col: CollectionSchema, entity_id: str, fields: Map<str, Val>) {
+    if !col.has_time_rules() { return }
+    let first = true
+    let ks = sorted_keys(fields)
+    for i in 0..ks.len() {
+        let .Some(Val.Text(raw)) = fields.lookup(ks[i]) else { continue }
+        let .Some(fs) = field_spec_of(col, fields, ks[i]) else { continue }
+        if fs.field_type != FieldType.TimeRule { continue }
+        // Rules are checked on write, so one that does not parse was stored before the field got this type.
+        let .Ok(rule) = TimeRule.parse(raw) else { continue }
+        let state = rule.state_at(a.at)
+        if state.changes_at is .Some(c) { a.next_change = earliest_ts(a.next_change, c) }
+        if first {
+            if !a.json.is_empty() { a.json.push_byte(44u8) }
+            push_json_str_val(mut a.json, entity_id)
+            a.json.push_str(":{")
+        } else {
+            a.json.push_byte(44u8)
+        }
+        first = false
+        push_json_str_val(mut a.json, ks[i])
+        a.json.push_byte(58u8)
+        a.json.push_str(std.json.encode(state))
+    }
+    if !first { a.json.push_byte(125u8) }
+}
+
+/// Appends `,"time_rules":{"<entity>":{"<field>":{...}}}`, or nothing when no entity has a rule.
+pub fn TimeRuleAnswers.push_member(a: TimeRuleAnswers, mut out: std.bytes.Bytes) {
+    if a.json.is_empty() { return }
+    out.push_str(",\"time_rules\":{")
+    out.push_bytes(a.json.view_of())
+    out.push_byte(125u8)
+}
+
+/// The earlier of two optional moments.
+pub fn earlier_of(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (b) { .Some(t) => earliest_ts(a, t), .None => a }
+}
