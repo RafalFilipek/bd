@@ -28,8 +28,6 @@ priv fn seed_armed_release(
     let .Some(head) = Storage.get_head(entity_id, scope_key)? else {
         fail KernelError.NotFound { what: "head '${entity_id}@${scope_key}'" }
     }
-    let releases = Storage.list_releases(entity_id, scope_key)?
-    let overlays = Storage.list_overlays(entity_id, scope_key)?
     let rec = ReleaseRecord {
         entity_id: entity_id.clone(),
         scope_key: scope_key.clone(),
@@ -48,37 +46,9 @@ priv fn seed_armed_release(
         entered_rev_id: .None,
         campaign_id: .None,
     }
-    let all_rels = releases.clone()
-    all_rels.push(rec.clone())
-    let next_t = compute_next_transition(now, all_rels.view_of(), overlays.view_of())
-
     let tx = StorageCommit.empty()
-    tx.head_cas.push(HeadCasCheck {
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        expected_version: .Some(head.version),
-    })
-    tx.head_puts.push(HeadPut {
-        head: EntityHead {
-            entity_id: head.entity_id,
-            scope_key: head.scope_key,
-            collection: head.collection,
-            mode: head.mode,
-            version: head.version + 1,
-            state: head.state,
-            withdrawal: head.withdrawal,
-            live_rev_id: head.live_rev_id,
-            last_checkpoint_rev_id: head.last_checkpoint_rev_id,
-            delta_depth: head.delta_depth,
-            fields: head.fields,
-            next_transition_at: next_t,
-            updated_at: now,
-            source_release_id: head.source_release_id,
-        },
-        live_rev_index: .None,
-        checkpoint_rev_index: .None,
-    })
     tx.release_puts.push(move rec)
+    let _ = stage_schedule_change(mut tx, head, .None, now)?
     let _ = Storage.commit(move tx)?
 }
 

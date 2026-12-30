@@ -1623,6 +1623,15 @@ pub fn plan_batch_program(
             .None => .None,
         }
         summary_delete += 1
+        let users = entities_still_using(did, ctx.scope_key, deleted_ids.view_of(), entity_patches)?
+        if !users.is_empty() {
+            env.warnings.push(make_warning(
+                BatchLocation.script_line(0),
+                did,
+                "",
+                "na „${did}” nadal wskazują: ${std.text.join(users, ", ")}; import na żywo zostanie odrzucony",
+            ))
+        }
         entity_seen_hashes.insert(did.clone(), b_hash.clone())
         expected_versions.insert(did.clone(), exp_ver)
         entity_plans.push(BatchEntityPlanDto {
@@ -1674,35 +1683,6 @@ pub fn plan_batch_program(
     }
     let plan_hash = "bp1:${canonical_str_hash(plan_sig)}"
 
-    let index_updates: Vec<EntityIndexUpdate> = []
-    if ctx.schema is .Some(sreg) {
-        let ep_ks = entity_patches.keys_view()
-        let ep_sorted: Vec<str> = []
-        for i in 0..ep_ks.len() { ep_sorted.push(ep_ks[i].clone()) }
-        ep_sorted.sort()
-        for i in 0..ep_sorted.len() {
-            let eid = ep_sorted[i]
-            if (try sreg.resolve_collection(eid)) is .Ok(col) {
-                if planned_final_docs.lookup(eid) is .Some(fdoc) {
-                    index_updates.push(extract_entity_index_update(col, eid, ctx.scope_key, fdoc))
-                }
-            }
-        }
-        for i in 0..deleted_ids.len() {
-            let did = deleted_ids[i]
-            if (try sreg.resolve_collection(did)) is .Ok(col) {
-                index_updates.push(EntityIndexUpdate {
-                    collection: col.name.clone(),
-                    entity_id: did.clone(),
-                    scope_key: ctx.scope_key.clone(),
-                    deleted: true,
-                    entries: [],
-                    outbound_refs: [],
-                })
-            }
-        }
-    }
-
     let dto = BatchPlanDto {
         change_name: prog.change_name.clone(),
         scope_key: ctx.scope_key.clone(),
@@ -1725,7 +1705,7 @@ pub fn plan_batch_program(
         expected_versions,
         existing_heads: initial_heads,
         deleted_ids,
-        index_updates,
+        schema: ctx.schema.clone(),
         rules: ctx.rules.clone(),
         validators: ctx.validators.clone(),
     }
@@ -1944,6 +1924,41 @@ pub struct BatchApplyRequest {
     pub target_campaign_id: Option<str>,
 }
 
+/// Head the plan was made from.
+pub fn BatchPlan.head_of(plan: BatchPlan, entity_id: str) -> EntityHead {
+    match (plan.existing_heads.get_view(entity_id)) {
+        .Some(h) => {
+            let head = h.to_owned()
+            if head.collection.is_empty() { head.collection = plan.collection_name.clone() }
+            head
+        },
+        .None => EntityHead.planned(entity_id, plan.dto.scope_key, plan.collection_name),
+    }
+}
+
+priv fn batch_withdrawal() -> WithdrawalInfo {
+    WithdrawalInfo { kind: WithdrawalKind.Temporary, redirect_hint: .None }
+}
+
+/// Live entities that will still point at `entity_id` once the batch is in. The ones the batch withdraws too
+/// do not count, and the ones it changes were checked against the withdrawals when it was planned.
+priv fn entities_still_using(
+    entity_id: str,
+    scope_key: str,
+    deleted_ids: [str],
+    patches: Map<str, Map<str, Val>>,
+) -> Vec<str> needs { Storage } fails { KernelError } {
+    let found = Storage.list_reverse_refs(entity_id, IN_USE_LIMIT + deleted_ids.len() + patches.len())?
+    let out: Vec<str> = []
+    for i in 0..found.len() {
+        let owner = found[i]
+        let handled = owner.scope_key == scope_key && (str_in(deleted_ids, owner.entity_id) || patches.contains(owner.entity_id))
+        if owner.entity_id == entity_id || handled { continue }
+        out.push("${owner.entity_id}@${owner.scope_key}")
+    }
+    out
+}
+
 priv fn batch_record_denial(
     audit_ctx: AuditContext,
     target_id: str,
@@ -1993,7 +2008,7 @@ pub fn apply_batch_plan_with_hash(
 }
 
 /// Fully audited atomic batch apply: archives optional `raw_source` (TSV/script) AND records
-/// tamper-evident per-stream SHA-256 `batch.apply` + `entity.delete` `AuditEvent`s + `OutboxEvent`s
+/// tamper-evident per-stream SHA-256 `batch.apply` + `entity.withdraw` `AuditEvent`s + `OutboxEvent`s
 /// inside ONE `Storage.commit(tx)` transaction (zero partial state on crash or failure).
 pub fn apply_batch_plan_audited(
     plan: BatchPlan,
@@ -2102,10 +2117,7 @@ pub fn apply_batch_plan_audited(
             let withdraws = plan.deleted_ids.contains(eid)
             let patch_opt: Option<Map<str, Val>> = if withdraws { .Some(Map.new()) } else { plan.entity_patches.lookup(eid) }
             if patch_opt is .Some(patch) {
-                let head: EntityHead = match (plan.existing_heads.get_view(eid)) {
-                    .Some(h) => h.to_owned(),
-                    .None => EntityHead.planned(eid, plan.dto.scope_key, plan.collection_name),
-                }
+                let head = plan.head_of(eid)
                 let rel_id = "batch:${req.idempotency_key}:${i + 1}"
                 let ent_col: str = if !head.collection.is_empty() { head.collection } else { plan.collection_name }
                 let rec = ReleaseRecord {
@@ -2127,11 +2139,7 @@ pub fn apply_batch_plan_audited(
                     campaign_id: .Some(cid.clone()),
                     effective_until: camp.effective_until,
                     brings_live: !withdraws && head.state != HeadState.Visible,
-                    withdraw: if withdraws {
-                        .Some(WithdrawalInfo { kind: WithdrawalKind.Temporary, redirect_hint: .None })
-                    } else {
-                        .None
-                    },
+                    withdraw: if withdraws { .Some(batch_withdrawal()) } else { .None },
                 }
                 let (missing, _, _, _) = compute_release_missing(
                     ent_col,
@@ -2146,33 +2154,8 @@ pub fn apply_batch_plan_audited(
                     rec.armed_at = req.now
                     rec.status = ReleaseStatus.Armed
                 }
-                let rels = Storage.list_releases(eid, plan.dto.scope_key)?
-                let ovs = Storage.list_overlays(eid, plan.dto.scope_key)?
-                let all_rels = rels.clone()
-                all_rels.push(rec.clone())
-                let next_t = compute_next_transition(req.now, all_rels.view_of(), ovs.view_of())
-
-                tx.head_puts.push(HeadPut {
-                    head: EntityHead {
-                        entity_id: head.entity_id.clone(),
-                        scope_key: head.scope_key.clone(),
-                        collection: head.collection.clone(),
-                        mode: head.mode,
-                        version: head.version + 1,
-                        state: head.state,
-                        withdrawal: head.withdrawal.clone(),
-                        live_rev_id: head.live_rev_id,
-                        last_checkpoint_rev_id: head.last_checkpoint_rev_id,
-                        delta_depth: head.delta_depth,
-                        fields: head.fields.clone(),
-                        next_transition_at: next_t,
-                        updated_at: req.now,
-                        source_release_id: head.source_release_id.clone(),
-                    },
-                    live_rev_index: .None,
-                    checkpoint_rev_index: .None,
-                })
                 tx.release_puts.push(move rec)
+                let _ = stage_schedule_change(mut tx, head, .None, req.now)?
                 let mref = CampaignMember {
                     entity_id: eid.clone(),
                     scope_key: plan.dto.scope_key.clone(),
@@ -2251,12 +2234,13 @@ pub fn apply_batch_plan_audited(
     exp_keys.sort()
 
     for i in 0..exp_keys.len() {
+        // Entities the batch only read (`@other`, `like`); the written ones are checked by the `stage_*` calls.
         let eid = exp_keys[i]
-        let exp_ver = plan.expected_versions.lookup(eid) ?? .None
+        if plan.entity_patches.contains(eid) || plan.deleted_ids.contains(eid) { continue }
         tx.head_cas.push(HeadCasCheck {
             entity_id: eid.clone(),
             scope_key: plan.dto.scope_key.clone(),
-            expected_version: exp_ver,
+            expected_version: plan.expected_versions.lookup(eid) ?? .None,
         })
     }
 
@@ -2277,174 +2261,64 @@ pub fn apply_batch_plan_audited(
     for i in 0..raw_pk.len() { pkeys.push(raw_pk[i].clone()) }
     pkeys.sort()
 
-    let author_canon = PrincipalRef.canonical_id(audit_ctx.actor)
+    let author = PrincipalRef.canonical_id(audit_ctx.actor)
     for i in 0..pkeys.len() {
         let eid = pkeys[i]
         validate_ident("entity_id", eid)?
-        if plan.entity_patches.lookup(eid) is .Some(patch) {
-            let prev_head_opt = plan.existing_heads.get_view(eid)
-            let prev_ver: u64 = match (prev_head_opt) { .Some(h) => h.version, .None => 0 }
-            let parent_rev: Option<u64> = match (prev_head_opt) { .Some(h) => h.live_rev_id, .None => .None }
-            let prev_ckpt: Option<u64> = match (prev_head_opt) { .Some(h) => h.last_checkpoint_rev_id, .None => .None }
-            let prev_depth: u64 = match (prev_head_opt) { .Some(h) => h.delta_depth, .None => 0 }
-            let old_live: Map<str, Val> = match (prev_head_opt) { .Some(h) => h.fields.clone(), .None => Map.new() }
-            let ent_col: str = match (prev_head_opt) {
-                .Some(h) => if !h.collection.is_empty() { h.collection.clone() } else { plan.collection_name.clone() },
-                .None => plan.collection_name.clone(),
-            }
-            // On top of the head, not of `plan.final_docs`: those include the overlays active right now.
-            let next_fields = match (prev_head_opt) {
-                .Some(h) => if h.state == HeadState.Visible { apply_scope_patch(old_live, patch) } else { plan.final_docs.lookup(eid) ?? patch.clone() },
-                .None => plan.final_docs.lookup(eid) ?? patch.clone(),
-            }
-
-            let make_ckpt = parent_rev.is_none() || (prev_depth + 1 >= CHECKPOINT_INTERVAL)
-            let next_depth: u64 = if make_ckpt { 0 } else { prev_depth + 1 }
-            let rev_patch = if make_ckpt { next_fields.clone() } else { patch }
-            let rev_idx = tx.revs.len()
-            tx.revs.push(Revision {
-                id: 0,
-                entity_id: eid.clone(),
-                scope_key: plan.dto.scope_key.clone(),
-                parent: parent_rev,
-                is_checkpoint: make_ckpt,
-                patch: move rev_patch,
-                author: author_canon.clone(),
-                created_at: req.now,
-                note: "batch:${plan.dto.change_name}",
-            })
-
-            // Propagate batch delta (`K2-2`) forward across any pending/armed `ReleaseRecord`s!
-            let releases = Storage.list_releases(eid, plan.dto.scope_key)?
-            let overlays = Storage.list_overlays(eid, plan.dto.scope_key)?
-            let propagated = propagate_delta_to_releases(
-                ent_col,
-                eid,
-                old_live,
-                next_fields,
-                parent_rev,
-                releases.view_of(),
-                plan.rules.view_of(),
-                plan.validators.view_of(),
-                req.now,
-            )
-            let merged_rels: Vec<ReleaseRecord> = []
-            for ri in 0..releases.len() {
-                if releases.get_view(ri) is .Some(orig) {
-                    let replaced = for pj in 0..propagated.len() {
-                        if propagated.get_view(pj) is .Some(pr) {
-                            if pr.release_id == orig.release_id {
-                                merged_rels.push(pr.to_owned())
-                                tx.release_puts.push(pr.to_owned())
-                                break true
-                            }
-                        }
-                    } else {
-                        false
-                    }
-                    if !replaced {
-                        merged_rels.push(orig.to_owned())
-                    }
-                }
-            }
-            let next_t = compute_next_transition(req.now, merged_rels.view_of(), overlays.view_of())
-
-            let tl = Storage.list_timeline(eid, plan.dto.scope_key, .None, 0)?
-            let next_seq: u64 = if tl.is_empty() { 1 } else { tl[tl.len() - 1].seq + 1 }
-            tx.timeline_puts.push(TimelinePut {
-                event: TimelineEventRecord {
-                    entity_id: eid.clone(),
-                    scope_key: plan.dto.scope_key.clone(),
-                    seq: next_seq,
-                    at: req.now,
-                    kind: if prev_head_opt.is_none() { EntryKind.Initial } else { EntryKind.Hotfix },
-                    rev_id: .None,
-                    withdrawal: .None,
-                    source_release_id: .None,
-                },
-                rev_index: .Some(rev_idx),
-            })
-
-            tx.head_puts.push(HeadPut {
-                head: EntityHead {
-                    entity_id: eid.clone(),
-                    scope_key: plan.dto.scope_key.clone(),
-                    collection: ent_col.clone(),
-                    mode: CollectionMode.Versioned,
-                    version: prev_ver + 1,
-                    state: HeadState.Visible,
-                    withdrawal: .None,
-                    live_rev_id: .None,
-                    last_checkpoint_rev_id: prev_ckpt,
-                    delta_depth: next_depth,
-                    fields: move next_fields,
-                    next_transition_at: next_t,
-                    updated_at: req.now,
-                    source_release_id: .None,
-                },
-                live_rev_index: .Some(rev_idx),
-                checkpoint_rev_index: if make_ckpt { .Some(rev_idx) } else { .None },
-            })
-            tx.outbox_events.push(OutboxEvent {
-                seq: 0,
-                event_type: "entity.published",
-                collection: move ent_col,
-                entity_id: eid.clone(),
-                scope_key: plan.dto.scope_key.clone(),
-                rev_id: .None,
-                occurred_at: req.now,
-            })
-        }
-    }
-
-    for i in 0..plan.deleted_ids.len() {
-        let did = plan.deleted_ids[i]
-        validate_ident("entity_id", did)?
-        let prev_del_rev: Option<u64> = match (plan.existing_heads.get_view(did)) {
-            .Some(h) => h.live_rev_id,
-            .None => .None,
-        }
-        let prev_del_ver: Option<u64> = match (plan.existing_heads.get_view(did)) {
-            .Some(h) => .Some(h.version),
-            .None => .None,
-        }
-        let before_s: Option<str> = match (prev_del_ver) {
-            .Some(v) => .Some("v:${v}"),
-            .None => .None,
-        }
-        tx.head_deletes.push(ScopeEntityKey {
-            entity_id: did.clone(),
-            scope_key: plan.dto.scope_key.clone(),
-        })
-        tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
-            action: "entity.delete",
-            outcome: "ok",
-            target_id: did.clone(),
-            scope_key: plan.dto.scope_key.clone(),
-            before_ref: move before_s,
-            after_ref: .None,
-            content_rev_ref: prev_del_rev,
-            payload_ref: payload_ref.clone(),
-            detail: "deleted by batch '${plan.dto.change_name}'",
-        }))
+        let .Some(patch) = plan.entity_patches.lookup(eid) else { continue }
+        let head = plan.head_of(eid)
+        let final_doc = plan.final_docs.lookup(eid) ?? patch.clone()
+        // On top of the head, not of `final_docs`: those include the overlays active right now.
+        let fields = if head.state == HeadState.Visible { apply_scope_patch(head.fields, patch) } else { final_doc.clone() }
+        let col_opt = resolve_col_opt(plan.schema, eid)
+        let _ = stage_live_write(mut tx, head, LiveWrite {
+            delta: move patch,
+            fields: move fields,
+            indexed: .Some(move final_doc),
+            rules: plan.rules.clone(),
+            validators: plan.validators.clone(),
+            kind: EntryKind.Hotfix,
+            author: author.clone(),
+            note: "batch:${plan.dto.change_name}",
+            now: req.now,
+        }, col_opt)?
         tx.outbox_events.push(OutboxEvent {
             seq: 0,
-            event_type: "entity.deleted",
-            collection: plan.collection_name.clone(),
-            entity_id: did.clone(),
+            event_type: "entity.published",
+            collection: head.collection.clone(),
+            entity_id: eid.clone(),
             scope_key: plan.dto.scope_key.clone(),
-            rev_id: prev_del_rev,
+            rev_id: .None,
             occurred_at: req.now,
         })
     }
 
-    for i in 0..plan.index_updates.len() {
-        if plan.index_updates.get_view(i) is .Some(iu) {
-            tx.index_updates.push(iu.to_owned())
+    // The same as `DELETE /v1/entities/{id}`: off live, history kept, and never from under somebody else.
+    for i in 0..plan.deleted_ids.len() {
+        let did = plan.deleted_ids[i]
+        validate_ident("entity_id", did)?
+        let users = entities_still_using(did, plan.dto.scope_key, plan.deleted_ids.view_of(), plan.entity_patches)?
+        if !users.is_empty() {
+            fail KernelError.ChainRejected {
+                reason: "cannot withdraw '${did}': live entities still refer to it (${std.text.join(users, ", ")})",
+            }
         }
+        let head = plan.head_of(did)
+        let version = stage_withdrawal(mut tx, head, batch_withdrawal(), plan.schema, author, req.now)?
+        tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
+            action: "entity.withdraw",
+            outcome: "ok",
+            target_id: did.clone(),
+            scope_key: plan.dto.scope_key.clone(),
+            before_ref: head_version_ref(head),
+            after_ref: .Some("v:${version}"),
+            content_rev_ref: head.live_rev_id,
+            payload_ref: payload_ref.clone(),
+            detail: "by batch '${plan.dto.change_name}'",
+        }))
     }
 
-    let applied_count = tx.revs.len() + plan.deleted_ids.len()
+    let applied_count = pkeys.len() + plan.deleted_ids.len()
     tx.audit_events.push(build_audit_event(audit_ctx, AuditEventMeta {
         action: "batch.apply",
         outcome: "ok",
@@ -2454,7 +2328,7 @@ pub fn apply_batch_plan_audited(
         after_ref: .Some("revs:__REV_IDS__"),
         content_rev_ref: .None,
         payload_ref: move payload_ref,
-        detail: "change=${plan.dto.change_name},mutated=${tx.revs.len()},deleted=${plan.deleted_ids.len()}",
+        detail: "change=${plan.dto.change_name},mutated=${pkeys.len()},deleted=${plan.deleted_ids.len()}",
     }))
 
     let tmpl_json = "{\"change_name\":${std.json.encode(plan.dto.change_name)},\"idempotency_key\":${std.json.encode(req.idempotency_key)},\"plan_hash\":${std.json.encode(plan.dto.plan_hash)},\"applied_count\":${applied_count},\"replayed\":false,\"rev_ids\":\"__REV_IDS__\"}"

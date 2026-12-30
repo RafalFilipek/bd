@@ -1978,37 +1978,38 @@ pub fn schema_put_fast_audited(
         }
     }
     validate_fields(reg, col, fields, true, false, scope_key)?
-    let field_count = fields.len()
-
-    let prev_head_opt = Storage.get_head(entity_id, scope_key)?
-    let prev_version: Option<u64> = match (prev_head_opt) {
-        .Some(h) => .Some(h.version),
-        .None => .None,
-    }
-    let next_version: u64 = match (prev_version) {
-        .Some(v) => v + 1,
-        .None => 1,
-    }
-    let prev_fields_opt: Option<Map<str, Val>> = match (prev_head_opt) {
-        .Some(h) => .Some(h.fields),
-        .None => .None,
-    }
-
-    let audit_detail: Option<str> = match (col.audit) {
-        AuditPolicy.Default => .None,
-        AuditPolicy.AllWrites => .Some("collection=${col.name}"),
-        AuditPolicy.OnlyFields(patterns) => {
-            let changed = changed_audited_fast_fields(prev_fields_opt, fields, patterns.view_of())
-            if changed.is_empty() {
-                .None
-            } else {
-                let joined = std.text.join(changed, ",")
-                .Some("collection=${col.name}, changed=${joined}")
-            }
-        },
-    }
-
+    let head = Storage.get_head(entity_id, scope_key)?
     let tx = StorageCommit.empty()
+    if stage_fast_write(mut tx, col, entity_id, scope_key, head, fields, ctx.at) is .Some(meta) {
+        tx.audit_events.push(build_audit_event(ctx, meta))
+    }
+    tx.outbox_events.push(OutboxEvent {
+        seq: 0,
+        event_type: "fast.put",
+        collection: col.name,
+        entity_id: entity_id.clone(),
+        scope_key: scope_key.clone(),
+        rev_id: .None,
+        occurred_at: ctx.at,
+    })
+    let _ = Storage.commit(move tx)?
+}
+
+/// Stages new content of a `MutableFast` entity on top of `head`, the head the caller computed it from: the
+/// commit fails when anybody wrote in between. Returns the audit entry when the collection's `AuditPolicy`
+/// wants one.
+priv fn stage_fast_write(
+    mut tx: StorageCommit,
+    col: CollectionSchema,
+    entity_id: str,
+    scope_key: str,
+    head: Option<EntityHead>,
+    fields: Map<str, Val>,
+    now: u64,
+) -> Option<AuditEventMeta> {
+    let prev_version: Option<u64> = match (head) { .Some(h) => .Some(h.version), .None => .None }
+    let prev_fields: Option<Map<str, Val>> = match (head) { .Some(h) => .Some(h.fields.clone()), .None => .None }
+    let next_version = (prev_version ?? 0) + 1
     tx.head_cas.push(HeadCasCheck {
         entity_id: entity_id.clone(),
         scope_key: scope_key.clone(),
@@ -2027,37 +2028,34 @@ pub fn schema_put_fast_audited(
             live_rev_id: .None,
             last_checkpoint_rev_id: .None,
             delta_depth: 0,
-            fields: move fields,
+            fields: fields.clone(),
             next_transition_at: .None,
-            updated_at: ctx.at,
+            updated_at: now,
             source_release_id: .None,
         },
         live_rev_index: .None,
         checkpoint_rev_index: .None,
     })
-    if audit_detail is .Some(detail) {
-        tx.audit_events.push(build_audit_event(ctx, AuditEventMeta {
-            action: "fast.put",
-            outcome: "ok",
-            target_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            before_ref: match (prev_version) { .Some(v) => .Some("v:${v}"), .None => .None },
-            after_ref: .Some("v:${next_version},fields:${field_count}"),
-            content_rev_ref: .None,
-            payload_ref: .None,
-            detail,
-        }))
+    let detail: str = match (col.audit) {
+        AuditPolicy.Default => return .None,
+        AuditPolicy.AllWrites => "collection=${col.name}",
+        AuditPolicy.OnlyFields(patterns) => {
+            let changed = changed_audited_fast_fields(prev_fields, fields, patterns.view_of())
+            if changed.is_empty() { return .None }
+            "collection=${col.name}, changed=${std.text.join(changed, ",")}"
+        },
     }
-    tx.outbox_events.push(OutboxEvent {
-        seq: 0,
-        event_type: "fast.put",
-        collection: col.name,
-        entity_id: entity_id.clone(),
+    .Some(AuditEventMeta {
+        action: "fast.put",
+        outcome: "ok",
+        target_id: entity_id.clone(),
         scope_key: scope_key.clone(),
-        rev_id: .None,
-        occurred_at: ctx.at,
+        before_ref: match (prev_version) { .Some(v) => .Some("v:${v}"), .None => .None },
+        after_ref: .Some("v:${next_version},fields:${fields.len()}"),
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail,
     })
-    let _ = Storage.commit(move tx)?
 }
 
 /// Schema-validated direct O(1) write for `CollectionMode.MutableFast` collections
@@ -2106,27 +2104,10 @@ pub fn schema_append_ledger_audited(
         }
     }
     validate_fields(reg, col, payload, true, false, "global")?
-    let payload_summary = canonical_map_hash(payload)
-    let entry = LedgerEntry {
-        seq: 0,
-        entity_id: entity_id.clone(),
-        actor: PrincipalRef.canonical_id(ctx.actor),
-        at: ctx.at,
-        content_rev_ref,
-        payload,
-    }
-    let ev = build_audit_event(ctx, AuditEventMeta {
-        action: "ledger.append",
-        outcome: "ok",
-        target_id: entity_id.clone(),
-        scope_key: "global",
-        before_ref: .None,
-        after_ref: .None,
-        content_rev_ref,
-        payload_ref: .None,
-        detail: "collection=${col.name},payload_hash=${payload_summary}",
-    })
-    let outbox = OutboxEvent {
+    let tx = StorageCommit.empty()
+    let meta = stage_ledger_append(mut tx, entity_id, content_rev_ref, payload, PrincipalRef.canonical_id(ctx.actor), ctx.at)
+    tx.audit_events.push(build_audit_event(ctx, meta))
+    tx.outbox_events.push(OutboxEvent {
         seq: 0,
         event_type: "ledger.appended",
         collection: col.name,
@@ -2134,12 +2115,38 @@ pub fn schema_append_ledger_audited(
         scope_key: "global",
         rev_id: content_rev_ref,
         occurred_at: ctx.at,
+    })
+    Storage.commit(move tx)?.ledger_seqs[0]
+}
+
+/// Stages one ledger entry; the storage gives it its position. Returns the audit entry.
+priv fn stage_ledger_append(
+    mut tx: StorageCommit,
+    entity_id: str,
+    content_rev_ref: Option<u64>,
+    payload: Map<str, Val>,
+    actor: str,
+    now: u64,
+) -> AuditEventMeta {
+    tx.ledger_puts.push(LedgerEntry {
+        seq: 0,
+        entity_id: entity_id.clone(),
+        actor: actor.clone(),
+        at: now,
+        content_rev_ref,
+        payload: payload.clone(),
+    })
+    AuditEventMeta {
+        action: "ledger.append",
+        outcome: "ok",
+        target_id: entity_id.clone(),
+        scope_key: "global",
+        before_ref: .None,
+        after_ref: .Some("seq:__LEDGER_SEQS__"),
+        content_rev_ref,
+        payload_ref: .None,
+        detail: "payload_hash=${canonical_map_hash(payload)}",
     }
-    Storage.append_ledger(LedgerCommit {
-        entry: move entry,
-        audit_event: move ev,
-        outbox_event: .Some(move outbox),
-    })?
 }
 
 /// Schema-validated immutable append for `CollectionMode.AppendOnly` collections

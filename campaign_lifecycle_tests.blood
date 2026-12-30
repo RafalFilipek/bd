@@ -155,7 +155,6 @@ test "CL-4: stale campaign and entity writes are refused" {
             expected_absent: true,
             delta: empty.clone(),
             next_fields: move empty,
-            idx_update: .None,
             rules: [],
             validators: [],
             caller: CallerIdentity.editor("ed"),

@@ -423,6 +423,10 @@ priv struct ScopeWrite {
     /// When the change took effect (history) and when it is written (`updated_at`).
     pub at: u64,
     pub now: u64,
+    /// Somebody saved the entity: that gets a revision and a history entry even when nothing changed.
+    pub saved: bool = false,
+    /// Document to index when it is more than the scope's own fields (values inherited from parent scopes).
+    pub indexed: Option<Map<str, Val>> = .None,
 }
 
 /// Stages `live` as the new head of `head`'s scope: CAS, head, revision, timeline event, index, releases
@@ -459,7 +463,7 @@ priv fn stage_scope_write(
         next.live_rev_id = .None
         next.last_checkpoint_rev_id = .None
         next.delta_depth = 0
-    } else if !change.is_empty() {
+    } else if w.saved || !change.is_empty() {
         let make_ckpt = change.removed || head.live_rev_id.is_none() || head.delta_depth + 1 >= CHECKPOINT_INTERVAL
         let idx = tx.revs.len()
         rev_idx = .Some(idx)
@@ -478,7 +482,7 @@ priv fn stage_scope_write(
         })
     }
     // A change under a withdrawn entity is not visible, so it does not open a new chapter of its history.
-    if change.state_changed || (!change.is_empty() && live.state == HeadState.Visible) {
+    if w.saved || change.state_changed || (!change.is_empty() && live.state == HeadState.Visible) {
         let tl = Storage.list_timeline(head.entity_id, head.scope_key, .None, 0)?
         let last_seq: u64 = if tl.is_empty() { 0 } else { tl[tl.len() - 1].seq }
         let last_at: u64 = if tl.is_empty() { 0 } else { tl[tl.len() - 1].at }
@@ -508,19 +512,132 @@ priv fn stage_scope_write(
                 outbound_refs: [],
             })
         } else {
-            let (indexed, _) = apply_active_overlays(live.fields, overlays.view_of(), w.now)
+            let (indexed, _) = apply_active_overlays(w.indexed ?? live.fields, overlays.view_of(), w.now)
             tx.index_updates.push(extract_entity_index_update(col, head.entity_id, head.scope_key, indexed))
         }
     }
     tx.head_puts.push(HeadPut { head: move next, live_rev_index: rev_idx, checkpoint_rev_index: ckpt_idx })
     for i in 0..live.releases.len() {
         let r = live.releases[i].clone()
-        let same = before[i].status == r.status && before[i].undo_patch == r.undo_patch
-            && before[i].undo_state == r.undo_state && before[i].undo_withdrawal == r.undo_withdrawal
-        if !same {
+        if before[i] != r {
             tx.release_puts.push(move r)
         }
     }
+}
+
+/// One save of live content.
+priv struct LiveWrite {
+    /// What changed; a `Tombstone` hides the field of a parent scope.
+    pub delta: Map<str, Val>,
+    /// The scope's own fields after the change.
+    pub fields: Map<str, Val>,
+    pub indexed: Option<Map<str, Val>> = .None,
+    pub rules: Vec<ApprovalRule>,
+    pub validators: Vec<ContentValidator>,
+    pub kind: EntryKind,
+    pub author: str,
+    pub note: str,
+    pub now: u64,
+}
+
+priv struct LiveWritten {
+    pub version: u64,
+    /// Waiting releases that set a field this save changed; an editor has to decide.
+    pub conflicted: Vec<str>,
+}
+
+/// Stages new live content on top of `head`, which is the head the caller computed it from: the commit fails
+/// when anybody wrote in between. Waiting releases are carried over the change (`K2-2`). A save shows the
+/// entity again when it was withdrawn; callers that must not do that check `head.state`.
+priv fn stage_live_write(
+    mut tx: StorageCommit,
+    head: EntityHead,
+    w: LiveWrite,
+    col_opt: Option<CollectionSchema>,
+) -> LiveWritten needs { Storage } fails { KernelError } {
+    let releases = Storage.list_releases(head.entity_id, head.scope_key)?
+    let live = LiveScope.from_head(head, releases)
+    live.fields = w.fields.clone()
+    live.state = HeadState.Visible
+    live.withdrawal = .None
+    live.source_release_id = .None
+    let conflicted: Vec<str> = []
+    let carried = propagate_delta_to_releases(
+        head.collection,
+        head.entity_id,
+        head.fields,
+        w.fields,
+        head.live_rev_id,
+        releases.view_of(),
+        w.rules.view_of(),
+        w.validators.view_of(),
+        w.now,
+    )
+    for i in 0..carried.len() {
+        if !carried[i].conflicts.is_empty() { conflicted.push(carried[i].release_id.clone()) }
+        for j in 0..live.releases.len() {
+            if live.releases[j].release_id == carried[i].release_id { live.releases[j] = carried[i].clone() }
+        }
+    }
+    let change = FieldsChange {
+        patch: w.delta.clone(),
+        removed: false,
+        collisions: [],
+        state_changed: head.state != HeadState.Visible,
+    }
+    stage_scope_write(mut tx, head, releases.view_of(), live, change, col_opt, ScopeWrite {
+        kind: if head.state == HeadState.Planned { EntryKind.Initial } else { w.kind },
+        release_id: .None,
+        author: w.author.clone(),
+        note: w.note.clone(),
+        at: w.now,
+        now: w.now,
+        saved: true,
+        indexed: w.indexed.clone(),
+    })?
+    LiveWritten { version: head.version + 1, conflicted: move conflicted }
+}
+
+/// Stages the head after its releases or overlays changed: `tx.release_puts` and `tx.overlay_puts` of this
+/// scope, which callers push first, decide the next moment anything happens, and an overlay that is active
+/// right now is indexed at once. The content stays. Returns the head as it will be stored.
+priv fn stage_schedule_change(
+    mut tx: StorageCommit,
+    head: EntityHead,
+    col_opt: Option<CollectionSchema>,
+    now: u64,
+) -> EntityHead needs { Storage } fails { KernelError } {
+    let releases = Storage.list_releases(head.entity_id, head.scope_key)?
+    for i in 0..tx.release_puts.len() {
+        let r = tx.release_puts[i].clone()
+        if r.entity_id == head.entity_id && r.scope_key == head.scope_key {
+            releases = replace_release_in_list(releases.view_of(), r)
+        }
+    }
+    let overlays = Storage.list_overlays(head.entity_id, head.scope_key)?
+    let overlay_changed = false
+    for i in 0..tx.overlay_puts.len() {
+        let ov = tx.overlay_puts[i].clone()
+        if ov.entity_id == head.entity_id && ov.scope_key == head.scope_key {
+            overlays = replace_overlay_in_list(overlays.view_of(), ov)
+            overlay_changed = true
+        }
+    }
+    let next = head.clone()
+    next.version = head.version + 1
+    next.updated_at = now
+    next.next_transition_at = compute_next_transition(now, releases.view_of(), overlays.view_of())
+    tx.head_cas.push(HeadCasCheck {
+        entity_id: head.entity_id.clone(),
+        scope_key: head.scope_key.clone(),
+        expected_version: EntityHead.stored_version(head),
+    })
+    if overlay_changed && head.state == HeadState.Visible && col_opt is .Some(col) {
+        let (indexed, _) = apply_active_overlays(head.fields, overlays.view_of(), now)
+        tx.index_updates.push(extract_entity_index_update(col, head.entity_id, head.scope_key, indexed))
+    }
+    tx.head_puts.push(HeadPut { head: next.clone(), live_rev_index: .None, checkpoint_rev_index: .None })
+    next
 }
 
 // ---------------------------------------------------------------------------
@@ -655,22 +772,10 @@ priv fn block_release(
     r.status = ReleaseStatus.Pending
     r.armed_patch = .None
     r.armed_at = 0
-    let rels = releases.clone()
-    rels[index] = r.clone()
-    let overlays = Storage.list_overlays(head.entity_id, head.scope_key)?
-    let next = head.clone()
-    next.version = head.version + 1
-    next.updated_at = now
-    next.next_transition_at = compute_next_transition(now, rels.view_of(), overlays.view_of())
     let tx = StorageCommit.empty()
-    tx.head_cas.push(HeadCasCheck {
-        entity_id: head.entity_id.clone(),
-        scope_key: head.scope_key.clone(),
-        expected_version: .Some(head.version),
-    })
-    tx.head_puts.push(HeadPut { head: move next, live_rev_index: .None, checkpoint_rev_index: .None })
     let rid = r.release_id.clone()
     tx.release_puts.push(move r)
+    let _ = stage_schedule_change(mut tx, head, .None, now)?
     tx.audit_events.push(scheduler_event(head.entity_id, head.scope_key, now, AuditEventMeta {
         action: "release.blocked",
         outcome: "ok",

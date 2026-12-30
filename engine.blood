@@ -92,7 +92,95 @@ pub fn apply_scope_patch(base: Map<str, Val>, patch: Map<str, Val>) -> Map<str, 
     out
 }
 
-/// Commits an immutable revision (standalone or draft) + SHA-256 `AuditEvent` in ONE `Storage.commit`.
+/// One revision outside of live: a named draft, or a standalone revision when `draft` is `.None`.
+priv struct RevisionSave {
+    pub entity_id: str,
+    pub scope_key: str,
+    pub draft: Option<str>,
+    pub parent: Option<u64>,
+    /// `patch` is a whole document, not a change on top of `parent`.
+    pub is_checkpoint: bool,
+    pub patch: Map<str, Val>,
+}
+
+/// Stages the revision, and the draft that points at it. `prev_draft` is the draft the caller started from.
+/// Never touches the live head or its indexes. Returns the audit entry.
+priv fn stage_revision(
+    mut tx: StorageCommit,
+    s: RevisionSave,
+    prev_draft: Option<DraftRecord>,
+    author: str,
+    note: str,
+    now: u64,
+) -> AuditEventMeta needs { Storage } fails { KernelError } {
+    validate_ident("entity_id", s.entity_id)?
+    validate_ident("scope_key", s.scope_key)?
+    if s.draft is .Some(name) { validate_ident("draft_name", name)? }
+    if s.parent is .Some(pid) {
+        verify_rev_target(pid, s.entity_id, s.scope_key)?
+    }
+    let rev_index = tx.revs.len()
+    tx.revs.push(Revision {
+        id: 0,
+        entity_id: s.entity_id.clone(),
+        scope_key: s.scope_key.clone(),
+        parent: s.parent,
+        is_checkpoint: s.is_checkpoint,
+        patch: s.patch.clone(),
+        author: author.clone(),
+        created_at: now,
+        note: note.clone(),
+    })
+    if s.draft is .Some(name) {
+        tx.draft_puts.push(DraftPut {
+            draft: DraftRecord {
+                entity_id: s.entity_id.clone(),
+                scope_key: s.scope_key.clone(),
+                draft_name: name.clone(),
+                rev_id: 0,
+                author: author.clone(),
+                updated_at: now,
+            },
+            rev_index: .Some(rev_index),
+            prev_rev_id: match (prev_draft) { .Some(d) => .Some(d.rev_id), .None => .None },
+        })
+    }
+    AuditEventMeta {
+        action: if s.draft.is_some() { "draft.save" } else { "revision.commit" },
+        outcome: "ok",
+        target_id: s.entity_id.clone(),
+        scope_key: s.scope_key.clone(),
+        before_ref: opt_rev_ref(s.parent),
+        after_ref: match (s.draft) {
+            .Some(name) => .Some("draft:${name}:__REV_IDS__"),
+            .None => .Some("revs:__REV_IDS__"),
+        },
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: "fields=${s.patch.len()}",
+    }
+}
+
+priv fn commit_revision(s: RevisionSave, ctx: AuditContext) -> u64 needs { Storage } fails { KernelError } {
+    validate_audit_context(ctx)?
+    let prev_draft: Option<DraftRecord> = match (s.draft) {
+        .Some(name) => Storage.get_draft(s.entity_id, s.scope_key, name)?,
+        .None => .None,
+    }
+    let tx = StorageCommit.empty()
+    let meta = stage_revision(mut tx, s, prev_draft, PrincipalRef.canonical_id(ctx.actor), ctx.reason, ctx.at)?
+    tx.audit_events.push(build_audit_event(ctx, meta))
+    Storage.commit(move tx)?.rev_ids[0]
+}
+
+priv fn validate_audit_context(ctx: AuditContext) fails { KernelError } {
+    validate_principal(ctx.actor, "actor")?
+    if ctx.on_behalf_of is .Some(obo) {
+        validate_principal(obo, "on_behalf_of")?
+    }
+}
+
+/// Commits an immutable revision + SHA-256 `AuditEvent` in ONE `Storage.commit`.
 pub fn commit_rev_audited(
     entity_id: str,
     scope_key: str,
@@ -101,44 +189,7 @@ pub fn commit_rev_audited(
     move patch: Map<str, Val>,
     ctx: AuditContext,
 ) -> u64 needs { Storage } fails { KernelError } {
-    validate_ident("entity_id", entity_id)?
-    validate_ident("scope_key", scope_key)?
-    validate_principal(ctx.actor, "actor")?
-    if ctx.on_behalf_of is .Some(obo) {
-        validate_principal(obo, "on_behalf_of")?
-    }
-    if parent is .Some(pid) {
-        verify_rev_target(pid, entity_id, scope_key)?
-    }
-    let field_count = patch.len()
-    let tx = StorageCommit.empty()
-    tx.revs.push(Revision {
-        id: 0,
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        parent,
-        is_checkpoint,
-        patch,
-        author: PrincipalRef.canonical_id(ctx.actor),
-        created_at: ctx.at,
-        note: ctx.reason.clone(),
-    })
-    tx.audit_events.push(build_audit_event(ctx, AuditEventMeta {
-        action: "revision.commit",
-        outcome: "ok",
-        target_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        before_ref: opt_rev_ref(parent),
-        after_ref: .Some("revs:__REV_IDS__"),
-        content_rev_ref: .None,
-        payload_ref: .None,
-        detail: "fields=${field_count}",
-    }))
-    let res = Storage.commit(move tx)?
-    if res.rev_ids.is_empty() {
-        fail KernelError.StorageError { detail: "commit_rev_audited returned empty rev id" }
-    }
-    res.rev_ids[0]
+    commit_revision(RevisionSave { entity_id: entity_id.clone(), scope_key: scope_key.clone(), draft: .None, parent, is_checkpoint, patch: move patch }, ctx)?
 }
 
 /// Saves a named draft (`DraftRecord`) + sparse `Revision` + SHA-256 `AuditEvent` in ONE atomic `Storage.commit`.
@@ -152,57 +203,7 @@ pub fn save_draft_audited(
     move patch: Map<str, Val>,
     ctx: AuditContext,
 ) -> u64 needs { Storage } fails { KernelError } {
-    validate_ident("entity_id", entity_id)?
-    validate_ident("scope_key", scope_key)?
-    validate_ident("draft_name", draft_name)?
-    validate_principal(ctx.actor, "actor")?
-    if ctx.on_behalf_of is .Some(obo) {
-        validate_principal(obo, "on_behalf_of")?
-    }
-    if parent is .Some(pid) {
-        verify_rev_target(pid, entity_id, scope_key)?
-    }
-    let field_count = patch.len()
-    let author_id = PrincipalRef.canonical_id(ctx.actor)
-    let tx = StorageCommit.empty()
-    tx.revs.push(Revision {
-        id: 0,
-        entity_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        parent,
-        is_checkpoint,
-        patch,
-        author: author_id.clone(),
-        created_at: ctx.at,
-        note: ctx.reason.clone(),
-    })
-    tx.draft_puts.push(DraftPut {
-        draft: DraftRecord {
-            entity_id: entity_id.clone(),
-            scope_key: scope_key.clone(),
-            draft_name: draft_name.clone(),
-            rev_id: 0,
-            author: move author_id,
-            updated_at: ctx.at,
-        },
-        rev_index: .Some(0),
-    })
-    tx.audit_events.push(build_audit_event(ctx, AuditEventMeta {
-        action: "draft.save",
-        outcome: "ok",
-        target_id: entity_id.clone(),
-        scope_key: scope_key.clone(),
-        before_ref: opt_rev_ref(parent),
-        after_ref: .Some("draft:${draft_name}:__REV_IDS__"),
-        content_rev_ref: .None,
-        payload_ref: .None,
-        detail: "fields=${field_count}",
-    }))
-    let res = Storage.commit(move tx)?
-    if res.rev_ids.is_empty() {
-        fail KernelError.StorageError { detail: "save_draft_audited returned empty rev id" }
-    }
-    res.rev_ids[0]
+    commit_revision(RevisionSave { entity_id: entity_id.clone(), scope_key: scope_key.clone(), draft: .Some(draft_name.clone()), parent, is_checkpoint, patch: move patch }, ctx)?
 }
 
 /// Parameters for the single canonical Live publish operation on `EntityHead`.
@@ -216,7 +217,6 @@ pub struct LivePublishInput {
     pub expected_absent: bool = false,
     pub delta: Map<str, Val>,
     pub next_fields: Map<str, Val>,
-    pub idx_update: Option<EntityIndexUpdate>,
     pub rules: Vec<ApprovalRule>,
     pub validators: Vec<ContentValidator>,
     pub caller: CallerIdentity,
@@ -256,160 +256,28 @@ pub fn publish_entity_live_audited(move inp: LivePublishInput) -> (u64, u64, Vec
         fail KernelError.Forbidden { reason: "caller lacks write role" }
     }
 
-    let existing_opt = Storage.get_head(inp.entity_id, inp.scope_key)?
-    let prev_version: Option<u64> = match (existing_opt) {
-        .Some(h) => .Some(h.version),
-        .None => .None,
-    }
-    if (inp.expected_version.is_some() && prev_version != inp.expected_version) || (inp.expected_absent && unless_planned(existing_opt).is_some()) {
+    let head_opt = Storage.get_head(inp.entity_id, inp.scope_key)?
+    let head = head_opt ?? EntityHead.planned(inp.entity_id, inp.scope_key, inp.collection)
+    let seen = EntityHead.stored_version(head)
+    if (inp.expected_version.is_some() && seen != inp.expected_version) || (inp.expected_absent && head.state != HeadState.Planned) {
         fail KernelError.CasConflict {
             key: "${inp.entity_id}@${inp.scope_key}",
             expected: inp.expected_version,
-            actual: prev_version,
+            actual: seen,
         }
     }
-    let next_version: u64 = match (prev_version) {
-        .Some(v) => v + 1,
-        .None => 1,
-    }
-    let parent_rev: Option<u64> = match (existing_opt) {
-        .Some(h) => h.live_rev_id,
-        .None => .None,
-    }
-    let prev_ckpt: Option<u64> = match (existing_opt) {
-        .Some(h) => h.last_checkpoint_rev_id,
-        .None => .None,
-    }
-    let prev_depth: u64 = match (existing_opt) {
-        .Some(h) => h.delta_depth,
-        .None => 0,
-    }
-    let old_live: Map<str, Val> = match (existing_opt) {
-        .Some(h) => h.fields.clone(),
-        .None => Map.new(),
-    }
-
-    // Write full checkpoint on initial creation or every 32nd delta -> bounded ≤32-hop history reconstruction!
-    let make_ckpt = parent_rev.is_none() || (prev_depth + 1 >= CHECKPOINT_INTERVAL)
-    let next_depth: u64 = if make_ckpt { 0 } else { prev_depth + 1 }
-    let rev_patch = if make_ckpt { inp.next_fields.clone() } else { inp.delta.clone() }
-    let delta_count = inp.delta.len()
-
-    let releases = Storage.list_releases(inp.entity_id, inp.scope_key)?
-    let overlays = Storage.list_overlays(inp.entity_id, inp.scope_key)?
-    let tl = Storage.list_timeline(inp.entity_id, inp.scope_key, .None, 0)?
-    let next_seq: u64 = if tl.is_empty() { 1 } else { tl[tl.len() - 1].seq + 1 }
-
-    // Propagate delta (`K2-2`) forward across pending/armed releases using LIVE rules & validators!
-    let propagated = propagate_delta_to_releases(
-        inp.collection,
-        inp.entity_id,
-        old_live,
-        inp.next_fields,
-        parent_rev,
-        releases.view_of(),
-        inp.rules.view_of(),
-        inp.validators.view_of(),
-        inp.ctx.at,
-    )
-    let conflicted_ids: Vec<str> = []
-    let merged_releases: Vec<ReleaseRecord> = []
-    for i in 0..releases.len() {
-        if releases.get_view(i) is .Some(orig) {
-            let replaced = for j in 0..propagated.len() {
-                if propagated.get_view(j) is .Some(pr) {
-                    if pr.release_id == orig.release_id {
-                        if !pr.conflicts.is_empty() {
-                            conflicted_ids.push(pr.release_id.clone())
-                        }
-                        merged_releases.push(pr.to_owned())
-                        break true
-                    }
-                }
-            } else {
-                false
-            }
-            if !replaced {
-                merged_releases.push(orig.to_owned())
-            }
-        }
-    }
-    let next_t = compute_next_transition(inp.ctx.at, merged_releases.view_of(), overlays.view_of())
-
     let tx = StorageCommit.empty()
-    tx.head_cas.push(HeadCasCheck {
-        entity_id: inp.entity_id.clone(),
-        scope_key: inp.scope_key.clone(),
-        expected_version: prev_version,
-    })
-    tx.revs.push(Revision {
-        id: 0,
-        entity_id: inp.entity_id.clone(),
-        scope_key: inp.scope_key.clone(),
-        parent: parent_rev,
-        is_checkpoint: make_ckpt,
-        patch: move rev_patch,
+    let done = stage_live_write(mut tx, head, LiveWrite {
+        delta: inp.delta.clone(),
+        fields: inp.next_fields.clone(),
+        rules: inp.rules.clone(),
+        validators: inp.validators.clone(),
+        kind: inp.entry_kind,
         author: PrincipalRef.canonical_id(inp.ctx.actor),
-        created_at: inp.ctx.at,
         note: inp.ctx.reason.clone(),
-    })
-    tx.head_puts.push(HeadPut {
-        head: EntityHead {
-            entity_id: inp.entity_id.clone(),
-            scope_key: inp.scope_key.clone(),
-            collection: inp.collection.clone(),
-            mode: CollectionMode.Versioned,
-            version: next_version,
-            state: HeadState.Visible,
-            withdrawal: .None,
-            live_rev_id: .None,
-            last_checkpoint_rev_id: prev_ckpt,
-            delta_depth: next_depth,
-            fields: move inp.next_fields,
-            next_transition_at: next_t,
-            updated_at: inp.ctx.at,
-            source_release_id: .None,
-        },
-        live_rev_index: .Some(0),
-        checkpoint_rev_index: if make_ckpt { .Some(0) } else { .None },
-    })
-    let tl_kind = if unless_planned(existing_opt).is_none() { EntryKind.Initial } else { inp.entry_kind }
-    tx.timeline_puts.push(TimelinePut {
-        event: TimelineEventRecord {
-            entity_id: inp.entity_id.clone(),
-            scope_key: inp.scope_key.clone(),
-            seq: next_seq,
-            at: inp.ctx.at,
-            kind: tl_kind,
-            rev_id: .None,
-            withdrawal: .None,
-            source_release_id: .None,
-        },
-        rev_index: .Some(0),
-    })
-    for i in 0..propagated.len() {
-        if propagated.get_view(i) is .Some(pr) {
-            tx.release_puts.push(pr.to_owned())
-        }
-    }
-    if inp.idx_update is .Some(iu) {
-        tx.index_updates.push(move iu)
-    }
-    let bef_ref: Option<str> = match (prev_version) {
-        .Some(v) => .Some("v:${v}"),
-        .None => .None,
-    }
-    tx.audit_events.push(build_audit_event(inp.ctx, AuditEventMeta {
-        action: inp.action_label,
-        outcome: "ok",
-        target_id: inp.entity_id.clone(),
-        scope_key: inp.scope_key.clone(),
-        before_ref: move bef_ref,
-        after_ref: .Some("v:${next_version},revs:__REV_IDS__"),
-        content_rev_ref: .None,
-        payload_ref: .None,
-        detail: "fields=${delta_count},conflicts=${conflicted_ids.len()}",
-    }))
+        now: inp.ctx.at,
+    }, .None)?
+    tx.audit_events.push(build_audit_event(inp.ctx, live_write_audit(inp.action_label, head, done, inp.delta.len())))
     tx.outbox_events.push(OutboxEvent {
         seq: 0,
         event_type: "entity.published",
@@ -419,12 +287,28 @@ pub fn publish_entity_live_audited(move inp: LivePublishInput) -> (u64, u64, Vec
         rev_id: .None,
         occurred_at: inp.ctx.at,
     })
-
     let res = Storage.commit(move tx)?
-    if res.rev_ids.is_empty() {
-        fail KernelError.StorageError { detail: "publish_entity_live_audited returned empty rev id" }
+    (res.rev_ids[0], done.version, move done.conflicted)
+}
+
+/// The audit entry of one `stage_live_write`.
+priv fn live_write_audit(action: str, head: EntityHead, done: LiveWritten, changed: u64) -> AuditEventMeta {
+    AuditEventMeta {
+        action: action.clone(),
+        outcome: "ok",
+        target_id: head.entity_id.clone(),
+        scope_key: head.scope_key.clone(),
+        before_ref: head_version_ref(head),
+        after_ref: .Some("v:${done.version},revs:__REV_IDS__"),
+        content_rev_ref: .None,
+        payload_ref: .None,
+        detail: "fields=${changed},conflicts=${done.conflicted.len()}",
     }
-    (res.rev_ids[0], next_version, move conflicted_ids)
+}
+
+/// `v:<n>` of a stored head, for audit entries.
+priv fn head_version_ref(head: EntityHead) -> Option<str> {
+    match (EntityHead.stored_version(head)) { .Some(v) => .Some("v:${v}"), .None => .None }
 }
 
 /// Ergonomic single-call helper for tests & embedded callers publishing sparse fields directly to Live.
@@ -457,7 +341,6 @@ pub fn publish_live_fields(
         expected_absent: seen_version.is_none(),
         delta: move patch,
         next_fields: move next_fields,
-        idx_update: .None,
         rules: [],
         validators: [],
         caller: CallerIdentity.editor(author),

@@ -292,6 +292,7 @@ pub enum ReleaseStatus {
 /// One normalized scheduled release record stored per `(entity_id, scope_key, release_id)`.
 /// Stores ONLY sparse deltas (`candidate_patch`, `armed_patch`) — keeping 600 KB documents at ~300 B/release
 /// and well under MongoDB's 16 MB BSON ceiling!
+@derive(Eq)
 pub struct ReleaseRecord {
     pub entity_id: str,
     pub scope_key: str,

@@ -256,7 +256,7 @@ Aby spełnić twarde wymagania działów bezpieczeństwa (CMS: *kto zmienił, za
    - **Dzień 2 (konsultant BOK po telefonie):** `actor = corp-oidc:emp-402`, `on_behalf_of = Some(ciam:cust-7781)`, `channel = "call-center"`, `auth_context = "corp-oidc:mfa+voice-otp"`, `ticket_ref = Some("call-rec:20261229-99182")`, `reason = "Klient wycofal zgode telefonicznie"`, `content_rev_ref = Some(rev_regulaminu_v3)`.
    - Jedno zapytanie `GET /v1/audit?principal_sub=cust-7781&verify=true` (DSAR / audytor) zwraca oba zdarzenia chronologicznie; `GET /v1/audit?actor_sub=emp-402` pokazuje wszystkie działania konsultanta.
 3. **Atomowość, archiwizacja wsadów Batch i *tamper-evidence*:**
-   - Zdarzenia `AuditEvent` zapisują się **atomowo** w tym samym `Storage.commit_batch` / `Storage.append_ledger_audited` (zero częściowego zapisu po utracie zasilania).
+   - Zdarzenia `AuditEvent` zapisują się **atomowo** w tym samym `Storage.commit` (zero częściowego zapisu po utracie zasilania).
    - Każde zdarzenie jest spięte łańcuchem hashy `prev_hash -> event_hash` (`ae1:...`, z prefiksowaniem długości każdego pola) — `verify_audit_chain()` wykrywa modyfikację nawet pojedynczego bajtu na dysku w `Storage.Kv`.
    - `POST /v1/batch/apply` atomowo archiwizuje **surowy plik TSV / skrypt** (`GET /v1/audit/payload/{id}`, tylko `Reviewer`/`Admin`).
    - Odrzucenia bezpieczeństwa (`403`, `401`, `409` brak akceptacji / konflikt idempotentności) trafiają do strumienia audytu jako `outcome: "denied"` (fail-closed).
@@ -289,7 +289,7 @@ Te same zasady obejmują każdą encję. Rdzeń nie wie, czym jest strona: adres
 
 Wydanie, które wprowadziło encję, przy swoim końcu zabiera ją całą, razem z późniejszymi poprawkami, i zamyka wydania zaplanowane na niej. Wycofana encja wraca przez wydanie z całą treścią, `PUT` albo przywrócenie wersji: wydanie zmieniające tylko kilka pól jej nie przywraca i czeka.
 
-Import wsadowy skierowany do kampanii tworzy w niej nowe encje i wycofuje usunięte.
+Import wsadowy skierowany do kampanii tworzy w niej nowe encje i wycofuje usunięte. Import na żywo wycofuje je od razu, tak jak `DELETE`, i jest odrzucany, gdy wskazują na nie inne żywe encje.
 
 Wydanie zmienia dokładnie te pola, które wpisał redaktor, także gdy ich wartość jest dziś taka sama jak na żywo. Dzięki temu można zaplanować powrót do obecnej treści po innym wydaniu. Gdy ktoś w międzyczasie zmieni to samo pole na żywo, wydanie czeka na decyzję (`resolve-conflict`).
 

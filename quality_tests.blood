@@ -127,7 +127,6 @@ test "EntityHead CAS optimistic locking blocks stale publish after concurrent ho
             expected_version: .None,
             delta: p0.clone(),
             next_fields: move p0,
-            idx_update: .None,
             rules: [],
             validators: [],
             caller: CallerIdentity.editor("a"),
@@ -147,7 +146,6 @@ test "EntityHead CAS optimistic locking blocks stale publish after concurrent ho
             expected_version: .Some(1),
             delta: p_hf.clone(),
             next_fields: move p_hf,
-            idx_update: .None,
             rules: [],
             validators: [],
             caller: CallerIdentity.with_roles(PrincipalRef.internal("ops"), ["hotfix"]),
@@ -167,7 +165,6 @@ test "EntityHead CAS optimistic locking blocks stale publish after concurrent ho
             expected_version: .Some(1),
             delta: p_stale.clone(),
             next_fields: move p_stale,
-            idx_update: .None,
             rules: [],
             validators: [],
             caller: CallerIdentity.editor("a"),
@@ -188,7 +185,6 @@ test "EntityHead CAS optimistic locking blocks stale publish after concurrent ho
             expected_version: .Some(2),
             delta: p_ok.clone(),
             next_fields: move p_ok,
-            idx_update: .None,
             rules: [],
             validators: [],
             caller: CallerIdentity.editor("a"),
@@ -256,7 +252,6 @@ test "Chaos SimFs: randomized disk faults + power-loss crashes preserve every ac
                     expected_version: .None,
                     delta: p0.clone(),
                     next_fields: move p0,
-                    idx_update: .None,
                     rules: [],
                     validators: [],
                     caller: CallerIdentity.editor("alice"),
@@ -285,7 +280,6 @@ test "Chaos SimFs: randomized disk faults + power-loss crashes preserve every ac
                         expected_version: .Some(acked_ver),
                         delta: p.clone(),
                         next_fields: move p,
-                        idx_update: .None,
                         rules: [],
                         validators: [],
                         caller: CallerIdentity.editor("alice"),
@@ -365,7 +359,8 @@ test "Storage.Kv + SimFs crash chaos: atomic Storage.commit batch (create+update
             let new_ent = resolve_entity("offer:love-new", ReadContext.live(700, ["PL"]))?
             assert new_ent.fields.lookup("name") == .Some(Val.Text("Nowa"))
 
-            assert Storage.get_head("offer:old", "PL")?.is_none()
+            let .Some(old) = Storage.get_head("offer:old", "PL")? else { fail KernelError.NotFound { what: "offer:old" } }
+            assert old.state == HeadState.Withdrawn
             let listed = Storage.query_collection(IndexQuery {
                 collection: "offer",
                 scope_key: "PL",
