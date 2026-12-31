@@ -1,0 +1,114 @@
+namespace bd
+
+// ---------------------------------------------------------------------------
+// The commands of `docs/BUDOWANIE.md`, on a real disk and across restarts. Change both together.
+// ---------------------------------------------------------------------------
+
+priv fn guide_field(name: str, field_type: FieldType, required: bool, indexed: bool) -> FieldSpec {
+    FieldSpec {
+        pattern: name.clone(),
+        field_type: field_type.clone(),
+        required,
+        allow_tombstone: !required,
+        indexed,
+        unique: false,
+        unique_per_scope: false,
+    }
+}
+
+/// `catalog_schema` of `docs/BUDOWANIE.md` under another name, so a reader can add theirs next to this test.
+priv fn guide_schema() -> SchemaRegistry {
+    let text = FieldType.Text { min_len: 1, max_len: 120 }
+    let money = FieldType.Money { allow_negative: false }
+
+    let category = CollectionSchema.new("category", "category:", CollectionMode.Versioned)
+    category.fields.push(guide_field("name", text, true, false))
+
+    let product = CollectionSchema.new("product", "product:", CollectionMode.Versioned)
+    product.fields.push(guide_field("name", text, true, false))
+    product.fields.push(guide_field("price", money, true, true))
+    product.fields.push(guide_field("category", FieldType.Ref { target_collection: "category" }, true, false))
+    product.fields.push(guide_field("status", text, false, true))
+    product.fields.push(guide_field("promo_price", money, false, false))
+
+    let consent = CollectionSchema.new("consent", "consent:", CollectionMode.AppendOnly)
+    consent.fields.push(guide_field("granted", FieldType.Bool, true, false))
+    consent.fields.push(guide_field("channel", text, true, false))
+
+    let schema = SchemaRegistry.new()
+    schema.register(move category)
+    schema.register(move product)
+    schema.register(move consent)
+    schema
+}
+
+priv fn guide_cfg(now: u64) -> ApiConfig {
+    let cfg = ApiConfig.dev()
+    cfg.server_now = now
+    cfg.schema = .Some(guide_schema())
+    cfg
+}
+
+priv fn guide_rule() -> ContentValidator {
+    ContentValidator.Rule(ContentRule {
+        id: "promo_at_most_price",
+        field: "promo_price",
+        must: Condition.Compare { left: "promo_price", op: CompareOp.AtMost, right: Operand.Field("price") },
+        message: "Cena promocyjna {promo_price} jest wyższa niż zwykła {price}",
+    })
+}
+
+/// One request to a server that has just started on `dir`: each step reads what the one before left on disk.
+priv fn guide_call(dir: str, now: u64, method: http.Method, path: str, body: str) -> http.Response needs { std.sys.Fs } fails { KernelError } {
+    let cfg = guide_cfg(now)
+    cfg.add_validators("product", [guide_rule()])
+    provide { Storage.Kv(dir), ReadCache.Memory(64), BdApi(cfg) } {
+        let _ = require_indexes(now, .Some(guide_schema()))?
+        let _ = scheduler_tick(now, .Some(guide_schema()))?
+        http.call(method, path, "X-Roles: admin\r\n", body)
+    }
+}
+
+test "BUDOWANIE.md: consents, markets, a filter, a held plan and a campaign, restarted before every step" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("bd-guide", |tmp: str| {
+            let dir = "${tmp}/dane"
+            let get = http.Method.Get
+            let put = http.Method.Put
+            let post = http.Method.Post
+            let patch = http.Method.Patch
+            let runner = "/v1/entities/product:runner"
+
+            assert guide_call(dir, 1000, put, "/v1/entities/category:buty", "{\"name\":\"Buty\"}")?.status == 201
+            assert guide_call(dir, 1000, put, runner, "{\"name\":\"Runner\",\"price\":\"299.00\",\"category\":{\"kind\":\"ref\",\"ref_id\":\"category:buty\"}}")?.status == 201
+            assert guide_call(dir, 1000, patch, runner, "{\"status\":\"active\"}")?.status == 200
+
+            assert guide_call(dir, 1010, post, "/v1/ledger/consent:klient-7", "{\"content_rev_ref\":1,\"data\":{\"granted\":true,\"channel\":\"web\"}}")?.status == 201
+            assert ex_body_str(guide_call(dir, 1010, get, "/v1/ledger/consent:klient-7?latest=true", "")?)?.contains("\"granted\":true")
+
+            assert guide_call(dir, 1020, patch, "${runner}?scope=PL&scope_chain=global,PL", "{\"name\":\"Runner Polska\"}")?.status == 201
+            let polish = ex_body_str(guide_call(dir, 1020, get, "${runner}?scope=global,PL", "")?)?
+            assert polish.contains("Runner Polska") && polish.contains("299.00")
+
+            let listed = guide_call(dir, 1030, get, "/v1/collections/product/entities?filter[status]=active&sort=price:asc&limit=20", "")?
+            assert listed.status == 200 && ex_body_str(listed)?.contains("product:runner")
+
+            // The plan is held when today's promotion would exceed Friday's price, and freed by a new promotion.
+            assert guide_call(dir, 1040, post, "${runner}/releases", "{\"release_id\":\"obnizka\",\"effective_at\":2000,\"patch\":{\"price\":\"199.00\"}}")?.status == 201
+            assert guide_call(dir, 1050, patch, runner, "{\"promo_price\":\"249.00\"}")?.header("X-Held-Releases") == .Some("obnizka")
+            assert guide_call(dir, 1060, patch, "${runner}/releases/obnizka", "{\"patch\":{\"promo_price\":\"179.00\"}}")?.status == 200
+            let before = ex_body_str(guide_call(dir, 1999, get, runner, "")?)?
+            assert before.contains("299.00") && before.contains("249.00")
+            let friday = ex_body_str(guide_call(dir, 2000, get, runner, "")?)?
+            assert friday.contains("199.00") && friday.contains("179.00")
+
+            assert guide_call(dir, 2100, post, "/v1/release-groups", "{\"release_group_id\":\"lato\",\"name\":\"Lato\",\"effective_at\":3000,\"effective_until\":4000}")?.status == 201
+            let changes = "{\"writes\":[{\"op\":\"patch\",\"entity_id\":\"product:runner\",\"data\":{\"name\":\"Runner na lato\"}},{\"op\":\"patch\",\"entity_id\":\"category:buty\",\"data\":{\"name\":\"Buty na lato\"}}]}"
+            assert guide_call(dir, 2100, post, "/v1/batch?release_group=lato", changes)?.status == 200
+            assert !ex_body_str(guide_call(dir, 2999, get, runner, "")?)?.contains("na lato")
+            assert ex_body_str(guide_call(dir, 3000, get, runner, "")?)?.contains("Runner na lato")
+            assert ex_body_str(guide_call(dir, 3000, get, "/v1/entities/category:buty", "")?)?.contains("Buty na lato")
+            assert !ex_body_str(guide_call(dir, 4000, get, runner, "")?)?.contains("na lato")
+        })?
+    }
+}

@@ -110,8 +110,8 @@ priv fn ex07_offer(now: u64) -> str needs { Storage, ReadCache } fails { KernelE
 
 /// Example 07: releases that wait for the right people, an overlay, an edit that collides with a release,
 /// and calling a release off after it went live.
-pub fn example_07_releases_and_rules() -> str fails { KernelError } {
-    provide { Storage.Memory, ReadCache.Memory(64) } {
+pub fn example_07_releases_and_rules() -> str needs { Storage } fails { KernelError } {
+    provide { ReadCache.Memory(64) } {
         let post = http.Method.Post
         let patch = http.Method.Patch
         let out = "=== Example 07: Releases, ApprovalRules, PreviewToken & rollback ===\n"
