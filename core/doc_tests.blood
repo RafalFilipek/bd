@@ -2,11 +2,11 @@ namespace bd_core
 
 // Every content and every change of a small world, against the code that serves requests.
 
-priv fn val(s: str) -> Doc { Doc.Val(s.clone()) }
-priv fn one(k: str, d: Doc) -> Doc { Doc.Obj([Member { key: k.clone(), val: d.clone() }]) }
+fn val(s: str) -> Doc { Doc.Val(s.clone()) }
+fn one(k: str, d: Doc) -> Doc { Doc.Obj([Member { key: k.clone(), val: d.clone() }]) }
 
 /// What can be under one key: two values, an object with one key, a list of up to two rows with a place and a value.
-priv fn contents() -> Vec<Doc> {
+fn contents() -> Vec<Doc> {
     let out: Vec<Doc> = [Doc.Null, val("1"), val("2"), one("x", val("1")), one("x", val("2"))]
     out.push(Doc.Obj([Member { key: "x", val: val("1") }, Member { key: "y", val: val("1") }]))
     let rows: Vec<Vec<Member>> = [[], [Member { key: "v", val: val("1") }], [Member { key: POS, val: val("5") }], [Member { key: POS, val: val("7") }, Member { key: "v", val: val("2") }]]
@@ -24,7 +24,7 @@ priv fn contents() -> Vec<Doc> {
     out
 }
 
-priv fn changes() -> Vec<Doc> {
+fn changes() -> Vec<Doc> {
     let out: Vec<Doc> = [Doc.Null, val("1"), val("2")]
     let small: Vec<Doc> = [Doc.Null, val("1"), val("2"), Doc.New([one("z", val("1"))])]
     let has = contents()

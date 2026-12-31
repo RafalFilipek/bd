@@ -15,7 +15,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if bad.len() > 0 { std.sys.Stdio.eprintln("rule ${bad[0].path}: ${bad[0].message}"); return 1u8 }
     let wanted: Vec<bd_core.IndexDef> = if env("BD_LISTS", "") == "none" { [] } else if env("BD_LISTS", "") == "few" { few_lists() } else if which == "next" || which == "gross" { next_lists() } else { lists() }
     let set = bd_core.Settings { port: port("BD_PORT", 8080), db_port: port("PGPORT", 5432), user: env("PGUSER", "postgres"), password: env("PGPASSWORD", ""), database: env("PGDATABASE", "bd_shop"), rehearse: env("BD_REHEARSE", "") == "1" }
-    provide { std.tasks.PoolTasks, Rules.Catalog(model, wanted, way, version_of(model)) } {
+    provide { std.tasks.PoolTasks, Rules.Catalog(model, wanted, way, version_of(model, wanted)) } {
         try { bd_core.run_server(set)?; 0u8 } catch { bd_core.Stop { message } => { std.sys.Stdio.eprintln("bd_shop: ${message}"); 1u8 } }
     }
 }

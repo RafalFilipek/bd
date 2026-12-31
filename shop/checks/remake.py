@@ -29,4 +29,11 @@ x=ok(C()('POST','/v1/list',{'in':'offer','where':[{'field':'slug','is':'o-7'}]})
 start(''); again=look()
 bad=[t for t in T if kept[t]!=again[t]]
 for t in bad: print(t,'only kept',[z for z in kept[t] if z not in again[t]][:3],'only made',[z for z in again[t] if z not in kept[t]][:3])
+# A program with other lists starts beside this one, which from then on cannot write: it would keep the wrong lists.
+x=subprocess.Popen([os.environ.get('SHOP','/tmp/bd_check/shop')],env={**os.environ,'BD_PORT':str(8300+int(N)),'PGDATABASE':'bd_check'+N,'BD_LISTS':'few'},stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+for _ in range(200):
+    code=C()('PATCH','/v1/e/brand:1',{'name':'Marka 1'},**I)[0]
+    if code!=200: break
+    time.sleep(.05)
+x.kill(); assert code==503,'an old program writes to new lists'
 print('rows',{t:len(kept[t]) for t in T},'different tables',bad); sys.exit(bool(bad))

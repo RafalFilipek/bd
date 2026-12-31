@@ -147,7 +147,7 @@ pub fn timeline(def: IndexDef, mut w: World, id: str, touched: Doc) -> Vec<IxRow
         let moved = false
         while i < w.plan.len() && w.plan[i].at == at {
             if change_at(w.plan[i].changes, id) is .Some(k) {
-                if w.plan[i].undoes is .Some(of) { fill_undo(mut w.plan, i, of) }
+                if w.plan[i].undoes is .Some(of) { fill_undo_at(mut w.plan, i, of, k) }
                 w.plan[i].changes[k].undo = inverse(w.docs[d].doc, w.plan[i].changes[k].patch)
                 w.docs[d].doc = apply(std.mem.replace(mut w.docs[d].doc, Doc.Null), w.plan[i].changes[k].patch)
                 if concerns(def, id, w.plan[i].changes[k].patch) { moved = true }

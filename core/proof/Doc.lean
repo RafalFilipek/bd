@@ -390,9 +390,159 @@ theorem apart_no_conflict (p : Patch K I V) : ∀ (q : Patch K I V) (d : Doc K I
           | false => simp only [Bool.false_eq_true, if_false]; exact Same.rfl' _
           | true => simp only [if_true]; exact ih i k (f' i k) _ (w.cell i k) ((fp.2.2 i hi).2 k hk) ((fq.2.2 i h').2 k x') (b k hk x')
 
+/-! ### A new model (remodel.blood) -/
+
+/-- `change_between`: a change that makes one content into another. -/
+def btw : Doc K I V → Doc K I V → Patch K I V
+  | .obj f, .obj g => .obj (fun k => decide (f k ≠ g k)) fun k => btw (f k) (g k)
+  | .rows e g, .rows e' g' =>
+      .rows (fun i => if e i then (if e' i then .edit else .gone) else if e' i then .fresh else .leave) g'
+        (fun i k => decide (g i k ≠ g' i k)) fun i k => btw (g i k) (g' i k)
+  | _, b => .put b
+
+theorem btw_leads (a : Doc K I V) : ∀ b : Doc K I V, WF a → WF b → app a (btw a b) = b := by
+  induction a with
+  | null => intro b _ _; cases b <;> rfl
+  | val v => intro b _ _; cases b <;> rfl
+  | obj f ih =>
+    intro b wa wb
+    cases b with
+    | obj g =>
+      have : (fun k => if decide (f k ≠ g k) then app (f k) (btw (f k) (g k)) else f k) = g := by
+        funext k; by_cases h : f k = g k
+        · simp [h]
+        · simp [h]; exact ih k _ (wa.2 k) (wb.2 k)
+      show mkObj (fun k => if decide (f k ≠ g k) then app (f k) (btw (f k) (g k)) else f k) = _
+      rw [this]; obtain ⟨⟨k, hk⟩, _⟩ := wb; unfold mkObj; rw [if_neg]; intro h; exact hk (h k)
+    | _ => rfl
+  | rows e g ih =>
+    intro b wa wb
+    cases b with
+    | rows e' g' =>
+      have he : (fun i => match (if e i then (if e' i then Op.edit else .gone) else if e' i then .fresh else .leave) with
+          | .leave => e i | .gone => false | _ => true) = e' := by
+        funext i; cases h : e i <;> cases h' : e' i <;> simp
+      have hg : (fun i k => match (if e i then (if e' i then Op.edit else .gone) else if e' i then .fresh else .leave) with
+          | .leave => g i k | .gone => null | .fresh => g' i k
+          | .edit => if decide (g i k ≠ g' i k) then app (g i k) (btw (g i k) (g' i k)) else g i k) = g' := by
+        funext i k
+        cases h : e i <;> cases h' : e' i <;> simp
+        · rw [wa.2.1 i k h, wb.2.1 i k h']
+        · rw [wb.2.1 i k h']
+        · by_cases hh : g i k = g' i k
+          · simp [hh]
+          · simp [hh]; exact ih i k _ (wa.2.2 i k) (wb.2.2 i k)
+      show mkRows _ _ = _
+      simp only [Doc.there, Doc.cell] at *
+      rw [he, hg]; obtain ⟨⟨i, hi⟩, _⟩ := wb; unfold mkRows; rw [if_neg]; intro h; simp [h i] at hi
+    | _ => rfl
+
+/-- `lift`. `a`, `b`: the contents before and after the change `p`, both after the step; `q`: what `p` says in the new names. -/
+def lift (q : Patch K I V) (a b : Doc K I V) : Patch K I V := if app a q = b then q else comp q (btw (app a q) b)
+
+/-- LAW 8. The rewritten change leads from the new content before it to the new content after it. -/
+theorem lift_leads (q : Patch K I V) (a b : Doc K I V) (wa : WF a) (wb : WF b) (ok : OK q) : app a (lift q a b) = b := by
+  unfold lift; split
+  · assumption
+  · rw [← compose_law _ q a wa ok]; exact btw_leads _ b (app_WF q a wa ok) wb
+
+section Rename
+variable (σ : K → K) (inv2 : ∀ k, σ (σ k) = k)     -- the two names change places; the new one is free, so this is a rename
+
+mutual
+/-- The field at the end of the path gets another name, in every row on the way. -/
+def renD : List K → Doc K I V → Doc K I V
+  | p, .obj f => .obj (renF p f)
+  | p, .rows e g => .rows e fun i => renF p (g i)
+  | _, d => d
+termination_by p _ => (p.length, 1)
+def renF : List K → (K → Doc K I V) → K → Doc K I V
+  | [], f => fun k => f (σ k)
+  | s :: p, f => fun k => if k = s then renD p (f k) else f k
+termination_by p _ => (p.length, 0)
+end
+def renT : List K → (K → Bool) → K → Bool
+  | [], t => fun k => t (σ k)
+  | _ :: _, t => t
+mutual
+/-- The same in a change. -/
+def renP : List K → Patch K I V → Patch K I V
+  | p, .put c => .put (renD σ p c)
+  | p, .obj t f => .obj (renT σ p t) (renG p f)
+  | p, .rows o g t f => .rows o (fun i => renF σ p (g i)) (fun i => renT σ p (t i)) fun i => renG p (f i)
+termination_by p _ => (p.length, 1)
+def renG : List K → (K → Patch K I V) → K → Patch K I V
+  | [], f => fun k => f (σ k)
+  | s :: p, f => fun k => if k = s then renP p (f k) else f k
+termination_by p _ => (p.length, 0)
+end
+
+@[simp] theorem renD_null (p : List K) : renD σ p (null : Doc K I V) = null := by unfold renD; rfl
+theorem renF_null (p : List K) : renF σ p (fun _ => (null : Doc K I V)) = fun _ => null := by
+  cases p <;> unfold renF <;> funext k <;> simp
+theorem renD_eq_null (p : List K) (d : Doc K I V) : renD σ p d = null ↔ d = null := by
+  cases d <;> unfold renD <;> simp
+include inv2 in
+theorem renF_all_null (p : List K) (f : K → Doc K I V) : (∀ k, renF σ p f k = null) ↔ ∀ k, f k = null := by
+  cases p with
+  | nil => unfold renF; exact ⟨fun h k => by have := h (σ k); rwa [inv2] at this, fun h k => h _⟩
+  | cons s p =>
+    unfold renF; apply forall_congr'; intro k; by_cases h : k = s
+    · simp only [h, if_true]; exact renD_eq_null σ p _
+    · simp [h]
+include inv2 in
+theorem renD_mkObj (p : List K) (f : K → Doc K I V) : renD σ p (mkObj f) = mkObj (renF σ p f) := by
+  unfold mkObj; by_cases h : ∀ k, f k = null
+  · rw [if_pos h, if_pos ((renF_all_null σ inv2 p f).2 h)]; simp
+  · rw [if_neg h, if_neg (mt (renF_all_null σ inv2 p f).1 h)]; unfold renD; rfl
+theorem renD_mkRows (p : List K) (e : I → Bool) (g : I → K → Doc K I V) : renD σ p (mkRows e g) = mkRows e fun i => renF σ p (g i) := by
+  unfold mkRows; split
+  · simp
+  · unfold renD; rfl
+theorem field_renD (p : List K) (d : Doc K I V) : (renD σ p d).field = renF σ p d.field := by
+  cases d <;> unfold renD <;> first | rfl | exact (renF_null σ p).symm
+theorem cell_renD (p : List K) (d : Doc K I V) (i : I) : (renD σ p d).cell i = renF σ p (d.cell i) := by
+  cases d <;> unfold renD <;> first | rfl | exact (renF_null σ p).symm
+theorem there_renD (p : List K) (d : Doc K I V) (i : I) : (renD σ p d).there i = d.there i := by
+  cases d <;> unfold renD <;> rfl
+
+include inv2 in
+/-- LAW 9. Names and changes do not get in each other's way: renaming the content and the change gives the renamed
+    result, for a field at any depth. So a step with nothing but renames leaves every change as it was meant. -/
+theorem rename_commutes (p : List K) : ∀ (q : Patch K I V) (d : Doc K I V), app (renD σ p d) (renP σ p q) = renD σ p (app d q) := by
+  induction p with
+  | nil =>
+    intro q d
+    cases q with
+    | put c => unfold renP app; rfl
+    | obj t f =>
+      unfold renP app; rw [renD_mkObj σ inv2]; congr 1; rw [field_renD]; unfold renF renT renG; rfl
+    | rows o g t f =>
+      unfold renP app; rw [renD_mkRows]; congr 1
+      · funext i; rw [there_renD]
+      · funext i k; rw [cell_renD]; unfold renF renT renG; cases o i <;> rfl
+  | cons s p ih =>
+    intro q d
+    cases q with
+    | put c => unfold renP app; rfl
+    | obj t f =>
+      unfold renP app; rw [renD_mkObj σ inv2]; congr 1; rw [field_renD]; unfold renF renT renG
+      funext k; by_cases h : k = s
+      · subst h; cases ht : t k <;> simp [ht, ih]
+      · cases ht : t k <;> simp [h, ht]
+    | rows o g t f =>
+      unfold renP app; rw [renD_mkRows]; congr 1
+      · funext i; rw [there_renD]
+      · funext i k; rw [cell_renD]; unfold renF renT renG
+        by_cases h : k = s
+        · subst h; cases o i <;> cases ht : t i k <;> simp [ht, ih]
+        · cases o i <;> cases ht : t i k <;> simp [h, ht]
+end Rename
 end Bd
 
 #print axioms Bd.undo_restores
 #print axioms Bd.compose_law
 #print axioms Bd.apart_commute
 #print axioms Bd.apart_no_conflict
+#print axioms Bd.lift_leads
+#print axioms Bd.rename_commutes

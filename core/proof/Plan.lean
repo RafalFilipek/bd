@@ -96,8 +96,31 @@ theorem scoped_checks_suffice (loc : Local refs rule) (X Y : Nat → E → C) (W
         rw [← still k e he]; exact hr
     · exact far (k+1) e h
 end Checks
+section Model
+variable (exec : S → Step → S) (model : S → S)     -- take a step of the plan; the step of the model, on all content
+variable (lift : S → Step → Step)                  -- the rewritten step, over the content it is going to find
+variable (leads : ∀ s x, exec (model s) (lift s x) = model (exec s x))   -- Doc.lean, `lift_leads`
+
+/-- `rewrite` in start.blood: each step of the plan over what the steps before it leave. -/
+def liftAll : S → List Step → List Step
+  | _, [] => []
+  | s, x :: rest => lift s x :: liftAll (exec s x) rest
+
+include leads in
+/-- LAW 10. After a new model the future is the old future in the new model: after any number of steps of the
+    rewritten plan the content is what the step of the model makes of the content the old plan would have led to. -/
+theorem model_keeps_the_future (s : S) (plan : List Step) (n : Nat) :
+    run exec (model s) ((liftAll exec lift s plan).take n) = model (run exec s (plan.take n)) := by
+  induction plan generalizing s n with
+  | nil => simp [liftAll, run]
+  | cons x xs ih =>
+    cases n with
+    | zero => rfl
+    | succ n => simp only [liftAll, List.take_succ_cons, run, leads]; exact ih _ n
+end Model
 end Bd.Plan
 
 #print axioms Bd.Plan.clock_never_fails
 #print axioms Bd.Plan.preview_true
 #print axioms Bd.Plan.scoped_checks_suffice
+#print axioms Bd.Plan.model_keeps_the_future

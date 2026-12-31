@@ -46,5 +46,10 @@ ok(c('PATCH',f'/v1/e/offer:1?at={T+1}&until={T+4999}',{'slug':'s2'},**I)); print
 eq(c('PATCH','/v1/e/offer:3',{'slug':'inny'},**I)[0],409,'adres zaplanowany przez kogos innego')
 ok(c('POST','/v1/sets/%d/publish'%ok(c('POST','/v1/sets',{'title':'zamiana','changes':[{'id':'offer:4','patch':{'slug':'cztery'}}]},**I))['set'],**I))
 s=ok(c('POST','/v1/sets',{'title':'zamiana','changes':[{'id':'offer:4','patch':{'slug':'pilne'}},{'id':'offer:3','patch':{'slug':'cztery'}}]},**I))['set']; ok(c('POST',f'/v1/sets/{s}/publish',**I)); print('ok  zamiana dwoch adresow naraz (BD-01)')
+# a promotion on two offers; its end is settled anew for one of them only
+for x in 'xy': ok(c('PUT',f'/v1/e/offer:{x}',{'name':x,'status':'draft','price':'10'},**I))
+s=ok(c('POST','/v1/sets',{'title':'dwie','changes':[{'id':f'offer:{x}','patch':{'price':'8'}} for x in 'xy']},**I))['set']; ok(c('POST',f'/v1/sets/{s}/publish?at={T}&until={T+2000}',**I))
+ok(c('PATCH',f'/v1/e/offer:y?at={T+1000}&accept=1',{'price':'7'},**I))
+s=ok(c('POST','/v1/sets',{'title':'nazwy','changes':[{'id':f'offer:{x}','patch':{'name':x+x}} for x in 'xy']},**I))['set']; eq(c('POST',f'/v1/sets/{s}/publish',**I)[0],200,'zmiana obu ofert nie myli tego, co kto widzial')
 for b in ({'in':'nic'},{'in':'offer','sort':'nic'},{'in':'offer','where':[{'field':'price','is':'x'}]},{'in':'offer','where':[{'field':"price; drop table entity",'is':'1'}]},{'in':'offer','at':5},{'in':'variant'}): assert c('POST','/v1/list',b)[0]==422,b
 print('ok  zle pytania sa odrzucane')

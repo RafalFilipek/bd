@@ -9,7 +9,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 OUT = pathlib.Path('/tmp/bd_broken')
 W = '/tmp/bd_check'
-# name: (the rule, file in core/, text, what it becomes)
+# name: (the rule, file in core/, text, what it becomes, the check to try first)
 RULES = {
     'conflict': ('Nobody overwrites what they have not seen', 'engine.blood',
         'if now != s.changes[i].was {',
@@ -45,8 +45,8 @@ RULES = {
         'if world.plan[i].undoes != .Some(id) { left.push',
         'if true { left.push'),
     'refs': ('What something points at cannot be deleted', 'engine.blood',
-        'if change_at(write, refs[k]) is .Some(_) { whole = true }',
-        ''),
+        'if change_at(write, refs[k]) is .Some(w) && touches(write[w].patch, Rules.seen_from_outside(refs[k])) { whole = true }',
+        'let _ = write'),
     'refs_plan': ('Nor what something will point at', 'store.blood',
         '        out.refs = std.json.encode(refs_in(step.changes, false))\n',
         ''),
@@ -101,13 +101,53 @@ RULES = {
     'if_match': ('If-Match refuses a stale version', 'store.blood',
         'if live is .Null || (v != 0 && v != ver)',
         'if live is .Null'),
-    'lists_remade': ('Lists made again know the plan too', 'store.blood',
-        '            world.plan = load_plan(tx, ids)?\n            let new = index_rows',
-        '            let new = index_rows'),
+    'lists_remade': ('Lists made again know the plan too', 'start.blood',
+        'docs: docs_of(tx, ids)?, plan: load_plan(tx, ids)? }\n        let all',
+        'docs: docs_of(tx, ids)?, plan: [] }\n        let all'),
+    'seen_each': ('What was seen of one entity says nothing about another in the same set', 'store.blood',
+        'own_was: r.own_was }\n        if i > 0',
+        'own_was: if i > 0 && rows[i - 1].cset == r.cset { out[out.len() - 1].changes[0].own_was } else { r.own_was } }\n        if i > 0'),
+    'circle': ('Two that point at each other can be written', 'engine.blood',
+        ' && touches(write[w].patch, Rules.seen_from_outside(refs[k]))',
+        '', 'new model'),
+    'model_way': ('A change means after a new model what it meant before', 'start.blood',
+        '        out = lift(ms[i], id, out, x, y)?\n',
+        '        out = remodel_change(ms[i], id, out)?\n', 'new model'),
+    'model_saw': ('A conflict stays a conflict', 'start.blood',
+        'stages(ms, c.id, apply(live.clone(), c.was), mut used)?',
+        'stages(ms, c.id, live, mut used)?', 'new model'),
+    'model_undo': ('What was published before a new model can still be undone', 'start.blood',
+        '    out.undo = lift_all(ms, c.id, c.undo, left, apply(left.clone(), c.undo))?\n',
+        '', 'new model'),
+    'model_fits': ('Content that does not fit stops a new model', 'start.blood',
+        'audit(mut world, mine, mut held, mut bad)',
+        '{ let _ = world; let _ = mine }', 'new model'),
+    'model_names': ('So do two with one name, at any time', 'start.blood',
+        '    names_taken(mut held, mut bad)\n',
+        '', 'new model'),
+    'model_points': ('What points where is counted anew', 'start.blood',
+        'place_refs(mut refs, plan[i].id, c.id, apply(Doc.Null, c.patch))',
+        'let _ = c', 'new model'),
+    'model_same_step': ('A step that has run is not changed', 'start.blood',
+        'if done[i] != steps[i] {',
+        'if false {', 'under way'),
+    'model_old_write': ('A program with another model does not write', 'store.blood',
+        '    if clock.model != Rules.version() { fail sql.Error.MigrationMismatch { version: 0 } }\n',
+        '', 'new model'),
+    'model_old_draft': ('Nor put anything in a draft', 'store.blood',
+        '    if have != Rules.version() { fail sql.Error.MigrationMismatch { version: 0 } }\n',
+        '    let _ = have\n', 'new model'),
+    'model_alone': ('Nobody writes while the model changes', 'start.blood',
+        '            let _ = tx.exec(sql"lock table entity, cset, change in exclusive mode")?\n',
+        '', 'under way'),
+    'model_rehearse': ('A rehearsal leaves nothing behind', 'start.blood',
+        'let names = ["entity", "cset", "change", "refs", "meta"]',
+        'let names: Vec<str> = []', 'new model'),
 }
 # From the quickest to the slowest; the first one that notices is enough.
-CHECKS = [('old_bugs', 'python3 old_bugs.py', 60), ('features', 'python3 features.py', 60), ('variants', 'python3 variants.py', 60), ('meanwhile', 'python3 meanwhile.py', 60), ('model', 'python3 conform.py 1 4', 400),
+CHECKS = [('old_bugs', 'python3 old_bugs.py', 120), ('features', 'python3 features.py', 60), ('variants', 'python3 variants.py', 60), ('meanwhile', 'python3 meanwhile.py', 60), ('model', 'python3 conform.py 1 4', 400),
     ('scripts', 'python3 batch_stories.py 0 40', 200), ('together', f'python3 together.py 60 && {W}/order < {W}/hist$N.jsonl', 200),
+    ('new model', 'for s in 1 2 3 4 5 6 7 8 9 10 11 12; do python3 remodel.py $s 20 || exit 1; done', 200), ('under way', 'python3 under_way.py 300 4', 100),
     ('remade lists', 'python3 remake.py', 200), ('stories', 'python3 stories.py 0 90 60 1', 400)]
 
 def build(name):
@@ -117,7 +157,7 @@ def build(name):
     for f in filter(None, files):
         (d / f).parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(REPO / f, d / f)
     if name != 'healthy':
-        _, file, text, instead = RULES[name]; p = d / 'core' / file; s = p.read_text()
+        _, file, text, instead = RULES[name][:4]; p = d / 'core' / file; s = p.read_text()
         if s.count(text) != 1: sys.exit(f'{name}: the text to break is in {file} {s.count(text)} times, update broken.py')
         p.write_text(s.replace(text, instead))
     r = subprocess.run(['blood', 'build', 'bd_shop.main', '--release', '-o', str(OUT / (name + '.bin'))], cwd=d, capture_output=True, text=True)
@@ -125,7 +165,9 @@ def build(name):
 
 def noticed(name, n):
     env = {**os.environ, 'N': str(n), 'SHOP': str(OUT / (name + '.bin'))}
-    for check, command, limit in CHECKS:
+    # A rule may name the check that is made for it, to be tried first.
+    first = RULES[name][4] if name in RULES and len(RULES[name]) > 4 else ''
+    for check, command, limit in sorted(CHECKS, key=lambda c: c[0] != first):
         subprocess.run(['./restart.sh', str(n)], cwd=HERE, env=env, check=True, capture_output=True)
         try:
             r = subprocess.run(['bash', '-c', command], cwd=HERE, env=env, capture_output=True, text=True, timeout=limit)

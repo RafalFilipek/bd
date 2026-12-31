@@ -210,14 +210,6 @@ priv fn add_refs(id: str, d: Doc, docs: [Seen], mut out: Vec<str>) needs { Rules
     for i in 0..r.len() { if doc_at(docs, r[i]) is .None && !out.contains(r[i]) { out.push(r[i].clone()) } }
 }
 
-priv fn touches(patch: Doc, names: [str]) -> bool {
-    match patch {
-        .Obj(ms) => { for i in 0..ms.len() { if has(names, ms[i].key) { return true } }; false },
-        // Removed, or replaced whole.
-        _ => true,
-    }
-}
-
 // --- Saving ---------------------------------------------------------------------------------------------
 
 @derive(std.Json)
@@ -352,7 +344,7 @@ pub fn add(id: i64, move asks: Vec<Ask>) needs { sql.Db, Rules } fails { sql.Err
 }
 
 /// Published content is only read here: any number of people can write drafts of the same offer at once.
-priv fn write_on(tx: sql.Tx, set: i64, asks: [Ask]) needs { sql.Db, Rules } fails { sql.Error } {
+priv fn write_on(tx: sql.Tx, set: i64, asks: [Ask]) needs { sql.Db } fails { sql.Error } {
     let ids: Vec<str> = []
     for i in 0..asks.len() { ids.push(asks[i].id.clone()) }
     let want = ids_json(ids)

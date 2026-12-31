@@ -1,7 +1,7 @@
 """A new model over old content, next to a twin that keeps the old one. Both then go through the same life: the clock,
 drafts, undoing, new changes. At every moment the new shop has to hold what the steps of the model make of the old one,
 worked out here on whole documents."""
-import copy,json,os,random,subprocess,sys,time,http.client
+import atexit,copy,json,os,random,re,subprocess,sys,time,http.client
 from decimal import Decimal,ROUND_HALF_UP
 from flow import C,N
 SHOP=os.environ.get('SHOP','/tmp/bd_check/shop'); TWIN=str(int(N)+50); I='import'
@@ -9,13 +9,16 @@ r=random.Random(int(sys.argv[1]) if len(sys.argv)>1 else 1); SIZE=int(sys.argv[2
 def psql(n,q,db=None): return subprocess.run(['psql','-qAt','-v','ON_ERROR_STOP=1',db or 'bd_check'+n,'-c',q],check=True,capture_output=True,text=True).stdout.strip()
 def stop(n):
     p=f'/tmp/bd_check/{n}.pid'
-    if os.path.exists(p): subprocess.run(['kill',open(p).read().strip()],capture_output=True); os.remove(p); time.sleep(.3)
+    if os.path.exists(p): subprocess.run(['kill',open(p).read().strip()],capture_output=True); os.remove(p)
+    for _ in range(100):
+        if psql('',f"select count(*) from pg_stat_activity where datname='bd_check{n}'",'postgres')=='0': break
+        time.sleep(.05)
 def env(n,**e): return {**os.environ,'BD_PORT':str(8100+int(n)),'PGDATABASE':'bd_check'+n,**e}
 class Conn:
     def __init__(s,n): s.c=http.client.HTTPConnection('127.0.0.1',8100+int(n),timeout=30)
     def __call__(s,m,p,b=None,who=I): s.c.request(m,p,None if b is None else json.dumps(b),{'X-Author':who}); x=s.c.getresponse(); return x.status,json.loads(x.read() or b'{}')
 def start(n,**e):
-    q=subprocess.Popen([SHOP],env=env(n,**e),stdout=subprocess.DEVNULL,stderr=open(f'/tmp/bd_check/{n}.log','w')); open(f'/tmp/bd_check/{n}.pid','w').write(str(q.pid))
+    q=subprocess.Popen([SHOP],env=env(n,**e),stdout=subprocess.DEVNULL,stderr=open(f'/tmp/bd_check/{n}.log','w')); open(f'/tmp/bd_check/{n}.pid','w').write(str(q.pid)); atexit.register(q.kill)
     for _ in range(300):
         try: c=Conn(n); c('GET','/v1/e/x'); return c
         except (OSError,http.client.HTTPException):
@@ -112,17 +115,23 @@ def tried(**e): x=subprocess.run([SHOP],env=env(N,**e),capture_output=True,text=
 code,text=tried(BD_MODEL=MODEL,BD_REHEARSE='1'); assert code==0 and 'rehearsal' in text,text; assert dump(N)==was,'a rehearsal left something behind'
 code,text=tried(BD_MODEL='strict'); assert code==1 and 'does not fit' in text,text; assert dump(N)==was,'a refused start left something behind'
 def nows(c,e,q=''): s,j=c('GET',f'/v1/e/{e}{q}'); return j['data'] if s==200 else None
-def broken(at):
-    docs={e:nows(old,e,f'?at={at}') for e in E}; names={}
-    for e,d in docs.items():
-        if d: names.setdefault(d['name'],[]).append(e)
-    return any(d and d['status']=='active' and 'slug' not in d for d in docs.values()) or any(len(v)>1 for v in names.values())
-assert broken(T)
+# The refusal names every offer that breaks the two new rules, at any moment of the plan.
+bare=set(); shared=set()
+for t in [T,*sorted(m for m in {int(x) for x in psql(N,"select distinct at_ms from cset where state='planned'").split()} if m>T)]:
+    names=[]
+    for e in E:
+        d=nows(old,e,f'?at={t}')
+        if d: names.append(d['name']); bare|={e} if d['status']=='active' and 'slug' not in d else set()
+    shared|={n for n in names if names.count(n)>1}
+# Between two steps of one moment nobody can look, but the program does.
+hidden=set(psql(N,"select id from (select id,count(*) over (partition by at_ms) as n from cset where state='planned') q where n>1").split())
+said_bare={e for e,k in re.findall(r'^(offer:\w+)(?: after step (\d+))?: slug: .*active_needs_slug',text,re.M) if k not in hidden or e in bare}; said_shared=set(re.findall(r'offer\.name="(\w)".*taken',text))
+assert bare and shared and int(re.search(r'problems: (\d+)',text)[1])<100 and (said_bare,said_shared)==(bare,shared),(bare^said_bare,shared^said_shared,text)
 
 # --- the change, with the old program still running beside it
 late=start(N); clock(N,T); ok(late('PUT','/v1/e/brand:zz',{'name':'Z','active':True})); ok(old('PUT','/v1/e/brand:zz',{'name':'Z','active':True})); early=ok(late('POST','/v1/sets',{'title':'t','changes':[{'id':'brand:zz','patch':{'name':'Y'}}]}))['set']; psql(TWIN,"select nextval('cset_id_seq')")
 os.rename(f'/tmp/bd_check/{N}.pid',f'/tmp/bd_check/{N}late.pid'); real=N
-x=subprocess.Popen([SHOP],env={**env(N,BD_MODEL=MODEL),'BD_PORT':str(8100+int(N)+100)},stdout=subprocess.DEVNULL,stderr=open(f'/tmp/bd_check/{N}.log','w')); open(f'/tmp/bd_check/{N}.pid','w').write(str(x.pid))
+x=subprocess.Popen([SHOP],env={**env(N,BD_MODEL=MODEL),'BD_PORT':str(8100+int(N)+100)},stdout=subprocess.DEVNULL,stderr=open(f'/tmp/bd_check/{N}.log','w')); open(f'/tmp/bd_check/{N}.pid','w').write(str(x.pid)); atexit.register(x.kill)
 for _ in range(400):
     try: new=Conn(str(int(N)+100)); new('GET','/v1/e/x'); break
     except (OSError,http.client.HTTPException): assert x.poll() is None,open(f'/tmp/bd_check/{N}.log').read(); time.sleep(.05)
@@ -131,6 +140,11 @@ for what in (('PATCH','/v1/e/brand:zz',{'name':'X'}),('POST','/v1/sets',{'title'
     ('POST',f'/v1/sets/{early}/publish',None),('POST',f'/v1/sets/{planned[0]}/withdraw',None),('POST',f'/v1/sets/{live[0]}/undo',None),('POST','/v1/batch',{'title':'','script':'change brand:zz\n  name = "X"'})):
     s,j=late(*what); assert s in(503,) and j=={'error':'old_program'} or s==409,('the old program still writes',what,s,j)
 assert nows(late,'brand:zz')['name']=='Z'
+# What points where. An end remembers what it would have given back when it was planned; what it will really give back
+# is said by the content or by another step. So an end may say too much, never too little.
+points=lambda n,ends='':set(psql(n,"select distinct src||' '||dst from refs r"+ends).split('\n')); sure=' where not exists (select 1 from cset c where c.id=r.cset and c.undoes is not null)'
+def pointed(counted,kept): assert points(counted)<=points(kept) and points(kept,sure)<=points(counted),points(counted)^points(kept)
+pointed(N,TWIN)
 subprocess.run(['kill',open(f'/tmp/bd_check/{N}late.pid').read()]); os.remove(f'/tmp/bd_check/{N}late.pid')
 code,text=tried(); assert code==1 and 'ahead of this program' in text,text      # nor can it start again
 
@@ -161,7 +175,7 @@ def both(what,p,b=None,b2=None,who=I):
 def half(j):
     # A few fields said about an offer that is not there make an offer of nothing else. The new model wants a unit in it.
     def when(n): return psql(TWIN,f"select {'at_ms' if n>0 else 'until_ms'} from cset where id={abs(n)}") if n else T
-    return all(t['kind']=='rule' and t['path']=='unit' and 'brand' not in nows(old,t['id'],f"?at={max(T,int(when(t['step']) or T))}") for t in j['troubles'])
+    return all(t['kind']=='rule' and t['path']=='unit' and any('brand' not in (nows(old,t['id'],f'?at={m}') or {}) for m in (T,max(T,int(when(t['step']) or T)))) for t in j['troubles'])
 everywhere(); lists()
 for s in drafts:
     a,b=ok(old('GET',f'/v1/sets/{s}')),ok(new('GET',f'/v1/sets/{s}'))
@@ -180,5 +194,13 @@ while drafts or live or planned:
         T+=r.choice([5,10,25]); clock(real,T); clock(TWIN,T)
         for e in r.sample(E,5): equal(e)
 everywhere(); lists(); T=max(moments+[T])+100; clock(real,T); clock(TWIN,T); everywhere(); lists()
-# what points where has to be the same as counted from nothing
+# An offer and its brand point at each other, and the brand at something the offer has never heard of.
+c=lambda *x:new(*x,I)
+assert c('PUT','/v1/e/brand:owner',{'name':'O','active':True})[0]==200 and c('PUT','/v1/e/brand:ring',{'name':'R','active':True,'owner':'brand:owner'})[0]==200
+assert c('PUT','/v1/e/offer:ring',{'name':'ring','status':'draft','brand':'brand:ring','unit':'szt'})[0]==200 and c('PATCH','/v1/e/brand:ring',{'star':'offer:ring'})[0]==200
+for b in ({'name':'ring 2'},{'price':'5'}): x=c('PATCH','/v1/e/offer:ring',b); assert x[0]==200,x
+for e in ('offer:ring','brand:owner','brand:ring'): x=c('DELETE','/v1/e/'+e,None); assert x[0]==409 and 'missing_ref' in str(x[1]),x
+# What points where, kept up to date by every write, is the same as counted from nothing.
+stop(N)
+psql('',f'drop database bd_check{TWIN} with (force)','postgres'); psql('',f'create database bd_check{TWIN} template bd_check{N}','postgres'); psql(N,"update meta set val='' where key='model'"); start(N,BD_MODEL=MODEL); pointed(N,TWIN)
 print('ok',SIZE,{f'{k[0]} {k[1]}':v for k,v in sorted(count.items(),key=str)}); stop(N); stop(TWIN)

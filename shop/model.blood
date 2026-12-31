@@ -272,9 +272,9 @@ priv fn can_point(k: Kind) -> bool {
 }
 priv fn any_points(fs: [Field]) -> bool { for i in 0..fs.len() { if can_point(fs[i].kind) { return true } }; false }
 
-/// Changes whenever the model or a rule does, because both are data. A change in the code that reads them, such as
+/// Changes whenever the model, a rule or a list does, because all of them are data. A change in the code that reads them, such as
 /// `consent` or `resolve`, has to be told by hand: raise CODE.
-pub fn version_of(cols: [Collection]) -> str { "${CODE} ${std.enc.hex_str(std.hash.blake3("${cols.to_vec()}"))}" }
+pub fn version_of(cols: [Collection], lists: [bd_core.IndexDef]) -> str { "${CODE} ${std.enc.hex_str(std.hash.blake3("${cols.to_vec()} ${bd_core.describe(lists)}"))}" }
 priv const CODE: u64 = 1
 
 pub layer Rules.Catalog(cols: Vec<Collection>, lists: Vec<bd_core.IndexDef>, way: Vec<bd_core.ModelStep>, version: str): bd_core.Rules {

@@ -25,7 +25,8 @@ pub shareable service Rules {
     fn trusted(author: str) -> bool
     /// The content as one kind of reader sees it. `who` is the application's own text, such as `market:pl`.
     fn view(doc: Doc, who: str) -> Doc
-    /// Everything the answers above depend on, as one text or its hash. When it is not the same as last time, all
+    /// Everything the other answers here depend on, the lists too, as one text or its hash. A program with another
+    /// answer than the last one started can only read. When it is not the same as last time, all
     /// content and the whole plan are checked again before the program serves anybody.
     fn version() -> str
     /// The way from the first model to this one, oldest first.
@@ -144,14 +145,16 @@ priv fn ask_consent(s: Step, mut out: Vec<Trouble>) needs { Rules } {
 }
 
 /// A step that undoes another planned step gets its content from what that step did on this walk.
-pub fn fill_undo(mut plan: Vec<Step>, at: u64, of: i64) {
+pub fn fill_undo(mut plan: Vec<Step>, at: u64, of: i64) { for k in 0..plan[at].changes.len() { fill_undo_at(mut plan, at, of, k) } }
+
+/// The same for one of its entities.
+pub fn fill_undo_at(mut plan: Vec<Step>, at: u64, of: i64, k: u64) {
     for j in 0..at {
         if plan[j].id != of { continue }
-        for k in 0..plan[at].changes.len() {
-            let .Some(c) = change_at(plan[j].changes, plan[at].changes[k].id) else { continue }
-            plan[at].changes[k].patch = plan[j].changes[c].undo.clone()
-            if !plan[at].changes[k].own_was { plan[at].changes[k].was = plan[j].changes[c].mark.clone() }
-        }
+        let .Some(c) = change_at(plan[j].changes, plan[at].changes[k].id) else { return }
+        plan[at].changes[k].patch = plan[j].changes[c].undo.clone()
+        if !plan[at].changes[k].own_was { plan[at].changes[k].was = plan[j].changes[c].mark.clone() }
+        return
     }
 }
 
@@ -256,11 +259,11 @@ priv fn check_around(docs: [Seen], step_changes: [Change], write: [Change], not_
         let changed = change_at(step_changes, docs[i].id) is .Some(_)
         let refs = Rules.refs(docs[i].id, docs[i].doc)
         // What this entity's rules see differs from the plan as it was only if the write speaks about it or about
-        // something it points at, and differs from the step before only if this step does (proof/Plan.lean).
+        // what others see of something it points at, and differs from the step before only if this step does (proof/Plan.lean).
         let whole = false
         let moved: bool = changed
         for k in 0..refs.len() {
-            if change_at(write, refs[k]) is .Some(_) { whole = true }
+            if change_at(write, refs[k]) is .Some(w) && touches(write[w].patch, Rules.seen_from_outside(refs[k])) { whole = true }
             if change_at(step_changes, refs[k]) is .Some(_) { moved = true }
         }
         let due = moved && (whole || mine is .Some(_))
@@ -283,6 +286,14 @@ pub fn extend(mut c: Change, move more: Doc, live: Doc) {
     // A conflict that is already there must not be hidden by writing on: the oldest memory of a place wins.
     c.was = if clean { inverse(live, patch) } else { compose(inverse(live, more), c.was) }
     c.patch = move patch
+}
+
+pub fn touches(patch: Doc, names: [str]) -> bool {
+    match patch {
+        .Obj(ms) => { for i in 0..ms.len() { if has(names, ms[i].key) { return true } }; false },
+        // Removed, or replaced whole.
+        _ => true,
+    }
 }
 
 pub fn has(xs: [str], x: str) -> bool { for i in 0..xs.len() { if xs[i] == x { return true } }; false }

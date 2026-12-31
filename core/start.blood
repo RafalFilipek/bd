@@ -85,9 +85,9 @@ priv fn prepare_once(rehearse: bool, steps: [ModelStep], ms: [Remodel]) -> Prepa
         let model = !(old_model is .Some(o) && o.val == version) || pending < steps.len()
         if !lists && !model { return out }
         if !rehearse {
-            // Nobody writes, reading goes on.
+            // Nobody writes, reading goes on. The usual write begins with `entity`, so it either ends first or waits.
             let _ = tx.exec(sql"set local lock_timeout = '300ms'")?
-            let _ = tx.exec(sql"lock table cset, entity, change in exclusive mode")?
+            let _ = tx.exec(sql"lock table entity, cset, change in exclusive mode")?
             let _ = tx.exec(sql"set local lock_timeout = 0")?
         }
         let f = Findings { lines: [], total: 0 }
@@ -124,31 +124,32 @@ priv fn docs_of(tx: sql.Tx, ids: [str]) -> Vec<Seen> needs { sql.Db } fails { sq
 
 // --- Taking the steps of the model ------------------------------------------------------------------------
 
-/// `d` after all the steps; a problem is noted, and nothing comes back.
-priv fn through(ms: [Remodel], id: str, d: Doc, when: str, mut used: [Set<u64>], mut f: Findings) -> Option<Doc> {
-    let out = d.clone()
+/// `d` as it is before the steps, and after each of them.
+priv fn stages(ms: [Remodel], id: str, d: Doc, mut used: [Set<u64>]) -> Vec<Doc> fails { Problem } {
+    let out: Vec<Doc> = [d.clone()]
     for i in 0..ms.len() {
-        if !is_about(ms[i], id) { continue }
-        out = remodel(ms[i], id, out, mut used[i]) catch { p => { find(mut f, "${id}${when}: ${ms[i].name}, ${p.path}: ${p.message}"); return .None } }
-    }
-    if out is .Null && !(d is .Null) { find(mut f, "${id}${when}: nothing is left of it"); return .None }
-    .Some(move out)
-}
-
-/// A change through all the steps, between the contents `a` and `b` from before them.
-priv fn lift_all(ms: [Remodel], id: str, p: Doc, a: Doc, b: Doc) -> Doc fails { Problem } {
-    let used: Set<u64> = Set.new()
-    let out = p.clone()
-    let x = a.clone()
-    let y = b.clone()
-    for i in 0..ms.len() {
-        if !is_about(ms[i], id) { continue }
-        x = remodel(ms[i], id, x, mut used)?
-        y = remodel(ms[i], id, y, mut used)?
-        out = lift(ms[i], id, out, x, y)?
+        let next = if is_about(ms[i], id) { remodel(ms[i], id, out[i], mut used[i]) catch { p => fail Problem { path: "${ms[i].name}, ${p.path}", code: p.code, message: p.message } } } else { out[i].clone() }
+        out.push(move next)
     }
     out
 }
+
+/// The same for what is published or going to be; a problem is noted, and nothing comes back.
+priv fn through(ms: [Remodel], id: str, d: Doc, when: str, mut used: [Set<u64>], mut f: Findings) -> Option<Vec<Doc>> {
+    let out = stages(ms, id, d, mut used) catch { p => { find(mut f, "${id}${when}: ${p.path}: ${p.message}"); return .None } }
+    if out[ms.len()] is .Null && !(d is .Null) { find(mut f, "${id}${when}: nothing is left of it"); return .None }
+    .Some(move out)
+}
+
+/// A change through all the steps, between two contents.
+priv fn lift_all(ms: [Remodel], id: str, p: Doc, a: [Doc], b: [Doc]) -> Doc fails { Problem } {
+    let out = p.clone()
+    for i in 0..ms.len() { if is_about(ms[i], id) { out = lift(ms[i], id, out, a[i + 1], b[i + 1])? } }
+    out
+}
+
+/// For what only goes through the steps beside the content: that they find nothing there is no news.
+priv fn unnoted(ms: [Remodel]) -> Vec<Set<u64>> { let out: Vec<Set<u64>> = []; for i in 0..ms.len() { let _ = i; out.push(Set.new()) }; out }
 
 /// Only the names. For the past, and for a draft whose content the steps cannot count anything from.
 priv fn names_only(ms: [Remodel], id: str, p: Doc) -> Doc fails { Problem } {
@@ -158,8 +159,7 @@ priv fn names_only(ms: [Remodel], id: str, p: Doc) -> Doc fails { Problem } {
 }
 
 priv fn rewrite(tx: sql.Tx, ms: [Remodel], mut out: Prepared, mut f: Findings) needs { sql.Db, Rules } fails { sql.Error } {
-    let used: Vec<Set<u64>> = []
-    for i in 0..ms.len() { let _ = i; used.push(Set.new()) }
+    let used = unnoted(ms)
     let after = ""
     loop {
         let all = next_ids(tx, after)?
@@ -173,48 +173,38 @@ priv fn rewrite(tx: sql.Tx, ms: [Remodel], mut out: Prepared, mut f: Findings) n
         for i in 0..docs.len() { live.insert(docs[i].id.clone(), i) }
         let news: Vec<Seen> = []
         let changed: Vec<str> = []
+        // Each content through the steps, at the place on the plan the walk has come to.
+        let reached: Vec<Option<Vec<Doc>>> = []
         for i in 0..docs.len() {
-            let n = through(ms, docs[i].id, docs[i].doc, "", mut used, mut f) ?? Doc.Null
-            if n != docs[i].doc { changed.push(docs[i].id.clone()) }
-            news.push(Seen { id: docs[i].id.clone(), doc: move n })
+            let n = through(ms, docs[i].id, docs[i].doc, "", mut used, mut f)
+            if n is .Some(all) && all[ms.len()] != docs[i].doc { changed.push(docs[i].id.clone()) }
+            news.push(Seen { id: docs[i].id.clone(), doc: match n { .Some(all) => all[ms.len()].clone(), .None => Doc.Null } })
+            reached.push(move n)
         }
         let texts: Vec<NewText> = []
         // The plan, over the contents it is going to find.
         let plan = load_plan(tx, ids)?
-        let after_steps: Vec<Step> = []
         let walk: Vec<Seen> = []
         for i in 0..docs.len() { walk.push(Seen { id: docs[i].id.clone(), doc: docs[i].doc.clone() }) }
         for i in 0..plan.len() {
             if plan[i].undoes is .Some(of) { fill_undo(mut plan, i, of) }
-            let before: Vec<Doc> = []
-            for k in 0..plan[i].changes.len() { before.push(match (doc_at(walk, plan[i].changes[k].id)) { .Some(d) => walk[d].doc.clone(), .None => Doc.Null }) }
             let none: Vec<Trouble> = []
             take_step(mut walk, mut plan[i], true, mut none)
-            let new = copy_step(plan[i])
-            let from_plan = false
-            let found: Vec<Seen> = []
-            if new.undoes is .Some(of) { for j in 0..after_steps.len() { if after_steps[j].id == of { from_plan = true } } }
-            for k in 0..new.changes.len() {
-                let id: str = new.changes[k].id.clone()
-                let end: Doc = match (doc_at(walk, id)) { .Some(d) => walk[d].doc.clone(), .None => Doc.Null }
-                let a = through(ms, id, before[k], " at step ${new.id}", mut used, mut f) ?? Doc.Null
-                let _ = through(ms, id, end, " after step ${new.id}", mut used, mut f)
-                new.changes[k].patch = lift_all(ms, id, new.changes[k].patch, before[k], end) catch { _ => continue }
-                found.push(Seen { id: id.clone(), doc: move a })
-            }
-            after_steps.push(move new)
-            let last = after_steps.len() - 1
-            // What takes another step back says what that step found, in the new names.
-            if from_plan { let of = after_steps[last].undoes ?? 0; fill_undo(mut after_steps, last, of) }
-            for k in 0..after_steps[last].changes.len() {
-                let .Some(d) = doc_at(found, after_steps[last].changes[k].id) else { continue }
-                let undo = inverse(found[d].doc, after_steps[last].changes[k].patch)
-                if !from_plan || after_steps[last].changes[k].own_was { after_steps[last].changes[k].was = undo.clone() }
-                after_steps[last].changes[k].mark = inverse(apply(found[d].doc.clone(), after_steps[last].changes[k].patch), undo)
-                after_steps[last].changes[k].undo = move undo
+            for k in 0..plan[i].changes.len() {
+                let c = copy_change(plan[i].changes[k])
+                let .Some(d) = doc_at(walk, c.id) else { continue }
+                let end = through(ms, c.id, walk[d].doc, " after step ${plan[i].id}", mut used, mut f)
+                let start = std.mem.replace(mut reached[d], end.clone())
+                let .Some(a) = start else { continue }
+                let .Some(b) = end else { continue }
+                c.patch = lift_all(ms, c.id, c.patch, a, b) catch { p => { find(mut f, "${c.id} at step ${plan[i].id}: ${p.path}: ${p.message}"); continue } }
+                c.was = inverse(a[ms.len()], c.patch)
+                c.undo = c.was.clone()
+                c.mark = inverse(b[ms.len()], c.undo)
+                push_text_of(mut texts, plan[i].id, c)
+                out.planned += 1
             }
         }
-        for i in 0..after_steps.len() { for k in 0..after_steps[i].changes.len() { push_text_of(mut texts, after_steps[i].id, after_steps[i].changes[k]); out.planned += 1 } }
         // Drafts and the past.
         let want = ids_json(ids)
         let rows: Vec<OldRow> = tx.query_as<OldRow>(sql"select c.cset, c.id, c.patch, c.was, c.undo, c.mark, s.state from change c join cset s on s.id = c.cset where not c.planned and c.id = any(array(select jsonb_array_elements_text($want::jsonb)))")?
@@ -247,23 +237,23 @@ priv fn push_text_of(mut out: Vec<NewText>, set: i64, c: Change) { out.push(NewT
 /// author saw goes through the steps as well. For an entity that is not there, a part of it is all there is to go by.
 priv fn draft_after(ms: [Remodel], c: Change, live: Doc) -> Change fails { Problem } {
     if live is .Null && !(c.patch is .New(_)) && !(c.patch is .Null) { return past_after(ms, c)? }
-    let patch = lift_all(ms, c.id, c.patch, live, apply(live.clone(), c.patch))?
-    let used: Set<u64> = Set.new()
-    let saw = apply(live.clone(), c.was)
-    for i in 0..ms.len() { if is_about(ms[i], c.id) { saw = remodel(ms[i], c.id, saw, mut used)? } }
-    Change { id: c.id.clone(), was: inverse(saw, patch), patch: move patch }
+    let used = unnoted(ms)
+    let patch = lift_all(ms, c.id, c.patch, stages(ms, c.id, live, mut used)?, stages(ms, c.id, apply(live.clone(), c.patch), mut used)?)?
+    let saw = stages(ms, c.id, apply(live.clone(), c.was), mut used)?
+    Change { id: c.id.clone(), was: inverse(saw[ms.len()], patch), patch: move patch }
 }
 
 /// Taking a published set back leads from what it left behind to what it had found. Both go through the steps, laid
 /// over the content of today: so undoing gives the same content as before, and is a conflict when it was one.
 priv fn undoable_after(ms: [Remodel], c: Change, live: Doc) -> Change fails { Problem } {
     let out = past_after(ms, c)?
-    let used: Set<u64> = Set.new()
     if live is .Null && !(c.mark is .New(_)) && !(c.mark is .Null) { return out }
+    let used = unnoted(ms)
     let left = apply(live.clone(), c.mark)
-    out.undo = lift_all(ms, c.id, c.undo, left, apply(left.clone(), c.undo))?
-    for i in 0..ms.len() { if is_about(ms[i], c.id) { left = remodel(ms[i], c.id, left, mut used)? } }
-    out.mark = inverse(left, out.undo)
+    let found = apply(left.clone(), c.undo)
+    let a = stages(ms, c.id, left, mut used)?
+    out.undo = lift_all(ms, c.id, c.undo, a, stages(ms, c.id, found, mut used)?)?
+    out.mark = inverse(a[ms.len()], out.undo)
     out
 }
 
@@ -361,7 +351,7 @@ priv fn make_lists(tx: sql.Tx, defs: [IndexDef]) needs { sql.Db } fails { sql.Er
 }
 
 /// Everything the rows of the lists depend on, as one text.
-priv fn describe(defs: [IndexDef]) -> str {
+pub fn describe(defs: [IndexDef]) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str(index_tables(defs))
     for i in 0..defs.len() {

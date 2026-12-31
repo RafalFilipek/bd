@@ -34,7 +34,9 @@ pub fn next_catalog() -> Vec<Collection> {
     let cols = catalog()
     let .Some(b) = collection_of(cols, "brand:") else { return cols }
     let .Some(o) = collection_of(cols, "offer:") else { return cols }
-    cols[b].fields = [txt("name", true), Field { name: "active", kind: Kind.Bool, required: true }]
+    cols[b].fields = [txt("name", true), Field { name: "active", kind: Kind.Bool, required: true },
+        // Two things that point at each other.
+        of("star", Kind.Ref("offer")), of("owner", Kind.Ref("brand"))]
     let fs = renamed(cols[o].fields, "promo_price", "promo")
     fs.push(txt("unit", true))
     fs.push(of("gross", Kind.Money))

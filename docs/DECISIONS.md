@@ -123,3 +123,9 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 - **Decyzja:** Paczka [`core/`](../core/README.md) zaczyna od nowa: treść to drzewo JSON w Postgresie, a szkic, plan, cofnięcie i zmiana masowa to jeden rodzaj rzeczy, zestaw zmian. Obecny silnik zostaje bez zmian, dopóki nowe core go nie zastąpi. Decyzje z numerami do ADR-025 dotyczą obecnego.
 - **Dlaczego:** Obecny model płaskich pól ma limit zagnieżdżenia, a koszt zapisu rośnie z wielkością treści. Osobne mechanizmy wydań, nakładek i wycofań trzeba było uzgadniać parami i tam powstawały błędy.
 - **Koszt:** Przez pewien czas są dwa silniki o różnych API, bez przenoszenia danych między nimi. Nowe core wymaga Postgresa.
+
+## ADR-027: Zmianę modelu opisują kroki, które przechodzą też przez plan i szkice
+
+- **Decyzja:** Aplikacja podaje listę kroków w języku zmian masowych. Serwer przy starcie stosuje brakujące kroki do treści, planu, szkiców i cofnięć, a potem sprawdza wszystko według nowych reguł. Dzieje się to w jednej transakcji, a gdy coś nie pasuje, serwer nie startuje. Program ze starym modelem może potem tylko czytać.
+- **Dlaczego:** Zmiana samej opublikowanej treści zepsułaby zaplanowane promocje i szkice, które mówią starymi nazwami. Obietnica, że zaplanowany krok zawsze się uda, musi obowiązywać także po zmianie modelu.
+- **Koszt:** Zapisy czekają, aż zmiana się skończy, a czas rośnie z wielkością treści i planu. Próba (`BD_REHEARSE=1`) mierzy go wcześniej bez zatrzymywania nikogo.
