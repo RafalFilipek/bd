@@ -30,6 +30,7 @@ Dane na dysku
 | postawić pierwszy system | [`docs/START.md`](docs/START.md) |
 | zrobić konkretną rzecz: relacje, rynki, zgody, import | [`docs/BUDOWANIE.md`](docs/BUDOWANIE.md) |
 | zmienić wiele rzeczy naraz z arkusza albo skryptem | [`script/README.md`](script/README.md) |
+| zobaczyć nowe core na Postgresie, które ma zastąpić obecny silnik | [`core/README.md`](core/README.md) |
 | zobaczyć działający kod | [`docs/examples/README.md`](docs/examples/README.md) |
 | sprawdzić, jak dokładnie coś działa | [`docs/CONCEPTS.md`](docs/CONCEPTS.md) |
 | wiedzieć, dlaczego tak, a nie inaczej | [`docs/DECISIONS.md`](docs/DECISIONS.md) |

@@ -1,0 +1,183 @@
+namespace bd_core
+
+// A new model for content that is already there. An application lists the steps that lead from its first model to the
+// present one, in the language of batch changes, about whole collections:
+//
+//     in offer
+//       rename variants[*].color to colour
+//       remove old_note
+//       price_gross = price * 1.23
+//     in offer where unit is null
+//       unit = "szt"
+//
+// Names change first, so every other line uses the new ones; a field to remove can still be read. A step is a
+// function of one content, and it is taken by every content there is or is going to be: published, after each step of
+// the plan, under a draft. What stands between two of them is rewritten so that it still leads from one to the other.
+
+/// One change of the model. A step that has run never changes: write another one.
+@derive(Eq, std.Json)
+pub struct ModelStep { pub name: str, pub script: str }
+
+/// `to` nothing: the field goes.
+priv struct Shaping { line: u64, path: Vec<Way>, to: Option<str> }
+priv struct Part4 { collection: str, when: Vec<Check>, line: u64, lines: Vec<Line> }
+pub struct Remodel { name: str, shapes: Vec<(str, Shaping)>, parts: Vec<Part4> }
+
+pub fn remodel_from(s: ModelStep, mut bad: Vec<Problem>) -> Remodel {
+    let out = Remodel { name: s.name.clone(), shapes: [], parts: [] }
+    let lines = s.script.split("\n")
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let t = l.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        try {
+            let r = tokens(t, i + 1)?
+            if !l.starts_with(" ") && !l.starts_with("\t") { out.parts.push(part_from(mut r)?); continue }
+            if out.parts.is_empty() { fail wrong(i + 1, "syntax", "first say which collection: in offer") }
+            let last = out.parts.len() - 1
+            let verb: str = if r.toks.len() > 1 && r.toks[1] is .Name(_) && r.toks[0] is .Name(v) { v } else { "" }
+            if verb == "rename" || verb == "remove" {
+                r.at = 1
+                if !out.parts[last].when.is_empty() { fail wrong(i + 1, "syntax", "${verb} holds for the whole collection, without where") }
+                let path = path_from(mut r, .None)?
+                for k in 0..path.len() { if !(path[k].rows is .One) && !(path[k].rows is .All) { fail wrong(i + 1, "syntax", "${verb} holds for every row: [*]") } }
+                if !(path[path.len() - 1].rows is .One) { fail wrong(i + 1, "syntax", "expected a field, without [*]") }
+                let to: Option<str> = .None
+                if verb == "rename" {
+                    if name_of(mut r)? != "to" { fail wrong(i + 1, "syntax", "expected: rename FIELD to NAME") }
+                    to = .Some(name_of(mut r)?)
+                }
+                at_end(r)?
+                out.shapes.push((out.parts[last].collection.clone(), Shaping { line: i + 1, path: move path, to }))
+                continue
+            }
+            let path = path_from(mut r, .None)?
+            wants(mut r, "=")?
+            let to = sum(mut r, 0)?
+            at_end(r)?
+            let others: Vec<str> = []
+            others_in(to, mut others)
+            if others.len() > 0 { fail wrong(i + 1, "other_entity", "a step of the model reads only the content it changes") }
+            out.parts[last].lines.push(Line { line: i + 1, path: move path, to: move to })
+        } catch { p => bad.push(problem("${s.name}, ${p.path}", p.code, p.message)) }
+    }
+    out
+}
+
+priv fn part_from(mut r: Reader) -> Part4 fails { Problem } {
+    if name_of(mut r)? != "in" { fail wrong(r.line, "syntax", "a step of the model speaks about whole collections: in offer") }
+    let out = Part4 { collection: name_of(mut r)?, when: [], line: r.line, lines: [] }
+    if peek(r) is .End { return out }
+    if name_of(mut r)? != "where" { fail wrong(r.line, "syntax", "expected where") }
+    loop { out.when.push(check_from(mut r)?); if !takes(mut r, ",") { break } }
+    at_end(r)?
+    out
+}
+
+pub fn is_about(m: Remodel, id: str) -> bool {
+    for i in 0..m.parts.len() { if id.starts_with("${m.parts[i].collection}:") { return true } }
+    false
+}
+
+/// The content after the step.
+pub fn remodel(m: Remodel, id: str, doc: Doc, mut used: Set<u64>) -> Doc fails { Problem } {
+    if doc is .Null { return Doc.Null }
+    let d = shaped(m, id, doc, true, true, mut used)?
+    let .Obj(ms) = d else { return d }
+    let lines: Vec<Line> = []
+    for i in 0..m.parts.len() {
+        if !id.starts_with("${m.parts[i].collection}:") || !meets(ms, m.parts[i].when, m.parts[i].line)? { continue }
+        for k in 0..m.parts[i].lines.len() { lines.push(m.parts[i].lines[k].clone()) }
+    }
+    let bad: Vec<Problem> = []
+    let p = patch_of(id, d, lines, Map.new(), mut used, mut bad)
+    if bad.len() > 0 { fail bad[0].clone() }
+    shaped(m, id, apply(d, p), false, true, mut used)?
+}
+
+/// What a change says, in the names after the step.
+pub fn remodel_change(m: Remodel, id: str, p: Doc) -> Doc fails { Problem } {
+    let used: Set<u64> = Set.new()
+    shaped(m, id, shaped(m, id, p, true, false, mut used)?, false, false, mut used)?
+}
+
+/// The change that leads from `a` to `b`, the contents after the step, and still speaks about every place `p` did.
+pub fn lift(m: Remodel, id: str, p: Doc, a: Doc, b: Doc) -> Doc fails { Problem } {
+    let q = remodel_change(m, id, p)?
+    let c = apply(a.clone(), q)
+    if c == b { q } else { compose(q, change_between(c, b)) }
+}
+
+/// All renames, or all removals. `content`: an object left empty is no value; in a change it says nothing.
+priv fn shaped(m: Remodel, id: str, d: Doc, renames: bool, content: bool, mut used: Set<u64>) -> Doc fails { Problem } {
+    let out = d.clone()
+    for i in 0..m.shapes.len() {
+        let (col, s) = m.shapes[i]
+        if (s.to is .Some(_)) != renames || !id.starts_with("${col}:") { continue }
+        out = shape_at(out, s, 0, content, mut used)?
+    }
+    out
+}
+
+priv fn shape_at(d: Doc, s: Shaping, at: u64, content: bool, mut used: Set<u64>) -> Doc fails { Problem } {
+    match d {
+        .New(v) => if v.is_empty() { d.clone() } else { new_doc(shape_at(v[0], s, at, true, mut used)?) },
+        .Obj(ms) => {
+            let out = shape_members(ms, s, at, content, mut used)?
+            if content { obj(move out) } else { Doc.Obj(move out) }
+        },
+        _ => d.clone(),
+    }
+}
+
+priv fn shape_members(ms: [Member], s: Shaping, at: u64, content: bool, mut used: Set<u64>) -> Vec<Member> fails { Problem } {
+    let out = ms.to_vec()
+    let (is_there, k) = find_member(ms, s.path[at].name)
+    if !is_there { return out }
+    if at + 1 == s.path.len() {
+        let _ = used.insert(s.line)
+        drop_at(mut out, k)
+        if s.to is .Some(name) {
+            let (taken, to) = find_member(out, name)
+            if taken { fail wrong(s.line, "taken", "there already is a field ${name}") }
+            insert_at(mut out, to, Member { key: name.clone(), val: ms[k].val.clone() })
+        }
+        return out
+    }
+    if s.path[at].rows is .One { put_kept(mut out, k, shape_at(ms[k].val, s, at + 1, content, mut used)?); return out }
+    let whole = ms[k].val is .New(_)
+    let there: Doc = match (ms[k].val) { .New(v) => v[0].clone(), x => x.clone() }
+    let .Rows(rs) = there else { return out }
+    let rows: Vec<Row> = []
+    for i in 0..rs.len() { rows.push(Row { id: rs[i].id.clone(), gone: rs[i].gone, fresh: rs[i].fresh, fields: shape_members(rs[i].fields, s, at + 1, content || whole || rs[i].fresh, mut used)? }) }
+    out[k].val = if whole { Doc.New([Doc.Rows(move rows)]) } else { Doc.Rows(move rows) }
+    out
+}
+
+/// An object left without anything in it goes, in content.
+priv fn put_kept(mut ms: Vec<Member>, at: u64, move val: Doc) { if val is .Null && !(ms[at].val is .Null) { drop_at(mut ms, at) } else { ms[at].val = move val } }
+
+/// A change that makes `a` into `b`, two contents.
+pub fn change_between(a: Doc, b: Doc) -> Doc {
+    if a is .Obj(xs) && b is .Obj(ys) { return Doc.Obj(members_between(xs, ys)) }
+    if a is .Rows(xs) && b is .Rows(ys) {
+        let out: Vec<Row> = []
+        for i in 0..xs.len() {
+            match (find_row(ys, xs[i].id, i)) {
+                .Some(k) => { let ms = members_between(xs[i].fields, ys[k].fields); if !ms.is_empty() { out.push(Row { id: xs[i].id.clone(), fields: move ms }) } },
+                .None => out.push(Row { id: xs[i].id.clone(), gone: true, fields: [] }),
+            }
+        }
+        for i in 0..ys.len() { if find_row(xs, ys[i].id, i) is .None { out.push(Row { id: ys[i].id.clone(), fresh: true, fields: ys[i].fields.clone() }) } }
+        out.sort_by(|x: Row, y: Row| -> std.Ordering { x.id.cmp(y.id) })
+        return Doc.Rows(move out)
+    }
+    new_doc(b.clone())
+}
+
+priv fn members_between(xs: [Member], ys: [Member]) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for i in 0..xs.len() { let b = get(ys, xs[i].key); if b != xs[i].val { out.push(Member { key: xs[i].key.clone(), val: change_between(xs[i].val, b) }) } }
+    for i in 0..ys.len() { if !member_there(xs, ys[i].key) { put(mut out, ys[i].key, new_doc(ys[i].val.clone())) } }
+    out
+}

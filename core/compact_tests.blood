@@ -1,0 +1,17 @@
+namespace bd_core
+
+test "content and changes come back from storage as they went in" {
+    let all = contents()
+    let ps = changes()
+    for i in 0..ps.len() { all.push(ps[i].clone()) }
+    let odd: Vec<str> = ["[]", "[1,\"a]\\\"\",{\"x\":[2]}]", "\"za\\\\\\\"b\"", "-1.5e3", "true", "\"zażółć\""]
+    for i in 0..odd.len() {
+        all.push(Doc.Obj([Member { key: "k\"\\\n${i}", val: Doc.Val(odd[i].clone()) }]))
+        all.push(Doc.Rows([Row { id: "r\"${i}", fresh: i % 2 == 0, fields: [Member { key: POS, val: Doc.Val("\"000001\"") }, Member { key: "a", val: Doc.New([Doc.Val(odd[i].clone())]) }] }]))
+        all.push(Doc.Rows([Row { id: "r", gone: true, fields: [] }, Row { id: "s", fields: [Member { key: "z", val: Doc.Val(odd[i].clone()) }] }]))
+    }
+    let bad = 0u64
+    for i in 0..all.len() { if unpack(pack(all[i])) != all[i] { bad += 1 } }
+    assert all.len() > 90
+    assert bad == 0
+}

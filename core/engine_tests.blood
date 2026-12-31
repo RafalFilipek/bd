@@ -1,0 +1,22 @@
+namespace bd_core
+
+test "writing on in a draft never hides a conflict" {
+    let ds = contents()
+    let ps = changes()
+    let bad = 0u64
+    let seen = 0u64
+    for a in 0..ds.len() { for b in 0..ds.len() { for i in 0..ps.len() {
+        if (a + b + i) % 3 != 0 { continue }
+        let c = Change { id: "e", patch: ps[i].clone(), was: inverse(ds[a], ps[i]) }
+        if c.was == inverse(ds[b], ps[i]) { continue }
+        for j in 0..ps.len() {
+            if (a + j) % 5 != 0 { continue }
+            let d = Change { id: "e", patch: c.patch.clone(), was: c.was.clone() }
+            extend(mut d, ps[j].clone(), ds[b])
+            seen += 1
+            if d.was == inverse(ds[b], d.patch) { bad += 1 }
+        }
+    } } }
+    assert seen > 10000
+    assert bad == 0
+}

@@ -1,0 +1,112 @@
+namespace bd_core
+
+// Every content and every change of a small world, against the code that serves requests.
+
+fn val(s: str) -> Doc { Doc.Val(s.clone()) }
+fn one(k: str, d: Doc) -> Doc { Doc.Obj([Member { key: k.clone(), val: d.clone() }]) }
+
+/// What can be under one key: two values, an object with one key, a list of up to two rows with a place and a value.
+fn contents() -> Vec<Doc> {
+    let out: Vec<Doc> = [Doc.Null, val("1"), val("2"), one("x", val("1")), one("x", val("2"))]
+    out.push(Doc.Obj([Member { key: "x", val: val("1") }, Member { key: "y", val: val("1") }]))
+    let rows: Vec<Vec<Member>> = [[], [Member { key: "v", val: val("1") }], [Member { key: POS, val: val("5") }], [Member { key: POS, val: val("7") }, Member { key: "v", val: val("2") }]]
+    for i in 0..rows.len() {
+        out.push(Doc.Rows([Row { id: "a", fields: rows[i].clone() }]))
+        out.push(Doc.Rows([Row { id: "b", fields: rows[i].clone() }]))
+        for j in 0..rows.len() {
+            let p = place_of(Row { id: "a", fields: rows[i].clone() })
+            let q = place_of(Row { id: "b", fields: rows[j].clone() })
+            let a = Row { id: "a", fields: rows[i].clone() }
+            let b = Row { id: "b", fields: rows[j].clone() }
+            out.push(if q < p { Doc.Rows([b, a]) } else { Doc.Rows([a, b]) })
+        }
+    }
+    out
+}
+
+fn changes() -> Vec<Doc> {
+    let out: Vec<Doc> = [Doc.Null, val("1"), val("2")]
+    let small: Vec<Doc> = [Doc.Null, val("1"), val("2"), Doc.New([one("z", val("1"))])]
+    let has = contents()
+    for i in 3..has.len() { if i < 6 || i % 5 == 0 { out.push(Doc.New([has[i].clone()])) } }
+    for i in 0..small.len() {
+        out.push(one("x", small[i]))
+        out.push(one("y", small[i]))
+    }
+    out.push(Doc.Obj([Member { key: "x", val: Doc.Null }, Member { key: "y", val: val("2") }]))
+    let rows: Vec<Row> = [
+        Row { id: "a", gone: true, fields: [] },
+        Row { id: "a", fields: [Member { key: "v", val: val("2") }] },
+        Row { id: "a", fields: [Member { key: "v", val: Doc.Null }] },
+        Row { id: "a", fields: [Member { key: POS, val: val("9") }] },
+        Row { id: "a", fresh: true, fields: [Member { key: POS, val: val("1") }] },
+        Row { id: "a", fresh: true, fields: [Member { key: "v", val: val("1") }] },
+    ]
+    for i in 0..rows.len() {
+        let b = rows[i].clone()
+        b.id = "b"
+        out.push(Doc.Rows([rows[i].clone()]))
+        out.push(Doc.Rows([b]))
+        for j in 0..rows.len() {
+            let c = rows[j].clone()
+            c.id = "b"
+            out.push(Doc.Rows([rows[i].clone(), c]))
+        }
+    }
+    out
+}
+
+test "undoing a change gives back exactly what was there" {
+    let ds = contents()
+    let ps = changes()
+    let bad = 0u64
+    for i in 0..ds.len() { for j in 0..ps.len() {
+        if apply(apply(ds[i].clone(), ps[j]), inverse(ds[i], ps[j])) != ds[i] { bad += 1 }
+    } }
+    assert ds.len() > 25 && ps.len() > 60
+    assert bad == 0
+}
+
+test "two changes made into one do the same as one after the other" {
+    let ds = contents()
+    let ps = changes()
+    let bad = 0u64
+    for j in 0..ps.len() { for k in 0..ps.len() {
+        let both = compose(ps[j], ps[k])
+        for i in 0..ds.len() { if apply(ds[i].clone(), both) != apply(apply(ds[i].clone(), ps[j]), ps[k]) { bad += 1 } }
+    } }
+    assert bad == 0
+}
+
+test "drafts without a conflict give the same result in either order" {
+    let ds = contents()
+    let ps = changes()
+    let bad = 0u64
+    let free = 0u64
+    for i in 0..ds.len() { for j in 0..ps.len() {
+        let after = apply(ds[i].clone(), ps[j])
+        for k in 0..ps.len() {
+            if inverse(after, ps[k]) != inverse(ds[i], ps[k]) { continue }
+            let other = apply(ds[i].clone(), ps[k])
+            if inverse(other, ps[j]) != inverse(ds[i], ps[j]) { continue }
+            free += 1
+            if apply(after.clone(), ps[k]) != apply(other, ps[j]) { bad += 1 }
+        }
+    } }
+    assert free > 1000
+    assert bad == 0
+}
+
+test "two inverses differ exactly when a place is named" {
+    let ds = contents()
+    let ps = changes()
+    let bad = 0u64
+    for i in 0..ds.len() { for j in 0..ds.len() { for k in 0..ps.len() {
+        let a = inverse(ds[i], ps[k])
+        let b = inverse(ds[j], ps[k])
+        let places: Vec<str> = []
+        differences(a, b, "", mut places)
+        if (a == b) != places.is_empty() { bad += 1 }
+    } } }
+    assert bad == 0
+}

@@ -1,0 +1,121 @@
+namespace bd_shop
+
+// Variants in the application: a market, a language, B2B, a signed-in customer are all "other values for some
+// readers". They are ordinary rows of the document, so drafts, the plan, approval, undo and conflicts work on
+// each single value without the engine knowing what a market is.
+//
+// "variants_for": [{"id":"pl-b2b","when":[{"id":"market","is":"pl"},{"id":"segment","is":"b2b"}],
+//                   "set":[{"id":"variants[v1].prices[m1].amount","to":"8.00"}]}]
+// Rows apply in the order of the list; a later one wins.
+
+pub fn override_fields() -> Field {
+    Field { name: "variants_for", kind: Kind.List { min: 0, max: 200, fields: [
+        Field { name: "when", required: true, kind: Kind.List { min: 1, max: 6, fields: [Field { name: "is", kind: Kind.Text, required: true }] } },
+        Field { name: "set", required: true, kind: Kind.List { min: 1, max: 2000, fields: [Field { name: "to", kind: Kind.Any, required: true }] } },
+    ] } }
+}
+
+pub struct Ctx { pub dim: str, pub value: str }
+
+priv fn rows_at(ms: [bd_core.Member], key: str) -> Vec<bd_core.Row> { if bd_core.get(ms, key) is .Rows(r) { r } else { [] } }
+
+/// The content for a reader. `misses`: overrides that point at a row that is not there.
+pub fn resolve(doc: bd_core.Doc, ctx: [Ctx], mut misses: Vec<str>) -> bd_core.Doc {
+    let .Obj(ms) = doc else { return doc.clone() }
+    let out = doc.clone()
+    let rules = rows_at(ms, "variants_for")
+    for i in 0..rules.len() {
+        let conds = rows_at(rules[i].fields, "when")
+        let fits = true
+        for k in 0..conds.len() { if !in_ctx(ctx, conds[k].id, text_of(bd_core.get(conds[k].fields, "is"))) { fits = false } }
+        if !fits { continue }
+        let sets = rows_at(rules[i].fields, "set")
+        for k in 0..sets.len() {
+            if set_at(mut out, sets[k].id, bd_core.get(sets[k].fields, "to")) { continue }
+            misses.push("variants_for[${rules[i].id}].set[${sets[k].id}]")
+        }
+    }
+    bd_core.apply(move out, bd_core.Doc.Obj([bd_core.Member { key: "variants_for", val: bd_core.Doc.Null }]))
+}
+
+priv fn in_ctx(ctx: [Ctx], dim: str, value: str) -> bool { for i in 0..ctx.len() { if ctx[i].dim == dim && ctx[i].value == value { return true } }; false }
+
+/// Sets one value at `a[r].b[s].c`. False when a row on the way is missing.
+priv fn set_at(mut d: bd_core.Doc, path: str, val: bd_core.Doc) -> bool {
+    let dot = path.len()
+    let depth = 0i64
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '[' { depth += 1 } else if c == ']' { depth -= 1 } else if c == '.' && depth == 0 { dot = i; break }
+    }
+    let head: str = path[..dot].clone()
+    let rest: str = if dot < path.len() { path[(dot + 1)..].clone() } else { "" }
+    let .Obj(ms) = std.mem.replace(mut d, bd_core.Doc.Null) else { return false }
+    let ok = set_in(mut ms, head, rest, val)
+    d = bd_core.Doc.Obj(move ms)
+    ok
+}
+
+priv fn set_in(mut ms: Vec<bd_core.Member>, head: str, rest: str, val: bd_core.Doc) -> bool {
+    if !head.ends_with("]") {
+        let (is_there, at) = bd_core.find_member(ms, head)
+        if rest.is_empty() {
+            if is_there { ms[at].val = val.clone() } else { ms.insert(at, bd_core.Member { key: head.clone(), val: val.clone() }) catch { std.NotFound => return false } }
+            return true
+        }
+        return is_there && set_at(mut ms[at].val, rest, val)
+    }
+    let open = 0u64
+    while open < head.len() && head.byte(open) != '[' { open += 1 }
+    let (is_there, at) = bd_core.find_member(ms, head[..open])
+    if !is_there { return false }
+    let .Rows(rows) = std.mem.replace(mut ms[at].val, bd_core.Doc.Null) else { return false }
+    let ok = false
+    if bd_core.find_row(rows, head[(open + 1)..(head.len() - 1)], 0) is .Some(k) && !rest.is_empty() {
+        let inner = bd_core.Doc.Obj(std.mem.replace(mut rows[k].fields, []))
+        ok = set_at(mut inner, rest, val)
+        if move inner is .Obj(back) { rows[k].fields = move back }
+    }
+    ms[at].val = bd_core.Doc.Rows(move rows)
+    ok
+}
+
+/// Every reader that can see something different: all combinations of the values the rows mention, and "none of
+/// them" for each dimension. `None` when there are more than `most`.
+pub fn readers(doc: bd_core.Doc, most: u64) -> Option<Vec<Vec<Ctx>>> {
+    let out: Vec<Vec<Ctx>> = [[]]
+    let .Obj(ms) = doc else { return .Some(out) }
+    let rules = rows_at(ms, "variants_for")
+    let dims: Vec<str> = []
+    let vals: Vec<Vec<str>> = []
+    for i in 0..rules.len() {
+        let conds = rows_at(rules[i].fields, "when")
+        for k in 0..conds.len() {
+            let at = 0u64
+            while at < dims.len() && dims[at] != conds[k].id { at += 1 }
+            if at == dims.len() { dims.push(conds[k].id.clone()); vals.push([]) }
+            let v = text_of(bd_core.get(conds[k].fields, "is"))
+            if !vals[at].contains(v) { vals[at].push(v) }
+        }
+    }
+    for d in 0..dims.len() {
+        if out.len() * (vals[d].len() + 1) > most { return .None }
+        let next: Vec<Vec<Ctx>> = []
+        for i in 0..out.len() {
+            next.push(copy_ctx(out[i]))
+            for v in 0..vals[d].len() { let c = copy_ctx(out[i]); c.push(Ctx { dim: dims[d].clone(), value: vals[d][v].clone() }); next.push(move c) }
+        }
+        out = move next
+    }
+    .Some(out)
+}
+
+priv fn copy_ctx(xs: [Ctx]) -> Vec<Ctx> { let out: Vec<Ctx> = []; for i in 0..xs.len() { out.push(Ctx { dim: xs[i].dim.clone(), value: xs[i].value.clone() }) }; out }
+
+/// `market:pl,segment:b2b`
+pub fn reader_from(who: str) -> Vec<Ctx> {
+    let out: Vec<Ctx> = []
+    let parts = who.split(",")
+    for i in 0..parts.len() { let kv = parts[i].split(":"); if kv.len() == 2 { out.push(Ctx { dim: kv[0].clone(), value: kv[1].clone() }) } }
+    out
+}

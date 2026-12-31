@@ -1,0 +1,209 @@
+namespace bd_core
+
+/// Reads JSON as content, or as a change when `change` is set: then `{"$new": x}`, `$gone`, `$new` on a row and
+/// `$after` have their meaning. `[]` and `{}` as content are absence; in a change `[]` clears and `{}` changes nothing.
+pub fn read_doc(v: std.json.Value, change: bool, at: str, mut bad: Vec<Problem>) -> Doc {
+    match v {
+        .Null => Doc.Null,
+        .List { items } => {
+            if items.len() == 0 { return Doc.Null }
+            let rows = 0u64
+            for i in 0..items.len() { if id_of(items.get(i)) is .Some(_) { rows += 1 } }
+            if rows != items.len() { return Doc.Val(std.json.encode(v)) }
+            read_rows(items, change, at, mut bad)
+        },
+        .Object { keys, values } => {
+            if change && keys.len() == 1 && keys.get(0) == "$$new" {
+                return match (read_doc(values.get(0), false, at, mut bad)) { .Null => Doc.Null, .Val(s) => Doc.Val(s), d => Doc.New([d]) }
+            }
+            let ms = read_fields(keys, values, change, false, at, mut bad)
+            if ms.is_empty() && !change { Doc.Null } else { Doc.Obj(move ms) }
+        },
+        _ => Doc.Val(std.json.encode(v)),
+    }
+}
+
+priv fn id_of(v: std.json.Value) -> Option<str> { match (v.get_view("id")) { .Some(x) => x.as_str(), .None => .None } }
+
+priv fn read_fields(keys: buf<str>, values: buf<std.json.Value>, change: bool, row: bool, at: str, mut bad: Vec<Problem>) -> Vec<Member> {
+    let ms: Vec<Member> = []
+    for i in 0..keys.len() {
+        let k: str = keys.get(i).clone()
+        if row && (k == "id" || k == "$$gone" || k == "$$new" || k == "$$after") { continue }
+        let place = join(at, k)
+        if k.starts_with("$$") && !(row && k == POS) { bad.push(problem(place, "reserved", "names with $$ are the engine's")); continue }
+        let d = read_doc(values.get(i), change, place, mut bad)
+        if !change && d is .Null { continue }
+        if change && d is .Obj(x) && x.is_empty() { continue }
+        ms.push(Member { key: move k, val: move d })
+    }
+    ms.sort_by(|a: Member, b: Member| -> std.Ordering { a.key.cmp(b.key) })
+    for i in 1..ms.len() { if ms[i].key == ms[i - 1].key { bad.push(problem(join(at, ms[i].key), "twice", "this name is given twice")) } }
+    ms
+}
+
+priv fn read_rows(items: buf<std.json.Value>, change: bool, at: str, mut bad: Vec<Problem>) -> Doc {
+    let out: Vec<Row> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let id: str = id_of(items.get(i)) ?? ""
+        let here = "${at}[${id}]"
+        if !seen.insert(id.clone()) { bad.push(problem(here, "twice", "this id is used twice")) }
+        let std.json.Value.Object { keys, values } = items.get(i) else { continue }
+        let gone = change && flag(items.get(i), "$$gone")
+        let fresh = change && flag(items.get(i), "$$new")
+        let fields: Vec<Member> = if gone { [] } else { read_fields(keys, values, change && !fresh, true, here, mut bad) }
+        if change { if items.get(i).get_view("$$after") is .Some(a) {
+            fields.push(Member { key: AFTER, val: Doc.Val(std.json.encode(a)) })
+            fields.sort_by(|a: Member, b: Member| -> std.Ordering { a.key.cmp(b.key) })
+        } }
+        if !change && get(fields, POS) is .Null { insert_at(mut fields, 0, Member { key: POS, val: Doc.Val(nth_place(i)) }) }
+        out.push(Row { id: move id, gone, fresh, fields: move fields })
+    }
+    if change { out.sort_by(|a: Row, b: Row| -> std.Ordering { a.id.cmp(b.id) }) }
+    Doc.Rows(move out)
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool { match (v.get_view(key)) { .Some(x) => x.as_bool() ?? false, .None => false } }
+
+pub const AFTER: str = "$$after"
+
+// --- Places in a list -----------------------------------------------------------------------------------
+
+/// Digits after the decimal point. Six digits number a list; more squeeze a row between two others.
+pub fn nth_place(i: u64) -> str {
+    let s = "${i + 1000001}"
+    "\"${s[1..]}\""
+}
+
+priv fn digit(s: str, i: u64) -> u64 { if i < s.len() { (s.byte(i) - '0').to_u64() } else { 0 } }
+
+/// A place after `a` and before `b`; an empty `b` is the end.
+pub fn between(a: str, b: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let open = b.is_empty()
+    let i = 0u64
+    loop {
+        let x = digit(a, i)
+        let y = if open { 10 } else { digit(b, i) }
+        if y > x + 1 || (y == x + 1 && open) {
+            if y - x >= 2 { out.push_byte('0' + ((x + y) / 2).to_u8()); break }
+        }
+        out.push_byte('0' + x.to_u8())
+        if y > x { open = true }
+        i += 1
+    }
+    out.to_str() ?? "5"
+}
+
+priv fn bare(place: str) -> str { if place.len() >= 2 { place[1..(place.len() - 1)].clone() } else { "" } }
+
+/// Turns "after that row" and "at the end" into places, looking at what the author of the change sees.
+pub fn settle_places(mut change: Doc, seen: Doc) {
+    match move change {
+        .Obj(ms) => { settle_members(mut ms, seen); change = Doc.Obj(move ms) },
+        .Rows(rows) => {
+            let have: Vec<Row> = if seen is .Rows(r) { r.clone() } else { [] }
+            let last: str = if have.is_empty() { "" } else { bare(place_of(have[have.len() - 1])) }
+            for i in 0..rows.len() {
+                if rows[i].gone { continue }
+                let at = find_row(have, rows[i].id, i)
+                let (asked, k) = find_member(rows[i].fields, AFTER)
+                if asked {
+                    let after: str = match (rows[i].fields[k].val) { .Val(s) => bare(s), _ => "" }
+                    if rows[i].fields[k].val == Doc.Val("null") { after = "" }
+                    drop_at(mut rows[i].fields, k)
+                    let p = 0u64
+                    let from: str = ""
+                    if find_row(have, after, 0) is .Some(j) { from = bare(place_of(have[j])); p = j + 1 }
+                    let to: str = if p < have.len() { bare(place_of(have[p])) } else { "" }
+                    set_place(mut rows[i], if to == from { "${from}5" } else { between(from, to) })
+                } else if at is .None && get(rows[i].fields, POS) is .Null {
+                    last = next_place(last)
+                    set_place(mut rows[i], last)
+                } else if rows[i].fresh && at is .Some(j) && get(rows[i].fields, POS) is .Null {
+                    set_place(mut rows[i], bare(place_of(have[j])))
+                }
+                let under: Vec<Member> = match at { .Some(j) => if rows[i].fresh { [] } else { have[j].fields.clone() }, .None => [] }
+                settle_members(mut rows[i].fields, Doc.Obj(move under))
+            }
+            change = Doc.Rows(move rows)
+        },
+        d => change = move d,
+    }
+}
+
+priv fn settle_members(mut ms: Vec<Member>, seen: Doc) {
+    let have: [Member] = match seen { .Obj(x) => x, _ => [] }
+    for i in 0..ms.len() {
+        if !(ms[i].val is .Obj(_) | .Rows(_)) { continue }
+        settle_places(mut ms[i].val, get(have, ms[i].key))
+    }
+}
+
+/// The next whole place after `last`, which may be a squeezed one.
+priv fn next_place(last: str) -> str {
+    let n = 0u64
+    for i in 0..6 { n = n * 10 + digit(last, i) }
+    if last.is_empty() { bare(nth_place(0)) } else { bare(nth_place(n + 1)) }
+}
+
+priv fn set_place(mut r: Row, place: str) {
+    let (is_there, at) = find_member(r.fields, POS)
+    let v = Doc.Val("\"${place}\"")
+    if is_there { r.fields[at].val = move v } else { insert_at(mut r.fields, at, Member { key: POS, val: move v }) }
+}
+
+// --- Writing --------------------------------------------------------------------------------------------
+
+/// `places`: also write what only the engine needs, for storage.
+pub fn write_doc(d: Doc, places: bool, mut out: std.bytes.Bytes) {
+    match d {
+        .Null => out.push_str("null"),
+        .Val(s) => out.push_str(s),
+        .New(v) => { out.push_str("{\"$$new\":"); write_doc(v[0], places, mut out); out.push_byte('}') },
+        .Obj(ms) => { out.push_byte('{'); write_members(ms, true, places, mut out); out.push_byte('}') },
+        .Rows(rows) => {
+            out.push_byte('[')
+            for i in 0..rows.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("{\"id\":")
+                out.push_str(std.json.encode(rows[i].id))
+                if rows[i].gone { out.push_str(",\"$$gone\":true") }
+                if rows[i].fresh { out.push_str(",\"$$new\":true") }
+                write_members(rows[i].fields, false, places, mut out)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        },
+    }
+}
+
+priv fn write_members(ms: [Member], start: bool, places: bool, mut out: std.bytes.Bytes) {
+    let first = start
+    for i in 0..ms.len() {
+        if !places && ms[i].key == POS { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str(std.json.encode(ms[i].key))
+        out.push_byte(':')
+        write_doc(ms[i].val, places, mut out)
+    }
+}
+
+pub fn to_json(d: Doc, places: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    write_doc(d, places, mut out)
+    out.to_str() ?? "null"
+}
+
+@derive(Eq, Show)
+pub struct Problem { pub path: str, pub code: str, pub message: str }
+pub fn problem(path: str, code: str, message: str) -> Problem { Problem { path: path.clone(), code: code.clone(), message: message.clone() } }
+
+/// Stored content as a reader gets it.
+pub fn without_places(raw: str) -> str {
+    let bad: Vec<Problem> = []
+    if !raw.contains(POS) { return raw.clone() }
+    try { to_json(read_doc(std.json.Value.parse(raw)?, false, "", mut bad), false) } catch { std.json.Bad { .. } => raw.clone() }
+}

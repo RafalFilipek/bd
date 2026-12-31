@@ -1,0 +1,79 @@
+namespace bd_shop
+
+// The same shop some time later: what it takes to change a model over content that is already there. The model is
+// written as it is now, and a step says how the old content gets there.
+
+pub fn next_steps() -> Vec<bd_core.ModelStep> {
+    [
+        bd_core.ModelStep { name: "colour", script: "
+in offer
+  rename variants[*].color to colour
+  rename promo_price to promo
+  remove variants[*].size
+" },
+        bd_core.ModelStep { name: "unit", script: "
+in offer where unit is null
+  unit = \"szt\"
+in brand where active is null
+  active = false
+" },
+    ]
+}
+
+/// A value counted from another one. It is counted once: from then on it is a field like any other.
+pub fn gross_steps() -> Vec<bd_core.ModelStep> {
+    let all = next_steps()
+    all.push(bd_core.ModelStep { name: "gross", script: "
+in offer where price not null
+  gross = price * 1.23
+" })
+    all
+}
+
+pub fn next_catalog() -> Vec<Collection> {
+    let cols = catalog()
+    let .Some(b) = collection_of(cols, "brand:") else { return cols }
+    let .Some(o) = collection_of(cols, "offer:") else { return cols }
+    cols[b].fields = [txt("name", true), Field { name: "active", kind: Kind.Bool, required: true },
+        // Two things that point at each other.
+        of("star", Kind.Ref("offer")), of("owner", Kind.Ref("brand"))]
+    let fs = renamed(cols[o].fields, "promo_price", "promo")
+    fs.push(txt("unit", true))
+    fs.push(of("gross", Kind.Money))
+    if field_at(fs, "variants") is .Some(v) && fs[v].kind is .List { fields, min, max } {
+        let inner = renamed(fields, "color", "colour")
+        let left: Vec<Field> = []
+        for i in 0..inner.len() { if inner[i].name != "size" { left.push(inner[i].clone()) } }
+        fs[v].kind = Kind.List { fields: move left, min, max }
+    }
+    cols[o].fields = move fs
+    cols[o].rules[0] = Rule { id: "promo_at_most_price", on: [], field: "promo", message: "the promotion is above the price",
+        demand: Demand.Must(Cond.Compare { left: look("promo"), op: Op.AtMost, right: look("price") }) }
+    cols[o].rules.push(Rule { id: "gross_not_below", on: [], field: "gross", message: "the gross price is below the price",
+        demand: Demand.Must(Cond.Compare { left: look("price"), op: Op.AtMost, right: look("gross") }) })
+    cols
+}
+
+priv fn renamed(fields: [Field], old: str, new: str) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for i in 0..fields.len() { let f = fields[i].clone(); if f.name == old { f.name = new.clone() }; out.push(move f) }
+    out
+}
+
+pub fn next_lists() -> Vec<bd_core.IndexDef> {
+    let all = lists()
+    all[0].cols[4] = col("promo", bd_core.ColKind.Num)
+    all[1].cols = [col("sku", bd_core.ColKind.Text), col("colour", bd_core.ColKind.Text)]
+    all
+}
+
+/// A new rule and no step: old content may break it.
+pub fn strict_catalog() -> Vec<Collection> {
+    let cols = catalog()
+    if collection_of(cols, "offer:") is .Some(o) {
+        cols[o].rules.push(Rule { id: "active_needs_slug", on: [], field: "slug", message: "an active offer needs an address",
+            when: is_text("status", "active"), demand: Demand.Must(Cond.Present(look("slug"))) })
+        cols[o].unique = ["slug", "name"]
+    }
+    cols
+}

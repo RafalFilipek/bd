@@ -1,0 +1,59 @@
+namespace bd_shop
+
+priv fn j(s: str, change: bool) -> bd_core.Doc { let bad: Vec<bd_core.Problem> = []; try { bd_core.read_doc(std.json.Value.parse(s)?, change, "", mut bad) } catch { std.json.Bad { .. } => bd_core.Doc.Val("0") } }
+
+priv fn same_verdict(id: str, base: str, asks: Vec<str>) -> (u64, u64, u64) needs { bd_core.Rules } {
+    let brand = j("{\"name\":\"B\",\"active\":true}", false)
+    let others: Vec<bd_core.Seen> = [bd_core.Seen { id: "brand:b", doc: brand }]
+    let ps: Vec<bd_core.Doc> = []
+    for i in 0..asks.len() { ps.push(j(asks[i], true)) }
+    let d0 = j(base, false)
+    let differ = 0u64
+    let good = 0u64
+    let refused = 0u64
+    let layer: Vec<bd_core.Doc> = [d0]
+    for round in 0..3 {
+        let next: Vec<bd_core.Doc> = []
+        for i in 0..layer.len() { for k in 0..ps.len() {
+            let p = ps[k].clone()
+            bd_core.settle_places(mut p, layer[i])
+            let d = bd_core.apply(layer[i].clone(), p)
+            let full = bd_core.Rules.check(id, d, others, bd_core.Doc.New([])).is_empty()
+            let part = bd_core.Rules.check(id, d, others, p).is_empty()
+            if full != part { differ += 1 }
+            if full { good += 1; if round < 2 && !next.contains(d) { next.push(move d) } } else { refused += 1 }
+        } }
+        layer = move next
+    }
+    (differ, good, refused)
+}
+
+test "looking only at what was touched gives the same verdict as looking at everything" {
+    provide { Rules.Catalog(catalog(), lists(), [], "") } {
+        let (a, good, refused) = same_verdict("cookbook:1", "{\"title\":\"T\",\"tags\":[{\"id\":\"f\",\"label\":\"F\"},{\"id\":\"g\",\"label\":\"G\"}],\"recipes\":[{\"id\":\"1\",\"main\":true,\"portions\":[{\"id\":\"p\",\"amount\":\"1\"}],\"ingredients\":[{\"id\":\"a\",\"tag\":\"f\",\"kind\":\"words\",\"words\":\"x\"}],\"steps\":[{\"id\":\"k\",\"type\":\"written\",\"text\":\"Go\",\"photo\":\"/\",\"spoken_text\":\"Go there\"}]},{\"id\":\"2\",\"portions\":[{\"id\":\"p\",\"amount\":\"1\"}],\"ingredients\":[{\"id\":\"a\",\"tag\":\"f\",\"kind\":\"words\",\"words\":\"y\"}]}]}", [
+            "{\"tags\":[{\"id\":\"f\",\"$$gone\":true}]}", "{\"tags\":[{\"id\":\"g\",\"$$gone\":true}]}", "{\"tags\":null}", "{\"tags\":[{\"id\":\"h\"}]}",
+            "{\"recipes\":[{\"id\":\"2\",\"main\":true}]}", "{\"recipes\":[{\"id\":\"1\",\"main\":null}]}",
+            "{\"recipes\":[{\"id\":\"2\",\"ingredients\":[{\"id\":\"a\",\"words\":\"x\"}]}]}", "{\"recipes\":[{\"id\":\"1\",\"ingredients\":[{\"id\":\"a\",\"words\":\"y\"}]}]}",
+            "{\"recipes\":[{\"id\":\"1\",\"ingredients\":[{\"id\":\"a\",\"kind\":\"choice\"}]}]}", "{\"recipes\":[{\"id\":\"1\",\"ingredients\":[{\"id\":\"a\",\"kind\":\"choice\",\"choice\":true}]}]}",
+            "{\"recipes\":[{\"id\":\"1\",\"ingredients\":[{\"id\":\"a\",\"tag\":\"g\"}]}]}", "{\"recipes\":[{\"id\":\"1\",\"ingredients\":[{\"id\":\"a\",\"words\":null}]}]}",
+            "{\"recipes\":[{\"id\":\"1\",\"steps\":[{\"id\":\"k\",\"text\":\"Stop\"}]}]}", "{\"recipes\":[{\"id\":\"1\",\"steps\":[{\"id\":\"k\",\"spoken_text\":\"Go or Stop\"}]}]}",
+            "{\"recipes\":[{\"id\":\"1\",\"steps\":[{\"id\":\"k\",\"type\":\"timer\"}]}]}", "{\"recipes\":[{\"id\":\"1\",\"steps\":[{\"id\":\"n\",\"type\":\"tool\",\"text\":\"S\",\"name\":\"p\"}]}]}",
+            "{\"recipes\":[{\"id\":\"1\",\"portions\":[{\"id\":\"p\",\"$$gone\":true}]}]}", "{\"recipes\":[{\"id\":\"1\",\"portions\":[{\"id\":\"q\",\"amount\":\"2\"}]}]}", "{\"recipes\":[{\"id\":\"1\",\"portions\":[{\"id\":\"q\",\"unit\":\"g\"}]}]}",
+            "{\"recipes\":[{\"id\":\"3\",\"main\":true,\"portions\":[{\"id\":\"p\",\"amount\":\"1\"}],\"ingredients\":[{\"id\":\"a\",\"tag\":\"f\",\"kind\":\"words\",\"words\":\"x\"}]}]}",
+            "{\"recipes\":[{\"id\":\"1\",\"$$gone\":true}]}", "{\"title\":null}", "{\"title\":5}", "{\"wrong\":1}", "{\"recipes\":[{\"id\":\"2\",\"$$new\":true,\"main\":true,\"portions\":[{\"id\":\"p\",\"amount\":\"1\"}],\"ingredients\":[{\"id\":\"a\",\"tag\":\"f\",\"kind\":\"words\",\"words\":\"x\"}]}]}",
+        ])
+        assert good > 500 && refused > 500
+        assert a == 0
+        let (b, good2, refused2) = same_verdict("offer:1", "{\"name\":\"A\",\"status\":\"active\",\"brand\":\"brand:b\",\"price\":\"5\",\"promo_price\":\"4\",\"variants\":[{\"id\":\"v\",\"sku\":\"s\",\"prices\":[{\"id\":\"m\",\"amount\":\"5\",\"promo\":\"4\"}]},{\"id\":\"w\",\"sku\":\"t\"}]}", [
+            "{\"price\":\"3\"}", "{\"price\":\"9\"}", "{\"promo_price\":\"6\"}", "{\"promo_price\":null}", "{\"brand\":null}", "{\"status\":\"draft\"}", "{\"status\":\"active\"}",
+            "{\"variants\":[{\"id\":\"v\",\"prices\":[{\"id\":\"m\",\"promo\":\"6\"}]}]}", "{\"variants\":[{\"id\":\"v\",\"prices\":[{\"id\":\"m\",\"amount\":\"3\"}]}]}", "{\"variants\":[{\"id\":\"v\",\"prices\":[{\"id\":\"m\",\"amount\":\"7\"}]}]}",
+            "{\"variants\":[{\"id\":\"v\",\"prices\":[{\"id\":\"m\",\"$$gone\":true}]}]}", "{\"variants\":[{\"id\":\"w\",\"prices\":[{\"id\":\"m\",\"promo\":\"6\"}]}]}",
+            "{\"variants\":[{\"id\":\"w\",\"sku\":\"s\"}]}", "{\"variants\":[{\"id\":\"w\",\"sku\":\"u\"}]}", "{\"variants\":[{\"id\":\"v\",\"sku\":\"u\"}]}", "{\"variants\":[{\"id\":\"v\",\"sku\":null}]}",
+            "{\"variants\":[{\"id\":\"v\",\"hazardous\":true}]}", "{\"variants\":[{\"id\":\"v\",\"un_code\":\"1\"}]}", "{\"variants\":[{\"id\":\"v\",\"un_code\":null}]}", "{\"variants\":[{\"id\":\"v\",\"$$gone\":true}]}", "{\"variants\":null}",
+            "{\"variants\":{\"$$new\":[{\"id\":\"v\",\"sku\":\"s\"},{\"id\":\"x\",\"sku\":\"s\"}]}}", "{\"attributes\":[{\"id\":\"a\",\"label\":\"L\",\"unit\":{\"code\":\"kg\"}}]}", "{\"attributes\":[{\"id\":\"a\",\"unit\":{\"code\":null}}]}", "{\"attributes\":[{\"id\":\"a\",\"label\":null}]}",
+            "{\"variants_for\":[{\"id\":\"pl\",\"when\":[{\"id\":\"market\",\"is\":\"pl\"}],\"set\":[{\"id\":\"price\",\"to\":\"3\"}]}]}", "{\"variants_for\":[{\"id\":\"pl\",\"when\":[{\"id\":\"market\",\"is\":\"pl\"}],\"set\":[{\"id\":\"variants[v].sku\",\"to\":\"t\"}]}]}",
+        ])
+        assert good2 > 500 && refused2 > 500
+        assert b == 0
+    }
+}

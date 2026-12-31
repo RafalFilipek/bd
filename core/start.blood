@@ -1,0 +1,363 @@
+namespace bd_core
+
+// Before a program serves anybody, the database has to fit it: the tables are there, the content has been through every
+// step of the model, all of it passes the rules of today, and so does every step of the plan. All of that happens in one
+// transaction. When anything does not fit, nothing has changed, and a program with the old model goes on.
+
+@derive(sql.Row)
+priv struct TextRow { val: str }
+@derive(sql.Row)
+priv struct OldRow { cset: i64, id: str, patch: str, was: str, undo: Option<str>, mark: Option<str>, state: str }
+@derive(std.Json)
+priv struct NewText { c: i64, i: str, p: str, w: str, u: str, m: str }
+@derive(std.Json)
+priv struct PlacedRef { c: i64, src: str, dst: str }
+
+pub struct Prepared {
+    /// The steps of the model taken now.
+    pub steps: Vec<str> = [],
+    /// Contents, planned changes, and changes in drafts and in the past, that these steps have rewritten.
+    pub contents: u64 = 0, pub planned: u64 = 0, pub others: u64 = 0,
+    /// Lines of the steps that found nothing to say something about.
+    pub idle: Vec<str> = [],
+    /// Everything was checked against the rules of today.
+    pub checked: bool = false,
+    pub lists: bool = false,
+}
+
+/// What stands in the way, one line for each problem.
+pub struct Unfit { pub problems: Vec<str>, pub total: u64 }
+
+priv struct Findings { lines: Vec<str>, total: u64 }
+priv fn find(mut f: Findings, move line: str) { f.total += 1; if f.lines.len() < 100 { f.lines.push(move line) } }
+
+/// Makes the database fit the program. `rehearse`: on a copy that is thrown away, while others go on writing.
+///
+/// Servers that start together do this one after another. A program with another model that is still running can only
+/// read from then on (`same_model`).
+pub fn prepare(rehearse: bool) -> Prepared needs { sql.Db, Rules, std.sys.Clock } fails { sql.Error, Unfit } {
+    let bad: Vec<Problem> = []
+    let ms: Vec<Remodel> = []
+    let steps = Rules.steps()
+    for i in 0..steps.len() { ms.push(remodel_from(steps[i], mut bad)) }
+    if bad.len() > 0 { let out: Vec<str> = []; for i in 0..bad.len() { out.push("${bad[i].path}: ${bad[i].message}") }; fail Unfit { total: out.len(), problems: move out } }
+    sql.Db.exec_script("select pg_advisory_xact_lock(4712); create extension if not exists pg_trgm; create extension if not exists unaccent; ${TABLES}")?
+    let tries = 0u64
+    loop {
+        tries += 1
+        try { return prepare_once(rehearse, steps, ms)? } catch {
+            // Somebody was writing. They hold their entities and want more, so waiting in their way could stop both.
+            sql.Error.Busy => { if tries == 200 { fail sql.Error.Busy }; std.time.sleep(std.time.millis(50)) },
+            _ => ?,
+        }
+    }
+}
+
+priv fn prepare_once(rehearse: bool, steps: [ModelStep], ms: [Remodel]) -> Prepared needs { sql.Db, Rules } fails { sql.Error, Unfit } {
+    let defs = Rules.indexes()
+    let want = describe(defs)
+    let version = Rules.version()
+    sql.tx(|mut tx: sql.Tx| -> Prepared {
+        if rehearse {
+            // Tables of a session hide the real ones with the same name.
+            let _ = tx.exec(sql"set transaction isolation level repeatable read")?
+            let home: str = tx.scalar<str>(sql"select quote_ident(current_schema())")?
+            let names = ["entity", "cset", "change", "refs", "meta"]
+            for i in 0..names.len() {
+                let _ = tx.exec(sql.unsafe_raw("create temp table ${names[i]}(like ${home}.${names[i]} including all) on commit drop"))?
+                let _ = tx.exec(sql.unsafe_raw("insert into ${names[i]} select * from ${home}.${names[i]}"))?
+                let _ = tx.exec(sql.unsafe_raw("analyze ${names[i]}"))?
+            }
+        } else { let _ = tx.exec(sql"select pg_advisory_xact_lock(4712)")? }
+        let out = Prepared { }
+        let old_lists: Option<TextRow> = tx.query_opt<TextRow>(sql"select val from meta where key = 'lists'")?
+        let old_model: Option<TextRow> = tx.query_opt<TextRow>(sql"select val from meta where key = 'model'")?
+        let old_steps: Option<TextRow> = tx.query_opt<TextRow>(sql"select val from meta where key = 'steps'")?
+        let empty: bool = tx.scalar<bool>(sql"select not exists (select 1 from entity) and not exists (select 1 from change)")?
+        let done: Vec<ModelStep> = match old_steps { .Some(r) => std.json.decode<Vec<ModelStep>>(r.val) catch { _ => fail Unfit { problems: ["the list of steps in the database cannot be read"], total: 1 } }, .None => [] }
+        for i in 0..done.len() {
+            if i >= steps.len() { fail Unfit { problems: ["the database is ahead of this program: it has been through the step ${done[i].name}"], total: 1 } }
+            if done[i] != steps[i] { fail Unfit { problems: ["the step ${done[i].name} has run with another text or in another order: a step that has run cannot be changed, write a new one"], total: 1 } }
+        }
+        // Nothing to lead anywhere: an empty database starts with the present model.
+        let pending: u64 = if empty { steps.len() } else { done.len() }
+        let lists = !(old_lists is .Some(o) && o.val == want)
+        let model = !(old_model is .Some(o) && o.val == version) || pending < steps.len()
+        if !lists && !model { return out }
+        if !rehearse {
+            // Nobody writes, reading goes on. The usual write begins with `entity`, so it either ends first or waits.
+            let _ = tx.exec(sql"set local lock_timeout = '300ms'")?
+            let _ = tx.exec(sql"lock table entity, cset, change in exclusive mode")?
+            let _ = tx.exec(sql"set local lock_timeout = 0")?
+        }
+        let f = Findings { lines: [], total: 0 }
+        if pending < steps.len() { rewrite(tx, ms[pending..], mut out, mut f)? }
+        for i in pending..steps.len() { out.steps.push(steps[i].name.clone()) }
+        if f.total == 0 && model { check_all(tx, mut f)?; out.checked = !empty }
+        if f.total > 0 { fail Unfit { problems: f.lines.clone(), total: f.total } }
+        if (lists || pending < steps.len()) && !rehearse { make_lists(tx, defs)?; out.lists = old_lists is .Some(_) }
+        put_meta(tx, "lists", want)?
+        put_meta(tx, "model", version)?
+        put_meta(tx, "steps", std.json.encode(steps.to_vec()))?
+        out
+    })?
+}
+
+priv fn put_meta(tx: sql.Tx, key: str, val: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"insert into meta(key, val) values ($key, $val) on conflict(key) do update set val = excluded.val")?
+}
+
+priv fn next_ids(tx: sql.Tx, after: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<IdRow> = tx.query_as<IdRow>(sql"select id from (select id collate \"C\" as id from entity where id collate \"C\" > $after union select id collate \"C\" from change where id collate \"C\" > $after) x order by id limit 500")?
+    let out: Vec<str> = []
+    for i in 0..rows.len() { out.push(rows[i].id.clone()) }
+    out
+}
+
+priv fn docs_of(tx: sql.Tx, ids: [str]) -> Vec<Seen> needs { sql.Db } fails { sql.Error } {
+    let want = ids_json(ids)
+    let rows: Vec<DocRow> = tx.query_as<DocRow>(sql"select id, doc from entity where id = any(array(select jsonb_array_elements_text($want::jsonb))) order by id collate \"C\"")?
+    let out: Vec<Seen> = []
+    for i in 0..rows.len() { out.push(Seen { id: rows[i].id.clone(), doc: stored_opt(rows[i].doc) }) }
+    out
+}
+
+// --- Taking the steps of the model ------------------------------------------------------------------------
+
+/// `d` as it is before the steps, and after each of them.
+priv fn stages(ms: [Remodel], id: str, d: Doc, mut used: [Set<u64>]) -> Vec<Doc> fails { Problem } {
+    let out: Vec<Doc> = [d.clone()]
+    for i in 0..ms.len() {
+        let next = if is_about(ms[i], id) { remodel(ms[i], id, out[i], mut used[i]) catch { p => fail Problem { path: "${ms[i].name}, ${p.path}", code: p.code, message: p.message } } } else { out[i].clone() }
+        out.push(move next)
+    }
+    out
+}
+
+/// The same for what is published or going to be; a problem is noted, and nothing comes back.
+priv fn through(ms: [Remodel], id: str, d: Doc, when: str, mut used: [Set<u64>], mut f: Findings) -> Option<Vec<Doc>> {
+    let out = stages(ms, id, d, mut used) catch { p => { find(mut f, "${id}${when}: ${p.path}: ${p.message}"); return .None } }
+    if out[ms.len()] is .Null && !(d is .Null) { find(mut f, "${id}${when}: nothing is left of it"); return .None }
+    .Some(move out)
+}
+
+/// A change through all the steps, between two contents.
+priv fn lift_all(ms: [Remodel], id: str, p: Doc, a: [Doc], b: [Doc]) -> Doc fails { Problem } {
+    let out = p.clone()
+    for i in 0..ms.len() { if is_about(ms[i], id) { out = lift(ms[i], id, out, a[i + 1], b[i + 1])? } }
+    out
+}
+
+/// For what only goes through the steps beside the content: that they find nothing there is no news.
+priv fn unnoted(ms: [Remodel]) -> Vec<Set<u64>> { let out: Vec<Set<u64>> = []; for i in 0..ms.len() { let _ = i; out.push(Set.new()) }; out }
+
+/// Only the names. For the past, and for a draft whose content the steps cannot count anything from.
+priv fn names_only(ms: [Remodel], id: str, p: Doc) -> Doc fails { Problem } {
+    let out = p.clone()
+    for i in 0..ms.len() { if is_about(ms[i], id) { out = remodel_change(ms[i], id, out)? } }
+    out
+}
+
+priv fn rewrite(tx: sql.Tx, ms: [Remodel], mut out: Prepared, mut f: Findings) needs { sql.Db, Rules } fails { sql.Error } {
+    let used = unnoted(ms)
+    let after = ""
+    loop {
+        let all = next_ids(tx, after)?
+        if all.is_empty() { break }
+        after = all[all.len() - 1].clone()
+        let ids: Vec<str> = []
+        for i in 0..all.len() { let mine = false; for k in 0..ms.len() { if is_about(ms[k], all[i]) { mine = true } }; if mine { ids.push(all[i].clone()) } }
+        if ids.is_empty() { continue }
+        let docs = docs_of(tx, ids)?
+        let live: Map<str, u64> = Map.new()
+        for i in 0..docs.len() { live.insert(docs[i].id.clone(), i) }
+        let news: Vec<Seen> = []
+        let changed: Vec<str> = []
+        // Each content through the steps, at the place on the plan the walk has come to.
+        let reached: Vec<Option<Vec<Doc>>> = []
+        for i in 0..docs.len() {
+            let n = through(ms, docs[i].id, docs[i].doc, "", mut used, mut f)
+            if n is .Some(all) && all[ms.len()] != docs[i].doc { changed.push(docs[i].id.clone()) }
+            news.push(Seen { id: docs[i].id.clone(), doc: match n { .Some(all) => all[ms.len()].clone(), .None => Doc.Null } })
+            reached.push(move n)
+        }
+        let texts: Vec<NewText> = []
+        // The plan, over the contents it is going to find.
+        let plan = load_plan(tx, ids)?
+        let walk: Vec<Seen> = []
+        for i in 0..docs.len() { walk.push(Seen { id: docs[i].id.clone(), doc: docs[i].doc.clone() }) }
+        for i in 0..plan.len() {
+            if plan[i].undoes is .Some(of) { fill_undo(mut plan, i, of) }
+            let none: Vec<Trouble> = []
+            take_step(mut walk, mut plan[i], true, mut none)
+            for k in 0..plan[i].changes.len() {
+                let c = copy_change(plan[i].changes[k])
+                let .Some(d) = doc_at(walk, c.id) else { continue }
+                let end = through(ms, c.id, walk[d].doc, " after step ${plan[i].id}", mut used, mut f)
+                let start = std.mem.replace(mut reached[d], end.clone())
+                let .Some(a) = start else { continue }
+                let .Some(b) = end else { continue }
+                c.patch = lift_all(ms, c.id, c.patch, a, b) catch { p => { find(mut f, "${c.id} at step ${plan[i].id}: ${p.path}: ${p.message}"); continue } }
+                c.was = inverse(a[ms.len()], c.patch)
+                c.undo = c.was.clone()
+                c.mark = inverse(b[ms.len()], c.undo)
+                push_text_of(mut texts, plan[i].id, c)
+                out.planned += 1
+            }
+        }
+        // Drafts and the past.
+        let want = ids_json(ids)
+        let rows: Vec<OldRow> = tx.query_as<OldRow>(sql"select c.cset, c.id, c.patch, c.was, c.undo, c.mark, s.state from change c join cset s on s.id = c.cset where not c.planned and c.id = any(array(select jsonb_array_elements_text($want::jsonb)))")?
+        for i in 0..rows.len() {
+            let r = rows[i]
+            let c = Change { id: r.id.clone(), patch: unpack(r.patch), was: unpack(r.was), undo: stored_opt(r.undo), mark: stored_opt(r.mark) }
+            let doc: Doc = match (live.get_view(r.id)) { .Some(d) => docs[d].doc.clone(), .None => Doc.Null }
+            let n = try { if r.state == "draft" { draft_after(ms, c, doc)? } else if r.state == "live" { undoable_after(ms, c, doc)? } else { past_after(ms, c)? } } catch { _ => {
+                try { past_after(ms, c)? } catch { p => { find(mut f, "${c.id} in set ${r.cset}: ${p.path}: ${p.message}"); continue } }
+            } }
+            if n.patch != c.patch || n.was != c.was || n.undo != c.undo || n.mark != c.mark { push_text_of(mut texts, r.cset, n); out.others += 1 }
+        }
+        out.contents += changed.len()
+        if f.total > 0 { continue }
+        if changed.len() > 0 { save_docs(tx, changed, news)? }
+        if texts.len() > 0 {
+            let raw = std.json.encode(texts)
+            let _ = tx.exec(sql"update change t set patch = n.p, was = n.w, undo = n.u, mark = n.m from jsonb_to_recordset($raw::jsonb) as n(c bigint, i text, p text, w text, u text, m text) where t.cset = n.c and t.id = n.i")?
+        }
+    }
+    for i in 0..ms.len() {
+        for k in 0..ms[i].shapes.len() { let l = ms[i].shapes[k].1.line; if !used[i].contains(l) { out.idle.push("${ms[i].name}, line ${l}") } }
+        for k in 0..ms[i].parts.len() { for n in 0..ms[i].parts[k].lines.len() { let l = ms[i].parts[k].lines[n].line; if !used[i].contains(l) { out.idle.push("${ms[i].name}, line ${l}") } } }
+    }
+}
+
+priv fn push_text_of(mut out: Vec<NewText>, set: i64, c: Change) { out.push(NewText { c: set, i: c.id.clone(), p: pack(c.patch), w: pack(c.was), u: pack(c.undo), m: pack(c.mark) }) }
+
+/// A draft goes on meaning what it did over the content it was written for, and a conflict stays one: what its
+/// author saw goes through the steps as well. For an entity that is not there, a part of it is all there is to go by.
+priv fn draft_after(ms: [Remodel], c: Change, live: Doc) -> Change fails { Problem } {
+    if live is .Null && !(c.patch is .New(_)) && !(c.patch is .Null) { return past_after(ms, c)? }
+    let used = unnoted(ms)
+    let patch = lift_all(ms, c.id, c.patch, stages(ms, c.id, live, mut used)?, stages(ms, c.id, apply(live.clone(), c.patch), mut used)?)?
+    let saw = stages(ms, c.id, apply(live.clone(), c.was), mut used)?
+    Change { id: c.id.clone(), was: inverse(saw[ms.len()], patch), patch: move patch }
+}
+
+/// Taking a published set back leads from what it left behind to what it had found. Both go through the steps, laid
+/// over the content of today: so undoing gives the same content as before, and is a conflict when it was one.
+priv fn undoable_after(ms: [Remodel], c: Change, live: Doc) -> Change fails { Problem } {
+    let out = past_after(ms, c)?
+    if live is .Null && !(c.mark is .New(_)) && !(c.mark is .Null) { return out }
+    let used = unnoted(ms)
+    let left = apply(live.clone(), c.mark)
+    let found = apply(left.clone(), c.undo)
+    let a = stages(ms, c.id, left, mut used)?
+    out.undo = lift_all(ms, c.id, c.undo, a, stages(ms, c.id, found, mut used)?)?
+    out.mark = inverse(a[ms.len()], out.undo)
+    out
+}
+
+priv fn past_after(ms: [Remodel], c: Change) -> Change fails { Problem } {
+    Change { id: c.id.clone(), patch: names_only(ms, c.id, c.patch)?, was: names_only(ms, c.id, c.was)?, undo: names_only(ms, c.id, c.undo)?, mark: names_only(ms, c.id, c.mark)? }
+}
+
+// --- Checking everything ------------------------------------------------------------------------------------
+
+/// Every entity now and after each step of the plan, as if nothing had been checked before. What points where is
+/// written down again on the way, because the model decides what points.
+priv fn check_all(tx: sql.Tx, mut f: Findings) needs { sql.Db, Rules } fails { sql.Error } {
+    let _ = tx.exec(sql"delete from refs")?
+    let held: Vec<Held> = []
+    let bad: Vec<Trouble> = []
+    let after = ""
+    loop {
+        let ids = next_ids(tx, after)?
+        if ids.is_empty() { break }
+        after = ids[ids.len() - 1].clone()
+        let docs = docs_of(tx, ids)?
+        let refs: Vec<PlacedRef> = []
+        let near: Vec<str> = []
+        let known: Set<str> = Set.new()
+        for i in 0..ids.len() { let _ = known.insert(ids[i].clone()) }
+        let walk: Vec<Seen> = []
+        for i in 0..docs.len() { walk.push(Seen { id: docs[i].id.clone(), doc: docs[i].doc.clone() }); place_refs(mut refs, 0, docs[i].id, docs[i].doc); near_of(docs[i].id, docs[i].doc, mut known, mut near) }
+        let plan = load_plan(tx, ids)?
+        for i in 0..plan.len() {
+            if plan[i].undoes is .Some(of) { fill_undo(mut plan, i, of) }
+            let none: Vec<Trouble> = []
+            take_step(mut walk, mut plan[i], true, mut none)
+            for k in 0..plan[i].changes.len() {
+                let c = plan[i].changes[k]
+                place_refs(mut refs, plan[i].id, c.id, apply(Doc.Null, c.patch))
+                if doc_at(walk, c.id) is .Some(d) { near_of(c.id, walk[d].doc, mut known, mut near) }
+            }
+        }
+        let raw = std.json.encode(refs)
+        let _ = tx.exec(sql"insert into refs(src, dst, cset) select src, dst, c from jsonb_to_recordset($raw::jsonb) as n(src text, dst text, c bigint) on conflict do nothing")?
+        let all = ids.clone()
+        if near.len() > 0 { let more = docs_of(tx, near)?; for x in move more { all.push(x.id.clone()); docs.push(move x) } }
+        let mine: Set<str> = Set.new()
+        for i in 0..ids.len() { let _ = mine.insert(ids[i].clone()) }
+        let world = World { docs: move docs, plan: load_plan(tx, all)? }
+        audit(mut world, mine, mut held, mut bad)
+        tell(bad, mut f)
+        bad = []
+    }
+    names_taken(mut held, mut bad)
+    tell(bad, mut f)
+}
+
+priv fn place_refs(mut out: Vec<PlacedRef>, set: i64, id: str, d: Doc) needs { Rules } {
+    let r = points_of(id, d)
+    for k in 0..r.len() { out.push(PlacedRef { c: set, src: id.clone(), dst: r[k].clone() }) }
+}
+
+priv fn near_of(id: str, d: Doc, mut known: Set<str>, mut near: Vec<str>) needs { Rules } {
+    let r = Rules.refs(id, d)
+    for k in 0..r.len() { if known.insert(r[k].clone()) { near.push(r[k].clone()) } }
+}
+
+priv fn tell(bad: [Trouble], mut f: Findings) {
+    for i in 0..bad.len() {
+        find(mut f, match bad[i] {
+            .Conflict { step, id, places } => "${id} at step ${step}: ${std.text.join(places, ", ")} is not what the plan expects there",
+            .Unagreed { step, needed, have } => "step ${step}: needs ${needed} approvals, has ${have}",
+            .Broken { step, id, problem: p } => "${id}${if step == 0 { "" } else { " after step ${step}" }}: ${p.path}: ${p.message} (${p.code})",
+        })
+    }
+}
+
+// --- Lists ----------------------------------------------------------------------------------------------------
+
+/// Drops the tables of all lists and makes them again from the content and the plan.
+priv fn make_lists(tx: sql.Tx, defs: [IndexDef]) needs { sql.Db } fails { sql.Error } {
+    let gone: Vec<TextRow> = tx.query_as<TextRow>(sql"select tablename::text as val from pg_tables where schemaname = current_schema() and tablename like 'ix\\_%'")?
+    for i in 0..gone.len() { let _ = tx.exec(sql.unsafe_raw("drop table \"${gone[i].val}\""))? }
+    let make = index_tables(defs).split(";\n")
+    for i in 0..make.len() { if !make[i].trim().is_empty() { let _ = tx.exec(sql.unsafe_raw(make[i]))? } }
+    let after = ""
+    loop {
+        let ids = next_ids(tx, after)?
+        if ids.is_empty() { break }
+        after = ids[ids.len() - 1].clone()
+        let world = World { docs: docs_of(tx, ids)?, plan: load_plan(tx, ids)? }
+        let all: Vec<Change> = []
+        for i in 0..world.docs.len() { all.push(Change { id: world.docs[i].id.clone(), patch: Doc.Null, was: Doc.Null }) }
+        let new = index_rows(defs, mut world, all)
+        let none: Vec<Vec<IxRow>> = []
+        for i in 0..defs.len() { let _ = i; none.push([]) }
+        save_index(tx, defs, none, new)?
+    }
+}
+
+/// Everything the rows of the lists depend on, as one text.
+pub fn describe(defs: [IndexDef]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(index_tables(defs))
+    for i in 0..defs.len() {
+        out.push_str("${defs[i].name} ${defs[i].collection} ${std.json.encode(defs[i].each)}")
+        for k in 0..defs[i].cols.len() { let c = defs[i].cols[k]; out.push_str(" ${c.name} ${std.json.encode(c.path)} ${c.up}") }
+        out.push_str("\n")
+    }
+    out.to_str() ?? ""
+}

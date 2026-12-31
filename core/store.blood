@@ -1,0 +1,983 @@
+namespace bd_core
+
+pub const TABLES: str = "
+create or replace function now_ms() returns bigint language sql volatile as 'select (extract(epoch from clock_timestamp()) * 1000)::bigint';
+create table if not exists entity(id text primary key, ver bigint not null default 0, doc text compression lz4);
+create sequence if not exists plan_order;
+create table if not exists cset(id bigserial primary key, title text not null, author text not null, state text not null default 'draft',
+  ver bigint not null default 1, at_ms bigint, until_ms bigint, ord bigint, undoes bigint, agreed bigint not null default 0, live_ms bigint);
+create index if not exists cset_due on cset(at_ms) where state = 'planned';
+create table if not exists change(cset bigint not null references cset(id) on delete cascade, id text not null, patch text not null, was text not null,
+  own_was boolean not null default true, planned boolean not null default false, undo text, mark text, primary key(cset, id));
+create index if not exists change_of on change(id, cset);
+create index if not exists change_planned on change(id) where planned;
+create table if not exists approval(cset bigint not null references cset(id) on delete cascade, who text not null, ver bigint not null, primary key(cset, who));
+create table if not exists refs(src text not null, dst text not null, cset bigint not null, primary key(src, dst, cset));
+create index if not exists refs_dst on refs(dst, src);
+create table if not exists meta(key text primary key, val text not null);
+create table if not exists outbox(seq bigserial primary key, cset bigint not null, what text not null);
+"
+
+pub enum Refused {
+    Invalid(Vec<Problem>),
+    NotFound,
+    /// Something here has changed since the draft was written, or a planned change expects what this one replaces.
+    Trouble(Vec<Trouble>),
+    NeedsApproval { needed: i64, have: i64 },
+    WrongState(str),
+    /// The entity is at this version now.
+    Stale(i64),
+}
+
+@derive(sql.Row)
+priv struct DocRow { id: str, doc: Option<str> }
+@derive(sql.Row)
+priv struct IdRow { id: str }
+@derive(sql.Row)
+priv struct SetRow { id: i64, title: str, author: str, state: str, ver: i64, at_ms: Option<i64>, until_ms: Option<i64>, ord: Option<i64>, undoes: Option<i64>, agreed: i64 }
+@derive(sql.Row)
+priv struct ChangeRow { cset: i64, id: str, patch: str, was: str, own_was: bool, undo: Option<str>, mark: Option<str> }
+@derive(sql.Row)
+priv struct PlanRow { at_ms: i64, ord: i64, undoes: Option<i64>, agreed: i64, cset: i64, id: str, patch: str, was: str, own_was: bool, undo: Option<str>, mark: Option<str> }
+@derive(sql.Row)
+priv struct NowRow { now: i64, due: bool }
+@derive(sql.Row)
+priv struct NewRow { id: i64, ord: i64 }
+@derive(sql.Row)
+priv struct ClockRow { now: i64, ord: i64, set: i64, model: str }
+
+/// What an author asks for at one entity.
+pub struct Ask { pub id: str, pub patch: Doc }
+
+priv fn stored_opt(raw: Option<str>) -> Doc { match raw { .Some(s) => unpack(s), .None => Doc.Null } }
+priv fn ids_json(ids: [str]) -> str { std.json.encode(ids.to_vec()) }
+
+
+/// Fails when a newer program has given the content another model since this one started. Asked while the transaction
+/// holds something in `cset` or `entity`, so the answer stays true until its end.
+priv fn same_model(tx: sql.Tx) needs { sql.Db, Rules } fails { sql.Error } {
+    let have: str = tx.scalar<str>(sql"select coalesce((select val from meta where key = 'model'), '')")?
+    if have != Rules.version() { fail sql.Error.MigrationMismatch { version: 0 } }
+}
+
+fn clock() -> NowRow needs { sql.Db } fails { sql.Error } {
+    sql"select now_ms() as now, coalesce((select min(at_ms) from cset where state = 'planned') <= now_ms(), false) as due".query_one<NowRow>()?
+}
+
+// --- Loading what a write can touch ---------------------------------------------------------------------
+
+priv fn lock_docs(tx: sql.Tx, ids: [str], change: bool) -> Vec<Seen> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Seen> = []
+    if ids.is_empty() { return out }
+    let want = ids_json(ids)
+    let rows: Vec<DocRow> = if change { rows_for_update(tx, want)? } else {
+        tx.query_as<DocRow>(sql"select id, doc from entity where id = any(array(select jsonb_array_elements_text($want::jsonb))) order by id collate \"C\" for share")?
+    }
+    if change && rows.len() < ids.len() {
+        // New ones. The rows already held stay held, and new ids still come in order.
+        let _ = tx.exec(sql"insert into entity(id) select x from jsonb_array_elements_text($want::jsonb) x where not exists (select 1 from entity where id = x) order by x collate \"C\" on conflict do nothing")?
+        rows = rows_for_update(tx, want)?
+    }
+    for i in 0..rows.len() { out.push(Seen { id: rows[i].id.clone(), doc: stored_opt(rows[i].doc) }) }
+    out
+}
+
+priv fn rows_for_update(tx: sql.Tx, want: str) -> Vec<DocRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<DocRow>(sql"select id, doc from entity where id = any(array(select jsonb_array_elements_text($want::jsonb))) order by id collate \"C\" for update")?
+}
+
+/// Planned sets that touch `ids`, with only those parts.
+priv fn load_plan(tx: sql.Tx, ids: [str]) -> Vec<Step> needs { sql.Db } fails { sql.Error } {
+    let want = ids_json(ids)
+    let rows: Vec<PlanRow> = tx.query_as<PlanRow>(sql"select s.at_ms, s.ord, s.undoes, s.agreed, c.cset, c.id, c.patch, c.was, c.own_was, c.undo, c.mark from change c join cset s on s.id = c.cset
+        where c.planned and c.id = any(array(select jsonb_array_elements_text($want::jsonb))) order by c.cset, c.id")?
+    let out: Vec<Step> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let c = Change { id: r.id.clone(), patch: unpack(r.patch), was: unpack(r.was), undo: stored_opt(r.undo), mark: stored_opt(r.mark), own_was: r.own_was }
+        if i > 0 && rows[i - 1].cset == r.cset { let last = out.len() - 1; out[last].changes.push(move c); continue }
+        out.push(Step { id: r.cset, at: r.at_ms, ord: r.ord, undoes: r.undoes, agreed: r.agreed, changes: [move c] })
+    }
+    sort_plan(mut out)
+    out
+}
+
+priv fn change_of(r: ChangeRow) -> Change {
+    Change { id: r.id.clone(), patch: unpack(r.patch), was: unpack(r.was), undo: stored_opt(r.undo), mark: stored_opt(r.mark), own_was: r.own_was }
+}
+
+/// Finds and holds everything a change to `ids` can break: what is planned for them, what they point at now or
+/// later, and, when a rule elsewhere looks at what changes, who points at them.
+///
+/// Locks: `ids` for change, everything pointed at for reading, all in the order of ids, so writers queue up and
+/// never wait for each other in a circle. Entities that point here are read without a lock: changing one of them
+/// needs a reading lock on what it points at, and that is one of `ids`, held for change.
+/// `reads`: held for reading as well, because the author's numbers come from them.
+priv fn load_world(tx: sql.Tx, ids: [str], also: [Change], reads: [str]) -> World needs { sql.Db, Rules } fails { sql.Error } {
+    let asked: Vec<str> = []
+    let naming = false
+    for k in 0..also.len() {
+        if touches(also[k].patch, Rules.seen_from_outside(also[k].id)) { asked.push(also[k].id.clone()) }
+        if touches(also[k].patch, Rules.key_fields(also[k].id)) { naming = true }
+    }
+    let near: Vec<str> = []
+    let names: Vec<str> = []
+    let near_set: Set<str> = Set.new()
+    for i in 0..reads.len() { if !has(ids, reads[i]) && near_set.insert(reads[i].clone()) { near.push(reads[i].clone()) } }
+    for k in 0..also.len() {
+        let r = points_of(also[k].id, apply(Doc.Null, also[k].patch))
+        for n in 0..r.len() { if near_set.insert(r[n].clone()) { if r[n].starts_with("=") { names.push(r[n].clone()) } else { near.push(r[n].clone()) } } }
+    }
+    let known = pointed_at(tx, ids, asked)?
+    for i in 0..known.len() { if near_set.insert(known[i].id.clone()) { if known[i].id.starts_with("=") { names.push(known[i].id.clone()) } else { near.push(known[i].id.clone()) } } }
+    if !naming { names = [] }
+    // A name is held like an entity of its own, so two people who want the same one queue up.
+    let hold: Vec<str> = ids.to_vec()
+    for i in 0..names.len() { hold.push(names[i].clone()) }
+    let docs = lock_in_order(tx, hold, near)?
+    if names.len() > 0 {
+        let real: Vec<Seen> = []
+        for x in move docs { if !x.id.starts_with("=") { real.push(move x) } }
+        docs = move real
+        // Someone was faster and gave one of these entities another name: start again.
+        let again = pointed_at(tx, ids, [])?
+        for i in 0..again.len() { if again[i].id.starts_with("=") && !near_set.contains(again[i].id) { fail sql.Error.Busy } }
+        for i in 0..names.len() { asked.push(names[i].clone()) }
+    }
+
+    let users: Vec<str> = []
+    if asked.len() > 0 {
+        let want = ids_json(asked)
+        let found: Vec<IdRow> = tx.query_as<IdRow>(sql"select distinct src as id from refs where dst = any(array(select jsonb_array_elements_text($want::jsonb))) order by 1")?
+        for i in 0..found.len() { if !has(ids, found[i].id) { users.push(found[i].id.clone()) } }
+        let which = ids_json(users)
+        let rows: Vec<DocRow> = tx.query_as<DocRow>(sql"select id, doc from entity where id = any(array(select jsonb_array_elements_text($which::jsonb)))")?
+        for i in 0..rows.len() { if doc_at(docs, rows[i].id) is .None { docs.push(Seen { id: rows[i].id.clone(), doc: stored_opt(rows[i].doc) }) } }
+    }
+    let all: Vec<str> = []
+    for i in 0..docs.len() { all.push(docs[i].id.clone()) }
+    let plan = load_plan(tx, all)?
+    // What the guess before the locks has missed, because someone was faster. Rare, so out of order is fine here:
+    // the database breaks the tie if it has to.
+    let missed: Vec<str> = []
+    let mine: Set<str> = Set.new()
+    for i in 0..ids.len() { let _ = mine.insert(ids[i].clone()) }
+    for i in 0..users.len() { let _ = mine.insert(users[i].clone()) }
+    for i in 0..docs.len() {
+        if !mine.contains(docs[i].id) { continue }
+        let d = docs[i].doc.clone()
+        add_refs(docs[i].id, d, docs, mut missed)
+        if change_at(also, docs[i].id) is .Some(k) { d = apply(d, also[k].patch); add_refs(docs[i].id, d, docs, mut missed) }
+        for k in 0..plan.len() { if change_at(plan[k].changes, docs[i].id) is .Some(n) { d = apply(d, plan[k].changes[n].patch); add_refs(docs[i].id, d, docs, mut missed) } }
+    }
+    if missed.len() > 0 {
+        let got = lock_docs(tx, missed, false)?
+        for i in 0..got.len() { docs.push(Seen { id: got[i].id.clone(), doc: got[i].doc.clone() }); all.push(got[i].id.clone()) }
+        plan = load_plan(tx, all)?
+    }
+    World { docs: move docs, plan: move plan, names: naming }
+}
+
+/// Ids that `ids`, or entities pointing at `asked`, point at now or in the plan.
+priv fn pointed_at(tx: sql.Tx, ids: [str], asked: [str]) -> Vec<IdRow> needs { sql.Db } fails { sql.Error } {
+    let a = ids_json(ids)
+    let b = ids_json(asked)
+    tx.query_as<IdRow>(sql"select distinct dst as id from refs where src = any(array(select jsonb_array_elements_text($a::jsonb) union select src from refs where dst = any(array(select jsonb_array_elements_text($b::jsonb)))))")?
+}
+
+/// Runs of neighbours that need the same kind of lock go in one statement.
+priv fn lock_in_order(tx: sql.Tx, change: [str], read: [str]) -> Vec<Seen> needs { sql.Db } fails { sql.Error } {
+    let all: Vec<str> = change.to_vec()
+    for i in 0..read.len() { if !has(change, read[i]) { all.push(read[i].clone()) } }
+    all.sort()
+    let mine: Set<str> = Set.new()
+    for i in 0..change.len() { let _ = mine.insert(change[i].clone()) }
+    let out: Vec<Seen> = []
+    let from = 0u64
+    while from < all.len() {
+        let kind = mine.contains(all[from])
+        let to = from + 1
+        while to < all.len() && mine.contains(all[to]) == kind { to += 1 }
+        let got = lock_docs(tx, all[from..to], kind)?
+        for i in 0..got.len() { out.push(Seen { id: got[i].id.clone(), doc: got[i].doc.clone() }) }
+        from = to
+    }
+    out
+}
+
+priv fn add_refs(id: str, d: Doc, docs: [Seen], mut out: Vec<str>) needs { Rules } {
+    let r = Rules.refs(id, d)
+    for i in 0..r.len() { if doc_at(docs, r[i]) is .None && !out.contains(r[i]) { out.push(r[i].clone()) } }
+}
+
+// --- Saving ---------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct NewRef { src: str, dst: str }
+
+/// What an entity points at, and the names it has, which are kept in the same place with `=` in front.
+priv fn points_of(id: str, d: Doc) -> Vec<str> needs { Rules } {
+    let out = Rules.refs(id, d)
+    let names = Rules.keys(id, d)
+    for i in 0..names.len() { out.push("=${names[i]}") }
+    out
+}
+
+/// What the changes themselves bring in. What they leave alone is known from the published content.
+priv fn refs_in(cs: [Change], undo: bool) -> Vec<NewRef> needs { Rules } {
+    let rows: Vec<NewRef> = []
+    for i in 0..cs.len() {
+        let r = points_of(cs[i].id, apply(Doc.Null, if undo { cs[i].undo } else { cs[i].patch }))
+        for k in 0..r.len() { rows.push(NewRef { src: cs[i].id.clone(), dst: r[k].clone() }) }
+    }
+    rows
+}
+
+priv fn refs_of(ids: [str], docs: [Seen]) -> Vec<NewRef> needs { Rules } {
+    let rows: Vec<NewRef> = []
+    for i in 0..ids.len() {
+        let .Some(d) = doc_at(docs, ids[i]) else { continue }
+        let r = points_of(ids[i], docs[d].doc)
+        for k in 0..r.len() { rows.push(NewRef { src: ids[i].clone(), dst: r[k].clone() }) }
+    }
+    rows
+}
+
+priv fn save_refs(tx: sql.Tx, cset: i64, ids: [str], rows: Vec<NewRef>) needs { sql.Db } fails { sql.Error } {
+    let raw = std.json.encode(rows)
+    let which = ids_json(ids)
+    // Untouched rows stay as they are, so a change that points nowhere new writes nothing here.
+    let _ = tx.exec(sql"with n as (select src, dst from jsonb_to_recordset($raw::jsonb) as n(src text, dst text)),
+        gone as (delete from refs r where r.cset = $cset and r.src = any(array(select jsonb_array_elements_text($which::jsonb))) and not exists (select 1 from n where n.src = r.src and n.dst = r.dst))
+        insert into refs(src, dst, cset) select src, dst, $cset from n on conflict do nothing")?
+}
+
+priv fn docs_json(ids: [str], docs: [Seen]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let n = 0u64
+    for i in 0..ids.len() {
+        let .Some(d) = doc_at(docs, ids[i]) else { continue }
+        if n > 0 { out.push_byte(',') }
+        n += 1
+        out.push_str("{\"i\":")
+        push_quoted(mut out, ids[i])
+        out.push_str(",\"d\":")
+        if docs[d].doc is .Null { out.push_str("null") } else { push_text(mut out, docs[d].doc) }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, d: Doc) { out.push_str(std.json.encode(pack(d))) }
+
+priv fn changes_json(cs: [Change]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..cs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"i\":")
+        push_quoted(mut out, cs[i].id)
+        out.push_str(",\"p\":"); push_text(mut out, cs[i].patch)
+        out.push_str(",\"w\":"); push_text(mut out, cs[i].was)
+        out.push_str(",\"u\":"); push_text(mut out, cs[i].undo)
+        out.push_str(",\"m\":"); push_text(mut out, cs[i].mark)
+        out.push_str(if cs[i].own_was { ",\"o\":true" } else { ",\"o\":false" })
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// Writes the content of `ids` in one statement.
+priv fn save_docs(tx: sql.Tx, ids: [str], docs: [Seen]) needs { sql.Db } fails { sql.Error } {
+    let raw = docs_json(ids, docs)
+    let _ = tx.exec(sql"update entity e set doc = n.d, ver = ver + 1 from jsonb_to_recordset($raw::jsonb) as n(i text, d text) where e.id = n.i")?
+}
+
+priv fn save_changes(tx: sql.Tx, cset: i64, cs: [Change], planned: bool) needs { sql.Db } fails { sql.Error } {
+    let raw = changes_json(cs)
+    let _ = tx.exec(sql"insert into change(cset, id, patch, was, own_was, undo, mark, planned) select $cset, i, p, w, o, u, m, $planned from jsonb_to_recordset($raw::jsonb) as n(i text, p text, w text, o boolean, u text, m text)
+        on conflict(cset, id) do update set patch = excluded.patch, was = excluded.was, own_was = excluded.own_was, undo = excluded.undo, mark = excluded.mark, planned = excluded.planned")?
+}
+
+// --- Operations -----------------------------------------------------------------------------------------
+
+pub struct When { pub at: Option<i64> = .None, pub until: Option<i64> = .None, pub accept: bool = false, pub dry_run: bool = false }
+
+priv fn set_row(tx: sql.Tx, id: i64) -> SetRow needs { sql.Db } fails { sql.Error, Refused } {
+    let r: Option<SetRow> = tx.query_opt<SetRow>(sql"select id, title, author, state, ver, at_ms, until_ms, ord, undoes, agreed from cset where id = $id for update")?
+    let .Some(s) = r else { fail Refused.NotFound }
+    s
+}
+
+priv fn set_changes(tx: sql.Tx, id: i64) -> Vec<Change> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<ChangeRow> = tx.query_as<ChangeRow>(sql"select cset, id, patch, was, own_was, undo, mark from change where cset = $id order by id")?
+    let out: Vec<Change> = []
+    for i in 0..rows.len() { out.push(change_of(rows[i])) }
+    sort_changes(mut out)
+    out
+}
+
+priv fn larger_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// A new draft with changes to any number of entities: all of them or none.
+pub fn draft(title: str, author: str, move asks: Vec<Ask>) -> i64 needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    sql.tx(|mut tx: sql.Tx| -> i64 {
+        let r: NewRow = tx.query_one<NewRow>(sql"insert into cset(title, author) values ($title, $author) returning id, 0::bigint as ord")?
+        same_model(tx)?
+        write_on(tx, r.id, asks)?
+        r.id
+    })?
+}
+
+/// More changes to a draft. Agreements given before are void.
+pub fn add(id: i64, move asks: Vec<Ask>) needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    sql.tx(|mut tx: sql.Tx| -> () {
+        let s = set_row(tx, id)?
+        if s.state != "draft" { fail Refused.WrongState(s.state) }
+        same_model(tx)?
+        write_on(tx, id, asks)?
+        let _ = tx.exec(sql"update cset set ver = ver + 1 where id = $id")?
+    })?
+}
+
+/// Published content is only read here: any number of people can write drafts of the same offer at once.
+priv fn write_on(tx: sql.Tx, set: i64, asks: [Ask]) needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = []
+    for i in 0..asks.len() { ids.push(asks[i].id.clone()) }
+    let want = ids_json(ids)
+    let rows: Vec<DocRow> = tx.query_as<DocRow>(sql"select id, doc from entity where id = any(array(select jsonb_array_elements_text($want::jsonb)))")?
+    let live: Map<str, u64> = Map.new()
+    for i in 0..rows.len() { live.insert(rows[i].id.clone(), i) }
+    let old: Vec<ChangeRow> = tx.query_as<ChangeRow>(sql"select cset, id, patch, was, own_was, undo, mark from change where cset = $set and id = any(array(select jsonb_array_elements_text($want::jsonb)))")?
+    let cs: Vec<Change> = []
+    for i in 0..asks.len() {
+        let doc: Doc = match (live.get_view(asks[i].id)) { .Some(k) => stored_opt(rows[k].doc), .None => Doc.Null }
+        let c = Change { id: asks[i].id.clone(), patch: Doc.Obj([]), was: Doc.Obj([]) }
+        let first = true
+        for k in 0..old.len() { if old[k].id == c.id { c = change_of(old[k]); first = false } }
+        if first {
+            let p = asks[i].patch.clone()
+            settle_places(mut p, doc)
+            c.was = inverse(doc, p)
+            c.patch = move p
+        } else { extend(mut c, asks[i].patch.clone(), doc) }
+        cs.push(move c)
+    }
+    save_changes(tx, set, cs, false)?
+}
+
+pub fn approve(id: i64, who: str) needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    sql.tx(|mut tx: sql.Tx| -> () {
+        let s = set_row(tx, id)?
+        if s.state != "draft" { fail Refused.WrongState(s.state) }
+        if s.author == who { fail Refused.Invalid([problem("who", "own_change", "someone else has to agree")]) }
+        let ver = s.ver
+        let _ = tx.exec(sql"insert into approval(cset, who, ver) values ($id, $who, $ver) on conflict(cset, who) do update set ver = excluded.ver")?
+    })?
+}
+
+/// Publishes a draft: now, at a moment, or for a time.
+pub fn publish(id: i64, w: When) -> str needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    sql.tx(|mut tx: sql.Tx| -> str {
+        let s = set_row(tx, id)?
+        if s.state != "draft" { fail Refused.WrongState(s.state) }
+        let cs = set_changes(tx, id)?
+        if cs.is_empty() { fail Refused.Invalid([problem("changes", "required", "there is nothing to publish")]) }
+        let ver = s.ver
+        let have: i64 = tx.scalar<i64>(sql"select count(*) from approval where cset = $id and ver = $ver")?
+        let world = load_world(tx, change_ids(cs), cs, [])?
+        bring_in(tx, Named { id, title: s.title.clone(), author: s.author.clone() }, cs, .None, if Rules.trusted(s.author) { ENOUGH } else { have }, w, mut world)?
+    })?
+}
+
+/// One change of one entity, published at once.
+/// `sees`: the version the author looked at; 0 for any, as long as the entity is there.
+pub fn write_now(author: str, ask: Ask, sees: Option<i64>, w: When) -> str needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    sql.tx(|mut tx: sql.Tx| -> str {
+        let world = load_world(tx, [ask.id.clone()], [Change { id: ask.id.clone(), patch: ask.patch.clone(), was: Doc.Null }], [])?
+        let live: Doc = match (doc_at(world.docs, ask.id)) { .Some(d) => world.docs[d].doc.clone(), .None => Doc.Null }
+        if sees is .Some(v) {
+            let id: str = ask.id.clone()
+            let ver: i64 = tx.scalar<i64>(sql"select ver from entity where id = $id")?
+            if live is .Null || (v != 0 && v != ver) { fail Refused.Stale(ver) }
+        }
+        let p = ask.patch.clone()
+        settle_places(mut p, live)
+        if p is .Null && live is .Null { fail Refused.NotFound }
+        let c = Change { id: ask.id.clone(), was: inverse(live, p), patch: p.clone() }
+        let cs: Vec<Change> = [move c]
+        bring_in(tx, Named { id: 0, title: "", author: author.clone() }, cs, .None, if Rules.trusted(author) { ENOUGH } else { 0 }, w, mut world)?
+    })?
+}
+
+/// Takes back a published set: every place it changed gets what was there before. When someone has changed one of
+/// those places since, that is a conflict to decide on.
+pub fn undo(id: i64, author: str, w: When) -> str needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    sql.tx(|mut tx: sql.Tx| -> str {
+        let s = set_row(tx, id)?
+        if s.state != "live" { fail Refused.WrongState(s.state) }
+        let cs = set_changes(tx, id)?
+        let back: Vec<Change> = []
+        for i in 0..cs.len() { back.push(Change { id: cs[i].id.clone(), patch: cs[i].undo.clone(), was: cs[i].mark.clone() }) }
+        // What was going to take it back later is no longer needed.
+        let title = "undo of ${id}"
+        let world = load_world(tx, change_ids(back), back, [])?
+        let defs = Rules.indexes()
+        let before = index_rows(defs, mut world, back)
+        let left: Vec<Step> = []
+        for i in 0..world.plan.len() { if world.plan[i].undoes != .Some(id) { left.push(copy_step(world.plan[i])) } }
+        if left.len() < world.plan.len() {
+            world.plan = move left
+            let _ = tx.exec(sql"delete from refs where cset in (select id from cset where undoes = $id and state = 'planned')")?
+            let _ = tx.exec(sql"update change set planned = false where cset in (select id from cset where undoes = $id and state = 'planned')")?
+            let _ = tx.exec(sql"update cset set state = 'cancelled' where undoes = $id and state = 'planned'")?
+            let after = index_rows(defs, mut world, back)
+            save_index(tx, defs, before, after)?
+        }
+        bring_in(tx, Named { id: 0, title, author: author.clone() }, back, .Some(id), ENOUGH, w, mut world)?
+    })?
+}
+
+/// Takes a set off the plan and makes it a draft again.
+pub fn withdraw(id: i64) needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    sql.tx(|mut tx: sql.Tx| -> () {
+        let s = set_row(tx, id)?
+        if s.state != "planned" { fail Refused.WrongState(s.state) }
+        same_model(tx)?
+        let cs = set_changes(tx, id)?
+        let ids: Vec<str> = []
+        for i in 0..cs.len() { ids.push(cs[i].id.clone()) }
+        let world = load_world(tx, ids, cs, [])?
+        let defs = Rules.indexes()
+        let before = index_rows(defs, mut world, cs)
+        let bad = leave(mut world, id)
+        if bad.len() > 0 { fail Refused.Trouble(bad) }
+        let after = index_rows(defs, mut world, cs)
+        save_index(tx, defs, before, after)?
+        let _ = tx.exec(sql"delete from refs where cset in (select id from cset where undoes = $id and state = 'planned')")?
+        let _ = tx.exec(sql"delete from cset where undoes = $id and state = 'planned'")?
+        let _ = tx.exec(sql"update cset set state = 'draft', at_ms = null, until_ms = null, ver = ver + 1 where id = $id")?
+        let _ = tx.exec(sql"delete from refs where cset = $id")?
+        let _ = tx.exec(sql"update change set planned = false where cset = $id")?
+    })?
+}
+
+priv fn change_ids(cs: [Change]) -> Vec<str> { let out: Vec<str> = []; for i in 0..cs.len() { out.push(cs[i].id.clone()) }; out }
+
+/// The set to bring in. `id` 0: a new one.
+priv struct Named { id: i64, title: str, author: str }
+
+/// The rows of all lists that these changes can touch, by index.
+priv fn index_rows(defs: [IndexDef], mut w: World, cs: [Change]) -> Vec<Vec<IxRow>> {
+    let out: Vec<Vec<IxRow>> = []
+    for n in 0..defs.len() {
+        let rows: Vec<IxRow> = []
+        for i in 0..cs.len() {
+            if !concerns(defs[n], cs[i].id, cs[i].patch) { continue }
+            let some = timeline(defs[n], mut w, cs[i].id, cs[i].patch)
+            for x in move some { rows.push(move x) }
+        }
+        out.push(move rows)
+    }
+    out
+}
+
+priv fn save_index(tx: sql.Tx, defs: [IndexDef], old: [Vec<IxRow>], new: [Vec<IxRow>]) needs { sql.Db } fails { sql.Error } {
+    let b = sql.batch()
+    batch_index(mut b, defs, old, new)
+    if b.is_empty() { sql.Batch.discard(move b); return }
+    let _ = sql.Batch.run_in(move b, tx)?
+}
+
+/// Several statements that travel to the database together.
+priv fn batch_index(mut b: sql.Batch, defs: [IndexDef], old: [Vec<IxRow>], new: [Vec<IxRow>]) {
+    for n in 0..defs.len() {
+        let gone = rows_only_in(old[n], new[n])
+        let come = rows_only_in(new[n], old[n])
+        if gone == "[]" && come == "[]" { continue }
+        let _ = b.exec(save_rows(defs[n], gone, come))
+    }
+}
+
+/// The past is not kept in lists: what has ended goes, and what has begun holds since always.
+priv fn settle_index(tx: sql.Tx, ids: [str], at: i64) needs { sql.Db, Rules } fails { sql.Error } {
+    let defs = Rules.indexes()
+    for n in 0..defs.len() {
+        let mine: Vec<str> = []
+        for i in 0..ids.len() { if ids[i].starts_with("${defs[n].collection}:") { mine.push(ids[i].clone()) } }
+        if mine.is_empty() { continue }
+        let which = ids_json(mine)
+        let q = sql.begin(8, 1024)
+        q.push_query(sql.unsafe_raw("with g as (delete from ix_${defs[n].name} where to_ms <= ")); q.val(at)
+        q.push_query(sql.unsafe_raw(" and id = any(array(select jsonb_array_elements_text("))
+        q.val(which)
+        q.push_query(sql.unsafe_raw("::jsonb)))) update ix_${defs[n].name} set from_ms = 0 where from_ms > 0 and from_ms <= ")); q.val(at)
+        q.push_query(sql.unsafe_raw(" and to_ms > ")); q.val(at)
+        q.push_query(sql.unsafe_raw(" and id = any(array(select jsonb_array_elements_text("))
+        q.val(which)
+        q.push_query(sql.unsafe_raw("::jsonb)))"))
+        let _ = tx.exec(q.finish())?
+    }
+}
+
+/// The one way into published content and into the plan. Everything it writes goes in one statement.
+priv fn bring_in(tx: sql.Tx, set: Named, cs: [Change], undoes: Option<i64>, agreed: i64, w: When, mut world: World) -> str needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    let ids = change_ids(cs)
+    let clock: ClockRow = tx.query_one<ClockRow>(sql"select now_ms() as now, nextval('plan_order') as ord, case when ${set.id}::bigint = 0 then nextval('cset_id_seq') else ${set.id}::bigint end as set,
+        coalesce((select val from meta where key = 'model'), '') as model")?
+    if clock.model != Rules.version() { fail sql.Error.MigrationMismatch { version: 0 } }
+    let id = clock.set
+    let now = clock.now
+    let at = w.at ?? now
+    if w.until is .Some(u) && (u <= at || u <= now) { fail Refused.Invalid([problem("until", "order", "the end has to come after the start")]) }
+    let pointed = refs_of(ids, world.docs)
+    let defs = Rules.indexes()
+    let listed = index_rows(defs, mut world, cs)
+    let step = Step { id, at, ord: clock.ord, undoes, agreed, changes: [] }
+    for i in 0..cs.len() { step.changes.push(Change { id: cs[i].id.clone(), patch: cs[i].patch.clone(), was: cs[i].was.clone() }) }
+    let bad = enter(mut world, mut step, w.until, now, w.accept)
+    if bad.len() == 1 && bad[0] is .Unagreed { step, needed, have } && step == id { fail Refused.NeedsApproval { needed, have } }
+    if bad.len() > 0 { fail Refused.Trouble(bad) }
+    if w.dry_run { fail Refused.WrongState("dry_run") }
+    let live = at <= now
+    let state: str = if live { "live" } else { "planned" }
+
+    let out = Saving { one: .None, doc: .None, docs: "[]", changes: "[]", refs: "[]", refs_of: "[]", refs_set: 0 }
+    if live {
+        if ids.len() == 1 && doc_at(world.docs, ids[0]) is .Some(d) {
+            out.one = .Some(ids[0].clone())
+            if !(world.docs[d].doc is .Null) { out.doc = .Some(pack(world.docs[d].doc)) }
+        } else { out.docs = docs_json(ids, world.docs) }
+        out.changes = changes_json(step.changes)
+        let after = refs_of(ids, world.docs)
+        if !same_refs(pointed, after) { out.refs = std.json.encode(after); out.refs_of = ids_json(ids) }
+    } else {
+        for i in 0..world.plan.len() { if world.plan[i].id == id { out.changes = changes_json(world.plan[i].changes) } }
+        out.refs = std.json.encode(refs_in(step.changes, false))
+        out.refs_of = ids_json(ids)
+        out.refs_set = id
+    }
+    let now_listed = index_rows(defs, mut world, cs)
+    let last = sql.batch()
+    let _ = last.exec(sql"with s as (insert into cset(id, title, author, undoes, state, at_ms, ord, until_ms, agreed, live_ms) values ($id, ${set.title}, ${set.author}, $undoes, $state, $at, ${clock.ord}, ${w.until}, $agreed, case when $state = 'live' then $now end)
+            on conflict(id) do update set state = excluded.state, at_ms = excluded.at_ms, ord = excluded.ord, until_ms = excluded.until_ms, agreed = excluded.agreed, live_ms = excluded.live_ms),
+        c as (insert into change(cset, id, patch, was, own_was, undo, mark, planned) select $id, i, p, w, true, u, m, $state = 'planned' from jsonb_to_recordset(${out.changes}::jsonb) as n(i text, p text, w text, u text, m text)
+            on conflict(cset, id) do update set patch = excluded.patch, was = excluded.was, own_was = excluded.own_was, undo = excluded.undo, mark = excluded.mark, planned = excluded.planned),
+        d as (update entity e set doc = n.d, ver = ver + 1 from jsonb_to_recordset(${out.docs}::jsonb) as n(i text, d text) where e.id = n.i),
+        d1 as (update entity set doc = ${out.doc}, ver = ver + 1 where id = ${out.one}),
+        r as (select src, dst from jsonb_to_recordset(${out.refs}::jsonb) as n(src text, dst text)),
+        rg as (delete from refs x where x.cset = ${out.refs_set} and x.src = any(array(select jsonb_array_elements_text(${out.refs_of}::jsonb))) and not exists (select 1 from r where r.src = x.src and r.dst = x.dst)),
+        ra as (insert into refs(src, dst, cset) select src, dst, ${out.refs_set} from r on conflict do nothing)
+        insert into outbox(cset, what) values ($id, $state)")
+    batch_index(mut last, defs, listed, now_listed)
+    let _ = sql.Batch.run_in(move last, tx)?
+    if w.until is .Some(u) {
+        let ord = clock.ord
+        let r: NewRow = tx.query_one<NewRow>(sql"insert into cset(title, author, state, at_ms, ord, undoes, agreed) values ('end', '', 'planned', $u, $ord, $id, ${ENOUGH}) returning id, 0::bigint as ord")?
+        for i in 0..world.plan.len() { if world.plan[i].id == 0 - id {
+            save_changes(tx, r.id, world.plan[i].changes, true)?
+            save_refs(tx, r.id, ids, refs_in(world.plan[i].changes, false))?
+        } }
+    }
+    // Planned sets whose memory of the content was renewed because the author accepted it.
+    if w.accept { for i in 0..world.plan.len() { let p = world.plan[i]; if p.id > 0 && p.id != id { renew(tx, p)? } } }
+    "{\"set\":${id},\"state\":\"${state}\"}"
+}
+
+/// `one` with `doc`: the usual write, of one entity, without wrapping its content once more.
+priv struct Saving { one: Option<str>, doc: Option<str>, docs: str, changes: str, refs: str, refs_of: str, refs_set: i64 }
+
+priv fn same_refs(a: [NewRef], b: [NewRef]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].src != b[i].src || a[i].dst != b[i].dst { return false } }
+    true
+}
+
+priv fn renew(tx: sql.Tx, p: Step) needs { sql.Db } fails { sql.Error } {
+    for i in 0..p.changes.len() {
+        let was = pack(p.changes[i].was)
+        let id: str = p.changes[i].id.clone()
+        let own = p.changes[i].own_was
+        let cset = p.id
+        let _ = tx.exec(sql"update change set was = $was, own_was = $own where cset = $cset and id = $id")?
+    }
+}
+
+/// Folds the sets whose moment has come into the published content. Every request does this first when there is
+/// anything due, so no reader depends on a scheduler being on time.
+pub fn catch_up() needs { sql.Db, Rules } fails { sql.Error } {
+    while catch_one()? { }
+}
+
+/// The earliest due set. False when there is none left.
+priv fn catch_one() -> bool needs { sql.Db, Rules } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> bool {
+        // One at a time, in the order of the plan.
+        let _ = tx.exec(sql"select pg_advisory_xact_lock(4711)")?
+        let next: Option<SetRow> = tx.query_opt<SetRow>(sql"select id, title, author, state, ver, at_ms, until_ms, ord, undoes, agreed from cset where state = 'planned' and at_ms <= now_ms() order by at_ms, ord limit 1 for update")?
+        // Withdrawn while we waited for it: look again.
+        let .Some(s) = next else { return tx.scalar<bool>(sql"select coalesce((select min(at_ms) from cset where state = 'planned') <= now_ms(), false)")? }
+        let set = s.id
+        same_model(tx)?
+        let ids = change_ids(set_changes(tx, set)?)
+        let docs = lock_docs(tx, ids, true)?
+        // Read again: what it restores may have been settled anew while we waited for the entities.
+        let step = Step { id: set, at: s.at_ms ?? 0, ord: 0, undoes: s.undoes, changes: set_changes(tx, set)? }
+        let none: Vec<Trouble> = []
+        take_step(mut docs, mut step, true, mut none)
+        save_changes(tx, set, step.changes, false)?
+        save_docs(tx, ids, docs)?
+        save_refs(tx, 0, ids, refs_of(ids, docs))?
+        settle_index(tx, ids, step.at)?
+        let _ = tx.exec(sql"update cset set state = 'live', live_ms = now_ms() where id = $set")?
+        // The set that will take this one back now knows exactly what it has to restore.
+        let _ = tx.exec(sql"update change r set patch = coalesce(s.undo, 'null'), was = case when r.own_was then r.was else coalesce(s.mark, 'null') end from change s, cset c where c.undoes = $set and c.state = 'planned' and r.cset = c.id and s.cset = $set and r.id = s.id")?
+        let _ = tx.exec(sql"delete from refs where cset = $set")?
+        let ends: Vec<NewRow> = tx.query_as<NewRow>(sql"select id, 0::bigint as ord from cset where undoes = $set and state = 'planned'")?
+        for i in 0..ends.len() { save_refs(tx, ends[i].id, ids, refs_in(step.changes, true))? }
+        let _ = tx.exec(sql"insert into outbox(cset, what) values ($set, 'live')")?
+        true
+    })?
+}
+
+@derive(sql.Row)
+priv struct ReadRow { ver: i64, doc: Option<str>, now: i64, due: bool }
+
+/// Published content, with the version.
+pub fn read_content(id: str) -> (i64, Doc) needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    let r = read_row(id)?
+    if r.due { catch_up()?; r = read_row(id)? }
+    let .Some(raw) = r.doc else { fail Refused.NotFound }
+    (r.ver, unpack(raw))
+}
+
+priv fn read_row(id: str) -> ReadRow needs { sql.Db } fails { sql.Error, Refused } {
+    let r: Option<ReadRow> = sql"select ver, doc, 0::bigint as now, coalesce((select min(at_ms) from cset where state = 'planned') <= now_ms(), false) as due from entity where id = $id".query_opt<ReadRow>()?
+    let .Some(x) = r else { fail Refused.NotFound }
+    x
+}
+
+/// The content as it will be at a moment, or with a draft on top.
+pub fn preview(id: str, at: Option<i64>, draft: Option<i64>) -> Doc needs { sql.Db } fails { sql.Error, Refused } {
+    sql.tx(|mut tx: sql.Tx| -> Doc {
+        let rows: Vec<DocRow> = tx.query_as<DocRow>(sql"select id, doc from entity where id = $id")?
+        let d: Doc = if rows.len() == 1 { stored_opt(rows[0].doc) } else { Doc.Null }
+        if at is .Some(t) {
+            let plan = load_plan(tx, [id.clone()])?
+            let docs: Vec<Seen> = [Seen { id: id.clone(), doc: move d }]
+            let none: Vec<Trouble> = []
+            for i in 0..plan.len() {
+                if plan[i].at > t { break }
+                if plan[i].undoes is .Some(of) { fill_undo(mut plan, i, of) }
+                take_step(mut docs, mut plan[i], true, mut none)
+            }
+            d = docs[0].doc.clone()
+        }
+        if draft is .Some(n) {
+            let cs = set_changes(tx, n)?
+            for i in 0..cs.len() { if cs[i].id == id { d = apply(d, cs[i].patch) } }
+        }
+        if d is .Null { fail Refused.NotFound }
+        d
+    })?
+}
+
+/// What a draft would do: before and after at every place, and what stands in its way today.
+pub fn compare(id: i64) -> str needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    sql.tx(|mut tx: sql.Tx| -> str {
+        let s = set_row(tx, id)?
+        let cs = set_changes(tx, id)?
+        let out = std.bytes.Bytes.new()
+        let needed = 0i64
+        out.push_str("{\"set\":${id},\"state\":\"${s.state}\",\"changes\":[")
+        for i in 0..cs.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str("{\"id\":${std.json.encode(cs[i].id)},\"before\":")
+            write_doc(cs[i].was, false, mut out)
+            out.push_str(",\"after\":")
+            write_doc(cs[i].patch, false, mut out)
+            let e: str = cs[i].id.clone()
+            let rows: Vec<DocRow> = tx.query_as<DocRow>(sql"select id, doc from entity where id = $e")?
+            let live: Doc = if rows.len() == 1 { stored_opt(rows[0].doc) } else { Doc.Null }
+            let places: Vec<str> = []
+            if s.state == "draft" { differences(cs[i].was, inverse(live, cs[i].patch), "", mut places) }
+            needed = larger_i(needed, Rules.approvals(cs[i].id, if s.state == "draft" { inverse(live, cs[i].patch) } else { cs[i].was.clone() }, cs[i].patch).to_i64())
+            out.push_str(",\"conflicts\":${std.json.encode(places)}}")
+        }
+        out.push_str("],\"approvals_needed\":${needed}}")
+        out.to_str() ?? "{}"
+    })?
+}
+
+pub fn trouble_json(ts: [Trouble]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..ts.len() {
+        if i == 50 { break }
+        if i > 0 { out.push_byte(',') }
+        match ts[i] {
+            .Conflict { step, id, places } => out.push_str("{\"kind\":\"conflict\",\"step\":${step},\"id\":${std.json.encode(id)},\"places\":${std.json.encode(places)}}"),
+            .Unagreed { step, needed, have } => out.push_str("{\"kind\":\"approval\",\"step\":${step},\"needed\":${needed},\"have\":${have}}"),
+            .Broken { step, id, problem: p } => out.push_str("{\"kind\":\"rule\",\"step\":${step},\"id\":${std.json.encode(id)},\"path\":${std.json.encode(p.path)},\"code\":${std.json.encode(p.code)},\"message\":${std.json.encode(p.message)}}"),
+        }
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+// --- Lists ----------------------------------------------------------------------------------------------
+
+@derive(sql.Row)
+priv struct ListRow { id: str, row_id: str, key: Option<str>, cols: str }
+
+/// One page of a list, as it is now or as it will be at a moment.
+pub fn list_of(a: Ask4List, now: i64) -> str needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    let at = a.at ?? now
+    if at < now { fail Refused.Invalid([problem("at", "past", "a list shows now or later")]) }
+    let defs = Rules.indexes()
+    let .Some(d) = def_at(defs, a.index) else { fail Refused.Invalid([problem("in", "no_list", "there is no such list")]) }
+    if defs[d].each.len() > 0 { fail Refused.Invalid([problem("in", "no_list", "ask for whole entities, and use `each` for their elements")]) }
+    let after: Option<(str, str)> = .None
+    let nulls = false
+    if a.after is .Some(c) {
+        let id: str = match (c.at_view(1)) { .Some(x) => x.as_str() ?? "", .None => fail Refused.Invalid([problem("after", "cursor", "use `next` of the page before")]) }
+        match (c.at_view(0)) { .Some(x) => match (x.as_str()) { .Some(k) => { after = .Some((k, move id)) }, .None => { nulls = true; after = .Some(("", move id)) } }, .None => () }
+    }
+    let want = a.limit + 1
+    let rows: Vec<ListRow> = []
+    if !nulls { rows = page(defs, a, at, false, want, after)? }
+    if rows.len() < want && !a.sort.is_empty() && a.sort != "id" {
+        let rest = page(defs, a, at, true, want - rows.len(), if nulls { after } else { .None })?
+        for x in move rest { rows.push(move x) }
+    }
+    let more = rows.len() > a.limit
+    if more { rows.truncate(a.limit) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"items\":[")
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"id\":"); push_quoted(mut out, rows[i].id)
+        out.push_str(",\"fields\":"); out.push_str(rows[i].cols)
+        if a.full { out.push_str(",\"data\":"); out.push_str(to_json(if a.at is .Some(_) { preview(rows[i].id, .Some(at), .None)? } else { read_content(rows[i].id)?.1 }, false)) }
+        out.push_byte('}')
+    }
+    out.push_str("]")
+    if more {
+        let last = rows[rows.len() - 1]
+        out.push_str(",\"next\":["); out.push_str(match (last.key) { .Some(k) => std.json.encode(k), .None => "null" }); out.push_byte(','); push_quoted(mut out, last.id); out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn page(defs: [IndexDef], a: Ask4List, at: i64, nulls: bool, limit: u64, after: Option<(str, str)>) -> Vec<ListRow> needs { sql.Db } fails { sql.Error, Refused } {
+    let q = try { list_query(defs, a, at, nulls, limit, after)? } catch { p => fail Refused.Invalid([p]) }
+    q.query_as<ListRow>()?
+}
+
+/// Everything that is going to happen to an entity, in order, place by place.
+pub fn plan_of(id: str) -> str needs { sql.Db, Rules } fails { sql.Error } {
+    let plan: Vec<Step> = sql.tx(|mut tx: sql.Tx| -> Vec<Step> { load_plan(tx, [id.clone()])? })?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"plan\":[")
+    for i in 0..plan.len() {
+        if i > 0 { out.push_byte(',') }
+        if plan[i].undoes is .Some(of) { fill_undo(mut plan, i, of) }
+        out.push_str("{\"set\":${plan[i].id},\"at\":${plan[i].at},")
+        if plan[i].undoes is .Some(of) { out.push_str("\"ends\":${of},") }
+        out.push_str("\"changes\":"); write_doc(plan[i].changes[0].patch, false, mut out)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+/// One wish for a split: these places of this entity. No places: all of them.
+pub struct Pick { pub id: str, pub places: Vec<str> }
+
+/// Moves some places of a draft to a new draft, so that they can be published at another moment. The two together
+/// say exactly what the one said, and whoever agreed to the whole has agreed to both parts.
+pub fn split(id: i64, title: str, picks: [Pick]) -> i64 needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    sql.tx(|mut tx: sql.Tx| -> i64 {
+        let s = set_row(tx, id)?
+        if s.state != "draft" { fail Refused.WrongState(s.state) }
+        same_model(tx)?
+        let cs = set_changes(tx, id)?
+        let there: Vec<Change> = []
+        let here: Vec<Change> = []
+        let gone: Vec<str> = []
+        let used = 0u64
+        for i in 0..cs.len() {
+            let wish: Option<u64> = .None
+            for k in 0..picks.len() { if picks[k].id == cs[i].id { wish = .Some(k) } }
+            let .Some(k) = wish else { continue }
+            used += 1
+            if picks[k].places.is_empty() { gone.push(cs[i].id.clone()); there.push(copy_change(cs[i])); continue }
+            let a = Change { id: cs[i].id.clone(), patch: Doc.Null, was: Doc.Null }
+            let rest = copy_change(cs[i])
+            for n in 0..picks[k].places.len() {
+                let path = path_of(picks[k].places[n])
+                let taken: Option<(Doc, Doc)> = take_place(rest.patch, path, 0)
+                let old: Option<(Doc, Doc)> = take_place(rest.was, path, 0)
+                if taken is .Some((p, left)) && old is .Some((w, w_left)) {
+                    a.patch = if a.patch is .Null { p.clone() } else { compose(a.patch, p) }
+                    a.was = if a.was is .Null { w.clone() } else { compose(a.was, w) }
+                    rest.patch = left.clone()
+                    rest.was = w_left.clone()
+                } else { fail Refused.Invalid([problem(picks[k].places[n], "no_place", "the draft does not change this place on its own")]) }
+            }
+            there.push(move a)
+            if says_nothing(rest.patch) { gone.push(cs[i].id.clone()) } else { here.push(move rest) }
+        }
+        if used < picks.len() || there.is_empty() { fail Refused.Invalid([problem("changes", "no_place", "the draft does not change this entity")]) }
+        let author: str = s.author.clone()
+        let r: NewRow = tx.query_one<NewRow>(sql"insert into cset(title, author) values ($title, $author) returning id, 0::bigint as ord")?
+        save_changes(tx, r.id, there, false)?
+        let which = ids_json(gone)
+        let _ = tx.exec(sql"delete from change where cset = $id and id = any(array(select jsonb_array_elements_text($which::jsonb)))")?
+        save_changes(tx, id, here, false)?
+        let ver = s.ver
+        let _ = tx.exec(sql"insert into approval(cset, who, ver) select ${r.id}, who, 1 from approval where cset = $id and ver = $ver")?
+        r.id
+    })?
+}
+
+// --- Batch changes ----------------------------------------------------------------------------------------
+
+/// How many entities one script may change.
+priv const MANY: u64 = 20000
+
+/// What a script does, counted from the content of one moment: every entity it changes, with what was there.
+priv fn count_batch(tx: sql.Tx, bs: [Block], at: Option<i64>, mut idle: Vec<u64>) -> Vec<Change> needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    let bad: Vec<Problem> = []
+    let ids: Vec<str> = []
+    // Which blocks speak about an entity.
+    let said: Map<str, u64> = Map.new()
+    let blocks: Vec<Vec<u64>> = []
+    let defs = Rules.indexes()
+    let now: i64 = at ?? tx.scalar<i64>(sql"select now_ms()")?
+    for i in 0..bs.len() {
+        let mine: Vec<str> = []
+        match (bs[i].who) {
+            .In(ask) => {
+                match (def_at(defs, ask.index)) {
+                    .Some(d) if defs[d].each.is_empty() => (),
+                    _ => fail Refused.Invalid([problem("line ${bs[i].line}", "no_list", "there is no list ${ask.index}")]),
+                }
+                let q = try { list_query(defs, ask, now, false, MANY + 1, .None)? } catch { p => fail Refused.Invalid([problem("line ${bs[i].line}", p.code, "${p.path}: ${p.message}")]) }
+                let rows: Vec<ListRow> = tx.query_as<ListRow>(q)?
+                if rows.len() > MANY { fail Refused.Invalid([problem("line ${bs[i].line}", "too_many", "one script changes at most ${MANY} entities")]) }
+                if rows.is_empty() { idle.push(bs[i].line) }
+                for k in 0..rows.len() { mine.push(rows[k].id.clone()) }
+            },
+            .One(id) => mine.push(id.clone()),
+            .Create { id, .. } => mine.push(id.clone()),
+            .Delete(id) => mine.push(id.clone()),
+        }
+        for x in move mine {
+            if said.get_view(x) is .Some(n) { blocks[n].push(i); continue }
+            ids.push(x.clone())
+            said.insert(move x, blocks.len())
+            blocks.push([i])
+        }
+    }
+    if ids.len() > MANY { fail Refused.Invalid([problem("", "too_many", "one script changes at most ${MANY} entities")]) }
+    let others = others_of(bs)
+    let all = ids.clone()
+    for i in 0..others.len() { if !said.contains(others[i]) { all.push(others[i].clone()) } }
+    // One statement, so all of it is from one moment.
+    let want = ids_json(all)
+    let rows: Vec<DocRow> = tx.query_as<DocRow>(sql"select id, doc from entity where id = any(array(select jsonb_array_elements_text($want::jsonb))) and doc is not null")?
+    let docs: Map<str, Doc> = Map.new()
+    for i in 0..rows.len() { docs.insert(rows[i].id.clone(), stored_opt(rows[i].doc)) }
+    if at is .Some(t) {
+        let plan = load_plan(tx, all)?
+        let none: Vec<Trouble> = []
+        for i in 0..plan.len() {
+            if plan[i].at > t { break }
+            if plan[i].undoes is .Some(of) { fill_undo(mut plan, i, of) }
+            for k in 0..plan[i].changes.len() {
+                let c = copy_change(plan[i].changes[k])
+                let one: Vec<Seen> = [Seen { id: c.id.clone(), doc: match (docs.get_view(c.id)) { .Some(d) => d.to_owned(), .None => Doc.Null } }]
+                let s = Step { id: plan[i].id, at: plan[i].at, ord: plan[i].ord, undoes: plan[i].undoes, changes: [copy_change(c)] }
+                take_step(mut one, mut s, true, mut none)
+                plan[i].changes[k] = copy_change(s.changes[0])
+                if one[0].doc is .Null { let _ = docs.remove(c.id) } else { docs.insert(c.id.clone(), one[0].doc.clone()) }
+            }
+        }
+    }
+    let reads: Map<str, Doc> = Map.new()
+    for i in 0..others.len() { if docs.get_view(others[i]) is .Some(d) { reads.insert(others[i].clone(), d.to_owned()) } }
+    let used: Set<u64> = Set.new()
+    let out: Vec<Change> = []
+    ids.sort()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let .Some(nth) = said.get_view(id) else { continue }
+        let of = blocks[nth].clone()
+        let line = bs[of[0]].line
+        let has_doc = docs.contains(id)
+        let live: Doc = match (docs.get_view(id)) { .Some(d) => d.to_owned(), .None => Doc.Null }
+        let whole = false
+        for k in 0..of.len() { if bs[of[k]].who is .Create { .. } || bs[of[k]].who is .Delete(_) { whole = true } }
+        if whole && of.len() > 1 { bad.push(problem("line ${bs[of[of.len() - 1]].line}", "twice", "another line already says something about ${id}")); continue }
+        let patch: Doc = match (bs[of[0]].who) {
+            .Delete(_) => { if !has_doc { bad.push(problem("line ${line}", "not_found", "there is no ${id}")); continue }; Doc.Null },
+            .Create { like, .. } => {
+                if has_doc { bad.push(problem("line ${line}", "exists", "${id} is already there")); continue }
+                let base: Doc = Doc.Obj([])
+                if like is .Some(l) { match (docs.get_view(l)) { .Some(d) => { base = d.to_owned() }, .None => { bad.push(problem("line ${line}", "not_found", "there is no ${l}")); continue } } }
+                let p = patch_of(id, base, bs[of[0]].lines, reads, mut used, mut bad)
+                Doc.New([apply(base, p)])
+            },
+            _ => {
+                if !has_doc { bad.push(problem("line ${line}", "not_found", "there is no ${id}")); continue }
+                if of.len() == 1 { patch_of(id, live, bs[of[0]].lines, reads, mut used, mut bad) } else {
+                    let lines: Vec<Line> = []
+                    for k in 0..of.len() { for n in 0..bs[of[k]].lines.len() { lines.push(bs[of[k]].lines[n].clone()) } }
+                    patch_of(id, live, lines, reads, mut used, mut bad)
+                }
+            },
+        }
+        if says_nothing(patch) { continue }
+        out.push(Change { id: id.clone(), was: inverse(live, patch), patch: move patch })
+    }
+    if bad.len() > 0 { bad.truncate(50); fail Refused.Invalid(bad) }
+    for i in 0..bs.len() { for k in 0..bs[i].lines.len() { let n = bs[i].lines[k].line; if !used.contains(n) { idle.push(n) } } }
+    out
+}
+
+/// Runs a script. The result is a draft to look at, agree to and publish like any other; with `now`, it is
+/// published at once (or put on the plan at `w.at`), and the numbers are counted while everything they come from is
+/// held, so nobody's change is lost in between.
+pub fn batch(title: str, author: str, script: str, now: bool, w: When) -> str needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    let bad: Vec<Problem> = []
+    let bs = script_from(script, w.at, mut bad)
+    if bad.len() > 0 { fail Refused.Invalid(bad) }
+    sql.tx(|mut tx: sql.Tx| -> str {
+        let idle: Vec<u64> = []
+        let cs = count_batch(tx, bs, w.at, mut idle)?
+        if cs.is_empty() { fail Refused.Invalid([problem("", "nothing", "the script changes nothing")]) }
+        let info = "\"changed\":${cs.len()},\"idle\":${std.json.encode(idle)}"
+        if !now {
+            let r: NewRow = tx.query_one<NewRow>(sql"insert into cset(title, author) values ($title, $author) returning id, 0::bigint as ord")?
+            same_model(tx)?
+            save_changes(tx, r.id, cs, false)?
+            return "{\"set\":${r.id},\"state\":\"draft\",${info}}"
+        }
+        let world = load_world(tx, change_ids(cs), cs, others_of(bs))?
+        let again = count_batch(tx, bs, w.at, mut [])?
+        if !same_changes(cs, again) { fail sql.Error.Busy }
+        let done = bring_in(tx, Named { id: 0, title: title.clone(), author: author.clone() }, cs, .None, if Rules.trusted(author) { ENOUGH } else { 0 }, w, mut world)?
+        "${done[0..(done.len() - 1)]},${info}}"
+    })?
+}
+
+priv fn same_changes(a: [Change], b: [Change]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].id != b[i].id || a[i].patch != b[i].patch || a[i].was != b[i].was { return false } }
+    true
+}

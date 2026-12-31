@@ -1,0 +1,223 @@
+namespace plan_model
+
+// The rules of the plan, said the way a reader would say them, on a small world. Blood walks every order of events;
+// `conform.py` then does each of them on the real server with the real database and compares.
+//
+// World: an offer with a price, a SKU inside a list and a brand; brand b, which can be deleted. Three drafts written at
+// the start, which partly want the same places, for good or for a time.
+
+priv const PRICE: u64 = 0
+priv const SKU: u64 = 1
+priv const BRAND: u64 = 2
+priv const ALIVE: u64 = 3
+priv const LAST: u64 = 3
+
+@derive(Eq, Hash)
+pub enum Phase { Draft, Planned, Live, Undone }
+
+@derive(Eq, Hash)
+pub struct Set {
+    phase: Phase, agreed: bool,
+    /// Start and end; no end: 99.
+    at: u64, until: u64,
+    /// Order in which it came onto the plan.
+    ord: u64,
+    /// What it found at its places when it became live.
+    found: Vec<u8>,
+}
+
+@derive(Eq, Hash)
+pub struct State { t: u64, vals: Vec<u8>, sets: Vec<Set> }
+
+@derive(Eq)
+pub enum Act { Tick, Agree(u64), Publish { set: u64, wait: u64, long: u64 }, Withdraw(u64), Undo(u64), Fix, Kill, Make }
+
+/// What each draft changes: place, new value. All were written when everything was 0 and brand b was there.
+priv fn wants(set: u64) -> Vec<(u64, u8)> { match set { 0 => [(PRICE, 1u8), (SKU, 1u8)], 1 => [(BRAND, 1u8)], _ => [(PRICE, 2u8)] } }
+priv fn needs_consent(set: u64) -> bool { set != 1 }
+
+priv struct Event { at: u64, ord: u64, set: u64, end: bool }
+
+priv fn events(s: State) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for i in 0..s.sets.len() {
+        let x = s.sets[i]
+        if x.phase is .Planned { out.push(Event { at: x.at, ord: x.ord, set: i, end: false }) }
+        if (x.phase is .Planned || x.phase is .Live) && x.until < 99 && x.until > s.t { out.push(Event { at: x.until, ord: x.ord, set: i, end: true }) }
+    }
+    out.sort_by(|a: Event, b: Event| -> std.Ordering { if a.at == b.at { a.ord.cmp(b.ord) } else { a.at.cmp(b.at) } })
+    out
+}
+
+/// One event, on `s`. False: it does not find what its author saw, or breaks a rule.
+priv fn happen(mut s: State, e: Event) -> bool {
+    let ps = wants(e.set)
+    let good = true
+    if !e.end {
+        let found: Vec<u8> = []
+        for i in 0..ps.len() {
+            let (p, v) = ps[i]
+            if s.vals[p] != 0 { good = false }
+            found.push(s.vals[p])
+            s.vals[p] = v
+        }
+        s.sets[e.set].found = move found
+        s.sets[e.set].phase = Phase.Live
+    } else {
+        for i in 0..ps.len() {
+            let (p, v) = ps[i]
+            if s.vals[p] != v { good = false }
+            s.vals[p] = s.sets[e.set].found[i]
+        }
+        s.sets[e.set].until = 99
+    }
+    good && sound(s)
+}
+
+/// An offer of brand b needs brand b.
+priv fn sound(s: State) -> bool { s.vals[BRAND] != 1 || s.vals[ALIVE] == 0 }
+
+/// Whether everything planned will work.
+priv fn works(s: State) -> bool {
+    if !sound(s) { return false }
+    let x = s.clone()
+    let es = events(s)
+    for i in 0..es.len() { if !happen(mut x, es[i]) { return false } }
+    true
+}
+
+pub struct Rules {}
+
+impl verify.Named<Act> for Rules { fn action_name(_m: Self, a: Act) -> str { name_of(a) } }
+
+priv fn name_of(a: Act) -> str {
+    match a {
+        .Tick => "tick", .Agree(i) => "agree ${i}", .Publish { set, wait, long } => "publish ${set} ${wait} ${long}",
+        .Withdraw(i) => "withdraw ${i}", .Undo(i) => "undo ${i}", .Fix => "fix", .Kill => "kill", .Make => "make",
+    }
+}
+
+impl verify.Model<State, Act> for Rules {
+    fn init(_m: Self, mut out: Vec<State>) {
+        let d = Set { phase: Phase.Draft, agreed: false, at: 0, until: 99, ord: 0, found: [] }
+        out.push(State { t: 0, vals: [0u8, 0u8, 0u8, 0u8], sets: [d.clone(), d.clone(), d.clone()] })
+    }
+    /// Also what may not work: `step` says no, and the server has to say no as well.
+    fn actions(_m: Self, s: State, mut out: Vec<Act>) {
+        if s.t < LAST { out.push(Act.Tick) }
+        for i in 0..s.sets.len() {
+            match (s.sets[i].phase) {
+                .Draft => {
+                    if !s.sets[i].agreed && needs_consent(i) { out.push(Act.Agree(i)) }
+                    for w in 0..(LAST - s.t + 1) { for l in 0..2 { if w + l <= LAST - s.t { out.push(Act.Publish { set: i, wait: w, long: l }) } } }
+                },
+                .Planned => out.push(Act.Withdraw(i)),
+                .Live => out.push(Act.Undo(i)),
+                .Undone => (),
+            }
+        }
+        if s.vals[SKU] != 2 { out.push(Act.Fix) }
+        if s.vals[ALIVE] == 0 { out.push(Act.Kill) } else { out.push(Act.Make) }
+    }
+    fn step(_m: Self, s: State, a: Act) -> Option<State> {
+        let n = s.clone()
+        match a {
+            .Tick => {
+                n.t += 1
+                let es = events(s)
+                for i in 0..es.len() { if es[i].at <= n.t { let _ = happen(mut n, es[i]) } }
+                return .Some(settled(n))
+            },
+            .Agree(i) => n.sets[i].agreed = true,
+            .Publish { set, wait, long } => {
+                if needs_consent(set) && !s.sets[set].agreed { return .None }
+                let last = 0u64
+                for i in 0..s.sets.len() { if s.sets[i].ord > last { last = s.sets[i].ord } }
+                n.sets[set].phase = Phase.Planned
+                n.sets[set].at = s.t + wait
+                n.sets[set].until = if long == 0 { 99 } else { s.t + wait + long }
+                n.sets[set].ord = last + 1
+                // At once means before anything planned for later, and after all that has happened.
+                if wait == 0 { if !happen(mut n, Event { at: s.t, ord: last + 1, set, end: false }) { return .None } }
+            },
+            .Withdraw(i) => { n.sets[i].phase = Phase.Draft; n.sets[i].agreed = false; n.sets[i].at = 0; n.sets[i].until = 99; n.sets[i].ord = 0 },
+            .Undo(i) => {
+                let ps = wants(i)
+                for k in 0..ps.len() { let (p, v) = ps[k]; if s.vals[p] != v { return .None }; n.vals[p] = s.sets[i].found[k] }
+                n.sets[i].phase = Phase.Undone
+            },
+            .Fix => n.vals[SKU] = 2u8,
+            .Kill => n.vals[ALIVE] = 1u8,
+            .Make => n.vals[ALIVE] = 0u8,
+        }
+        if works(n) { .Some(settled(n)) } else { .None }
+    }
+    /// What must be true whatever happens.
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if !works(s) { broken.push(verify.FailureId.invariant("plan", verify.FailureKind.Custom("a planned step would fail"))) }
+        for i in 0..s.sets.len() { if needs_consent(i) && !(s.sets[i].phase is .Draft) && !s.sets[i].agreed { broken.push(verify.FailureId.invariant("plan", verify.FailureKind.Custom("published without consent"))) } }
+    }
+}
+
+/// Forgets what can no longer matter, so equal situations are one state.
+priv fn settled(s: State) -> State {
+    let n = s.clone()
+    let order: Vec<u64> = []
+    for i in 0..n.sets.len() {
+        if n.sets[i].phase is .Undone { n.sets[i] = Set { phase: Phase.Undone, agreed: n.sets[i].agreed, at: 0, until: 99, ord: 0, found: [] } }
+        if n.sets[i].phase is .Live { n.sets[i].at = 0; if n.sets[i].until == 99 { n.sets[i].ord = 0 } }
+        if n.sets[i].ord > 0 { order.push(n.sets[i].ord) }
+    }
+    order.sort()
+    for i in 0..n.sets.len() { for k in 0..order.len() { if n.sets[i].ord == order[k] { n.sets[i].ord = k + 1; break } } }
+    n
+}
+
+priv fn show(s: State) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"t\":${s.t},\"views\":[")
+    let x = s.clone()
+    let es = events(s)
+    for t in s.t..(LAST + 1) {
+        for i in 0..es.len() { if es[i].at == t && t > s.t { let _ = happen(mut x, es[i]) } }
+        if t > s.t { out.push_byte(',') }
+        out.push_str("[${x.vals[0]},${x.vals[1]},${x.vals[2]},${x.vals[3]}]")
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let sp = verify.spec<Rules, State, Act>(Rules {})
+    let found = sp.try_explore(.{ name: "plan" })
+    std.sys.Stdio.eprintln(match (found.verdict) { .Proved { .. } => "proved, states ${found.space.states_len()}", .Violated { id, detail, .. } => "violated: ${detail}", _ => "not finished" })
+    // One line for every state: how it looks, and where every action leads; -1: it is refused.
+    let place: Map<State, u64> = Map.new()
+    let all: Vec<State> = []
+    let first: Vec<State> = []
+    verify.Model.init(Rules {}, mut first)
+    place.insert(first[0].clone(), 0)
+    all.push(first[0].clone())
+    let i = 0u64
+    while i < all.len() {
+        let s = all[i].clone()
+        let acts: Vec<Act> = []
+        verify.Model.actions(Rules {}, s, mut acts)
+        let line = std.bytes.Bytes.new()
+        line.push_str("{\"state\":${show(s)},\"acts\":[")
+        for k in 0..acts.len() {
+            if k > 0 { line.push_byte(',') }
+            let to = "-1"
+            if verify.Model.step(Rules {}, s, acts[k]) is .Some(n) {
+                let at: u64 = match (place.lookup(n)) { .Some(x) => x, .None => { let new = all.len(); place.insert(n.clone(), new); all.push(n.clone()); new } }
+                to = "${at}"
+            }
+            line.push_str("[\"${name_of(acts[k])}\",${to}]")
+        }
+        line.push_str("]}")
+        line.push_byte('\n')
+        std.sys.Stdio.write_out(line.to_str() ?? "") catch { std.sys.IoError { .. } => return 1u8 }
+        i += 1
+    }
+    0u8
+}

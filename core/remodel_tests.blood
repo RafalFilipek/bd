@@ -1,0 +1,49 @@
+namespace bd_core
+
+// A step of the model against every content and every change of the small world of doc_tests.blood.
+
+priv const STEP: str = "
+in t
+  rename k[*].v to w
+  rename k.x to z
+  remove k.y
+  seen = \"yes\"
+"
+
+priv fn made(m: Remodel, d: Doc) -> Doc { let used: Set<u64> = Set.new(); remodel(m, "t:1", d, mut used) catch { p => Doc.Val("failed: ${p.message}") } }
+
+test "a change means after a step what it meant before" {
+    let bad: Vec<Problem> = []
+    let m = remodel_from(ModelStep { name: "s", script: STEP }, mut bad)
+    assert bad.is_empty()
+    let ds = contents()
+    let ps = changes()
+    let same = 0u64
+    for i in 0..ds.len() {
+        let a = Doc.Obj([Member { key: "k", val: ds[i].clone() }, Member { key: "n", val: val("1") }])
+        if ds[i] is .Null { a = one("n", val("1")) }
+        for j in 0..ps.len() {
+            let p = one("k", ps[j])
+            let b = made(m, apply(a.clone(), p))
+            let x = made(m, a)
+            let q = lift(m, "t:1", p, x, b) catch { e => Doc.Val("failed: ${e.message}") }
+            assert apply(x.clone(), q) == b
+            assert apply(b.clone(), inverse(x, q)) == x
+            let named = remodel_change(m, "t:1", p) catch { e => Doc.Val("failed: ${e.message}") }
+            if named == q { same += 1 }
+        }
+    }
+    // Names alone are nearly always enough.
+    assert same * 10 > ds.len() * ps.len() * 9
+}
+
+test "a change between two contents leads from one to the other" {
+    let ds = contents()
+    for i in 0..ds.len() { for j in 0..ds.len() { assert apply(ds[i].clone(), change_between(ds[i], ds[j])) == ds[j] } }
+}
+
+test "a step that makes no sense is refused with its place" {
+    let bad: Vec<Problem> = []
+    let wrongs = ["rename a to b", "in t\n  rename a[id is \"x\"].b to c", "in t where a is \"1\"\n  remove a", "in t\n  a = @t:2.b", "change t:1", "in t\n  rename a[*] to b"]
+    for i in 0..wrongs.len() { let _ = remodel_from(ModelStep { name: "s", script: wrongs[i].clone() }, mut bad); assert bad.len() == i + 1 }
+}

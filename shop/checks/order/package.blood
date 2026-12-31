@@ -1,0 +1,6 @@
+Package {
+    name: "order_check"
+    version: "0.1.0"
+    entry: "order_check.main"
+    deps: [Dep { name: "verify", source: .Blood }]
+}

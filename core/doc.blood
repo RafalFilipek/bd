@@ -1,0 +1,305 @@
+namespace bd_core
+
+/// Content of any depth, and a change to it, in one shape.
+///
+/// A list whose elements all carry an `id` is a list of rows, and a row is addressed by its id. Every other value,
+/// a list of texts for example, is one value. Emptiness is absence: an object or a list with nothing in it is the
+/// same as no value, so there is one way to say each thing.
+///
+/// Read as a change: `Null` removes, `Val` and `New` set, `Obj` and `Rows` reach inside and leave the rest alone.
+@derive(Eq, Show)
+pub enum Doc {
+    Null,
+    /// A value as compact JSON text.
+    Val(str),
+    /// By key, sorted.
+    Obj(Vec<Member>),
+    /// Content: in reading order. A change: in order of id.
+    Rows(Vec<Row>),
+    /// Only in a change: exactly this content, whatever was there. Holds one element.
+    New(Vec<Doc>),
+}
+
+@derive(Eq, Show)
+pub struct Member { pub key: str, pub val: Doc }
+
+/// `$pos` among the fields is the place in the list, a decimal fraction written as text. Being an ordinary value,
+/// a move is a change like any other: it can be composed, undone and conflict.
+@derive(Eq, Show)
+pub struct Row {
+    pub id: str,
+    /// Only in a change: the row is removed.
+    pub gone: bool = false,
+    /// Only in a change: exactly these fields, whatever the row had.
+    pub fresh: bool = false,
+    pub fields: Vec<Member>,
+}
+
+pub const POS: str = "$$pos"
+
+/// Where `key` is, or where it belongs.
+pub fn find_member(ms: [Member], key: str) -> (bool, u64) {
+    let lo = 0u64
+    let hi: u64 = ms.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ms[mid].key < key { lo = mid + 1 } else { hi = mid }
+    }
+    (lo < ms.len() && ms[lo].key == key, lo)
+}
+
+/// Where the row `id` is. `near` is a first guess: changes usually go through a list in its own order.
+pub fn find_row(rows: [Row], id: str, near: u64) -> Option<u64> {
+    if near < rows.len() && rows[near].id == id { return .Some(near) }
+    for i in 0..rows.len() { if rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn get(ms: [Member], key: str) -> Doc {
+    let (is_there, at) = find_member(ms, key)
+    if is_there { ms[at].val.clone() } else { Doc.Null }
+}
+
+priv fn put(mut ms: Vec<Member>, key: str, move val: Doc) {
+    let (is_there, at) = find_member(ms, key)
+    if val is .Null {
+        if is_there { drop_at(mut ms, at) }
+    } else if is_there { ms[at].val = move val } else { insert_at(mut ms, at, Member { key: key.clone(), val: move val }) }
+}
+
+// `at` always comes from a search in the same list.
+priv fn drop_at<T>(mut xs: Vec<T>, at: u64) { let _ = xs.remove(at) catch { std.NotFound => return } }
+priv fn insert_at<T>(mut xs: Vec<T>, at: u64, move x: T) { xs.insert(at, move x) catch { std.NotFound => return } }
+priv fn obj(move ms: Vec<Member>) -> Doc { if ms.is_empty() { Doc.Null } else { Doc.Obj(move ms) } }
+priv fn rows_doc(move rs: Vec<Row>) -> Doc { if rs.is_empty() { Doc.Null } else { Doc.Rows(move rs) } }
+priv fn new_doc(move d: Doc) -> Doc { match move d { .Null => Doc.Null, .Val(s) => Doc.Val(move s), x => Doc.New([move x]) } }
+
+// --- Apply ----------------------------------------------------------------------------------------------
+
+/// `d` after the change `p`.
+pub fn apply(move d: Doc, p: Doc) -> Doc {
+    match p {
+        .Null => Doc.Null,
+        .Val(s) => Doc.Val(s.clone()),
+        .New(v) => v[0].clone(),
+        .Obj(ps) => {
+            let ms: Vec<Member> = match move d { .Obj(have) => move have, _ => [] }
+            apply_members(mut ms, ps)
+            obj(move ms)
+        },
+        .Rows(ps) => {
+            let rs: Vec<Row> = match move d { .Rows(have) => move have, _ => [] }
+            let moved = false
+            for i in 0..ps.len() {
+                let q = ps[i]
+                let at = find_row(rs, q.id, i)
+                if q.gone {
+                    if at is .Some(k) { drop_at(mut rs, k) }
+                    continue
+                }
+                if q.fresh || at is .None || member_there(q.fields, POS) { moved = true }
+                let k = match at {
+                    .Some(k) => { if q.fresh { rs[k].fields = [] }; k },
+                    .None => { rs.push(Row { id: q.id.clone(), fields: [] }); rs.len() - 1 },
+                }
+                apply_members(mut rs[k].fields, q.fields)
+            }
+            if moved { sort_rows(mut rs) }
+            rows_doc(move rs)
+        },
+    }
+}
+
+priv fn member_there(ms: [Member], key: str) -> bool { let (is_there, _) = find_member(ms, key); is_there }
+
+priv fn apply_members(mut ms: Vec<Member>, ps: [Member]) {
+    for i in 0..ps.len() {
+        let (is_there, at) = find_member(ms, ps[i].key)
+        let old: Doc = if is_there { std.mem.replace(mut ms[at].val, Doc.Null) } else { Doc.Null }
+        let now = apply(move old, ps[i].val)
+        if now is .Null { if is_there { drop_at(mut ms, at) } }
+        else if is_there { ms[at].val = move now }
+        else { insert_at(mut ms, at, Member { key: ps[i].key.clone(), val: move now }) }
+    }
+}
+
+/// Rows stand in the order of their places; equal places, from two people adding at once, in the order of ids.
+priv fn sort_rows(mut rs: Vec<Row>) {
+    rs.sort_by(|a: Row, b: Row| -> std.Ordering {
+        let x = place_of(a)
+        let y = place_of(b)
+        if x == y { a.id.cmp(b.id) } else { x.cmp(y) }
+    })
+}
+
+pub fn place_of(r: Row) -> str { if get(r.fields, POS) is .Val(s) { s } else { "" } }
+
+// --- Compose --------------------------------------------------------------------------------------------
+
+/// One change that does what `p` and then `q` do, on any content.
+pub fn compose(p: Doc, q: Doc) -> Doc {
+    match q {
+        .Null | .Val(_) | .New(_) => q.clone(),
+        .Obj(qs) => match p {
+            .Obj(ps) => {
+                let out = ps.clone()
+                compose_members(mut out, qs)
+                Doc.Obj(move out)
+            },
+            _ => new_doc(apply(settled(p), q)),
+        },
+        .Rows(qs) => match p {
+            .Rows(ps) => {
+                let out = ps.clone()
+                for i in 0..qs.len() { compose_row(mut out, qs[i], i) }
+                Doc.Rows(move out)
+            },
+            _ => new_doc(apply(settled(p), q)),
+        },
+    }
+}
+
+/// What a change of another shape finds after `p`: a whole value `p` set, or nothing it can reach into.
+priv fn settled(p: Doc) -> Doc { match p { .New(v) => v[0].clone(), _ => Doc.Null } }
+
+priv fn compose_members(mut out: Vec<Member>, qs: [Member]) {
+    for i in 0..qs.len() {
+        let (is_there, at) = find_member(out, qs[i].key)
+        if is_there { out[at].val = compose(out[at].val, qs[i].val) } else { insert_at(mut out, at, qs[i].clone()) }
+    }
+}
+
+priv fn compose_row(mut out: Vec<Row>, q: Row, near: u64) {
+    let .Some(k) = find_row(out, q.id, near) else {
+        let at = 0u64
+        while at < out.len() && out[at].id < q.id { at += 1 }
+        insert_at(mut out, at, q.clone())
+        return
+    }
+    if q.gone || q.fresh { out[k] = q.clone(); return }
+    if out[k].gone || out[k].fresh {
+        out[k].gone = false
+        out[k].fresh = true
+        apply_members(mut out[k].fields, q.fields)
+    } else { compose_members(mut out[k].fields, q.fields) }
+}
+
+// --- Inverse --------------------------------------------------------------------------------------------
+
+/// The change that takes `apply(d, p)` back to `d`. It says what was there at every place `p` speaks about, so it
+/// also serves as the "before" of a comparison, and as the test for a conflict: when the content under a draft has
+/// changed at one of its places, this is no longer what it was when the draft was written.
+pub fn inverse(d: Doc, p: Doc) -> Doc {
+    match p {
+        .Null | .Val(_) | .New(_) => new_doc(d.clone()),
+        .Obj(ps) => match d {
+            .Obj(ms) => Doc.Obj(inverse_members(ms, ps)),
+            .Null => Doc.Obj(inverse_members([], ps)),
+            _ => new_doc(d.clone()),
+        },
+        .Rows(ps) => match d {
+            .Rows(rs) => Doc.Rows(inverse_rows(rs, ps)),
+            .Null => Doc.Rows(inverse_rows([], ps)),
+            _ => new_doc(d.clone()),
+        },
+    }
+}
+
+priv fn inverse_members(ms: [Member], ps: [Member]) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for i in 0..ps.len() {
+        let (is_there, at) = find_member(ms, ps[i].key)
+        out.push(Member { key: ps[i].key.clone(), val: if is_there { inverse(ms[at].val, ps[i].val) } else { inverse(Doc.Null, ps[i].val) } })
+    }
+    out
+}
+
+priv fn inverse_rows(rs: [Row], ps: [Row]) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..ps.len() {
+        match (find_row(rs, ps[i].id, i)) {
+            .None => out.push(Row { id: ps[i].id.clone(), gone: true, fields: [] }),
+            .Some(k) => if ps[i].gone || ps[i].fresh {
+                out.push(Row { id: ps[i].id.clone(), fresh: true, fields: rs[k].fields.clone() })
+            } else { out.push(Row { id: ps[i].id.clone(), fields: inverse_members(rs[k].fields, ps[i].fields) }) },
+        }
+    }
+    out
+}
+
+/// The places where two inverses of the same change differ.
+pub fn differences(a: Doc, b: Doc, at: str, mut out: Vec<str>) {
+    if a == b { return }
+    if a is .Obj(xs) && b is .Obj(ys) { diff_members(xs, ys, at, mut out); return }
+    if a is .Rows(xs) && b is .Rows(ys) && xs.len() == ys.len() {
+        for i in 0..xs.len() {
+            if xs[i] == ys[i] { continue }
+            let here = "${at}[${xs[i].id}]"
+            if xs[i].gone != ys[i].gone || xs[i].fresh != ys[i].fresh { out.push(move here) }
+            else { diff_members(xs[i].fields, ys[i].fields, here, mut out) }
+        }
+        return
+    }
+    out.push(at.clone())
+}
+
+priv fn diff_members(xs: [Member], ys: [Member], at: str, mut out: Vec<str>) {
+    for i in 0..xs.len() { differences(xs[i].val, get(ys, xs[i].key), join(at, xs[i].key), mut out) }
+    for i in 0..ys.len() { if !member_there(xs, ys[i].key) { out.push(join(at, ys[i].key)) } }
+}
+
+pub fn join(at: str, key: str) -> str { if at.is_empty() { key.clone() } else { "${at}.${key}" } }
+
+
+// --- Parts of a change ----------------------------------------------------------------------------------
+
+/// `variants[v1].prices[pl].amount` as `variants`, `[v1`, `prices`, `[pl`, `amount`.
+pub fn path_of(place: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = place
+    let from = 0u64
+    let inside = false
+    for i in 0..b.len() {
+        if inside { if b[i] == ']' { out.push("[${place[from..i]}"); from = i + 1; inside = false }; continue }
+        if b[i] == '.' || b[i] == '[' {
+            if i > from { out.push(place[from..i].clone()) }
+            from = i + 1
+            inside = b[i] == '['
+        }
+    }
+    if from < b.len() { out.push(place[from..].clone()) }
+    out
+}
+
+/// The part of a change at one place, and what is left without it. Nothing when the change does not speak about
+/// the place on its own: a whole value cannot be taken apart.
+pub fn take_place(p: Doc, path: [str], at: u64) -> Option<(Doc, Doc)> {
+    if at == path.len() { return .Some((p.clone(), Doc.Obj([]))) }
+    let last = at + 1 == path.len()
+    if path[at].starts_with("[") {
+        let .Rows(rows) = p else { return .None }
+        let .Some(k) = find_row(rows, path[at][1..], 0) else { return .None }
+        let left = rows.clone()
+        if last { drop_at(mut left, k); return .Some((Doc.Rows([rows[k].clone()]), Doc.Rows(move left))) }
+        if rows[k].gone || rows[k].fresh { return .None }
+        let .Some((part, rest)) = take_place(Doc.Obj(rows[k].fields.clone()), path, at + 1) else { return .None }
+        if part is .Obj(a) && rest is .Obj(b) {
+            if b.is_empty() { drop_at(mut left, k) } else { left[k].fields = b.clone() }
+            return .Some((Doc.Rows([Row { id: rows[k].id.clone(), fields: a.clone() }]), Doc.Rows(move left)))
+        }
+        return .None
+    }
+    let .Obj(ms) = p else { return .None }
+    let (is_there, k) = find_member(ms, path[at])
+    if !is_there { return .None }
+    let left = ms.clone()
+    if last { drop_at(mut left, k); return .Some((Doc.Obj([ms[k].clone()]), Doc.Obj(move left))) }
+    let .Some((part, rest)) = take_place(ms[k].val, path, at + 1) else { return .None }
+    if says_nothing(rest) { drop_at(mut left, k) } else { left[k].val = rest.clone() }
+    .Some((Doc.Obj([Member { key: ms[k].key.clone(), val: part.clone() }]), Doc.Obj(move left)))
+}
+
+pub fn says_nothing(p: Doc) -> bool { match p { .Obj(ms) => ms.is_empty(), .Rows(rs) => rs.is_empty(), _ => false } }
+
+/// The change that may have touched anything.
+pub fn all_of() -> Doc { Doc.New([]) }

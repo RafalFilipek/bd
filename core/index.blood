@@ -1,0 +1,337 @@
+namespace bd_core
+
+// Lists read tables made for them, not whole contents. An application names what it filters and sorts by; the engine
+// keeps one row per entity, or per element of a list inside it, together with the time in which that row is true.
+// The future is already there, so a list of next Friday reads the same tables as a list of today, and nothing has to
+// happen on Friday.
+
+@derive(Eq, Copy)
+pub enum ColKind {
+    Text, Num, Bool,
+    /// Also found by any part of it, whatever the case and the accents.
+    Search,
+}
+
+/// `path` from the object the row stands for; `up` climbs to the objects around it.
+@derive(Eq)
+pub struct IxCol { pub name: str, pub path: Vec<str>, pub kind: ColKind = ColKind.Text, pub up: u64 = 0 }
+
+/// `each`: the lists to walk into, one row for every element. Empty: one row for the entity.
+@derive(Eq)
+pub struct IndexDef { pub name: str, pub collection: str, pub each: Vec<str> = [], pub cols: Vec<IxCol>, pub locale: str = "und-x-icu" }
+
+/// One row and the time it holds: from `from` on, before `to`. 0: since always; FOREVER: no end planned.
+pub struct IxRow { pub id: str, pub row: str, pub from: i64, pub to: i64, pub vals: str }
+pub const FOREVER: i64 = 9000000000000000
+
+pub fn index_tables(defs: [IndexDef]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..defs.len() {
+        let d = defs[i]
+        out.push_str("create table if not exists ix_${d.name}(id text collate \"C\" not null, row_id text not null, from_ms bigint not null, to_ms bigint not null")
+        for k in 0..d.cols.len() {
+            let c = d.cols[k]
+            out.push_str(match (c.kind) {
+                .Num => ", ${c.name} numeric", .Bool => ", ${c.name} boolean",
+                .Text => ", ${c.name} text collate \"${d.locale}\"", .Search => ", ${c.name} text collate \"${d.locale}\", ${c.name}_find text",
+            })
+        }
+        out.push_str(");\ncreate index if not exists ix_${d.name}_id on ix_${d.name}(id, row_id);\n")
+        for k in 0..d.cols.len() {
+            let c = d.cols[k]
+            out.push_str("create index if not exists ix_${d.name}_${c.name} on ix_${d.name}(${c.name}, id);\n")
+            if c.kind is .Search { out.push_str("create index if not exists ix_${d.name}_${c.name}_f on ix_${d.name} using gin(${c.name}_find gin_trgm_ops);\n") }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Names go into SQL as they are, so they have to be plain words.
+pub fn index_mistakes(defs: [IndexDef]) -> Vec<str> {
+    let bad: Vec<str> = []
+    for i in 0..defs.len() {
+        if !plain(defs[i].name) || !plain(defs[i].locale) || defs[i].cols.is_empty() { bad.push(defs[i].name.clone()) }
+        for k in 0..defs[i].cols.len() { let c = defs[i].cols[k]; if !plain(c.name) || c.path.is_empty() || c.up > defs[i].each.len() || has(["id", "row_id", "from_ms", "to_ms"], c.name) { bad.push("${defs[i].name}.${c.name}") } }
+    }
+    bad
+}
+
+priv fn plain(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 40 { return false }
+    for i in 0..b.len() { let c = b[i]; if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9' && i > 0) && c != '_' && !(c == '-' && i > 0) { return false } }
+    true
+}
+
+/// The rows of one entity that `touched` can change, as JSON members, without their time.
+pub fn project(def: IndexDef, id: str, doc: Doc, touched: Doc) -> Vec<IxRow> {
+    let out: Vec<IxRow> = []
+    if !id.starts_with("${def.collection}:") { return out }
+    let .Obj(ms) = doc else { return out }
+    let t: Doc = if touched is .Obj(_) { touched.clone() } else { all_of() }
+    into_lists(def, id, "", ms, 0, "", t, mut out)
+    out
+}
+
+priv fn into_lists(def: IndexDef, id: str, row: str, here: [Member], depth: u64, before: str, touched: Doc, mut out: Vec<IxRow>) {
+    let vals = "${before}${values(def, here, depth)}"
+    let all = !(touched is .Obj(_))
+    if touched is .Obj(ts) {
+        for i in 0..def.cols.len() {
+            if def.each.len() - def.cols[i].up == depth { let (said, _) = find_member(ts, def.cols[i].path[0]); if said { all = true } }
+        }
+    }
+    if depth == def.each.len() {
+        if all { out.push(IxRow { id: id.clone(), row: row.clone(), from: 0, to: FOREVER, vals }) }
+        return
+    }
+    let (listed, at) = find_member(here, def.each[depth])
+    if !listed { return }
+    let .Rows(items) = here[at].val else { return }
+    let part: Doc = if all { all_of() } else if touched is .Obj(ts) { let (said, k) = find_member(ts, def.each[depth]); if said { ts[k].val.clone() } else { return } } else { all_of() }
+    if part is .Rows(ts) {
+        for n in 0..ts.len() {
+            let .Some(i) = find_row(items, ts[n].id, n) else { continue }
+            let inner = if ts[n].gone || ts[n].fresh { all_of() } else { Doc.Obj(ts[n].fields.clone()) }
+            into_lists(def, id, row_name(row, items[i].id), items[i].fields, depth + 1, vals, inner, mut out)
+        }
+    } else { for i in 0..items.len() { into_lists(def, id, row_name(row, items[i].id), items[i].fields, depth + 1, vals, all_of(), mut out) } }
+}
+
+priv fn row_name(row: str, id: str) -> str { if row.is_empty() { id.clone() } else { "${row}\u{1f}${id}" } }
+
+/// The columns that are read `depth` lists down.
+priv fn values(def: IndexDef, here: [Member], depth: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..def.cols.len() {
+        let c = def.cols[i]
+        if def.each.len() - c.up != depth { continue }
+        let v = get(here, c.path[0])
+        for k in 1..c.path.len() { v = if v is .Obj(ms) { get(ms, c.path[k]) } else { Doc.Null } }
+        let .Val(s) = v else { continue }
+        let text = s.starts_with("\"")
+        let fits: bool = match (c.kind) { .Text | .Search => text, .Bool => s == "true" || s == "false", .Num => is_number(if text { s[1..(s.len() - 1)] } else { s }) }
+        if fits { out.push_str(",\"${c.name}\":"); out.push_str(s) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_number(s: str) -> bool { try { let _ = decimal.Decimal.parse(s)?; true } catch { std.Malformed | std.Overflow => false } }
+
+/// Whether a change can matter to this index at all.
+pub fn concerns(def: IndexDef, id: str, touched: Doc) -> bool { id.starts_with("${def.collection}:") && matters(def, touched, 0) }
+
+priv fn matters(def: IndexDef, touched: Doc, depth: u64) -> bool {
+    let .Obj(ts) = touched else { return true }
+    for i in 0..def.cols.len() { if def.each.len() - def.cols[i].up == depth { let (said, _) = find_member(ts, def.cols[i].path[0]); if said { return true } } }
+    if depth == def.each.len() { return false }
+    let (said, k) = find_member(ts, def.each[depth])
+    if !said { return false }
+    let .Rows(rs) = ts[k].val else { return true }
+    for i in 0..rs.len() { if rs[i].gone || rs[i].fresh || matters(def, Doc.Obj(rs[i].fields.clone()), depth + 1) { return true } }
+    false
+}
+
+/// Every row of `id` that `touched` can change, now and at each moment of the plan. Rows that do not change from one
+/// moment to the next are one row. The world comes back as it was.
+pub fn timeline(def: IndexDef, mut w: World, id: str, touched: Doc) -> Vec<IxRow> {
+    let .Some(d) = doc_at(w.docs, id) else { return [] }
+    let done: Vec<IxRow> = []
+    let open = project(def, id, w.docs[d].doc, touched)
+    // Only steps that change something this index reads can start or end a row.
+    let last = 0u64
+    for i in 0..w.plan.len() { if change_at(w.plan[i].changes, id) is .Some(k) && concerns(def, id, w.plan[i].changes[k].patch) { last = i + 1 } }
+    let i = 0u64
+    while i < last {
+        let at = w.plan[i].at
+        let moved = false
+        while i < w.plan.len() && w.plan[i].at == at {
+            if change_at(w.plan[i].changes, id) is .Some(k) {
+                if w.plan[i].undoes is .Some(of) { fill_undo_at(mut w.plan, i, of, k) }
+                w.plan[i].changes[k].undo = inverse(w.docs[d].doc, w.plan[i].changes[k].patch)
+                w.docs[d].doc = apply(std.mem.replace(mut w.docs[d].doc, Doc.Null), w.plan[i].changes[k].patch)
+                if concerns(def, id, w.plan[i].changes[k].patch) { moved = true }
+            }
+            i += 1
+        }
+        if !moved { continue }
+        let next = project(def, id, w.docs[d].doc, touched)
+        let place: Map<str, u64> = Map.new()
+        for n in 0..next.len() { next[n].from = at; place.insert(next[n].row.clone(), n) }
+        for n in 0..open.len() {
+            let same: Option<u64> = match (place.get_view(open[n].row)) { .Some(m) => if next[m].vals == open[n].vals { .Some(m) } else { .None }, .None => .None }
+            if same is .Some(m) { next[m].from = open[n].from } else if open[n].from < at { done.push(IxRow { id: id.clone(), row: open[n].row.clone(), from: open[n].from, to: at, vals: open[n].vals.clone() }) }
+        }
+        open = move next
+    }
+    while i > 0 {
+        i -= 1
+        if change_at(w.plan[i].changes, id) is .Some(k) { w.docs[d].doc = apply(std.mem.replace(mut w.docs[d].doc, Doc.Null), w.plan[i].changes[k].undo) }
+    }
+    for x in move open { done.push(move x) }
+    done
+}
+
+pub fn row_key(r: IxRow) -> str { "${r.row}\u{1e}${r.from}\u{1e}${r.to}\u{1e}${r.vals}" }
+
+/// Rows of `a` that are not in `b`, as JSON for the database.
+pub fn rows_only_in(a: [IxRow], b: [IxRow]) -> str {
+    let there: Set<str> = Set.new()
+    for i in 0..b.len() { let _ = there.insert("${b[i].id}\u{1e}${row_key(b[i])}") }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let n = 0u64
+    for i in 0..a.len() {
+        if there.contains("${a[i].id}\u{1e}${row_key(a[i])}") { continue }
+        if n > 0 { out.push_byte(',') }
+        n += 1
+        out.push_str("{\"id\":"); push_quoted(mut out, a[i].id)
+        out.push_str(",\"row_id\":"); push_quoted(mut out, a[i].row)
+        out.push_str(",\"from_ms\":${a[i].from},\"to_ms\":${a[i].to}${a[i].vals}}")
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// The statement that takes old rows away and puts new ones in; `$1`, `$2` are what `rows_only_in` made.
+pub fn save_rows(def: IndexDef, old: str, new: str) -> sql.Query {
+    let cols = std.bytes.Bytes.new()
+    let types = std.bytes.Bytes.new()
+    let take = std.bytes.Bytes.new()
+    for i in 0..def.cols.len() {
+        let c = def.cols[i].name
+        cols.push_str(", ${c}"); take.push_str(", ${c}")
+        types.push_str(match (def.cols[i].kind) { .Num => ", ${c} numeric", .Bool => ", ${c} boolean", _ => ", ${c} text" })
+        if def.cols[i].kind is .Search { cols.push_str(", ${c}_find"); take.push_str(", lower(unaccent(${c}))") }
+    }
+    let q = sql.begin(8, 1024)
+    q.lit("with g as (delete from ix_${def.name} x using jsonb_to_recordset(")
+    q.val(old)
+    q.lit("::jsonb) as n(id text, row_id text, from_ms bigint) where x.id = n.id collate \"C\" and x.row_id = n.row_id and x.from_ms = n.from_ms) insert into ix_${def.name}(id, row_id, from_ms, to_ms${cols.to_str() ?? ""}) select id, row_id, from_ms, to_ms${take.to_str() ?? ""} from jsonb_to_recordset(")
+    q.val(new)
+    q.lit("::jsonb) as n(id text, row_id text, from_ms bigint, to_ms bigint${types.to_str() ?? ""})")
+    q.finish()
+}
+
+// --- Asking ---------------------------------------------------------------------------------------------
+
+/// One column and what it has to be.
+pub struct Test { pub field: str, pub how: str, pub to: std.json.Value }
+/// `each`: some element of this index has to meet all of `where` at once.
+pub struct Part { pub each: str, pub all_of: Vec<Test> }
+pub struct Ask4List { pub index: str, pub all_of: Vec<Test>, pub parts: Vec<Part>, pub search: str, pub sort: str, pub desc: bool, pub limit: u64, pub after: Option<std.json.Value>, pub at: Option<i64>, pub full: bool }
+
+pub fn def_at(defs: [IndexDef], name: str) -> Option<u64> { for i in 0..defs.len() { if defs[i].name == name { return .Some(i) } }; .None }
+priv fn col_at(def: IndexDef, name: str) -> Option<u64> { for i in 0..def.cols.len() { if def.cols[i].name == name { return .Some(i) } }; .None }
+
+pub fn list_from(body: std.json.Value) -> Ask4List fails { Problem } {
+    let parts: Vec<Part> = []
+    let own: Vec<Test> = []
+    if body.get_view("where") is .Some(ws) {
+        for i in 0..ws.len() {
+            let .Some(t) = ws.at_view(i) else { break }
+            if t.get_view("each") is .Some(e) {
+                let inner: Vec<Test> = []
+                if t.get_view("where") is .Some(xs) { for k in 0..xs.len() { if xs.at_view(k) is .Some(x) { inner.push(test_from(x)?) } } }
+                parts.push(Part { each: e.as_str() ?? "", all_of: move inner })
+            } else { own.push(test_from(t)?) }
+        }
+    }
+    let limit: u64 = match (body.get_view("limit")) { .Some(n) => { let k = n.as_i64() ?? 20; if k < 1 { 1 } else if k > 200 { 200 } else { k.to_u64() } }, .None => 20 }
+    Ask4List { index: str_at(body, "in"), all_of: move own, parts: move parts, search: str_at(body, "search"), sort: str_at(body, "sort"),
+        desc: match (body.get_view("desc")) { .Some(b) => b.as_bool() ?? false, .None => false }, limit,
+        after: match (body.get_view("after")) { .Some(a) => .Some(a.to_owned()), .None => .None },
+        at: match (body.get_view("at")) { .Some(a) => a.as_i64(), .None => .None },
+        full: match (body.get_view("full")) { .Some(b) => b.as_bool() ?? false, .None => false } }
+}
+
+priv fn str_at(v: std.json.Value, key: str) -> str { match (v.get_view(key)) { .Some(x) => x.as_str() ?? "", .None => "" } }
+priv const HOWS: [str; 9] = ["is", "not", "in", "below", "at_most", "above", "at_least", "has", "empty"]
+
+priv fn test_from(v: std.json.Value) -> Test fails { Problem } {
+    let field = str_at(v, "field")
+    for i in 0..HOWS.len() { if v.get_view(HOWS[i]) is .Some(x) { return Test { field, how: HOWS[i].clone(), to: x.to_owned() } } }
+    fail problem(field, "unknown_test", "expected one of: is, not, in, below, at_most, above, at_least, has, empty")
+}
+
+/// Puts one condition on the row called `t`. Values travel as parameters; names come from the definition.
+priv fn push_test(mut q: sql.QueryBuilder, t: str, def: IndexDef, x: Test) fails { Problem } {
+    let .Some(k) = col_at(def, x.field) else { fail problem(x.field, "not_indexed", "a list cannot filter by this field") }
+    let c = def.cols[k]
+    let at = "${t}.${c.name}"
+    if x.how == "empty" { q.push_query(sql.unsafe_raw(if x.to.as_bool() ?? true { " and ${at} is null" } else { " and ${at} is not null" })); return }
+    if x.how == "has" {
+        if !(c.kind is .Search) { fail problem(x.field, "not_searchable", "this field cannot be searched") }
+        push_words(mut q, "${at}_find", x.to.as_str() ?? "")
+        return
+    }
+    if x.how == "in" {
+        q.push_query(sql.unsafe_raw(" and ${at} in (select null where false"))
+        for i in 0..x.to.len() { if x.to.at_view(i) is .Some(v) { q.push_query(sql.unsafe_raw(" union all select ")); push_value(mut q, c, v)? } }
+        q.push_query(sql.unsafe_raw(")"))
+        return
+    }
+    let op: str = match (x.how) { "is" => "=", "not" => "is distinct from", "below" => "<", "at_most" => "<=", "above" => ">", _ => ">=" }
+    q.push_query(sql.unsafe_raw(" and ${at} ${op} "))
+    push_value(mut q, c, x.to)?
+}
+
+priv fn push_value(mut q: sql.QueryBuilder, c: IxCol, v: std.json.Value) fails { Problem } {
+    let raw: str = v.as_str() ?? std.json.encode(v)
+    match (c.kind) {
+        .Num => { if !is_number(raw) { fail problem(c.name, "type_mismatch", "expected a number") }; q.val(raw); q.push_query(sql.unsafe_raw("::text::numeric")) },
+        .Bool => { if raw != "true" && raw != "false" { fail problem(c.name, "type_mismatch", "expected true or false") }; q.val(raw); q.push_query(sql.unsafe_raw("::text::boolean")) },
+        _ => { if v.as_str() is .None { fail problem(c.name, "type_mismatch", "expected a text") }; q.val(raw); q.push_query(sql.unsafe_raw("::text")) },
+    }
+}
+
+/// Every word has to be somewhere in the text.
+priv fn push_words(mut q: sql.QueryBuilder, at: str, text: str) {
+    let words = text.split(" ")
+    for i in 0..words.len() {
+        if words[i].is_empty() { continue }
+        let w = words[i].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        q.push_query(sql.unsafe_raw(" and ${at} like '%' || lower(unaccent("))
+        q.val(w)
+        q.push_query(sql.unsafe_raw("::text)) || '%'"))
+    }
+}
+
+/// One page. `nulls`: the rows without a value to sort by, which come last whatever the direction.
+pub fn list_query(defs: [IndexDef], a: Ask4List, now: i64, nulls: bool, limit: u64, after: Option<(str, str)>) -> sql.Query fails { Problem } {
+    let .Some(d) = def_at(defs, a.index) else { fail problem("in", "no_list", "there is no such list") }
+    let def = defs[d]
+    let q = sql.begin(8, 1024)
+    let by_id = a.sort.is_empty() || a.sort == "id"
+    let key: str = if by_id { "m.id" } else { match (col_at(def, a.sort)) { .Some(k) => "m.${def.cols[k].name}", .None => fail problem("sort", "not_indexed", "a list cannot sort by this field") } }
+    let out = std.bytes.Bytes.new()
+    for i in 0..def.cols.len() { if i > 0 { out.push_str(", ") }; out.push_str("'${def.cols[i].name}', m.${def.cols[i].name}") }
+    q.push_query(sql.unsafe_raw("select m.id, m.row_id, ${if by_id { "m.id" } else { key }}::text as key, jsonb_strip_nulls(jsonb_build_object(${out.to_str() ?? ""}))::text as cols from ix_${def.name} m where m.from_ms <= "))
+    q.val(now); q.push_query(sql.unsafe_raw(" and m.to_ms > ")); q.val(now)
+    for i in 0..a.all_of.len() { push_test(mut q, "m", def, a.all_of[i])? }
+    if !a.search.is_empty() {
+        let found = false
+        for i in 0..def.cols.len() { if def.cols[i].kind is .Search && !found { push_words(mut q, "m.${def.cols[i].name}_find", a.search); found = true } }
+        if !found { fail problem("search", "not_searchable", "nothing here can be searched") }
+    }
+    for i in 0..a.parts.len() {
+        let .Some(p) = def_at(defs, a.parts[i].each) else { fail problem("each", "no_list", "there is no such list") }
+        if defs[p].collection != def.collection { fail problem("each", "no_list", "this list belongs to something else") }
+        q.push_query(sql.unsafe_raw(" and m.id in (select e.id from ix_${defs[p].name} e where e.from_ms <= ")); q.val(now)
+        q.push_query(sql.unsafe_raw(" and e.to_ms > ")); q.val(now)
+        for k in 0..a.parts[i].all_of.len() { push_test(mut q, "e", defs[p], a.parts[i].all_of[k])? }
+        q.push_query(sql.unsafe_raw(")"))
+    }
+    let dir: str = if a.desc { "desc" } else { "asc" }
+    let past: str = if a.desc { "<" } else { ">" }
+    if !by_id { q.push_query(sql.unsafe_raw(if nulls { " and ${key} is null" } else { " and ${key} is not null" })) }
+    if after is .Some((v, id)) {
+        if by_id || nulls { q.push_query(sql.unsafe_raw(" and m.id ${past} ")); q.val(id) } else {
+            let cast: str = match (col_at(def, a.sort)) { .Some(k) => match (def.cols[k].kind) { .Num => "::text::numeric", .Bool => "::text::boolean", _ => "::text" }, .None => "" }
+            q.push_query(sql.unsafe_raw(" and (${key}, m.id) ${past} (")); q.val(v); q.push_query(sql.unsafe_raw("${cast}, ")); q.val(id); q.push_query(sql.unsafe_raw(")"))
+        }
+    }
+    q.push_query(sql.unsafe_raw(if by_id || nulls { " order by m.id ${dir} limit " } else { " order by ${key} ${dir}, m.id ${dir} limit " }))
+    q.val(limit.to_i64())
+    q.finish()
+}

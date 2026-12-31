@@ -1,0 +1,39 @@
+namespace bd_core
+
+priv fn doc(s: str, change: bool) -> Doc fails { std.json.Bad } { let bad: Vec<Problem> = []; read_doc(std.json.Value.parse(s)?, change, "", mut bad) }
+priv fn step(d: Doc, p: str) -> str fails { std.json.Bad } {
+    let c = doc(p, true)?
+    settle_places(mut c, d)
+    to_json(apply(d.clone(), c), false)
+}
+
+test "content survives writing and reading, a change too" {
+    let ps = changes()
+    let bad: Vec<Problem> = []
+    for i in 0..ps.len() {
+        // Whole lists get places on the first reading; from then on nothing moves.
+        let once = read_doc(std.json.Value.parse(to_json(ps[i], true))?, true, "", mut bad)
+        assert read_doc(std.json.Value.parse(to_json(once, true))?, true, "", mut bad) == once
+        if !(ps[i] is .New(_)) { assert once == ps[i] }
+    }
+    assert bad.is_empty()
+}
+
+test "rows are placed where the author asks" {
+    let d = doc("{\"v\":[{\"id\":\"a\"},{\"id\":\"b\"},{\"id\":\"c\"}]}", false)?
+    assert step(d, "{\"v\":[{\"id\":\"z\"}]}")? == "{\"v\":[{\"id\":\"a\"},{\"id\":\"b\"},{\"id\":\"c\"},{\"id\":\"z\"}]}"
+    assert step(d, "{\"v\":[{\"id\":\"z\",\"$$after\":\"a\"}]}")? == "{\"v\":[{\"id\":\"a\"},{\"id\":\"z\"},{\"id\":\"b\"},{\"id\":\"c\"}]}"
+    assert step(d, "{\"v\":[{\"id\":\"c\",\"$$after\":null}]}")? == "{\"v\":[{\"id\":\"c\"},{\"id\":\"a\"},{\"id\":\"b\"}]}"
+    assert step(d, "{\"v\":[{\"id\":\"b\",\"$$new\":true,\"n\":1}]}")? == "{\"v\":[{\"id\":\"a\"},{\"id\":\"b\",\"n\":1},{\"id\":\"c\"}]}"
+}
+
+test "there is always room between two places" {
+    let a: str = "000001"
+    let b: str = "000002"
+    for i in 0..200 {
+        let m = between(a, b)
+        assert a < m && m < b
+        if i % 3 == 0 { a = m } else { b = m }
+    }
+    assert between("999999", "") > "999999"
+}

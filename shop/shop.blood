@@ -1,0 +1,118 @@
+namespace bd_shop
+
+priv fn txt(name: str, req: bool) -> Field { Field { name: name.clone(), kind: Kind.Text, required: req } }
+priv fn of(name: str, kind: Kind) -> Field { Field { name: name.clone(), kind: kind.clone() } }
+priv fn many(fields: Vec<Field>) -> Kind { Kind.List { fields: fields.clone(), min: 0, max: 5000 } }
+priv fn look(name: str) -> Look { Look { names: [name.clone()] } }
+
+/// The catalog of the trial: what an application would write.
+pub fn catalog() -> Vec<Collection> {
+    let price: Vec<Field> = [
+        Field { name: "amount", kind: Kind.Money, required: true },
+        of("promo", Kind.Money),
+    ]
+    let brand = Collection { name: "brand", fields: [txt("name", true), of("active", Kind.Bool)], rules: [] }
+    let offer = Collection {
+        name: "offer",
+        unique: ["slug"],
+        fields: [
+            txt("name", true), txt("slug", false),
+            Field { name: "status", kind: Kind.Enum(["draft", "active"]), required: true },
+            override_fields(), of("price", Kind.Money), of("promo_price", Kind.Money),
+            of("brand", Kind.Ref("brand")),
+            of("attributes", many([
+                txt("label", true), of("tags", Kind.Any),
+                of("unit", Kind.Obj([txt("code", true)])),
+                of("options", many([txt("label", true), of("aliases", Kind.Any), txt("note", false), of("prices", many(price.clone()))])),
+            ])),
+            of("variants", many([
+                txt("sku", true), txt("color", false), txt("size", false), of("hazardous", Kind.Bool), txt("un_code", false),
+                of("prices", many(price)),
+            ])),
+        ],
+        rules: [
+            Rule { id: "promo_at_most_price", on: [], field: "promo_price", message: "the promotion is above the price",
+                demand: Demand.Must(Cond.Compare { left: look("promo_price"), op: Op.AtMost, right: look("price") }) },
+            Rule { id: "active_needs_brand", on: [], field: "brand", message: "an active offer needs a brand",
+                when: .Some(Cond.Is { look: look("status"), value: bd_core.Doc.Val("\"active\"") }), demand: Demand.Must(Cond.Present(look("brand"))) },
+            Rule { id: "active_needs_active_brand", on: [], field: "brand", message: "the brand of an active offer is switched off",
+                when: .Some(Cond.All([Cond.Is { look: look("status"), value: bd_core.Doc.Val("\"active\"") }, Cond.Present(look("brand"))])),
+                demand: Demand.Must(Cond.Is { look: Look { names: ["brand", "active"] }, value: bd_core.Doc.Val("true") }) },
+            Rule { id: "market_promo", on: ["variants", "prices"], field: "promo", message: "the promotion is above the price on this market",
+                demand: Demand.Must(Cond.Compare { left: look("promo"), op: Op.AtMost, right: look("amount") }) },
+            Rule { id: "hazardous_needs_code", on: ["variants"], field: "un_code", message: "a hazardous variant needs a UN code",
+                when: .Some(Cond.Is { look: look("hazardous"), value: bd_core.Doc.Val("true") }), demand: Demand.Must(Cond.Present(look("un_code"))) },
+            Rule { id: "sku_once", on: ["variants"], field: "sku", message: "this SKU is used by another variant", demand: Demand.UniqueInList(["sku"]) },
+        ],
+    }
+    [move brand, move offer, cookbook()]
+}
+
+priv fn is_text(name: str, value: str) -> Option<Cond> { .Some(Cond.Is { look: look(name), value: bd_core.Doc.Val(std.json.encode(value)) }) }
+priv fn needs_value(id: str, kind: str, field: str) -> Rule {
+    Rule { id: id.clone(), on: ["recipes", "ingredients"], when: is_text("kind", kind), field: field.clone(),
+        message: "a value of this kind is missing", demand: Demand.Must(Cond.Present(look(field))) }
+}
+
+/// Many recipes in one large document: elements of several types, fields that depend on a type, a key that points
+/// inside the same document, and rules between rows.
+priv fn cookbook() -> Collection {
+    let written = Shape { name: "written", fields: [txt("text", true), txt("photo", true), txt("spoken_text", false)] }
+    let timer = Shape { name: "timer", fields: [txt("text", true), txt("minutes", true)] }
+    let part = Shape { name: "part", fields: [
+        txt("text", true), txt("title", true),
+        of("hints", Kind.Blocks { max: 50, shapes: [
+            Shape { name: "note", fields: [of("body", Kind.Any)] },
+            Shape { name: "photo", fields: [txt("url", true), txt("alt", true)] },
+        ] }),
+        of("steps", Kind.Blocks { max: 4, shapes: [written.clone(), timer.clone()] }),
+    ] }
+    let tool = Shape { name: "tool", fields: [txt("text", true), txt("name", true)] }
+    Collection {
+        name: "cookbook",
+        fields: [
+            txt("title", true),
+            of("tags", many([txt("label", true)])),
+            of("recipes", many([
+                of("main", Kind.Bool), txt("summary", false),
+                of("ingredients", many([txt("tag", true), Field { name: "kind", kind: Kind.Enum(["choice", "weight", "words"]), required: true },
+                    of("choice", Kind.Bool), of("weight", Kind.Money), txt("words", false)])),
+                Field { name: "portions", required: true, kind: Kind.List { min: 1, max: 20, fields: [
+                    Field { name: "amount", kind: Kind.Money, required: true }, txt("unit", false), txt("hint", false)] } },
+                of("stories", many([txt("title", true), of("body", Kind.Any)])),
+                of("steps", Kind.Blocks { max: 12, shapes: [move written, move part, move timer, move tool] }),
+                of("season", Kind.Obj([txt("from", false), txt("to", false)])),
+            ])),
+        ],
+        rules: [
+            needs_value("choice_needs_value", "choice", "choice"),
+            needs_value("weight_needs_value", "weight", "weight"),
+            needs_value("words_need_value", "words", "words"),
+            Rule { id: "known_tag", on: ["recipes", "ingredients"], field: "tag", message: "there is no such tag in this cookbook",
+                demand: Demand.Must(Cond.IdIn { look: look("tag"), list: ["tags"] }) },
+            Rule { id: "one_main", on: ["recipes"], field: "main", message: "these ingredients already have a main recipe",
+                when: .Some(Cond.Is { look: look("main"), value: bd_core.Doc.Val("true") }), demand: Demand.UniqueInList(["ingredients"]) },
+            Rule { id: "spoken_step", on: ["recipes", "steps"], field: "spoken_text", message: "the spoken text must contain the written one",
+                demand: Demand.Must(Cond.Contains { look: look("spoken_text"), part: look("text") }) },
+        ],
+    }
+}
+
+priv fn col(name: str, kind: bd_core.ColKind) -> bd_core.IxCol { bd_core.IxCol { name: name.clone(), path: [name.clone()], kind } }
+
+/// What the lists of the trial filter and sort by.
+pub fn lists() -> Vec<bd_core.IndexDef> {
+    let outer = col("sku", bd_core.ColKind.Text)
+    outer.up = 1
+    [
+        bd_core.IndexDef { name: "offer", collection: "offer", locale: "pl-x-icu", cols: [col("name", bd_core.ColKind.Search), col("status", bd_core.ColKind.Text), col("brand", bd_core.ColKind.Text), col("price", bd_core.ColKind.Num), col("promo_price", bd_core.ColKind.Num)] },
+        bd_core.IndexDef { name: "variant", collection: "offer", each: ["variants"], cols: [col("sku", bd_core.ColKind.Text), col("color", bd_core.ColKind.Text), col("size", bd_core.ColKind.Text)] },
+        bd_core.IndexDef { name: "variant_price", collection: "offer", each: ["variants", "prices"], cols: [move outer, col("amount", bd_core.ColKind.Num), col("promo", bd_core.ColKind.Num)] },
+        bd_core.IndexDef { name: "brand", collection: "brand", cols: [col("name", bd_core.ColKind.Search), col("active", bd_core.ColKind.Bool)] },
+    ]
+}
+
+/// Fewer lists and other columns, to check that lists are made again when their description changes.
+priv fn few_lists() -> Vec<bd_core.IndexDef> {
+    [bd_core.IndexDef { name: "offer", collection: "offer", locale: "pl-x-icu", cols: [col("name", bd_core.ColKind.Search), col("slug", bd_core.ColKind.Text)] }]
+}

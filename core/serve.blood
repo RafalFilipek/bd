@@ -1,0 +1,236 @@
+namespace bd_core
+
+priv layer Exchange.Core: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/v1/e/{id}", 1u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Patch, "/v1/e/{id}", 2u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Put, "/v1/e/{id}", 3u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Delete, "/v1/e/{id}", 4u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/v1/sets", 10u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/v1/sets/{id}/changes", 11u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Get, "/v1/sets/{id}", 12u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/v1/sets/{id}/approve", 13u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/v1/sets/{id}/publish", 14u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/v1/sets/{id}/withdraw", 15u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/v1/sets/{id}/undo", 16u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/v1/sets/{id}/split", 17u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Get, "/v1/e/{id}/plan", 5u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/v1/list", 6u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/v1/batch", 7u32, http.BodyPlan.Worker {})?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.status(meta.match_status))
+    }
+}
+
+priv layer WorkerHandler.Core(db: sql.pg.Pool): http.WorkerHandler needs { Rules, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        provide { sql.pg.Pooled(db) } { http.Outcome.Reply(answer(meta.route_id, req)) }
+    }
+}
+
+priv fn param(query: str, name: str) -> Option<str> {
+    let parts = query.split("&")
+    for i in 0..parts.len() { if parts[i].starts_with("${name}=") { return .Some(parts[i][(name.len() + 1)..].clone()) } }
+    .None
+}
+
+priv fn num(query: str, name: str) -> Option<i64> {
+    let .Some(v) = param(query, name) else { return .None }
+    try { Option.Some(std.num.parse_i64(v)?) } catch { std.Malformed | std.Overflow => .None }
+}
+
+/// Runs `answer` again when the database chose its transaction to break a tie between two writers.
+priv fn answer(route: u32, req: http.Request) -> http.Response needs { sql.Db, Rules, std.sys.Stdio } {
+    let left = 8u64
+    loop {
+        try { return route_to(route, req)? } catch {
+            Refused.Invalid(bad) => return raw(422, problems_json(bad)),
+            Refused.NotFound => return raw(404, "{\"error\":\"not_found\"}"),
+            Refused.Trouble(ts) => return raw(409, "{\"error\":\"trouble\",\"troubles\":${trouble_json(ts)}}"),
+            Refused.NeedsApproval { needed, have } => return raw(403, "{\"error\":\"needs_approval\",\"needed\":${needed},\"have\":${have}}"),
+            Refused.Stale(v) => return raw(412, "{\"error\":\"changed\",\"version\":${v}}"),
+            Refused.WrongState(s) => return raw(if s == "dry_run" { 200 } else { 409 }, "{\"state\":${std.json.encode(s)}}"),
+            sql.Error.MigrationMismatch { .. } => return raw(503, "{\"error\":\"old_program\"}"),
+            sql.Error.Busy => { left -= 1; if left == 0 { return raw(503, "{\"error\":\"busy\"}") } },
+            e => { std.sys.Stdio.eprintln("bd: database error on request type ${route}: ${e}"); return raw(503, "{\"error\":\"database\"}") },
+        }
+    }
+}
+
+priv fn change_from(v: std.json.Value, replace: bool) -> Doc fails { Refused } {
+    let bad: Vec<Problem> = []
+    let d = read_doc(v, !replace, "", mut bad)
+    if bad.len() > 0 { fail Refused.Invalid(bad) }
+    if replace && !(d is .Null) { Doc.New([move d]) } else { d }
+}
+
+/// `{"changes":[{"id":..,"patch":{..}} | {"id":..,"put":{..}} | {"id":..,"delete":true}]}`
+priv fn asks_from(body: std.json.Value) -> Vec<Ask> fails { Refused } {
+    let out: Vec<Ask> = []
+    let seen: Set<str> = Set.new()
+    let .Some(cs) = body.get_view("changes") else { return out }
+    for i in 0..cs.len() {
+        let .Some(c) = cs.at_view(i) else { break }
+        let id: str = match (c.get_view("id")) { .Some(x) => x.as_str() ?? "", .None => "" }
+        if id.is_empty() || !seen.insert(id.clone()) { fail Refused.Invalid([problem("changes[${i}].id", "id", "every change needs an id of its own")]) }
+        if c.get_view("patch") is .Some(p) { out.push(Ask { id: move id, patch: change_from(p, false)? }) }
+        else if c.get_view("put") is .Some(p) { out.push(Ask { id: move id, patch: change_from(p, true)? }) }
+        else { out.push(Ask { id: move id, patch: Doc.Null }) }
+    }
+    out
+}
+
+priv fn word(body: std.json.Value, key: str) -> str { match (body.get_view(key)) { .Some(x) => x.as_str() ?? "", .None => "" } }
+
+/// The content as JSON, the way the reader in `for` sees it.
+priv fn seen_by(query: str, move doc: Doc) -> str needs { Rules } {
+    if param(query, "for") is .Some(who) { to_json(Rules.view(doc, who), false) } else { to_json(doc, false) }
+}
+
+priv fn route_to(route: u32, req: http.Request) -> http.Response needs { sql.Db, Rules } fails { sql.Error, Refused } {
+    let name: str = req.param(0) ?? ""
+    let query: str = std.bytes.to_str(req.query()) ?? ""
+    let w = When { at: num(query, "at"), until: num(query, "until"), accept: param(query, "accept") is .Some(_), dry_run: param(query, "dry_run") is .Some(_) }
+    // Who asks is what the gateway in front says: this server does not sign anybody in.
+    let author: str = req.header("X-Author") ?? ""
+    if author.is_empty() && route != 1 && route != 5 && route != 6 && route != 12 { fail Refused.Invalid([problem("X-Author", "required", "a write needs an author")]) }
+    if route == 1 {
+        let on = num(query, "draft")
+        if w.at is .Some(_) || on is .Some(_) { return raw(200, "{\"data\":${seen_by(query, preview(name, w.at, on)?)}}") }
+        let (ver, doc) = read_content(name)?
+        return raw(200, "{\"version\":${ver},\"data\":${seen_by(query, doc)}}")
+    }
+    if route == 5 { if clock()?.due { catch_up()? }; return raw(200, plan_of(name)?) }
+    let text = std.bytes.to_str(req.body_bytes()) ?? ""
+    let body: std.json.Value = if text.is_empty() { std.json.Value.Null } else {
+        try { std.json.Value.parse(text)? } catch { _ => fail Refused.Invalid([problem("", "bad_json", "the body is not JSON")]) }
+    }
+    if route == 6 {
+        let a = try { list_from(body)? } catch { p => fail Refused.Invalid([p]) }
+        return raw(200, list_of(a, clock()?.now)?)
+    }
+    if clock()?.due { catch_up()? }
+    if route == 7 { return raw(200, batch(word(body, "title"), author, word(body, "script"), param(query, "publish") is .Some(_), w)?) }
+    if route <= 4 {
+        let sees: Option<i64> = match (req.header("If-Match")) {
+            .Some(h) => if h == "*" { .Some(0) } else { try { Option.Some(std.num.parse_i64(h.replace("\"", ""))?) } catch { _ => fail Refused.Invalid([problem("If-Match", "version", "expected a version or *")]) } },
+            .None => .None,
+        }
+        let patch = if route == 4 { Doc.Null } else { change_from(body, route == 3)? }
+        if num(query, "draft") is .Some(d) { add(d, [Ask { id: name, patch }])?; return raw(200, "{\"set\":${d}}") }
+        return raw(200, write_now(author, Ask { id: name, patch }, sees, w)?)
+    }
+    if route == 10 {
+        let id = draft(word(body, "title"), author, asks_from(body)?)?
+        return raw(200, "{\"set\":${id}}")
+    }
+    let id = std.num.parse_i64(name) catch { _ => fail Refused.NotFound }
+    match route {
+        11 => add(id, asks_from(body)?)?,
+        12 => return raw(200, compare(id)?),
+        13 => approve(id, author)?,
+        14 => return raw(200, publish(id, w)?),
+        15 => withdraw(id)?,
+        17 => {
+            let picks: Vec<Pick> = []
+            if body.get_view("changes") is .Some(cs) { for i in 0..cs.len() { if cs.at_view(i) is .Some(c) {
+                let places: Vec<str> = []
+                if c.get_view("places") is .Some(ps) { for k in 0..ps.len() { if ps.at_view(k) is .Some(p) { places.push(p.as_str() ?? "") } } }
+                picks.push(Pick { id: word(c, "id"), places: move places })
+            } } }
+            return raw(200, "{\"set\":${split(id, word(body, "title"), picks)?}}")
+        },
+        _ => return raw(200, undo(id, author, w)?),
+    }
+    raw(200, "{\"set\":${id}}")
+}
+
+priv fn problems_json(bad: [Problem]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":\"invalid\",\"problems\":[")
+    for i in 0..bad.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"path\":${std.json.encode(bad[i].path)},\"code\":${std.json.encode(bad[i].code)},\"message\":${std.json.encode(bad[i].message)}}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn raw(status: u16, move text: str) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: "", body: http.Body.Text(text) }
+}
+
+/// Why the server does not run.
+pub struct Stop { pub message: str }
+
+pub struct Settings {
+    pub port: u16 = 8080,
+    pub host: str = "127.0.0.1",
+    pub db_port: u16 = 5432,
+    pub user: str = "postgres",
+    pub password: str = "",
+    pub database: str,
+    /// Requests handled at the same time, each with its own connection to the database.
+    pub workers: u64 = 12,
+    /// Only say what a start would do to the database, on a copy that is thrown away, and end.
+    pub rehearse: bool = false,
+}
+
+/// Runs the engine with the application's `Rules` until the process ends.
+pub fn run_server(set: Settings) needs { std.sys.Host, std.tasks.Tasks, Rules } fails { Stop } {
+    let bad = index_mistakes(Rules.indexes())
+    if bad.len() > 0 { fail Stop { message: "list ${bad[0]}: bad definition" } }
+    // Without an audited TLS the password and the content would travel in the open.
+    if set.host != "127.0.0.1" && set.host != "::1" && set.host != "localhost" { fail Stop { message: "the database has to be on this machine: use a tunnel" } }
+    let cfg = pg.Config { host: set.host.clone(), port: set.db_port, user: set.user.clone(), password: set.password.clone(), database: set.database.clone(), sslmode: pg.SslMode.Disable }
+    provide { http.DnsLookup, crypto.Unaudited, tls.Disabled } {
+        let db = sql.pg.Pool.open(sql.pg.PoolConfig { pg: cfg, max_size: set.workers }) catch { _ => fail Stop { message: "bad database settings" } }
+        defer { sql.pg.Pool.close(move db) }
+        provide { sql.pg.Pooled(db) } {
+            let p = prepare(set.rehearse) catch {
+                Unfit { problems, total } => fail Stop { message: "the content does not fit this program, and nothing has been changed; problems: ${total}\n${std.text.join(problems, "\n")}" },
+                e => { std.sys.Stdio.eprintln("${e}"); fail Stop { message: "the database does not answer, or its tables cannot be prepared" } },
+            }
+            say_prepared(p)
+            if set.rehearse { std.sys.Stdio.eprintln("this was a rehearsal: the content fits, and nothing has been changed"); return }
+        }
+        let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 512 }, workers: set.workers }) catch { _ => fail Stop { message: "too many workers" } }
+        defer { http.WorkerPool.release(move pool) }
+        serve(pool, db, set.port)?
+    }
+}
+
+priv fn say_prepared(p: Prepared) needs { std.sys.Stdio } {
+    for i in 0..p.steps.len() { std.sys.Stdio.eprintln("step of the model: ${p.steps[i]}") }
+    if p.steps.len() > 0 { std.sys.Stdio.eprintln("rewritten: contents ${p.contents}, planned changes ${p.planned}, drafts and past changes ${p.others}") }
+    for i in 0..p.idle.len() { std.sys.Stdio.eprintln("${p.idle[i]}: found nothing to change") }
+    if p.checked { std.sys.Stdio.eprintln("the model has changed: all content and the whole plan pass it") }
+    if p.lists { std.sys.Stdio.eprintln("the lists were made again from the content") }
+}
+
+priv fn serve(pool: http.WorkerPool, db: sql.pg.Pool, port: u16)
+    needs { std.sys.Host, std.tasks.Tasks, crypto.Crypto, tls.Tls, Rules } fails { Stop }
+{
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, max_conns: 512, config: http.Config { max_body: 16_000_000 } }) catch { _ => fail Stop { message: "port ${port} is taken" } }
+    defer { http.ServerHandle.release(move handle) }
+    let fault: str = provide { http.SseHub.None, WorkerHandler.Core(db) } {
+        scope {
+            let running = fork { pool.run() }
+            defer pool.close()
+            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                provide { Exchange.Core, http.Ticker.None, http.PipeLane.None } {
+                    // The table of addresses is fixed, so only the network can really fail here.
+                    try { srv.run()?; "" } catch {
+                        std.sys.IoError { .. } => "the network failed",
+                        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => "the table of addresses is wrong",
+                    }
+                }
+            }
+            pool.close()
+            running.join_ok()
+            ended
+        }
+    }
+    if !fault.is_empty() { fail Stop { message: fault } }
+}

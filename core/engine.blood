@@ -1,0 +1,340 @@
+namespace bd_core
+
+/// What an application adds. The engine calls it for every state that is or is going to be, so a rule holds for
+/// today, for each step of the plan and for a draft about to join it. It must depend on its arguments only.
+pub shareable service Rules {
+    /// What is wrong with this content. `others`: the entities it points at, as they are at the same moment.
+    ///
+    /// `touched` is the change that led here from content without a problem, so a rule that reads none of its places
+    /// can be left out. `New` means anything may be different. An application may always check everything.
+    fn check(id: str, doc: Doc, others: [Seen], touched: Doc) -> Vec<Problem>
+    /// Ids this content points at.
+    fn refs(id: str, doc: Doc) -> Vec<str>
+    /// Top-level fields of this entity that `check` reads when it looks at another one. Its removal always counts.
+    fn seen_from_outside(id: str) -> Vec<str>
+    /// Names nobody else may have at the same moment, such as an address of a page.
+    fn keys(id: str, doc: Doc) -> Vec<str>
+    /// The top-level fields `keys` reads.
+    fn key_fields(id: str) -> Vec<str>
+    /// What lists can filter, sort and search by.
+    fn indexes() -> Vec<IndexDef>
+    /// How many people other than the author must agree to this change. `was`: what is there when it happens, not
+    /// when it was written, so the answer is asked again whenever something before it on the plan changes.
+    fn approvals(id: str, was: Doc, change: Doc) -> u64
+    /// Whether this author, such as a nightly import, publishes without anyone agreeing.
+    fn trusted(author: str) -> bool
+    /// The content as one kind of reader sees it. `who` is the application's own text, such as `market:pl`.
+    fn view(doc: Doc, who: str) -> Doc
+    /// Everything the other answers here depend on, the lists too, as one text or its hash. A program with another
+    /// answer than the last one started can only read. When it is not the same as last time, all
+    /// content and the whole plan are checked again before the program serves anybody.
+    fn version() -> str
+    /// The way from the first model to this one, oldest first.
+    fn steps() -> Vec<ModelStep>
+}
+
+pub struct Seen { pub id: str, pub doc: Doc }
+
+/// One entity's part of a set of changes. `was` is what the author saw at the places the change speaks about.
+/// `own_was`: somebody has seen it. The end of a promotion has not been seen by anyone: it expects what its start left.
+pub struct Change { pub id: str, pub patch: Doc, pub was: Doc, pub undo: Doc = Doc.Null, pub mark: Doc = Doc.Null, pub own_was: bool = true }
+
+/// A set of changes on the plan. All of it happens at `at`, sets of the same moment in the order of `ord`.
+/// `undoes`: this set takes another one back, and what that means follows from what the other one found.
+pub struct Step { pub id: i64, pub at: i64, pub ord: i64, pub undoes: Option<i64> = .None,
+    /// How many people have agreed to it.
+    pub agreed: i64 = ENOUGH, pub changes: Vec<Change> }
+
+pub const ENOUGH: i64 = 1000000
+
+/// The part of the content a write can influence, and everything planned for it.
+pub struct World { pub docs: Vec<Seen>, pub plan: Vec<Step>,
+    /// The write can give someone a name, or give one back.
+    pub names: bool = false }
+
+pub enum Trouble {
+    /// The content under a planned change is no longer what its author saw.
+    Conflict { step: i64, id: str, places: Vec<str> },
+    /// What this set does by now, because of what comes before it, needs more people to agree.
+    Unagreed { step: i64, needed: i64, have: i64 },
+    /// After this step (0: right now) the content breaks a rule.
+    Broken { step: i64, id: str, problem: Problem },
+}
+
+/// Entities usually come in the order of ids, so a search by halves finds them; the rest is looked through.
+pub fn doc_at(docs: [Seen], id: str) -> Option<u64> {
+    let lo = 0u64
+    let hi: u64 = docs.len()
+    while lo < hi { let mid = (lo + hi) / 2; if docs[mid].id < id { lo = mid + 1 } else { hi = mid } }
+    if lo < docs.len() && docs[lo].id == id { return .Some(lo) }
+    for i in 0..docs.len() { if docs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The changes of one set are always in the order of ids (`sort_changes`).
+pub fn change_at(cs: [Change], id: str) -> Option<u64> {
+    let lo = 0u64
+    let hi: u64 = cs.len()
+    while lo < hi { let mid = (lo + hi) / 2; if cs[mid].id < id { lo = mid + 1 } else { hi = mid } }
+    if lo < cs.len() && cs[lo].id == id { .Some(lo) } else { .None }
+}
+
+pub fn sort_changes(mut cs: Vec<Change>) {
+    for i in 1..cs.len() { if cs[i].id < cs[i - 1].id { cs.sort_by(|a: Change, b: Change| -> std.Ordering { a.id.cmp(b.id) }); return } }
+}
+
+pub fn sort_plan(mut plan: Vec<Step>) {
+    for i in 0..plan.len() { sort_changes(mut plan[i].changes) }
+    plan.sort_by(|a: Step, b: Step| -> std.Ordering { if a.at == b.at { a.ord.cmp(b.ord) } else { a.at.cmp(b.at) } })
+}
+
+/// Takes one step. Fills in how to undo it. With `accept`, what is there now becomes what the author saw.
+pub fn take_step(mut docs: Vec<Seen>, mut s: Step, accept: bool, mut out: Vec<Trouble>) {
+    for i in 0..s.changes.len() {
+        let .Some(d) = doc_at(docs, s.changes[i].id) else { continue }
+        let now = inverse(docs[d].doc, s.changes[i].patch)
+        if now != s.changes[i].was {
+            if accept { s.changes[i].was = now.clone(); s.changes[i].own_was = true } else {
+                let places: Vec<str> = []
+                differences(s.changes[i].was, now, "", mut places)
+                out.push(Trouble.Conflict { step: s.id, id: s.changes[i].id.clone(), places })
+            }
+        }
+        docs[d].doc = apply(std.mem.replace(mut docs[d].doc, Doc.Null), s.changes[i].patch)
+        s.changes[i].mark = inverse(docs[d].doc, now)
+        s.changes[i].undo = move now
+    }
+}
+
+/// Walks from now to the end of the plan and reports everything that would go wrong on the way. `now_changed`: the
+/// write changes published content at once. `write`: what the write says about each entity, now or on the plan.
+/// `accept`: conflicts are settled in favour of what is planned.
+///
+/// This is why the clock can never fail: a step only stays on the plan while the whole plan works. Before the write
+/// it did, so after it only what the write says can break something, at any step. The walk happens in place; at the
+/// end the steps are undone, which gives back exactly what was there.
+pub fn judge(mut w: World, now_changed: bool, write: [Change], accept: bool) -> Vec<Trouble> needs { Rules } {
+    let out: Vec<Trouble> = []
+    let not_written: Vec<bool> = []
+    for i in 0..w.docs.len() { not_written.push(change_at(write, w.docs[i].id) is .None) }
+    if now_changed { check_around(w.docs, write, write, not_written, 0i64, mut out); if w.names { check_names(w.docs, 0i64, mut out) } }
+    for i in 0..w.plan.len() {
+        if w.plan[i].undoes is .Some(of) { fill_undo(mut w.plan, i, of) }
+        take_step(mut w.docs, mut w.plan[i], accept, mut out)
+        ask_consent(w.plan[i], mut out)
+        check_around(w.docs, w.plan[i].changes, write, not_written, w.plan[i].id, mut out)
+        if w.names { check_names(w.docs, w.plan[i].id, mut out) }
+    }
+    let i: u64 = w.plan.len()
+    while i > 0 {
+        i -= 1
+        for k in 0..w.plan[i].changes.len() {
+            let .Some(d) = doc_at(w.docs, w.plan[i].changes[k].id) else { continue }
+            w.docs[d].doc = apply(std.mem.replace(mut w.docs[d].doc, Doc.Null), w.plan[i].changes[k].undo)
+        }
+    }
+    out
+}
+
+/// A step just taken: `undo` holds what it found.
+priv fn ask_consent(s: Step, mut out: Vec<Trouble>) needs { Rules } {
+    if s.undoes is .Some(_) { return }
+    let needed = 0i64
+    for i in 0..s.changes.len() { let n = Rules.approvals(s.changes[i].id, s.changes[i].undo, s.changes[i].patch).to_i64(); if n > needed { needed = n } }
+    if needed > s.agreed { out.push(Trouble.Unagreed { step: s.id, needed, have: s.agreed }) }
+}
+
+/// A step that undoes another planned step gets its content from what that step did on this walk.
+pub fn fill_undo(mut plan: Vec<Step>, at: u64, of: i64) { for k in 0..plan[at].changes.len() { fill_undo_at(mut plan, at, of, k) } }
+
+/// The same for one of its entities.
+pub fn fill_undo_at(mut plan: Vec<Step>, at: u64, of: i64, k: u64) {
+    for j in 0..at {
+        if plan[j].id != of { continue }
+        let .Some(c) = change_at(plan[j].changes, plan[at].changes[k].id) else { return }
+        plan[at].changes[k].patch = plan[j].changes[c].undo.clone()
+        if !plan[at].changes[k].own_was { plan[at].changes[k].was = plan[j].changes[c].mark.clone() }
+        return
+    }
+}
+
+/// Nobody shares a name at this step. Everyone who has one of the names the write speaks about, at any time, is here.
+priv fn check_names(docs: [Seen], step: i64, mut out: Vec<Trouble>) needs { Rules } {
+    let taken: Map<str, u64> = Map.new()
+    for i in 0..docs.len() {
+        if docs[i].doc is .Null { continue }
+        let mine = Rules.keys(docs[i].id, docs[i].doc)
+        for k in 0..mine.len() {
+            if taken.get_view(mine[k]) is .Some(other) {
+                out.push(Trouble.Broken { step, id: docs[i].id.clone(), problem: problem(mine[k], "taken", "${docs[other].id} has this name at that time") })
+            } else { taken.insert(mine[k].clone(), i) }
+        }
+    }
+}
+
+/// Who has a name, and when: from a step (0: now) until another one. Moments are places on the plan.
+pub struct Held { pub name: str, pub id: str, pub step: i64, pub from: (i64, i64), pub to: (i64, i64) }
+priv const START: (i64, i64) = (0 - 1, 0)
+priv const NEVER: (i64, i64) = (9000000000000000000, 0)
+
+/// Looks at everything about `mine`, now and at each step, as if nothing had been checked before. The walk uses the
+/// world up.
+pub fn audit(mut w: World, mine: Set<str>, mut held: Vec<Held>, mut out: Vec<Trouble>) needs { Rules } {
+    let has_now: Map<str, Vec<Held>> = Map.new()
+    for i in 0..w.docs.len() { if mine.contains(w.docs[i].id) {
+        check_whole(w.docs, i, Rules.refs(w.docs[i].id, w.docs[i].doc), 0, mut out)
+        rename_held(w.docs[i], 0, START, mut has_now, mut held)
+    } }
+    for i in 0..w.plan.len() {
+        if w.plan[i].undoes is .Some(of) { fill_undo(mut w.plan, i, of) }
+        let all: Vec<Trouble> = []
+        take_step(mut w.docs, mut w.plan[i], false, mut all)
+        let s = w.plan[i]
+        for x in move all { if x is .Conflict { id, .. } && mine.contains(id) { out.push(move x) } }
+        let own = copy_step(s)
+        own.changes = []
+        for k in 0..s.changes.len() { if mine.contains(s.changes[k].id) { own.changes.push(copy_change(s.changes[k])) } }
+        ask_consent(own, mut out)
+        for d in 0..w.docs.len() {
+            if !mine.contains(w.docs[d].id) { continue }
+            let changed = change_at(s.changes, w.docs[d].id) is .Some(_)
+            let refs = Rules.refs(w.docs[d].id, w.docs[d].doc)
+            let moved = changed
+            for k in 0..refs.len() { if change_at(s.changes, refs[k]) is .Some(_) { moved = true } }
+            if moved { check_whole(w.docs, d, refs, s.id, mut out) }
+            if changed { rename_held(w.docs[d], s.id, (s.at, s.ord), mut has_now, mut held) }
+        }
+    }
+    for (_, hs) in has_now.entries() { for k in 0..hs.len() { held.push(copy_held(hs[k], NEVER)) } }
+}
+
+priv fn copy_held(h: Held, to: (i64, i64)) -> Held { Held { name: h.name.clone(), id: h.id.clone(), step: h.step, from: h.from, to } }
+
+priv fn rename_held(d: Seen, step: i64, at: (i64, i64), mut now: Map<str, Vec<Held>>, mut held: Vec<Held>) needs { Rules } {
+    let names: Vec<str> = if d.doc is .Null { [] } else { Rules.keys(d.id, d.doc) }
+    let next: Vec<Held> = []
+    let kept: Set<str> = Set.new()
+    if now.get_view(d.id) is .Some(old) {
+        for k in 0..old.len() { if has(names, old[k].name) { let _ = kept.insert(old[k].name.clone()); next.push(copy_held(old[k], NEVER)) } else { held.push(copy_held(old[k], at)) } }
+    }
+    for k in 0..names.len() { if !kept.contains(names[k]) { next.push(Held { name: names[k].clone(), id: d.id.clone(), step, from: at, to: NEVER }) } }
+    now.insert(d.id.clone(), move next)
+}
+
+/// Two entities with one name at one moment.
+pub fn names_taken(mut held: Vec<Held>, mut out: Vec<Trouble>) {
+    held.sort_by(|a: Held, b: Held| -> std.Ordering { if a.name != b.name { a.name.cmp(b.name) } else if a.from.0 != b.from.0 { a.from.0.cmp(b.from.0) } else { a.from.1.cmp(b.from.1) } })
+    let last = 0u64
+    for i in 1..held.len() {
+        if held[i].name != held[last].name { last = i; continue }
+        if before(held[i].from, held[last].to) { out.push(Trouble.Broken { step: held[i].step, id: held[i].id.clone(), problem: problem(held[i].name, "taken", "${held[last].id} has this name at that time") }) }
+        if before(held[last].to, held[i].to) { last = i }
+    }
+}
+priv fn before(a: (i64, i64), b: (i64, i64)) -> bool { a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+priv fn check_whole(docs: [Seen], i: u64, refs: [str], step: i64, mut out: Vec<Trouble>) needs { Rules } {
+    if docs[i].doc is .Null { return }
+    let others = seen_at(docs, i, refs, step, mut out)
+    let bad = Rules.check(docs[i].id, docs[i].doc, others, all_of())
+    for k in 0..bad.len() { out.push(Trouble.Broken { step, id: docs[i].id.clone(), problem: bad[k].clone() }) }
+}
+
+/// What entity `i` points at, at this step. What is not there is a problem of its own.
+priv fn seen_at(docs: [Seen], i: u64, refs: [str], step: i64, mut out: Vec<Trouble>) -> Vec<Seen> {
+    let others: Vec<Seen> = []
+    for k in 0..refs.len() {
+        let doc: Doc = match (doc_at(docs, refs[k])) { .Some(d) => docs[d].doc.clone(), .None => Doc.Null }
+        if doc is .Null { out.push(Trouble.Broken { step, id: docs[i].id.clone(), problem: problem(refs[k], "missing_ref", "it points at something that is not there") }) }
+        others.push(Seen { id: refs[k].clone(), doc: move doc })
+    }
+    others
+}
+
+/// Checks what `step` changed, as far as the write can matter there, and the entities that point at it.
+priv fn check_around(docs: [Seen], step_changes: [Change], write: [Change], not_written: [bool], step: i64, mut out: Vec<Trouble>) needs { Rules } {
+    for i in 0..docs.len() {
+        if docs[i].doc is .Null { continue }
+        let mine: Option<u64> = if not_written[i] { .None } else { change_at(write, docs[i].id) }
+        let changed = change_at(step_changes, docs[i].id) is .Some(_)
+        let refs = Rules.refs(docs[i].id, docs[i].doc)
+        // What this entity's rules see differs from the plan as it was only if the write speaks about it or about
+        // what others see of something it points at, and differs from the step before only if this step does (proof/Plan.lean).
+        let whole = false
+        let moved: bool = changed
+        for k in 0..refs.len() {
+            if change_at(write, refs[k]) is .Some(w) && touches(write[w].patch, Rules.seen_from_outside(refs[k])) { whole = true }
+            if change_at(step_changes, refs[k]) is .Some(_) { moved = true }
+        }
+        let due = moved && (whole || mine is .Some(_))
+        if !due { continue }
+        let others = seen_at(docs, i, refs, step, mut out)
+        let bad: Vec<Problem> = match mine {
+            .Some(m) => if whole { Rules.check(docs[i].id, docs[i].doc, others, Doc.New([Doc.Null])) } else { Rules.check(docs[i].id, docs[i].doc, others, write[m].patch) },
+            .None => Rules.check(docs[i].id, docs[i].doc, others, Doc.New([Doc.Null])),
+        }
+        for k in 0..bad.len() { out.push(Trouble.Broken { step, id: docs[i].id.clone(), problem: bad[k].clone() }) }
+    }
+}
+
+/// Adds `more` to what a draft says about an entity whose published content is `live`.
+pub fn extend(mut c: Change, move more: Doc, live: Doc) {
+    let clean = c.was == inverse(live, c.patch)
+    let sees = apply(live.clone(), c.patch)
+    settle_places(mut more, sees)
+    let patch = compose(c.patch, more)
+    // A conflict that is already there must not be hidden by writing on: the oldest memory of a place wins.
+    c.was = if clean { inverse(live, patch) } else { compose(inverse(live, more), c.was) }
+    c.patch = move patch
+}
+
+pub fn touches(patch: Doc, names: [str]) -> bool {
+    match patch {
+        .Obj(ms) => { for i in 0..ms.len() { if has(names, ms[i].key) { return true } }; false },
+        // Removed, or replaced whole.
+        _ => true,
+    }
+}
+
+pub fn has(xs: [str], x: str) -> bool { for i in 0..xs.len() { if xs[i] == x { return true } }; false }
+
+/// Puts a set of changes on the plan, or makes it so at once when its moment has come. `until`: when to take it back.
+pub fn enter(mut w: World, mut s: Step, until: Option<i64>, now: i64, accept: bool) -> Vec<Trouble> needs { Rules } {
+    let out: Vec<Trouble> = []
+    let at_once = s.at <= now
+    sort_changes(mut s.changes)
+    if at_once { take_step(mut w.docs, mut s, accept, mut out); ask_consent(s, mut out) }
+    if until is .Some(end) {
+        let back: Vec<Change> = []
+        for i in 0..s.changes.len() { back.push(Change { id: s.changes[i].id.clone(), patch: s.changes[i].undo.clone(), was: s.changes[i].mark.clone(), own_was: false }) }
+        w.plan.push(Step { id: 0 - s.id, at: end, ord: s.ord, undoes: .Some(s.id), changes: move back })
+    }
+    if !at_once { w.plan.push(copy_step(s)) }
+    sort_plan(mut w.plan)
+    let more = judge(mut w, at_once, s.changes, accept)
+    for x in move more { out.push(move x) }
+    out
+}
+
+/// Takes a set off the plan, with the step that would have undone it.
+pub fn leave(mut w: World, id: i64) -> Vec<Trouble> needs { Rules } {
+    let left: Vec<Step> = []
+    let gone: Vec<Change> = []
+    for i in 0..w.plan.len() {
+        if w.plan[i].id == id {
+            for k in 0..w.plan[i].changes.len() { gone.push(copy_change(w.plan[i].changes[k])) }
+            continue
+        }
+        if w.plan[i].undoes != .Some(id) { left.push(copy_step(w.plan[i])) }
+    }
+    w.plan = move left
+    judge(mut w, false, gone, false)
+}
+
+pub fn copy_change(c: Change) -> Change { Change { id: c.id.clone(), patch: c.patch.clone(), was: c.was.clone(), undo: c.undo.clone(), mark: c.mark.clone(), own_was: c.own_was } }
+
+pub fn copy_step(s: Step) -> Step {
+    let cs: Vec<Change> = []
+    for i in 0..s.changes.len() { cs.push(copy_change(s.changes[i])) }
+    Step { id: s.id, at: s.at, ord: s.ord, undoes: s.undoes, agreed: s.agreed, changes: move cs }
+}

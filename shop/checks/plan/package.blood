@@ -1,0 +1,6 @@
+Package {
+    name: "plan_model"
+    version: "0.1.0"
+    entry: "plan_model.main"
+    deps: [Dep { name: "verify", source: .Blood }]
+}

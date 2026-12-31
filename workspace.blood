@@ -1,5 +1,5 @@
 Workspace {
-    members: [".", "script", "server"]
+    members: [".", "script", "server", "core", "shop", "shop/checks/plan", "shop/checks/order"]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
