@@ -106,7 +106,7 @@ RULES = {
         '            let new = index_rows'),
 }
 # From the quickest to the slowest; the first one that notices is enough.
-CHECKS = [('old_bugs', 'python3 old_bugs.py', 60), ('features', 'python3 features.py', 60), ('variants', 'python3 variants.py', 60), ('model', 'python3 conform.py 1 4', 400),
+CHECKS = [('old_bugs', 'python3 old_bugs.py', 60), ('features', 'python3 features.py', 60), ('variants', 'python3 variants.py', 60), ('meanwhile', 'python3 meanwhile.py', 60), ('model', 'python3 conform.py 1 4', 400),
     ('scripts', 'python3 batch_stories.py 0 40', 200), ('together', f'python3 together.py 60 && {W}/order < {W}/hist$N.jsonl', 200),
     ('remade lists', 'python3 remake.py', 200), ('stories', 'python3 stories.py 0 90 60 1', 400)]
 
