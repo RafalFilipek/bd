@@ -35,173 +35,167 @@ priv fn ex_format_fields(res: ResolvedEntity) -> str {
 
 /// Example 01: Multi-dimensional scope fallback (`global` -> `PL` -> `PL/pl-PL`),
 /// keyed Offer Table rows, exact `decimal.Decimal` money, `Val.Tombstone`, and `FieldOrigin`.
-pub fn example_01_layered_offer_table() -> str fails { KernelError } {
-    provide { Storage.Memory } {
-        let p_glob: Map<str, Val> = Map.new()
-        p_glob.insert("headline", Val.Text("Fiber Plans"))
-        p_glob.insert("row:pro.product", Val.Ref("prod:fiber"))
-        p_glob.insert("row:pro.price", ex_money("49.99")?)
-        p_glob.insert("row:pro.badge", Val.Text("Most Popular"))
-        let _ = publish_live_fields("offer:main", "global", move p_glob, "alice", 100, "global base")?
+pub fn example_01_layered_offer_table() -> str needs { Storage } fails { KernelError } {
+    let p_glob: Map<str, Val> = Map.new()
+    p_glob.insert("headline", Val.Text("Fiber Plans"))
+    p_glob.insert("row:pro.product", Val.Ref("prod:fiber"))
+    p_glob.insert("row:pro.price", ex_money("49.99")?)
+    p_glob.insert("row:pro.badge", Val.Text("Most Popular"))
+    let _ = publish_live_fields("offer:main", "global", move p_glob, "alice", 100, "global base")?
 
-        let p_pl: Map<str, Val> = Map.new()
-        p_pl.insert("row:pro.price", ex_money("199.99")?)
-        p_pl.insert("row:pro.badge", Val.Tombstone)
-        let _ = publish_live_fields("offer:main", "PL", move p_pl, "bob", 110, "PL pricing")?
+    let p_pl: Map<str, Val> = Map.new()
+    p_pl.insert("row:pro.price", ex_money("199.99")?)
+    p_pl.insert("row:pro.badge", Val.Tombstone)
+    let _ = publish_live_fields("offer:main", "PL", move p_pl, "bob", 110, "PL pricing")?
 
-        let p_lang: Map<str, Val> = Map.new()
-        p_lang.insert("headline", Val.Text("Oferta Swiatlowodowa"))
-        let _ = publish_live_fields("offer:main", "PL/pl-PL", move p_lang, "carol", 120, "PL copy")?
+    let p_lang: Map<str, Val> = Map.new()
+    p_lang.insert("headline", Val.Text("Oferta Swiatlowodowa"))
+    let _ = publish_live_fields("offer:main", "PL/pl-PL", move p_lang, "carol", 120, "PL copy")?
 
-        let resolved_pl = resolve_entity("offer:main", ReadContext.live(200, ["global", "PL", "PL/pl-PL"]))?
-        let resolved_en = resolve_entity("offer:main", ReadContext.live(200, ["global"]))?
+    let resolved_pl = resolve_entity("offer:main", ReadContext.live(200, ["global", "PL", "PL/pl-PL"]))?
+    let resolved_en = resolve_entity("offer:main", ReadContext.live(200, ["global"]))?
 
-        let out = "=== Example 01: Layered Overlays, Tombstone & FieldOrigin ===\n"
-        out.push("Scope [global]:\n")
-        out.push(ex_format_fields(resolved_en))
-        out.push("Scope [global -> PL -> PL/pl-PL] (notice Tombstone removed 'row:pro.badge'):\n")
-        out.push(ex_format_fields(resolved_pl))
-        out
-    }
+    let out = "=== Example 01: Layered Overlays, Tombstone & FieldOrigin ===\n"
+    out.push("Scope [global]:\n")
+    out.push(ex_format_fields(resolved_en))
+    out.push("Scope [global -> PL -> PL/pl-PL] (notice Tombstone removed 'row:pro.badge'):\n")
+    out.push(ex_format_fields(resolved_pl))
+    out
 }
 
 /// Example 02: Drafts on live, hotfix on Live, 3-way field/row merge (clean vs conflict), and EntityHead CAS locking.
-pub fn example_02_workflow_and_merge() -> str fails { KernelError } {
-    provide { Storage.Memory } {
-        let p_base: Map<str, Val> = Map.new()
-        p_base.insert("headline", Val.Text("Spring Offers"))
-        p_base.insert("row:pro.price", ex_money("199.00")?)
-        let (r1, v1, _) = publish_entity_live_audited(LivePublishInput {
-            entity_id: "offer:q2",
-            scope_key: "PL",
-            collection: "offer",
-            expected_version: .None,
-            delta: p_base.clone(),
-            next_fields: move p_base,
-            rules: [],
-            validators: [],
-            caller: CallerIdentity.editor("alice"),
-            ctx: AuditContext.internal("alice", "editor", 100, "v1 live"),
-            action_label: "publish.live",
-            entry_kind: EntryKind.Initial,
-        })?
+pub fn example_02_workflow_and_merge() -> str needs { Storage } fails { KernelError } {
+    let p_base: Map<str, Val> = Map.new()
+    p_base.insert("headline", Val.Text("Spring Offers"))
+    p_base.insert("row:pro.price", ex_money("199.00")?)
+    let (r1, v1, _) = publish_entity_live_audited(LivePublishInput {
+        entity_id: "offer:q2",
+        scope_key: "PL",
+        collection: "offer",
+        expected_version: .None,
+        delta: p_base.clone(),
+        next_fields: move p_base,
+        rules: [],
+        validators: [],
+        caller: CallerIdentity.editor("alice"),
+        ctx: AuditContext.internal("alice", "editor", 100, "v1 live"),
+        action_label: "publish.live",
+        entry_kind: EntryKind.Initial,
+    })?
 
-        let p_r2: Map<str, Val> = Map.new()
-        p_r2.insert("row:pro.price", ex_money("229.00")?)
-        let r2 = commit_rev_audited(
-            "offer:q2",
-            "PL",
-            .Some(r1),
-            false,
-            move p_r2,
-            AuditContext.internal("bob", "editor", 110, "Q2 price"),
-        )?
+    let p_r2: Map<str, Val> = Map.new()
+    p_r2.insert("row:pro.price", ex_money("229.00")?)
+    let r2 = commit_rev_audited(
+        "offer:q2",
+        "PL",
+        .Some(r1),
+        false,
+        move p_r2,
+        AuditContext.internal("bob", "editor", 110, "Q2 price"),
+    )?
 
-        let p_r3: Map<str, Val> = Map.new()
-        p_r3.insert("row:pro.cta", Val.Text("Summer Deal"))
-        let _ = save_draft_audited(
-            "offer:q2",
-            "PL",
-            "draft/carol",
-            .Some(r2),
-            false,
-            move p_r3,
-            AuditContext.internal("carol", "editor", 115, "draft on R2"),
-        )?
+    let p_r3: Map<str, Val> = Map.new()
+    p_r3.insert("row:pro.cta", Val.Text("Summer Deal"))
+    let _ = save_draft_audited(
+        "offer:q2",
+        "PL",
+        "draft/carol",
+        .Some(r2),
+        false,
+        move p_r3,
+        AuditContext.internal("carol", "editor", 115, "draft on R2"),
+    )?
 
-        let p_hf: Map<str, Val> = Map.new()
-        p_hf.insert("headline", Val.Text("Spring Offers 2027"))
-        let h1 = publish_live_fields("offer:q2", "PL", move p_hf, "ops", 120, "hotfix typo")?
+    let p_hf: Map<str, Val> = Map.new()
+    p_hf.insert("headline", Val.Text("Spring Offers 2027"))
+    let h1 = publish_live_fields("offer:q2", "PL", move p_hf, "ops", 120, "hotfix typo")?
 
-        // Stale CAS publish expecting v1 is rejected because Hotfix advanced EntityHead to v2!
-        let p_stale: Map<str, Val> = Map.new()
-        p_stale.insert("row:pro.price", ex_money("229.00")?)
-        let stale_cas_blocked = (try publish_entity_live_audited(LivePublishInput {
-            entity_id: "offer:q2",
-            scope_key: "PL",
-            collection: "offer",
-            expected_version: .Some(v1),
-            delta: p_stale.clone(),
-            next_fields: move p_stale,
-            rules: [],
-            validators: [],
-            caller: CallerIdentity.editor("bob"),
-            ctx: AuditContext.internal("bob", "editor", 121, "stale"),
-            action_label: "publish.live",
-            entry_kind: EntryKind.Hotfix,
-        })) is .Err(KernelError.CasConflict { .. })
+    // Stale CAS publish expecting v1 is rejected because Hotfix advanced EntityHead to v2!
+    let p_stale: Map<str, Val> = Map.new()
+    p_stale.insert("row:pro.price", ex_money("229.00")?)
+    let stale_cas_blocked = (try publish_entity_live_audited(LivePublishInput {
+        entity_id: "offer:q2",
+        scope_key: "PL",
+        collection: "offer",
+        expected_version: .Some(v1),
+        delta: p_stale.clone(),
+        next_fields: move p_stale,
+        rules: [],
+        validators: [],
+        caller: CallerIdentity.editor("bob"),
+        ctx: AuditContext.internal("bob", "editor", 121, "stale"),
+        action_label: "publish.live",
+        entry_kind: EntryKind.Hotfix,
+    })) is .Err(KernelError.CasConflict { .. })
 
-        let clean_ok = merge3(r1, h1, r2)? is MergeOutcome.Clean(_)
+    let clean_ok = merge3(r1, h1, r2)? is MergeOutcome.Clean(_)
 
-        let p_hf2: Map<str, Val> = Map.new()
-        p_hf2.insert("row:pro.price", ex_money("189.00")?)
-        let h2 = commit_rev_audited(
-            "offer:q2",
-            "PL",
-            .Some(h1),
-            false,
-            move p_hf2,
-            AuditContext.internal("ops", "hotfix", 125, "hotfix price"),
-        )?
-        let conflict_field = match (merge3(r1, h2, r2)?) {
-            MergeOutcome.Conflict(cs) => if !cs.is_empty() { cs[0].field.clone() } else { "none" },
-            MergeOutcome.Clean(_) => "none",
-        }
-
-        let out = "=== Example 02: Drafts, Hotfix, 3-Way Merge & EntityHead CAS ===\n"
-        out.push("Stale CAS publish rejected after hotfix:   ${stale_cas_blocked}\n")
-        out.push("3-way merge (headline hotfix vs price R2): clean=${clean_ok}\n")
-        out.push("3-way merge (price hotfix vs price R2):    conflict_field='${conflict_field}'\n")
-        out
+    let p_hf2: Map<str, Val> = Map.new()
+    p_hf2.insert("row:pro.price", ex_money("189.00")?)
+    let h2 = commit_rev_audited(
+        "offer:q2",
+        "PL",
+        .Some(h1),
+        false,
+        move p_hf2,
+        AuditContext.internal("ops", "hotfix", 125, "hotfix price"),
+    )?
+    let conflict_field = match (merge3(r1, h2, r2)?) {
+        MergeOutcome.Conflict(cs) => if !cs.is_empty() { cs[0].field.clone() } else { "none" },
+        MergeOutcome.Clean(_) => "none",
     }
+
+    let out = "=== Example 02: Drafts, Hotfix, 3-Way Merge & EntityHead CAS ===\n"
+    out.push("Stale CAS publish rejected after hotfix:   ${stale_cas_blocked}\n")
+    out.push("3-way merge (headline hotfix vs price R2): clean=${clean_ok}\n")
+    out.push("3-way merge (price hotfix vs price R2):    conflict_field='${conflict_field}'\n")
+    out
 }
 
 /// Example 03: Deterministic future time-travel (`as_of`), Wzorzec C armed releases,
 /// per-entity version `pins`, ref graph propagation, and RBAC preview guard.
-pub fn example_03_time_travel_and_pins() -> str fails { KernelError } {
-    provide { Storage.Memory } {
-        let seeded = seed_offer_table_scenario()?
+pub fn example_03_time_travel_and_pins() -> str needs { Storage } fails { KernelError } {
+    let seeded = seed_offer_table_scenario()?
 
-        let viewer_future = ReadContext {
-            now: 1500,
-            as_of: 2500,
-            scope_chain: ["global", "PL", "PL/pl-PL"],
-            overlays: [],
-            pins: Map.new(),
-            caller: CallerIdentity.viewer(),
-        }
-        let viewer_blocked = (try resolve_graph("offer:table", ["row:pro.product"], viewer_future))
-            is .Err(KernelError.Forbidden { .. })
-
-        let pins: Map<str, u64> = Map.new()
-        pins.insert("offer:table", seeded.draft_r3)
-        let editor_future = ReadContext {
-            now: 1500,
-            as_of: 2500,
-            scope_chain: ["global", "PL", "PL/pl-PL"],
-            overlays: [],
-            pins,
-            caller: CallerIdentity.editor("bob"),
-        }
-        let g_may = resolve_graph("offer:table", ["row:pro.product"], editor_future)?
-        let prod_may_price = match (g_may.refs.get_view("prod:fiber")) {
-            .Some(p) => match (p.fields.lookup("price")) { .Some(v) => Val.format(v), .None => "?" },
-            .None => "?",
-        }
-
-        let out = "=== Example 03: Time-Travel Preview, Pins & RBAC ===\n"
-        out.push("Viewer blocked from future preview (403):   ${viewer_blocked}\n")
-        out.push("Future t=2500 + pin R3 -> cacheable=${g_may.cacheable}, prod:fiber price=${prod_may_price}\n")
-        out.push("Offer Table fields under pin R3:\n")
-        out.push(ex_format_fields(g_may.data))
-        out
+    let viewer_future = ReadContext {
+        now: 1500,
+        as_of: 2500,
+        scope_chain: ["global", "PL", "PL/pl-PL"],
+        overlays: [],
+        pins: Map.new(),
+        caller: CallerIdentity.viewer(),
     }
+    let viewer_blocked = (try resolve_graph("offer:table", ["row:pro.product"], viewer_future))
+        is .Err(KernelError.Forbidden { .. })
+
+    let pins: Map<str, u64> = Map.new()
+    pins.insert("offer:table", seeded.draft_r3)
+    let editor_future = ReadContext {
+        now: 1500,
+        as_of: 2500,
+        scope_chain: ["global", "PL", "PL/pl-PL"],
+        overlays: [],
+        pins,
+        caller: CallerIdentity.editor("bob"),
+    }
+    let g_may = resolve_graph("offer:table", ["row:pro.product"], editor_future)?
+    let prod_may_price = match (g_may.refs.get_view("prod:fiber")) {
+        .Some(p) => match (p.fields.lookup("price")) { .Some(v) => Val.format(v), .None => "?" },
+        .None => "?",
+    }
+
+    let out = "=== Example 03: Time-Travel Preview, Pins & RBAC ===\n"
+    out.push("Viewer blocked from future preview (403):   ${viewer_blocked}\n")
+    out.push("Future t=2500 + pin R3 -> cacheable=${g_may.cacheable}, prod:fiber price=${prod_may_price}\n")
+    out.push("Offer Table fields under pin R3:\n")
+    out.push(ex_format_fields(g_may.data))
+    out
 }
 
 /// Example 04: HTTP API normalized `refs` (no `depth`), `Cache-Tag`, decoupled `ReadCache`
 /// (`MISS` -> `HIT` -> reverse-dependency invalidation), and `POST /v1/mget`.
-pub fn example_04_http_refs_mget_and_cache() -> str fails { KernelError, std.Malformed } {
-    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
+pub fn example_04_http_refs_mget_and_cache() -> str needs { Storage } fails { KernelError, std.Malformed } {
+    provide { ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
         let _ = seed_offer_table_scenario()?
 
         let r1 = http.call(
@@ -250,136 +244,134 @@ pub fn example_04_http_refs_mget_and_cache() -> str fails { KernelError, std.Mal
 
 /// Example 05: Schema-as-Code validation (wildcard Offer Table rows, strict typo guard,
 /// typed Ref existence check) + all 3 generic collection modes (`Versioned`, `MutableFast`, `AppendOnly`).
-pub fn example_05_schema_and_three_modes() -> str fails { KernelError } {
-    provide { Storage.Memory } {
-        let reg = SchemaRegistry.new()
-        reg.register(CollectionSchema {
-            name: "product",
-            id_prefix: "prod:",
-            mode: CollectionMode.Versioned,
-            groups: [],
-            keyed_maps: [],
-            block_groups: [],
-            strict_fields: true,
-            audit: AuditPolicy.Default,
-            fields: [
-                FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
-                FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
-            ],
-        })
-        reg.register(CollectionSchema {
-            name: "offer_table",
-            id_prefix: "offer:",
-            mode: CollectionMode.Versioned,
-            groups: [],
-            keyed_maps: [],
-            block_groups: [],
-            strict_fields: true,
-            audit: AuditPolicy.Default,
-            fields: [
-                FieldSpec { pattern: "headline", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
-                FieldSpec { pattern: "row:*.product", field_type: FieldType.Ref { target_collection: "product" }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-                FieldSpec { pattern: "row:*.price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
-            ],
-        })
-        reg.register(CollectionSchema {
-            name: "stock",
-            id_prefix: "stock:",
-            mode: CollectionMode.MutableFast,
-            groups: [],
-            keyed_maps: [],
-            block_groups: [],
-            strict_fields: true,
-            audit: AuditPolicy.Default,
-            fields: [
-                FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
-            ],
-        })
-        reg.register(CollectionSchema {
-            name: "legal_text",
-            id_prefix: "legal:",
-            mode: CollectionMode.Versioned,
-            groups: [],
-            keyed_maps: [],
-            block_groups: [],
-            strict_fields: true,
-            audit: AuditPolicy.Default,
-            fields: [
-                FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 5, max_len: 5000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
-            ],
-        })
-        reg.register(CollectionSchema {
-            name: "decision_ledger",
-            id_prefix: "log:",
-            mode: CollectionMode.AppendOnly,
-            groups: [],
-            keyed_maps: [],
-            block_groups: [],
-            strict_fields: true,
-            audit: AuditPolicy.Default,
-            fields: [
-                FieldSpec { pattern: "channel", field_type: FieldType.Text { min_len: 1, max_len: 40 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
-                FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
-            ],
-        })
+pub fn example_05_schema_and_three_modes() -> str needs { Storage } fails { KernelError } {
+    let reg = SchemaRegistry.new()
+    reg.register(CollectionSchema {
+        name: "product",
+        id_prefix: "prod:",
+        mode: CollectionMode.Versioned,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "name", field_type: FieldType.Text { min_len: 1, max_len: 80 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "price", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+        ],
+    })
+    reg.register(CollectionSchema {
+        name: "offer_table",
+        id_prefix: "offer:",
+        mode: CollectionMode.Versioned,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "headline", field_type: FieldType.Text { min_len: 1, max_len: 120 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "row:*.product", field_type: FieldType.Ref { target_collection: "product" }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "row:*.price", field_type: FieldType.Money { allow_negative: false }, required: false, allow_tombstone: true, indexed: false, unique: false, unique_per_scope: false },
+        ],
+    })
+    reg.register(CollectionSchema {
+        name: "stock",
+        id_prefix: "stock:",
+        mode: CollectionMode.MutableFast,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "available", field_type: FieldType.Int { min: 0, max: 1_000_000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+        ],
+    })
+    reg.register(CollectionSchema {
+        name: "legal_text",
+        id_prefix: "legal:",
+        mode: CollectionMode.Versioned,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "body", field_type: FieldType.Text { min_len: 5, max_len: 5000 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+        ],
+    })
+    reg.register(CollectionSchema {
+        name: "decision_ledger",
+        id_prefix: "log:",
+        mode: CollectionMode.AppendOnly,
+        groups: [],
+        keyed_maps: [],
+        block_groups: [],
+        strict_fields: true,
+        audit: AuditPolicy.Default,
+        fields: [
+            FieldSpec { pattern: "channel", field_type: FieldType.Text { min_len: 1, max_len: 40 }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+            FieldSpec { pattern: "granted", field_type: FieldType.Bool, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false },
+        ],
+    })
 
 
-        let pp: Map<str, Val> = Map.new()
-        pp.insert("name", Val.Text("Fiber 1Gb"))
-        pp.insert("price", ex_money("99.00")?)
-        let _ = publish_live_fields("prod:1", "PL", move pp, "pim", 10, "init")?
+    let pp: Map<str, Val> = Map.new()
+    pp.insert("name", Val.Text("Fiber 1Gb"))
+    pp.insert("price", ex_money("99.00")?)
+    let _ = publish_live_fields("prod:1", "PL", move pp, "pim", 10, "init")?
 
-        let bad_typo: Map<str, Val> = Map.new()
-        bad_typo.insert("headline", Val.Text("Oferta"))
-        bad_typo.insert("row:pro.pirce", ex_money("99.00")?)
-        let typo_caught = (try schema_commit_rev(reg, "offer:1", "PL", .None, move bad_typo, "ed", 11, "typo", true))
-            is .Err(KernelError.SchemaViolation { field: "row:pro.pirce", .. })
+    let bad_typo: Map<str, Val> = Map.new()
+    bad_typo.insert("headline", Val.Text("Oferta"))
+    bad_typo.insert("row:pro.pirce", ex_money("99.00")?)
+    let typo_caught = (try schema_commit_rev(reg, "offer:1", "PL", .None, move bad_typo, "ed", 11, "typo", true))
+        is .Err(KernelError.SchemaViolation { field: "row:pro.pirce", .. })
 
-        let good_tbl: Map<str, Val> = Map.new()
-        good_tbl.insert("headline", Val.Text("Oferta 2027"))
-        good_tbl.insert("row:pro.product", Val.Ref("prod:1"))
-        good_tbl.insert("row:pro.price", ex_money("199.00")?)
-        let rt = schema_commit_rev(reg, "offer:1", "PL", .None, move good_tbl, "ed", 12, "ok", true)?
+    let good_tbl: Map<str, Val> = Map.new()
+    good_tbl.insert("headline", Val.Text("Oferta 2027"))
+    good_tbl.insert("row:pro.product", Val.Ref("prod:1"))
+    good_tbl.insert("row:pro.price", ex_money("199.00")?)
+    let rt = schema_commit_rev(reg, "offer:1", "PL", .None, move good_tbl, "ed", 12, "ok", true)?
 
-        let s1: Map<str, Val> = Map.new()
-        s1.insert("available", Val.Int(120))
-        schema_put_fast(reg, "stock:1", "PL", move s1)?
-        let s2: Map<str, Val> = Map.new()
-        s2.insert("available", Val.Int(118))
-        schema_put_fast(reg, "stock:1", "PL", move s2)?
+    let s1: Map<str, Val> = Map.new()
+    s1.insert("available", Val.Int(120))
+    schema_put_fast(reg, "stock:1", "PL", move s1)?
+    let s2: Map<str, Val> = Map.new()
+    s2.insert("available", Val.Int(118))
+    schema_put_fast(reg, "stock:1", "PL", move s2)?
 
-        let leg: Map<str, Val> = Map.new()
-        leg.insert("body", Val.Text("Polityka prywatnosci v1.0"))
-        let r_leg = schema_commit_rev(reg, "legal:rodo", "PL", .None, move leg, "legal", 20, "v1", true)?
-        let e1: Map<str, Val> = Map.new()
-        e1.insert("channel", Val.Text("email"))
-        e1.insert("granted", Val.Bool(true))
-        let _ = schema_append_ledger(reg, "log:user_7", "user_7", 100, .Some(r_leg), move e1)?
-        let e2: Map<str, Val> = Map.new()
-        e2.insert("channel", Val.Text("email"))
-        e2.insert("granted", Val.Bool(false))
-        let _ = schema_append_ledger(reg, "log:user_7", "user_7", 200, .Some(r_leg), move e2)?
+    let leg: Map<str, Val> = Map.new()
+    leg.insert("body", Val.Text("Polityka prywatnosci v1.0"))
+    let r_leg = schema_commit_rev(reg, "legal:rodo", "PL", .None, move leg, "legal", 20, "v1", true)?
+    let e1: Map<str, Val> = Map.new()
+    e1.insert("channel", Val.Text("email"))
+    e1.insert("granted", Val.Bool(true))
+    let _ = schema_append_ledger(reg, "log:user_7", "user_7", 100, .Some(r_leg), move e1)?
+    let e2: Map<str, Val> = Map.new()
+    e2.insert("channel", Val.Text("email"))
+    e2.insert("granted", Val.Bool(false))
+    let _ = schema_append_ledger(reg, "log:user_7", "user_7", 200, .Some(r_leg), move e2)?
 
-        let illegal_put: Map<str, Val> = Map.new()
-        illegal_put.insert("channel", Val.Text("email"))
-        illegal_put.insert("granted", Val.Bool(true))
-        let mode_guarded = (try schema_put_fast(reg, "log:user_7", "PL", move illegal_put))
-            is .Err(KernelError.ModeMismatch { expected: "AppendOnly", actual: "MutableFast", .. })
+    let illegal_put: Map<str, Val> = Map.new()
+    illegal_put.insert("channel", Val.Text("email"))
+    illegal_put.insert("granted", Val.Bool(true))
+    let mode_guarded = (try schema_put_fast(reg, "log:user_7", "PL", move illegal_put))
+        is .Err(KernelError.ModeMismatch { expected: "AppendOnly", actual: "MutableFast", .. })
 
-        let hist = list_ledger("log:user_7")?
-        let latest_granted = match (latest_ledger_entry("log:user_7")?) {
-            .Some(e) => match (e.payload.lookup("granted")) { .Some(v) => Val.format(v), .None => "?" },
-            .None => "?",
-        }
-
-        let out = "=== Example 05: Schema-as-Code & 3 Generic Collection Modes ===\n"
-        out.push("Strict schema rejected typo 'row:pro.pirce': ${typo_caught}\n")
-        out.push("Versioned Offer Table committed:             rev=#${rt} (validated Ref -> prod:1)\n")
-        out.push("MutableFast stock:1 latest available:        118\n")
-        out.push("AppendOnly log:user_7 history len=${hist.len()}, latest granted=${latest_granted} (cited legal rev=#${r_leg})\n")
-        out.push("Mode isolation blocked put_fast on ledger:   ${mode_guarded}\n")
-        out
+    let hist = list_ledger("log:user_7")?
+    let latest_granted = match (latest_ledger_entry("log:user_7")?) {
+        .Some(e) => match (e.payload.lookup("granted")) { .Some(v) => Val.format(v), .None => "?" },
+        .None => "?",
     }
+
+    let out = "=== Example 05: Schema-as-Code & 3 Generic Collection Modes ===\n"
+    out.push("Strict schema rejected typo 'row:pro.pirce': ${typo_caught}\n")
+    out.push("Versioned Offer Table committed:             rev=#${rt} (validated Ref -> prod:1)\n")
+    out.push("MutableFast stock:1 latest available:        118\n")
+    out.push("AppendOnly log:user_7 history len=${hist.len()}, latest granted=${latest_granted} (cited legal rev=#${r_leg})\n")
+    out.push("Mode isolation blocked put_fast on ledger:   ${mode_guarded}\n")
+    out
 }
 
 /// Example 06: Pluggable `Storage` effect on `Storage.Kv` (LSM+WAL) with atomic `ingest_live_batch`
@@ -439,8 +431,8 @@ pub fn example_06_storage_cas_and_batch() -> str needs { std.sys.Fs, std.sim.Dis
 
 /// Example 08: an entity with everything it names in one read, `GET /v1/entities/{id}?include=*` (`include=*` + decoupled `ReadCache`)
 /// for Live and future `as_of=2500`.
-pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malformed } {
-    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
+pub fn example_08_json_skeleton_rendering() -> str needs { Storage } fails { KernelError, std.Malformed } {
+    provide { ReadCache.Memory(1024), BdApi(ApiConfig.dev()) } {
         let _ = seed_offer_table_scenario()?
 
         let r_live = http.call(http.Method.Get, "/v1/entities/offer:table?scope=global,PL,PL/pl-PL&include=*")
@@ -462,7 +454,7 @@ pub fn example_08_json_skeleton_rendering() -> str fails { KernelError, std.Malf
 }
 
 /// Example 09: `POST /v1/batch`: many entities change together or not at all.
-pub fn example_09_atomic_batch() -> str fails { std.Malformed } {
+pub fn example_09_atomic_batch() -> str needs { Storage } fails { std.Malformed } {
     let reg = SchemaRegistry.new()
     let node = CollectionSchema.new("node", "node:", CollectionMode.Versioned)
     node.fields = [
@@ -474,7 +466,7 @@ pub fn example_09_atomic_batch() -> str fails { std.Malformed } {
     cfg.server_now = 1000
     cfg.schema = .Some(move reg)
     let hdr = "X-Roles: admin\r\nX-Actor-Sub: importer\r\nX-Idempotency-Key: "
-    provide { Storage.Memory, ReadCache.Memory(64), BdApi(cfg) } {
+    provide { ReadCache.Memory(64), BdApi(cfg) } {
         let _ = http.call(http.Method.Put, "/v1/entities/node:b", "${hdr}s1\r\n", "{\"name\":\"B\"}")
         let _ = http.call(http.Method.Put, "/v1/entities/node:a", "${hdr}s2\r\n", "{\"name\":\"A\",\"next\":{\"kind\":\"ref\",\"ref_id\":\"node:b\"}}")
 
@@ -498,8 +490,8 @@ pub fn example_09_atomic_batch() -> str fails { std.Malformed } {
 
 /// Example 10: Enterprise Per-Stream SHA-256 Audit Trail, Dual Identity (`actor` + `on_behalf_of`),
 /// `BdApi(ApiConfig.strict(...))`, and delegated call-center consent revocation.
-pub fn example_10_enterprise_audit_and_delegated_identity() -> str fails { KernelError } {
-    provide { Storage.Memory, ReadCache.Memory(1024), BdApi(ApiConfig.strict(1500)) } {
+pub fn example_10_enterprise_audit_and_delegated_identity() -> str needs { Storage } fails { KernelError } {
+    provide { ReadCache.Memory(1024), BdApi(ApiConfig.strict(1500)) } {
         let fast_col = CollectionSchema.new("live_prices", "price:", CollectionMode.MutableFast)
         fast_col.audit = AuditPolicy.AllWrites
         fast_col.fields = [FieldSpec { pattern: "amount", field_type: FieldType.Money { allow_negative: false }, required: true, allow_tombstone: false, indexed: false, unique: false, unique_per_scope: false }]
@@ -549,7 +541,7 @@ pub fn example_10_enterprise_audit_and_delegated_identity() -> str fails { Kerne
 
 /// Example 11: Declarative RBAC/ABAC `AccessPolicy` (`Claim`, scope globs, field-level `Deny`,
 /// zero-trust `strict_zero_trust`) and automatic OpenAPI 3.1.0 (`GET /v1/openapi.json`).
-pub fn example_11_rbac_abac_and_openapi() -> str fails { std.Malformed } {
+pub fn example_11_rbac_abac_and_openapi() -> str needs { Storage } fails { std.Malformed } {
     let reg = SchemaRegistry.new()
     reg.register(CollectionSchema {
         name: "offer",
@@ -604,7 +596,7 @@ pub fn example_11_rbac_abac_and_openapi() -> str fails { std.Malformed } {
     let adm_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: admin1\r\nX-Roles: admin\r\n"
     let mkt_h = "X-Actor-Idp: corp-oidc\r\nX-Actor-Sub: anna\r\nX-Roles: viewer\r\nX-Claims: dept=marketing\r\n"
 
-    provide { Storage.Memory, ReadCache.Memory(64), BdApi(cfg) } {
+    provide { ReadCache.Memory(64), BdApi(cfg) } {
         let r_seed = http.call(http.Method.Put, "/v1/entities/offer:fiber?scope=PL", adm_h, "{\"title\":\"Fiber 1Gb\",\"price\":\"89.99\"}")
         let r_ok = http.call(http.Method.Patch, "/v1/entities/offer:fiber?scope=PL", mkt_h, "{\"title\":\"Fiber 1Gb Promo\"}")
         let r_deny = http.call(http.Method.Patch, "/v1/entities/offer:fiber?scope=PL", mkt_h, "{\"price\":\"1.00\"}")
@@ -621,59 +613,56 @@ pub fn example_11_rbac_abac_and_openapi() -> str fails { std.Malformed } {
     }
 }
 
-/// Runs a single example by number (`"01"`..`"12"`) or `"all"` for the complete guided tour.
-pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } fails { KernelError, std.Malformed } {
-    if name == "01" || name == "layers" {
-        example_01_layered_offer_table()?
-    } else if name == "02" || name == "workflow" {
-        example_02_workflow_and_merge()?
-    } else if name == "03" || name == "timetravel" {
-        example_03_time_travel_and_pins()?
-    } else if name == "04" || name == "http" {
-        example_04_http_refs_mget_and_cache()?
-    } else if name == "05" || name == "schema" {
-        example_05_schema_and_three_modes()?
-    } else if name == "06" || name == "storage" {
-        example_06_storage_cas_and_batch()?
-    } else if name == "07" || name == "releases" {
-        example_07_releases_and_rules()?
-    } else if name == "08" || name == "skeleton" {
-        example_08_json_skeleton_rendering()?
-    } else if name == "09" || name == "batch" {
-        example_09_atomic_batch()?
-    } else if name == "10" || name == "audit" {
-        example_10_enterprise_audit_and_delegated_identity()?
-    } else if name == "11" || name == "access" || name == "openapi" {
-        example_11_rbac_abac_and_openapi()?
-    } else if name == "12" || name == "groups" {
-        example_12_release_group_lifecycle()?
-    } else {
-        let out = ""
-        out.push(example_01_layered_offer_table()?)
-        out.push("\n")
-        out.push(example_02_workflow_and_merge()?)
-        out.push("\n")
-        out.push(example_03_time_travel_and_pins()?)
-        out.push("\n")
-        out.push(example_04_http_refs_mget_and_cache()?)
-        out.push("\n")
-        out.push(example_05_schema_and_three_modes()?)
-        out.push("\n")
-        out.push(example_06_storage_cas_and_batch()?)
-        out.push("\n")
-        out.push(example_07_releases_and_rules()?)
-        out.push("\n")
-        out.push(example_08_json_skeleton_rendering()?)
-        out.push("\n")
-        out.push(example_09_atomic_batch()?)
-        out.push("\n")
-        out.push(example_10_enterprise_audit_and_delegated_identity()?)
-        out.push("\n")
-        out.push(example_11_rbac_abac_and_openapi()?)
-        out.push("\n")
-        out.push(example_12_release_group_lifecycle()?)
-        out
+/// Every example that works on any `Storage`, by number. `06` is not here: it breaks its own disk.
+pub fn stored_examples() -> Vec<str> { ["01", "02", "03", "04", "05", "07", "08", "09", "10", "11", "12"] }
+
+/// One of `stored_examples` on an empty `Storage`, in memory or on disk; the output is the same.
+pub fn run_stored_example(number: str) -> str needs { Storage } fails { KernelError, std.Malformed } {
+    match (number) {
+        "01" => example_01_layered_offer_table()?,
+        "02" => example_02_workflow_and_merge()?,
+        "03" => example_03_time_travel_and_pins()?,
+        "04" => example_04_http_refs_mget_and_cache()?,
+        "05" => example_05_schema_and_three_modes()?,
+        "07" => example_07_releases_and_rules()?,
+        "08" => example_08_json_skeleton_rendering()?,
+        "09" => example_09_atomic_batch()?,
+        "10" => example_10_enterprise_audit_and_delegated_identity()?,
+        "11" => example_11_rbac_abac_and_openapi()?,
+        "12" => example_12_release_group_lifecycle()?,
+        _ => fail KernelError.StorageError { detail: "no example '${number}'" },
     }
+}
+
+/// Runs a single example by number (`"01"`..`"12"`) or `"all"` for the complete guided tour, in memory.
+pub fn run_example_by_name(name: str) -> str needs { std.sys.Fs, std.sim.Disk } fails { KernelError, std.Malformed } {
+    let number = match (name) {
+        "layers" => "01",
+        "workflow" => "02",
+        "timetravel" => "03",
+        "http" => "04",
+        "schema" => "05",
+        "storage" => "06",
+        "releases" => "07",
+        "skeleton" => "08",
+        "batch" => "09",
+        "audit" => "10",
+        "access" | "openapi" => "11",
+        "groups" => "12",
+        _ => name.clone(),
+    }
+    if number == "06" { return example_06_storage_cas_and_batch()? }
+    if stored_examples().contains(number) {
+        return provide { Storage.Memory } { run_stored_example(number)? }
+    }
+    let out = ""
+    let numbers = stored_examples()
+    for i in 0..numbers.len() {
+        if i > 0 { out.push("\n") }
+        if numbers[i] == "07" { out.push("${example_06_storage_cas_and_batch()?}\n") }
+        out.push(provide { Storage.Memory } { run_stored_example(numbers[i])? })
+    }
+    out
 }
 
 priv fn dec(s: str) -> Val {

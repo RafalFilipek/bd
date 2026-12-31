@@ -6,6 +6,43 @@ Ta paczka zmienia wiele rekordów w `bd` naraz: z tabeli skopiowanej z arkusza a
 
 Załóżmy, że Twoja aplikacja ma w `bd` kolekcję `offer` z polami `name` i `price` oraz mapą `prices` (cena w kolejnych miesiącach umowy). Jej API działa pod `http://127.0.0.1:8080`.
 
+Jeśli chcesz przejść ten przykład u siebie, dodaj plik `server/offer.blood` i podłącz `offer_schema()` tak, jak `catalog_schema()` w [`START.md`](../docs/START.md#2-podłącz-schemat-i-uruchom-serwer):
+
+```
+namespace bd_server
+
+priv fn offer_field(name: str, field_type: bd.FieldType, required: bool) -> bd.FieldSpec {
+    bd.FieldSpec {
+        pattern: name.clone(),
+        field_type: field_type.clone(),
+        required,
+        allow_tombstone: !required,
+        indexed: false,
+        unique: false,
+        unique_per_scope: false,
+    }
+}
+
+pub fn offer_schema() -> bd.SchemaRegistry {
+    let text = bd.FieldType.Text { min_len: 1, max_len: 120 }
+    let money = bd.FieldType.Money { allow_negative: false }
+
+    let offer = bd.CollectionSchema.new("offer", "offer:", bd.CollectionMode.Versioned)
+    offer.fields.push(offer_field("name", text, true))
+    offer.fields.push(offer_field("price", money, true))
+    offer.keyed_maps.push(bd.KeyedMapSchema {
+        name: "prices",
+        key_prefix: "price:",
+        strict_fields: true,
+        fields: [offer_field("amount", money, true), offer_field("unit", text, false)],
+    })
+
+    let schema = bd.SchemaRegistry.new()
+    schema.register(move offer)
+    schema
+}
+```
+
 **1. Powiedz, jak nazywają się kolumny.** `kolumny.json`:
 
 ```json

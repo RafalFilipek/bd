@@ -74,3 +74,16 @@ test "all runnable examples execute cleanly and prove documented behavior" {
         assert all_out.contains("Example 12")
     }
 }
+
+test "every example gives the same answer on a real disk as in memory" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("bd-examples", |dir: str| {
+            let numbers = stored_examples()
+            for i in 0..numbers.len() {
+                let in_memory = provide { Storage.Memory } { run_stored_example(numbers[i])? }
+                let on_disk = provide { Storage.Kv("${dir}/${numbers[i]}") } { run_stored_example(numbers[i])? }
+                assert on_disk == in_memory
+            }
+        })?
+    }
+}

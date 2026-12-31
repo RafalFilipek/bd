@@ -106,8 +106,8 @@ priv fn ex12_page(now: u64, query: str) -> str needs { Storage, ReadCache } fail
 
 /// Example 12: Release group lifecycle on your own schema: a start and an end, a preview of the whole page
 /// before approval, a move of the whole release group, and calling it off while it is live.
-pub fn example_12_release_group_lifecycle() -> str fails { KernelError } {
-    provide { Storage.Memory, ReadCache.Memory(64) } {
+pub fn example_12_release_group_lifecycle() -> str needs { Storage } fails { KernelError } {
+    provide { ReadCache.Memory(64) } {
         let _ = ex12_call(1000, "admin", http.Method.Put, "/v1/entities/offer:fiber", "{\"name\":\"Fiber\",\"price\":\"60.00\"}", 201)?
         let _ = ex12_call(1000, "admin", http.Method.Put, "/v1/entities/page:home", "{\"headline\":\"Welcome\",\"offer\":{\"kind\":\"ref\",\"ref_id\":\"offer:fiber\"}}", 201)?
         let out = "=== Example 12: Release group lifecycle (schema, preview, move, end, revoke) ===\n"

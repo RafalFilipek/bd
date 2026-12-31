@@ -86,7 +86,7 @@ Tu jest tylko to, co obowiązuje dziś: co wybraliśmy, dlaczego i ile to kosztu
 
 - **Decyzja:** Model opisuje to, co widzi czytelnik, inaczej niż liczy to silnik, i po każdej akcji jest porównywany z API HTTP. Każda zasada ma wersję modelu, w której jej brakuje, i test musi ją złapać.
 - **Dlaczego:** Najgorsze błędy wydań wynikają z kolejności zdarzeń, której nikt nie wpisze w zwykły test. Poprzedni model sprawdzał kod, którego nic nie używało, więc niczego nie dowodził.
-- **Koszt:** Zmiana zasad wydań zaczyna się od modelu. Świat w modelu jest mały (dwa wydania, jedna nakładka), dłuższe historie sprawdzają próby losowe. Równoległe zapisy i ważność cache nie mają modelu.
+- **Koszt:** Zmiana zasad wydań zaczyna się od modelu. Świat w modelu jest mały (dwa wydania, jedna nakładka), dłuższe historie sprawdzają próby losowe. Model działa na bazie w pamięci, a serwer na dysku, więc te same losowe historie idą przez API na obu i każda odpowiedź musi być taka sama ([`storage_match_tests.blood`](../storage_match_tests.blood)). Równoległe zapisy i ważność cache nie mają modelu.
 
 ## ADR-021: Dane są spójne w całym planie, nie tylko w chwili zapisu
 

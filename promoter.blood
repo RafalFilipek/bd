@@ -139,13 +139,13 @@ priv fn take_steps(
 }
 
 /// Commits everything due by `now` on one scope. Stops quietly when another writer wins the CAS.
-/// With `until`, only what comes before that step of an atomic group. `out` holds what was committed, also
-/// when this fails.
+/// `outer` are the steps of atomic groups that wait for this scope, the latest one last: only what comes before
+/// that one is committed. `out` holds what was committed, also when this fails.
 priv fn promote_scope(
     at: ScopeEntityKey,
     now: u64,
     schema_opt: Option<SchemaRegistry>,
-    until: Option<GroupStep>,
+    outer: Vec<GroupStep>,
     mut memo: Map<str, Option<u64>>,
     mut out: PromoteOutcome,
 ) needs { Storage } fails { KernelError } {
@@ -155,18 +155,21 @@ priv fn promote_scope(
         let due = match (head.next_transition_at) { .Some(nt) => nt <= now, .None => false }
         if !due { return }
         let .Some(first) = take_steps(head, now, .None, kept.view_of(), mut memo)? else {
-            if until.is_some() || !promote_overlay_boundary(head, now, schema_opt, mut out)? { return }
+            if !outer.is_empty() || !promote_overlay_boundary(head, now, schema_opt, mut out)? { return }
             continue
         }
         let r = first.releases[first.step.index].clone()
-        if until is .Some(g) && g.is_taken_by(r, first.step) { return }
+        if !outer.is_empty() && outer[outer.len() - 1].is_taken_by(r, first.step) { return }
         let unit: Vec<ScopeSteps> = []
         if group_step_of(r, first.step)? is .Some(g) {
-            // Whatever is due earlier on the other members goes first. Every entity has groups in the same order,
-            // so this never comes back to a group it started from.
+            // Whatever is due earlier on the other members goes first. When that is a group which waits for this
+            // very step, neither can be first everywhere, so this one stays where it is.
+            if outer.contains(g) { return }
+            let waiting = outer.clone()
+            waiting.push(g.clone())
             let members = release_group_members(g.release_group_id)?
             for i in 0..members.len() {
-                if members[i] != at { promote_scope(members[i], now, schema_opt, .Some(g.clone()), mut memo, mut out)? }
+                if members[i] != at { promote_scope(members[i], now, schema_opt, waiting, mut memo, mut out)? }
             }
             for i in 0..members.len() {
                 let .Some(member) = Storage.get_head(members[i].entity_id, members[i].scope_key)? else { continue }
@@ -412,7 +415,8 @@ priv fn block_overlays(head: EntityHead, guilty: Vec<TimeOverlayRecord>, field: 
 // ---------------------------------------------------------------------------
 
 /// Whether nothing but the passing of time is left to write down on a scope with no due release step. While a
-/// release group holds a release back, `next_transition_at` stays in the past, and only an overlay counts.
+/// release group holds a release back, `next_transition_at` stays in the past, and only an overlay counts whose
+/// boundary is later than `updated_at`: what happened up to then is written down.
 priv fn is_boundary_due(head: EntityHead, releases: Vec<ReleaseRecord>, overlays: Vec<TimeOverlayRecord>, now: u64) -> bool {
     let held = for i in 0..releases.len() {
         if releases[i].status == ReleaseStatus.Armed && releases[i].effective_at <= now { break true }
@@ -422,7 +426,7 @@ priv fn is_boundary_due(head: EntityHead, releases: Vec<ReleaseRecord>, overlays
     if !held { return true }
     for i in 0..overlays.len() {
         let ov = overlays[i]
-        if ov.approved && ((ov.from_ts <= now && ov.from_ts >= head.updated_at) || (ov.to_ts <= now && ov.to_ts >= head.updated_at)) {
+        if ov.approved && ((ov.from_ts <= now && ov.from_ts > head.updated_at) || (ov.to_ts <= now && ov.to_ts > head.updated_at)) {
             return true
         }
     }
@@ -493,7 +497,7 @@ pub fn promote_due_entity(
 ) -> Vec<str> needs { Storage } fails { KernelError } {
     let out = PromoteOutcome.none()
     let memo: Map<str, Option<u64>> = Map.new()
-    promote_scope(scope_key_of(entity_id, scope_key), now, schema_opt, .None, mut memo, mut out)?
+    promote_scope(scope_key_of(entity_id, scope_key), now, schema_opt, [], mut memo, mut out)?
     refresh_release_groups(out.release_groups.view_of(), now)?
     out.stale()
 }
@@ -627,7 +631,7 @@ priv fn promote_all_due(
         for i in 0..due.len() {
             let sk = due[i].clone()
             if !seen.insert("${sk.entity_id}@${sk.scope_key}") { continue }
-            match (try promote_scope(sk, now, schema_opt, .None, mut memo, mut done)) {
+            match (try promote_scope(sk, now, schema_opt, [], mut memo, mut done)) {
                 .Ok(_) => {},
                 .Err(KernelError.StorageError { detail }) => fail KernelError.StorageError { detail },
                 .Err(e) => failed.push(PromoteFailure { entity_id: sk.entity_id.clone(), scope_key: sk.scope_key.clone(), error: move e }),
