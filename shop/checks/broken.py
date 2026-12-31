@@ -1,6 +1,6 @@
 """Breaks the core on purpose, one rule at a time, and demands that the checks notice.
 
-    broken.py             every rule, about half an hour; needs what run.sh needs, and run.sh to have run before
+    broken.py             every rule, about 20 minutes; needs what run.sh needs, and run.sh to have run before
     broken.py plan name   only these
 
 Each broken copy is built in /tmp/bd_broken, never in the repository. `healthy` is the untouched code: it must pass."""
@@ -111,14 +111,14 @@ RULES = {
         ' && touches(write[w].patch, Rules.seen_from_outside(refs[k]))',
         '', 'new model'),
     'model_way': ('A change means after a new model what it meant before', 'start.blood',
-        '        out = lift(ms[i], id, out, x, y)?\n',
-        '        out = remodel_change(ms[i], id, out)?\n', 'new model'),
+        'out = lift(ms[i], id, out, a[i + 1], b[i + 1])?',
+        '{ let _ = a; let _ = b; out = remodel_change(ms[i], id, out)? }', 'new model'),
     'model_saw': ('A conflict stays a conflict', 'start.blood',
         'stages(ms, c.id, apply(live.clone(), c.was), mut used)?',
         'stages(ms, c.id, live, mut used)?', 'new model'),
     'model_undo': ('What was published before a new model can still be undone', 'start.blood',
-        '    out.undo = lift_all(ms, c.id, c.undo, left, apply(left.clone(), c.undo))?\n',
-        '', 'new model'),
+        '    out.undo = lift_all(ms, c.id, c.undo, a, stages(ms, c.id, found, mut used)?)?\n',
+        '    let _ = found\n', 'new model'),
     'model_fits': ('Content that does not fit stops a new model', 'start.blood',
         'audit(mut world, mine, mut held, mut bad)',
         '{ let _ = world; let _ = mine }', 'new model'),
