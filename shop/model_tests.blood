@@ -29,7 +29,7 @@ priv fn same_verdict(id: str, base: str, asks: Vec<str>) -> (u64, u64, u64) need
 }
 
 test "looking only at what was touched gives the same verdict as looking at everything" {
-    provide { Rules.Catalog(catalog(), lists()) } {
+    provide { Rules.Catalog(catalog(), lists(), [], "") } {
         let (a, good, refused) = same_verdict("cookbook:1", "{\"title\":\"T\",\"tags\":[{\"id\":\"f\",\"label\":\"F\"},{\"id\":\"g\",\"label\":\"G\"}],\"recipes\":[{\"id\":\"1\",\"main\":true,\"portions\":[{\"id\":\"p\",\"amount\":\"1\"}],\"ingredients\":[{\"id\":\"a\",\"tag\":\"f\",\"kind\":\"words\",\"words\":\"x\"}],\"steps\":[{\"id\":\"k\",\"type\":\"written\",\"text\":\"Go\",\"photo\":\"/\",\"spoken_text\":\"Go there\"}]},{\"id\":\"2\",\"portions\":[{\"id\":\"p\",\"amount\":\"1\"}],\"ingredients\":[{\"id\":\"a\",\"tag\":\"f\",\"kind\":\"words\",\"words\":\"y\"}]}]}", [
             "{\"tags\":[{\"id\":\"f\",\"$$gone\":true}]}", "{\"tags\":[{\"id\":\"g\",\"$$gone\":true}]}", "{\"tags\":null}", "{\"tags\":[{\"id\":\"h\"}]}",
             "{\"recipes\":[{\"id\":\"2\",\"main\":true}]}", "{\"recipes\":[{\"id\":\"1\",\"main\":null}]}",

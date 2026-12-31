@@ -51,6 +51,7 @@ priv fn answer(route: u32, req: http.Request) -> http.Response needs { sql.Db, R
             Refused.NeedsApproval { needed, have } => return raw(403, "{\"error\":\"needs_approval\",\"needed\":${needed},\"have\":${have}}"),
             Refused.Stale(v) => return raw(412, "{\"error\":\"changed\",\"version\":${v}}"),
             Refused.WrongState(s) => return raw(if s == "dry_run" { 200 } else { 409 }, "{\"state\":${std.json.encode(s)}}"),
+            sql.Error.MigrationMismatch { .. } => return raw(503, "{\"error\":\"old_program\"}"),
             sql.Error.Busy => { left -= 1; if left == 0 { return raw(503, "{\"error\":\"busy\"}") } },
             e => { std.sys.Stdio.eprintln("bd: database error on request type ${route}: ${e}"); return raw(503, "{\"error\":\"database\"}") },
         }
@@ -172,6 +173,8 @@ pub struct Settings {
     pub database: str,
     /// Requests handled at the same time, each with its own connection to the database.
     pub workers: u64 = 12,
+    /// Only say what a start would do to the database, on a copy that is thrown away, and end.
+    pub rehearse: bool = false,
 }
 
 /// Runs the engine with the application's `Rules` until the process ends.
@@ -185,13 +188,25 @@ pub fn run_server(set: Settings) needs { std.sys.Host, std.tasks.Tasks, Rules } 
         let db = sql.pg.Pool.open(sql.pg.PoolConfig { pg: cfg, max_size: set.workers }) catch { _ => fail Stop { message: "bad database settings" } }
         defer { sql.pg.Pool.close(move db) }
         provide { sql.pg.Pooled(db) } {
-            let again = prepare() catch { _ => fail Stop { message: "the database does not answer, or its tables cannot be prepared" } }
-            if again { std.sys.Stdio.eprintln("the lists have changed: made again from the content") }
+            let p = prepare(set.rehearse) catch {
+                Unfit { problems, total } => fail Stop { message: "the content does not fit this program, and nothing has been changed; problems: ${total}\n${std.text.join(problems, "\n")}" },
+                e => { std.sys.Stdio.eprintln("${e}"); fail Stop { message: "the database does not answer, or its tables cannot be prepared" } },
+            }
+            say_prepared(p)
+            if set.rehearse { std.sys.Stdio.eprintln("this was a rehearsal: the content fits, and nothing has been changed"); return }
         }
         let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 512 }, workers: set.workers }) catch { _ => fail Stop { message: "too many workers" } }
         defer { http.WorkerPool.release(move pool) }
         serve(pool, db, set.port)?
     }
+}
+
+priv fn say_prepared(p: Prepared) needs { std.sys.Stdio } {
+    for i in 0..p.steps.len() { std.sys.Stdio.eprintln("step of the model: ${p.steps[i]}") }
+    if p.steps.len() > 0 { std.sys.Stdio.eprintln("rewritten: contents ${p.contents}, planned changes ${p.planned}, drafts and past changes ${p.others}") }
+    for i in 0..p.idle.len() { std.sys.Stdio.eprintln("${p.idle[i]}: found nothing to change") }
+    if p.checked { std.sys.Stdio.eprintln("the model has changed: all content and the whole plan pass it") }
+    if p.lists { std.sys.Stdio.eprintln("the lists were made again from the content") }
 }
 
 priv fn serve(pool: http.WorkerPool, db: sql.pg.Pool, port: u16)

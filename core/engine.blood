@@ -25,16 +25,22 @@ pub shareable service Rules {
     fn trusted(author: str) -> bool
     /// The content as one kind of reader sees it. `who` is the application's own text, such as `market:pl`.
     fn view(doc: Doc, who: str) -> Doc
+    /// Everything the answers above depend on, as one text or its hash. When it is not the same as last time, all
+    /// content and the whole plan are checked again before the program serves anybody.
+    fn version() -> str
+    /// The way from the first model to this one, oldest first.
+    fn steps() -> Vec<ModelStep>
 }
 
 pub struct Seen { pub id: str, pub doc: Doc }
 
 /// One entity's part of a set of changes. `was` is what the author saw at the places the change speaks about.
-pub struct Change { pub id: str, pub patch: Doc, pub was: Doc, pub undo: Doc = Doc.Null, pub mark: Doc = Doc.Null }
+/// `own_was`: somebody has seen it. The end of a promotion has not been seen by anyone: it expects what its start left.
+pub struct Change { pub id: str, pub patch: Doc, pub was: Doc, pub undo: Doc = Doc.Null, pub mark: Doc = Doc.Null, pub own_was: bool = true }
 
 /// A set of changes on the plan. All of it happens at `at`, sets of the same moment in the order of `ord`.
 /// `undoes`: this set takes another one back, and what that means follows from what the other one found.
-pub struct Step { pub id: i64, pub at: i64, pub ord: i64, pub undoes: Option<i64> = .None, pub own_was: bool = true,
+pub struct Step { pub id: i64, pub at: i64, pub ord: i64, pub undoes: Option<i64> = .None,
     /// How many people have agreed to it.
     pub agreed: i64 = ENOUGH, pub changes: Vec<Change> }
 
@@ -87,7 +93,7 @@ pub fn take_step(mut docs: Vec<Seen>, mut s: Step, accept: bool, mut out: Vec<Tr
         let .Some(d) = doc_at(docs, s.changes[i].id) else { continue }
         let now = inverse(docs[d].doc, s.changes[i].patch)
         if now != s.changes[i].was {
-            if accept { s.changes[i].was = now.clone(); s.own_was = true } else {
+            if accept { s.changes[i].was = now.clone(); s.changes[i].own_was = true } else {
                 let places: Vec<str> = []
                 differences(s.changes[i].was, now, "", mut places)
                 out.push(Trouble.Conflict { step: s.id, id: s.changes[i].id.clone(), places })
@@ -144,7 +150,7 @@ pub fn fill_undo(mut plan: Vec<Step>, at: u64, of: i64) {
         for k in 0..plan[at].changes.len() {
             let .Some(c) = change_at(plan[j].changes, plan[at].changes[k].id) else { continue }
             plan[at].changes[k].patch = plan[j].changes[c].undo.clone()
-            if !plan[at].own_was { plan[at].changes[k].was = plan[j].changes[c].mark.clone() }
+            if !plan[at].changes[k].own_was { plan[at].changes[k].was = plan[j].changes[c].mark.clone() }
         }
     }
 }
@@ -161,6 +167,85 @@ priv fn check_names(docs: [Seen], step: i64, mut out: Vec<Trouble>) needs { Rule
             } else { taken.insert(mine[k].clone(), i) }
         }
     }
+}
+
+/// Who has a name, and when: from a step (0: now) until another one. Moments are places on the plan.
+pub struct Held { pub name: str, pub id: str, pub step: i64, pub from: (i64, i64), pub to: (i64, i64) }
+priv const START: (i64, i64) = (0 - 1, 0)
+priv const NEVER: (i64, i64) = (9000000000000000000, 0)
+
+/// Looks at everything about `mine`, now and at each step, as if nothing had been checked before. The walk uses the
+/// world up.
+pub fn audit(mut w: World, mine: Set<str>, mut held: Vec<Held>, mut out: Vec<Trouble>) needs { Rules } {
+    let has_now: Map<str, Vec<Held>> = Map.new()
+    for i in 0..w.docs.len() { if mine.contains(w.docs[i].id) {
+        check_whole(w.docs, i, Rules.refs(w.docs[i].id, w.docs[i].doc), 0, mut out)
+        rename_held(w.docs[i], 0, START, mut has_now, mut held)
+    } }
+    for i in 0..w.plan.len() {
+        if w.plan[i].undoes is .Some(of) { fill_undo(mut w.plan, i, of) }
+        let all: Vec<Trouble> = []
+        take_step(mut w.docs, mut w.plan[i], false, mut all)
+        let s = w.plan[i]
+        for x in move all { if x is .Conflict { id, .. } && mine.contains(id) { out.push(move x) } }
+        let own = copy_step(s)
+        own.changes = []
+        for k in 0..s.changes.len() { if mine.contains(s.changes[k].id) { own.changes.push(copy_change(s.changes[k])) } }
+        ask_consent(own, mut out)
+        for d in 0..w.docs.len() {
+            if !mine.contains(w.docs[d].id) { continue }
+            let changed = change_at(s.changes, w.docs[d].id) is .Some(_)
+            let refs = Rules.refs(w.docs[d].id, w.docs[d].doc)
+            let moved = changed
+            for k in 0..refs.len() { if change_at(s.changes, refs[k]) is .Some(_) { moved = true } }
+            if moved { check_whole(w.docs, d, refs, s.id, mut out) }
+            if changed { rename_held(w.docs[d], s.id, (s.at, s.ord), mut has_now, mut held) }
+        }
+    }
+    for (_, hs) in has_now.entries() { for k in 0..hs.len() { held.push(copy_held(hs[k], NEVER)) } }
+}
+
+priv fn copy_held(h: Held, to: (i64, i64)) -> Held { Held { name: h.name.clone(), id: h.id.clone(), step: h.step, from: h.from, to } }
+
+priv fn rename_held(d: Seen, step: i64, at: (i64, i64), mut now: Map<str, Vec<Held>>, mut held: Vec<Held>) needs { Rules } {
+    let names: Vec<str> = if d.doc is .Null { [] } else { Rules.keys(d.id, d.doc) }
+    let next: Vec<Held> = []
+    let kept: Set<str> = Set.new()
+    if now.get_view(d.id) is .Some(old) {
+        for k in 0..old.len() { if has(names, old[k].name) { let _ = kept.insert(old[k].name.clone()); next.push(copy_held(old[k], NEVER)) } else { held.push(copy_held(old[k], at)) } }
+    }
+    for k in 0..names.len() { if !kept.contains(names[k]) { next.push(Held { name: names[k].clone(), id: d.id.clone(), step, from: at, to: NEVER }) } }
+    now.insert(d.id.clone(), move next)
+}
+
+/// Two entities with one name at one moment.
+pub fn names_taken(mut held: Vec<Held>, mut out: Vec<Trouble>) {
+    held.sort_by(|a: Held, b: Held| -> std.Ordering { if a.name != b.name { a.name.cmp(b.name) } else if a.from.0 != b.from.0 { a.from.0.cmp(b.from.0) } else { a.from.1.cmp(b.from.1) } })
+    let last = 0u64
+    for i in 1..held.len() {
+        if held[i].name != held[last].name { last = i; continue }
+        if before(held[i].from, held[last].to) { out.push(Trouble.Broken { step: held[i].step, id: held[i].id.clone(), problem: problem(held[i].name, "taken", "${held[last].id} has this name at that time") }) }
+        if before(held[last].to, held[i].to) { last = i }
+    }
+}
+priv fn before(a: (i64, i64), b: (i64, i64)) -> bool { a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+priv fn check_whole(docs: [Seen], i: u64, refs: [str], step: i64, mut out: Vec<Trouble>) needs { Rules } {
+    if docs[i].doc is .Null { return }
+    let others = seen_at(docs, i, refs, step, mut out)
+    let bad = Rules.check(docs[i].id, docs[i].doc, others, all_of())
+    for k in 0..bad.len() { out.push(Trouble.Broken { step, id: docs[i].id.clone(), problem: bad[k].clone() }) }
+}
+
+/// What entity `i` points at, at this step. What is not there is a problem of its own.
+priv fn seen_at(docs: [Seen], i: u64, refs: [str], step: i64, mut out: Vec<Trouble>) -> Vec<Seen> {
+    let others: Vec<Seen> = []
+    for k in 0..refs.len() {
+        let doc: Doc = match (doc_at(docs, refs[k])) { .Some(d) => docs[d].doc.clone(), .None => Doc.Null }
+        if doc is .Null { out.push(Trouble.Broken { step, id: docs[i].id.clone(), problem: problem(refs[k], "missing_ref", "it points at something that is not there") }) }
+        others.push(Seen { id: refs[k].clone(), doc: move doc })
+    }
+    others
 }
 
 /// Checks what `step` changed, as far as the write can matter there, and the entities that point at it.
@@ -180,12 +265,7 @@ priv fn check_around(docs: [Seen], step_changes: [Change], write: [Change], not_
         }
         let due = moved && (whole || mine is .Some(_))
         if !due { continue }
-        let others: Vec<Seen> = []
-        for k in 0..refs.len() {
-            let doc: Doc = match (doc_at(docs, refs[k])) { .Some(d) => docs[d].doc.clone(), .None => Doc.Null }
-            if doc is .Null { out.push(Trouble.Broken { step, id: docs[i].id.clone(), problem: problem(refs[k], "missing_ref", "it points at something that is not there") }) }
-            others.push(Seen { id: refs[k].clone(), doc: move doc })
-        }
+        let others = seen_at(docs, i, refs, step, mut out)
         let bad: Vec<Problem> = match mine {
             .Some(m) => if whole { Rules.check(docs[i].id, docs[i].doc, others, Doc.New([Doc.Null])) } else { Rules.check(docs[i].id, docs[i].doc, others, write[m].patch) },
             .None => Rules.check(docs[i].id, docs[i].doc, others, Doc.New([Doc.Null])),
@@ -215,8 +295,8 @@ pub fn enter(mut w: World, mut s: Step, until: Option<i64>, now: i64, accept: bo
     if at_once { take_step(mut w.docs, mut s, accept, mut out); ask_consent(s, mut out) }
     if until is .Some(end) {
         let back: Vec<Change> = []
-        for i in 0..s.changes.len() { back.push(Change { id: s.changes[i].id.clone(), patch: s.changes[i].undo.clone(), was: s.changes[i].mark.clone() }) }
-        w.plan.push(Step { id: 0 - s.id, at: end, ord: s.ord, undoes: .Some(s.id), own_was: false, changes: move back })
+        for i in 0..s.changes.len() { back.push(Change { id: s.changes[i].id.clone(), patch: s.changes[i].undo.clone(), was: s.changes[i].mark.clone(), own_was: false }) }
+        w.plan.push(Step { id: 0 - s.id, at: end, ord: s.ord, undoes: .Some(s.id), changes: move back })
     }
     if !at_once { w.plan.push(copy_step(s)) }
     sort_plan(mut w.plan)
@@ -240,10 +320,10 @@ pub fn leave(mut w: World, id: i64) -> Vec<Trouble> needs { Rules } {
     judge(mut w, false, gone, false)
 }
 
-pub fn copy_change(c: Change) -> Change { Change { id: c.id.clone(), patch: c.patch.clone(), was: c.was.clone(), undo: c.undo.clone(), mark: c.mark.clone() } }
+pub fn copy_change(c: Change) -> Change { Change { id: c.id.clone(), patch: c.patch.clone(), was: c.was.clone(), undo: c.undo.clone(), mark: c.mark.clone(), own_was: c.own_was } }
 
 pub fn copy_step(s: Step) -> Step {
     let cs: Vec<Change> = []
-    for i in 0..s.changes.len() { let c = s.changes[i]; cs.push(Change { id: c.id.clone(), patch: c.patch.clone(), was: c.was.clone(), undo: c.undo.clone(), mark: c.mark.clone() }) }
-    Step { id: s.id, at: s.at, ord: s.ord, undoes: s.undoes, own_was: s.own_was, agreed: s.agreed, changes: move cs }
+    for i in 0..s.changes.len() { cs.push(copy_change(s.changes[i])) }
+    Step { id: s.id, at: s.at, ord: s.ord, undoes: s.undoes, agreed: s.agreed, changes: move cs }
 }

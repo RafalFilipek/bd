@@ -44,7 +44,7 @@ priv struct NowRow { now: i64, due: bool }
 @derive(sql.Row)
 priv struct NewRow { id: i64, ord: i64 }
 @derive(sql.Row)
-priv struct ClockRow { now: i64, ord: i64, set: i64 }
+priv struct ClockRow { now: i64, ord: i64, set: i64, model: str }
 
 /// What an author asks for at one entity.
 pub struct Ask { pub id: str, pub patch: Doc }
@@ -52,6 +52,13 @@ pub struct Ask { pub id: str, pub patch: Doc }
 priv fn stored_opt(raw: Option<str>) -> Doc { match raw { .Some(s) => unpack(s), .None => Doc.Null } }
 priv fn ids_json(ids: [str]) -> str { std.json.encode(ids.to_vec()) }
 
+
+/// Fails when a newer program has given the content another model since this one started. Asked while the transaction
+/// holds something in `cset` or `entity`, so the answer stays true until its end.
+priv fn same_model(tx: sql.Tx) needs { sql.Db, Rules } fails { sql.Error } {
+    let have: str = tx.scalar<str>(sql"select coalesce((select val from meta where key = 'model'), '')")?
+    if have != Rules.version() { fail sql.Error.MigrationMismatch { version: 0 } }
+}
 
 fn clock() -> NowRow needs { sql.Db } fails { sql.Error } {
     sql"select now_ms() as now, coalesce((select min(at_ms) from cset where state = 'planned') <= now_ms(), false) as due".query_one<NowRow>()?
@@ -87,16 +94,16 @@ priv fn load_plan(tx: sql.Tx, ids: [str]) -> Vec<Step> needs { sql.Db } fails { 
     let out: Vec<Step> = []
     for i in 0..rows.len() {
         let r = rows[i]
-        let c = Change { id: r.id.clone(), patch: unpack(r.patch), was: unpack(r.was), undo: stored_opt(r.undo), mark: stored_opt(r.mark) }
+        let c = Change { id: r.id.clone(), patch: unpack(r.patch), was: unpack(r.was), undo: stored_opt(r.undo), mark: stored_opt(r.mark), own_was: r.own_was }
         if i > 0 && rows[i - 1].cset == r.cset { let last = out.len() - 1; out[last].changes.push(move c); continue }
-        out.push(Step { id: r.cset, at: r.at_ms, ord: r.ord, undoes: r.undoes, own_was: r.own_was, agreed: r.agreed, changes: [move c] })
+        out.push(Step { id: r.cset, at: r.at_ms, ord: r.ord, undoes: r.undoes, agreed: r.agreed, changes: [move c] })
     }
     sort_plan(mut out)
     out
 }
 
 priv fn change_of(r: ChangeRow) -> Change {
-    Change { id: r.id.clone(), patch: unpack(r.patch), was: unpack(r.was), undo: stored_opt(r.undo), mark: stored_opt(r.mark) }
+    Change { id: r.id.clone(), patch: unpack(r.patch), was: unpack(r.was), undo: stored_opt(r.undo), mark: stored_opt(r.mark), own_was: r.own_was }
 }
 
 /// Finds and holds everything a change to `ids` can break: what is planned for them, what they point at now or
@@ -284,6 +291,7 @@ priv fn changes_json(cs: [Change]) -> str {
         out.push_str(",\"w\":"); push_text(mut out, cs[i].was)
         out.push_str(",\"u\":"); push_text(mut out, cs[i].undo)
         out.push_str(",\"m\":"); push_text(mut out, cs[i].mark)
+        out.push_str(if cs[i].own_was { ",\"o\":true" } else { ",\"o\":false" })
         out.push_byte('}')
     }
     out.push_byte(']')
@@ -296,9 +304,9 @@ priv fn save_docs(tx: sql.Tx, ids: [str], docs: [Seen]) needs { sql.Db } fails {
     let _ = tx.exec(sql"update entity e set doc = n.d, ver = ver + 1 from jsonb_to_recordset($raw::jsonb) as n(i text, d text) where e.id = n.i")?
 }
 
-priv fn save_changes(tx: sql.Tx, cset: i64, cs: [Change], own_was: bool, planned: bool) needs { sql.Db } fails { sql.Error } {
+priv fn save_changes(tx: sql.Tx, cset: i64, cs: [Change], planned: bool) needs { sql.Db } fails { sql.Error } {
     let raw = changes_json(cs)
-    let _ = tx.exec(sql"insert into change(cset, id, patch, was, own_was, undo, mark, planned) select $cset, i, p, w, $own_was, u, m, $planned from jsonb_to_recordset($raw::jsonb) as n(i text, p text, w text, u text, m text)
+    let _ = tx.exec(sql"insert into change(cset, id, patch, was, own_was, undo, mark, planned) select $cset, i, p, w, o, u, m, $planned from jsonb_to_recordset($raw::jsonb) as n(i text, p text, w text, o boolean, u text, m text)
         on conflict(cset, id) do update set patch = excluded.patch, was = excluded.was, own_was = excluded.own_was, undo = excluded.undo, mark = excluded.mark, planned = excluded.planned")?
 }
 
@@ -326,6 +334,7 @@ priv fn larger_i(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
 pub fn draft(title: str, author: str, move asks: Vec<Ask>) -> i64 needs { sql.Db, Rules } fails { sql.Error, Refused } {
     sql.tx(|mut tx: sql.Tx| -> i64 {
         let r: NewRow = tx.query_one<NewRow>(sql"insert into cset(title, author) values ($title, $author) returning id, 0::bigint as ord")?
+        same_model(tx)?
         write_on(tx, r.id, asks)?
         r.id
     })?
@@ -336,6 +345,7 @@ pub fn add(id: i64, move asks: Vec<Ask>) needs { sql.Db, Rules } fails { sql.Err
     sql.tx(|mut tx: sql.Tx| -> () {
         let s = set_row(tx, id)?
         if s.state != "draft" { fail Refused.WrongState(s.state) }
+        same_model(tx)?
         write_on(tx, id, asks)?
         let _ = tx.exec(sql"update cset set ver = ver + 1 where id = $id")?
     })?
@@ -364,7 +374,7 @@ priv fn write_on(tx: sql.Tx, set: i64, asks: [Ask]) needs { sql.Db, Rules } fail
         } else { extend(mut c, asks[i].patch.clone(), doc) }
         cs.push(move c)
     }
-    save_changes(tx, set, cs, true, false)?
+    save_changes(tx, set, cs, false)?
 }
 
 pub fn approve(id: i64, who: str) needs { sql.Db, Rules } fails { sql.Error, Refused } {
@@ -444,6 +454,7 @@ pub fn withdraw(id: i64) needs { sql.Db, Rules } fails { sql.Error, Refused } {
     sql.tx(|mut tx: sql.Tx| -> () {
         let s = set_row(tx, id)?
         if s.state != "planned" { fail Refused.WrongState(s.state) }
+        same_model(tx)?
         let cs = set_changes(tx, id)?
         let ids: Vec<str> = []
         for i in 0..cs.len() { ids.push(cs[i].id.clone()) }
@@ -523,7 +534,9 @@ priv fn settle_index(tx: sql.Tx, ids: [str], at: i64) needs { sql.Db, Rules } fa
 /// The one way into published content and into the plan. Everything it writes goes in one statement.
 priv fn bring_in(tx: sql.Tx, set: Named, cs: [Change], undoes: Option<i64>, agreed: i64, w: When, mut world: World) -> str needs { sql.Db, Rules } fails { sql.Error, Refused } {
     let ids = change_ids(cs)
-    let clock: ClockRow = tx.query_one<ClockRow>(sql"select now_ms() as now, nextval('plan_order') as ord, case when ${set.id}::bigint = 0 then nextval('cset_id_seq') else ${set.id}::bigint end as set")?
+    let clock: ClockRow = tx.query_one<ClockRow>(sql"select now_ms() as now, nextval('plan_order') as ord, case when ${set.id}::bigint = 0 then nextval('cset_id_seq') else ${set.id}::bigint end as set,
+        coalesce((select val from meta where key = 'model'), '') as model")?
+    if clock.model != Rules.version() { fail sql.Error.MigrationMismatch { version: 0 } }
     let id = clock.set
     let now = clock.now
     let at = w.at ?? now
@@ -573,7 +586,7 @@ priv fn bring_in(tx: sql.Tx, set: Named, cs: [Change], undoes: Option<i64>, agre
         let ord = clock.ord
         let r: NewRow = tx.query_one<NewRow>(sql"insert into cset(title, author, state, at_ms, ord, undoes, agreed) values ('end', '', 'planned', $u, $ord, $id, ${ENOUGH}) returning id, 0::bigint as ord")?
         for i in 0..world.plan.len() { if world.plan[i].id == 0 - id {
-            save_changes(tx, r.id, world.plan[i].changes, world.plan[i].own_was, true)?
+            save_changes(tx, r.id, world.plan[i].changes, true)?
             save_refs(tx, r.id, ids, refs_in(world.plan[i].changes, false))?
         } }
     }
@@ -595,7 +608,7 @@ priv fn renew(tx: sql.Tx, p: Step) needs { sql.Db } fails { sql.Error } {
     for i in 0..p.changes.len() {
         let was = pack(p.changes[i].was)
         let id: str = p.changes[i].id.clone()
-        let own = p.own_was
+        let own = p.changes[i].own_was
         let cset = p.id
         let _ = tx.exec(sql"update change set was = $was, own_was = $own where cset = $cset and id = $id")?
     }
@@ -616,13 +629,14 @@ priv fn catch_one() -> bool needs { sql.Db, Rules } fails { sql.Error } {
         // Withdrawn while we waited for it: look again.
         let .Some(s) = next else { return tx.scalar<bool>(sql"select coalesce((select min(at_ms) from cset where state = 'planned') <= now_ms(), false)")? }
         let set = s.id
+        same_model(tx)?
         let ids = change_ids(set_changes(tx, set)?)
         let docs = lock_docs(tx, ids, true)?
         // Read again: what it restores may have been settled anew while we waited for the entities.
         let step = Step { id: set, at: s.at_ms ?? 0, ord: 0, undoes: s.undoes, changes: set_changes(tx, set)? }
         let none: Vec<Trouble> = []
         take_step(mut docs, mut step, true, mut none)
-        save_changes(tx, set, step.changes, true, false)?
+        save_changes(tx, set, step.changes, false)?
         save_docs(tx, ids, docs)?
         save_refs(tx, 0, ids, refs_of(ids, docs))?
         settle_index(tx, ids, step.at)?
@@ -798,6 +812,7 @@ pub fn split(id: i64, title: str, picks: [Pick]) -> i64 needs { sql.Db, Rules } 
     sql.tx(|mut tx: sql.Tx| -> i64 {
         let s = set_row(tx, id)?
         if s.state != "draft" { fail Refused.WrongState(s.state) }
+        same_model(tx)?
         let cs = set_changes(tx, id)?
         let there: Vec<Change> = []
         let here: Vec<Change> = []
@@ -828,10 +843,10 @@ pub fn split(id: i64, title: str, picks: [Pick]) -> i64 needs { sql.Db, Rules } 
         if used < picks.len() || there.is_empty() { fail Refused.Invalid([problem("changes", "no_place", "the draft does not change this entity")]) }
         let author: str = s.author.clone()
         let r: NewRow = tx.query_one<NewRow>(sql"insert into cset(title, author) values ($title, $author) returning id, 0::bigint as ord")?
-        save_changes(tx, r.id, there, true, false)?
+        save_changes(tx, r.id, there, false)?
         let which = ids_json(gone)
         let _ = tx.exec(sql"delete from change where cset = $id and id = any(array(select jsonb_array_elements_text($which::jsonb)))")?
-        save_changes(tx, id, here, true, false)?
+        save_changes(tx, id, here, false)?
         let ver = s.ver
         let _ = tx.exec(sql"insert into approval(cset, who, ver) select ${r.id}, who, 1 from approval where cset = $id and ver = $ver")?
         r.id
@@ -957,7 +972,8 @@ pub fn batch(title: str, author: str, script: str, now: bool, w: When) -> str ne
         let info = "\"changed\":${cs.len()},\"idle\":${std.json.encode(idle)}"
         if !now {
             let r: NewRow = tx.query_one<NewRow>(sql"insert into cset(title, author) values ($title, $author) returning id, 0::bigint as ord")?
-            save_changes(tx, r.id, cs, true, false)?
+            same_model(tx)?
+            save_changes(tx, r.id, cs, false)?
             return "{\"set\":${r.id},\"state\":\"draft\",${info}}"
         }
         let world = load_world(tx, change_ids(cs), cs, others_of(bs))?
@@ -972,64 +988,4 @@ priv fn same_changes(a: [Change], b: [Change]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() { if a[i].id != b[i].id || a[i].patch != b[i].patch || a[i].was != b[i].was { return false } }
     true
-}
-
-// --- Starting -----------------------------------------------------------------------------------------------
-
-@derive(sql.Row)
-priv struct TextRow { val: str }
-
-/// Creates what is missing. When the lists are described differently than last time, their tables are made again from
-/// the content and the plan, so a new list is right from the first request. True when that has happened.
-///
-/// Servers that start together do this one after another. Stop servers with the old description first: they would go
-/// on writing old rows.
-pub fn prepare() -> bool needs { sql.Db, Rules } fails { sql.Error } {
-    let defs = Rules.indexes()
-    let want = describe(defs)
-    sql.Db.exec_script("select pg_advisory_xact_lock(4712); create extension if not exists pg_trgm; create extension if not exists unaccent; ${TABLES}")?
-    sql.tx(|mut tx: sql.Tx| -> bool {
-        let _ = tx.exec(sql"select pg_advisory_xact_lock(4712)")?
-        let old: Option<TextRow> = tx.query_opt<TextRow>(sql"select val from meta where key = 'lists'")?
-        if old is .Some(o) && o.val == want { return false }
-        // Nobody writes until the new tables are complete.
-        let _ = tx.exec(sql"lock table entity, cset, change in share row exclusive mode")?
-        let gone: Vec<TextRow> = tx.query_as<TextRow>(sql"select tablename::text as val from pg_tables where schemaname = current_schema() and tablename like 'ix\\_%'")?
-        for i in 0..gone.len() { let _ = tx.exec(sql.unsafe_raw("drop table \"${gone[i].val}\""))? }
-        let make = index_tables(defs).split(";\n")
-        for i in 0..make.len() { if !make[i].trim().is_empty() { let _ = tx.exec(sql.unsafe_raw(make[i]))? } }
-        let after = ""
-        loop {
-            let rows: Vec<DocRow> = tx.query_as<DocRow>(sql"select id, doc from entity where id collate \"C\" > $after collate \"C\" order by id collate \"C\" limit 500")?
-            if rows.is_empty() { break }
-            let world = World { docs: [], plan: [], names: false }
-            let all: Vec<Change> = []
-            let ids: Vec<str> = []
-            for i in 0..rows.len() {
-                ids.push(rows[i].id.clone())
-                world.docs.push(Seen { id: rows[i].id.clone(), doc: stored_opt(rows[i].doc) })
-                all.push(Change { id: rows[i].id.clone(), patch: Doc.Null, was: Doc.Null })
-            }
-            world.plan = load_plan(tx, ids)?
-            let new = index_rows(defs, mut world, all)
-            let none: Vec<Vec<IxRow>> = []
-            for i in 0..defs.len() { let _ = i; none.push([]) }
-            save_index(tx, defs, none, new)?
-            after = ids[ids.len() - 1].clone()
-        }
-        let _ = tx.exec(sql"insert into meta(key, val) values ('lists', $want) on conflict(key) do update set val = excluded.val")?
-        old is .Some(_)
-    })?
-}
-
-/// Everything the rows of the lists depend on, as one text.
-priv fn describe(defs: [IndexDef]) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str(index_tables(defs))
-    for i in 0..defs.len() {
-        out.push_str("${defs[i].name} ${defs[i].collection} ${std.json.encode(defs[i].each)}")
-        for k in 0..defs[i].cols.len() { let c = defs[i].cols[k]; out.push_str(" ${c.name} ${std.json.encode(c.path)} ${c.up}") }
-        out.push_str("\n")
-    }
-    out.to_str() ?? ""
 }

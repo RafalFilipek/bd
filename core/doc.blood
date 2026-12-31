@@ -7,7 +7,7 @@ namespace bd_core
 /// same as no value, so there is one way to say each thing.
 ///
 /// Read as a change: `Null` removes, `Val` and `New` set, `Obj` and `Rows` reach inside and leave the rest alone.
-@derive(Eq)
+@derive(Eq, Show)
 pub enum Doc {
     Null,
     /// A value as compact JSON text.
@@ -20,12 +20,12 @@ pub enum Doc {
     New(Vec<Doc>),
 }
 
-@derive(Eq)
+@derive(Eq, Show)
 pub struct Member { pub key: str, pub val: Doc }
 
 /// `$pos` among the fields is the place in the list, a decimal fraction written as text. Being an ordinary value,
 /// a move is a change like any other: it can be composed, undone and conflict.
-@derive(Eq)
+@derive(Eq, Show)
 pub struct Row {
     pub id: str,
     /// Only in a change: the row is removed.

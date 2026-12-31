@@ -2,7 +2,7 @@ namespace bd_shop
 
 // The application's side: its model and its rules, as data. The engine knows none of this, only the service `Rules`.
 
-@derive(Eq)
+@derive(Eq, Show)
 pub enum Kind {
     Text, Money, Bool, Enum(Vec<str>), Ref(str),
     /// Any JSON, as one value.
@@ -12,9 +12,9 @@ pub enum Kind {
     /// Rows that differ by their `type`.
     Blocks { shapes: Vec<Shape>, max: u64 },
 }
-@derive(Eq)
+@derive(Eq, Show)
 pub struct Shape { pub name: str, pub fields: Vec<Field> }
-@derive(Eq)
+@derive(Eq, Show)
 pub struct Field { pub name: str, pub kind: Kind, pub required: bool = false }
 
 pub fn field_at(fields: [Field], name: str) -> Option<u64> {
@@ -24,13 +24,13 @@ pub fn field_at(fields: [Field], name: str) -> Option<u64> {
 
 /// Where a rule looks, starting from the object it stands on. `up` climbs to the objects around it. A name that
 /// holds a reference goes on into the entity it points at: `["brand", "active"]`.
-@derive(Eq)
+@derive(Eq, Show)
 pub struct Look { pub up: u64 = 0, pub names: Vec<str> }
 
-@derive(Eq, Copy)
+@derive(Eq, Copy, Show)
 pub enum Op { Same, Less, AtMost, More, AtLeast }
 
-@derive(Eq)
+@derive(Eq, Show)
 pub enum Cond {
     Present(Look),
     Is { look: Look, value: bd_core.Doc },
@@ -45,7 +45,7 @@ pub enum Cond {
     Not(Vec<Cond>),
 }
 
-@derive(Eq)
+@derive(Eq, Show)
 pub enum Demand {
     Must(Cond),
     /// No two elements of the list the rule stands on have the same values here. Only elements that meet `when`
@@ -54,7 +54,7 @@ pub enum Demand {
 }
 
 /// `on` names the lists and objects to walk into; the rule then holds for every element there.
-@derive(Eq)
+@derive(Eq, Show)
 pub struct Rule {
     pub id: str,
     pub on: Vec<str>,
@@ -65,7 +65,7 @@ pub struct Rule {
     pub message: str,
 }
 
-@derive(Eq)
+@derive(Eq, Show)
 pub struct Collection { pub name: str, pub fields: Vec<Field>, pub rules: Vec<Rule>,
     /// Text fields of the entity whose value no other entity of the collection may have at the same time.
     pub unique: Vec<str> = [] }
@@ -272,7 +272,14 @@ priv fn can_point(k: Kind) -> bool {
 }
 priv fn any_points(fs: [Field]) -> bool { for i in 0..fs.len() { if can_point(fs[i].kind) { return true } }; false }
 
-pub layer Rules.Catalog(cols: Vec<Collection>, lists: Vec<bd_core.IndexDef>): bd_core.Rules {
+/// Changes whenever the model or a rule does, because both are data. A change in the code that reads them, such as
+/// `consent` or `resolve`, has to be told by hand: raise CODE.
+pub fn version_of(cols: [Collection]) -> str { "${CODE} ${std.enc.hex_str(std.hash.blake3("${cols.to_vec()}"))}" }
+priv const CODE: u64 = 1
+
+pub layer Rules.Catalog(cols: Vec<Collection>, lists: Vec<bd_core.IndexDef>, way: Vec<bd_core.ModelStep>, version: str): bd_core.Rules {
+    fn version() -> str { version.clone() }
+    fn steps() -> Vec<bd_core.ModelStep> { way.clone() }
     fn check(id: str, doc: bd_core.Doc, others: [bd_core.Seen], touched: bd_core.Doc) -> Vec<bd_core.Problem> {
         let .Some(c) = collection_of(cols, id) else { return [bd_core.problem("", "no_model", "there is no such collection")] }
         let quick = Report { quiet: true, n: 0, bad: [] }
