@@ -1,0 +1,162 @@
+namespace bd
+
+// ---------------------------------------------------------------------------
+// Memory and disk are the same storage (ADR-020)
+// ---------------------------------------------------------------------------
+// The formal models run on `Storage.Memory`, servers on `Storage.Kv`. What the models prove holds for a server
+// only as long as both answer alike, so random stories go through the whole API on each, answer by answer.
+//
+//   SM-1: every answer of every story is the same, also when the disk one is closed and opened on the way
+// ---------------------------------------------------------------------------
+
+priv const SM_STORIES: u64 = 60
+priv const SM_STEPS: u64 = 40
+/// Steps between two restarts of the disk server.
+priv const SM_RESTART: u64 = 13
+
+/// One request, or a scheduler pass when `path` is empty.
+priv struct SmCall {
+    pub now: u64,
+    pub kind: str,
+    pub method: http.Method,
+    pub path: str,
+    pub body: str,
+}
+
+priv fn sm_schema() -> SchemaRegistry {
+    let text = FieldType.Text { min_len: 0, max_len: 40 }
+    let slug = wr_field("slug", text, false, false)
+    slug.unique = true
+    let col = CollectionSchema.new("node", "node:", CollectionMode.Versioned)
+    col.fields = [
+        wr_field("title", text, true, true),
+        slug,
+        wr_field("rank", FieldType.Int { min: 0, max: 1000 }, false, true),
+        wr_field("next", FieldType.Ref { target_collection: "node" }, false, false),
+    ]
+    let reg = SchemaRegistry.new()
+    reg.register(move col)
+    reg
+}
+
+/// The calls of one story, in parts: the disk server restarts between them.
+priv fn sm_story(seed: u64) -> Vec<Vec<SmCall>> {
+    let get = http.Method.Get
+    let post = http.Method.Post
+    let parts: Vec<Vec<SmCall>> = []
+    let calls: Vec<SmCall> = []
+    let x: u64 = seed * 7919 + 13
+    let now: u64 = 100
+    for step in 0..SM_STEPS {
+        // A draw per choice, so no two of them go together.
+        let d: Vec<u64> = []
+        for _ in 0..8 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            d.push(x / 65536)
+        }
+        let id = "node:${d[0] % 4}"
+        let other = "node:${d[1] % 4}"
+        let scope = if d[2] % 4 == 0 { "PL&scope_chain=global,PL" } else { "global" }
+        let full = "{\"title\":\"t${d[3] % 3}\",\"slug\":\"s${d[4] % 6}\",\"rank\":${d[5] % 9}}"
+        let part = match (d[6] % 3) {
+            0 => "{\"next\":{\"kind\":\"ref\",\"ref_id\":\"${other}\"}}",
+            1 => "{\"rank\":${d[5] % 9}}",
+            _ => "{\"rank\":${d[5] % 9},\"slug\":\"s${d[4] % 6}\"}",
+        }
+        let entity = "/v1/entities/${id}"
+        let writes = "{\"writes\":[{\"op\":\"put\",\"entity_id\":\"${id}\",\"data\":${full}},{\"op\":\"patch\",\"entity_id\":\"${other}\",\"data\":${part}}]}"
+        now += 1 + d[7] % 9
+        let from = now + 3 + d[5] % 20
+        match (d[7] / 9 % 14) {
+            0 | 1 | 2 => calls.push(SmCall { now, kind: "put", method: http.Method.Put, path: "${entity}?scope=${scope}", body: full }),
+            3 | 4 => calls.push(SmCall { now, kind: "patch", method: http.Method.Patch, path: "${entity}?scope=${scope}", body: part }),
+            5 => calls.push(SmCall { now, kind: "delete", method: http.Method.Delete, path: entity.clone(), body: "" }),
+            6 | 7 => calls.push(SmCall { now, kind: "release", method: post, path: "${entity}/releases", body: "{\"release_id\":\"r${step}\",\"effective_at\":${from},\"effective_until\":${from + 25},\"patch\":${part}}" }),
+            8 => calls.push(SmCall { now, kind: "overlay", method: post, path: "${entity}/overlays", body: "{\"overlay_id\":\"o${step}\",\"from_ts\":${from},\"to_ts\":${from + 25},\"priority\":1,\"patch\":${part}}" }),
+            9 => calls.push(SmCall { now, kind: "batch", method: post, path: "/v1/batch?scope=global", body: writes }),
+            10 => calls.push(SmCall { now, kind: "dry_run", method: post, path: "/v1/batch?scope=global&dry_run=true", body: writes }),
+            11 => calls.push(SmCall { now, kind: "draft", method: post, path: "${entity}/drafts?scope=${scope}", body: "{\"name\":\"d${d[5] % 2}\",\"patch\":${part}}" }),
+            12 => {
+                calls.push(SmCall { now, kind: "group", method: post, path: "/v1/release-groups", body: "{\"release_group_id\":\"g${step}\",\"effective_at\":${from},\"effective_until\":${from + 25}}" })
+                calls.push(SmCall { now, kind: "group_batch", method: post, path: "/v1/batch?release_group=g${step}", body: writes })
+            },
+            _ => {
+                now += 20
+                calls.push(SmCall { now, kind: "pass", method: get, path: "", body: "" })
+            },
+        }
+        // Often enough to hit the very second in which something is due.
+        if d[1] / 4 % 3 == 0 { calls.push(SmCall { now, kind: "pass", method: get, path: "", body: "" }) }
+        calls.push(SmCall { now, kind: "read", method: get, path: entity.clone(), body: "" })
+        calls.push(SmCall { now, kind: "read", method: get, path: "${entity}?scope=global,PL&include=*", body: "" })
+        calls.push(SmCall { now, kind: "read", method: get, path: "${entity}/used-by", body: "" })
+        calls.push(SmCall { now, kind: "read", method: get, path: "/v1/collections/node/entities?sort=rank:desc&limit=3", body: "" })
+        calls.push(SmCall { now, kind: "read", method: get, path: "/v1/collections/node/entities?filter[title]=t1", body: "" })
+        calls.push(SmCall { now, kind: "read", method: get, path: "/v1/collections/node/entities?sort=rank:asc&as_of=${now + 15}", body: "" })
+        if step % SM_RESTART == SM_RESTART - 1 {
+            parts.push(calls.clone())
+            calls.clear()
+        }
+    }
+    for i in 0..4 {
+        for tail in ["/history", "/releases", "/drafts", "?as_of=${now / 2}"] {
+            calls.push(SmCall { now, kind: "read", method: get, path: "/v1/entities/node:${i}${tail}", body: "" })
+        }
+        calls.push(SmCall { now, kind: "read", method: get, path: "/v1/audit?target_id=node:${i}", body: "" })
+    }
+    for path in ["/v1/outbox?after_seq=0&limit=200", "/v1/release-groups", "/v1/approvals/inbox", "/v1/upcoming", "/v1/problems?collection=node"] {
+        calls.push(SmCall { now, kind: "read", method: get, path: path.clone(), body: "" })
+    }
+    parts.push(move calls)
+    parts
+}
+
+/// What each call answered. `done` counts the accepted ones by kind.
+priv fn sm_run(calls: Vec<SmCall>, mut answers: Vec<str>, mut done: Map<str, u64>) needs { Storage, ReadCache } {
+    for i in 0..calls.len() {
+        let c = calls[i].clone()
+        let status: u64 = 200
+        let text = ""
+        if c.path == "" {
+            match (try scheduler_pass(c.now, .Some(sm_schema()))) {
+                .Ok(res) => { text = "promoted=${res.promoted} failed=${res.failed.len()}" },
+                .Err(_) => { status = 500 },
+            }
+        } else {
+            let cfg = ApiConfig.strict(c.now)
+            cfg.identity_mode = IdentityMode.Dev
+            cfg.schema = .Some(sm_schema())
+            provide { BdApi(cfg) } {
+                let r = http.call(c.method, c.path, "X-Roles: admin\r\nX-Actor: a\r\n", c.body)
+                status = r.status.to_u64()
+                text = match (r.body) { http.Body.Text(t) => t.clone(), http.Body.Bytes(b) => std.text.from_utf8_slice(b.view_of()) ?? "not text", _ => "" }
+            }
+        }
+        if status < 300 { done.insert(c.kind.clone(), (done.lookup(c.kind) ?? 0) + 1) }
+        answers.push("${c.now} ${c.kind} ${c.path} ${c.body} => ${status} ${text}")
+    }
+}
+
+test "SM-1: memory and disk give the same answers to random stories, also across restarts" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let done: Map<str, u64> = Map.new()
+        for seed in 0..SM_STORIES {
+            let parts = sm_story(seed)
+            let memory: Vec<str> = []
+            let disk: Vec<str> = []
+            provide { Storage.Memory, ReadCache.Memory(16) } {
+                for i in 0..parts.len() { sm_run(parts[i], mut memory, mut done) }
+            }
+            for i in 0..parts.len() {
+                let ignored: Map<str, u64> = Map.new()
+                provide { Storage.Kv("/sm${seed}"), ReadCache.Memory(16) } { sm_run(parts[i], mut disk, mut ignored) }
+            }
+            assert memory.len() == disk.len()
+            for i in 0..memory.len() { assert "story ${seed}: ${disk[i]}" == "story ${seed}: ${memory[i]}" }
+        }
+        // Stories in which everything is refused would prove nothing.
+        for kind in ["put", "patch", "delete", "release", "overlay", "batch", "dry_run", "draft", "group", "group_batch", "pass"] {
+            assert (done.lookup(kind) ?? 0) >= 10
+        }
+    }
+}
